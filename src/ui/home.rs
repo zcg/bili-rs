@@ -2,6 +2,8 @@
 //!
 //! 数据流在 app.rs（hooks 固定序列），本模块为纯渲染函数。
 
+use std::time::Duration;
+
 use windows_reactor::*;
 
 use crate::model::{FeedItem, fmt_count, fmt_duration};
@@ -44,16 +46,19 @@ const CARD_BORDER: Color = Color {
 };
 
 /// 首页渲染：双列瀑布流 + 滚动分页
+///
+/// 纯渲染函数：无任何 hooks（hover 状态由 app.rs 固定 hook 序列持有），
+/// 保证路由切换时组件内部不新增 hook 槽位（reactor 全局 hook 序列约束）。
 #[allow(clippy::too_many_arguments)]
 pub fn home_ui(
-    cx: &mut RenderCx,
     items: Vec<FeedItem>,
     error: Option<String>,
     on_open: impl Fn(String) + Clone + 'static,
     load_more: impl Fn() + Clone + 'static,
-    _is_loading: bool,
+    is_loading: bool,
+    hover: Option<usize>,
+    set_hover: impl Fn(Option<usize>) + Clone + 'static,
 ) -> Element {
-    let _ = cx;
 
     // 首屏加载
     if items.is_empty() && error.is_none() {
@@ -85,10 +90,21 @@ pub fn home_ui(
 
     // 四列分列（真瀑布流：每列独立高度）
     const COLS: usize = 4;
-    let total = items.len();
     let mut columns_vec: Vec<Vec<Element>> = vec![Vec::new(); COLS];
     for (i, item) in items.iter().enumerate() {
-        let card = feed_card(item, on_open.clone());
+        let card = feed_card(
+            item,
+            on_open.clone(),
+            hover == Some(i),
+            {
+                let set = set_hover.clone();
+                move || set(Some(i))
+            },
+            {
+                let set = set_hover.clone();
+                move || set(None)
+            },
+        );
         columns_vec[i % COLS].push(card);
     }
 
@@ -108,12 +124,18 @@ pub fn home_ui(
         .columns(std::iter::repeat_n(GridLength::STAR, COLS))
         .column_spacing(12.0);
 
+    // 无限瀑布流：滚动接近底部时加载下一页（加载中不重复触发）
+    // 刷新按钮不在本模块叠加——scroll_viewer 上叠放的浮动控件交互不可靠，
+    // 统一由 app.rs 根 grid 叠加（与 FPS 面板同层，见 app.rs home_refresh）。
     scroll_viewer(columns)
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
         .padding(16.0)
         .on_view_changed({
             let load_more = load_more.clone();
             move |offset, scrollable| {
+                if is_loading {
+                    return;
+                }
                 if offset > 0.0 && scrollable > 0.0 && offset + 800.0 >= scrollable {
                     load_more();
                 }
@@ -122,36 +144,103 @@ pub fn home_ui(
         .into()
 }
 
-/// 单张视频卡片（点击打开详情）
-fn feed_card(item: &FeedItem, on_open: impl Fn(String) + Clone + 'static) -> Element {
+/// 单张视频卡片（点击打开详情；hover 显示播放浮层 + 变粉反馈）
+fn feed_card(
+    item: &FeedItem,
+    on_open: impl Fn(String) + Clone + 'static,
+    hovered: bool,
+    on_enter: impl Fn() + Clone + 'static,
+    on_exit: impl Fn() + Clone + 'static,
+) -> Element {
     let reason = item.reason.as_deref().unwrap_or("推荐");
     let bvid = item.bvid.clone();
+    let duration = fmt_duration(item.duration_secs);
+    let white = Color {
+        a: 255,
+        r: 0xFF,
+        g: 0xFF,
+        b: 0xFF,
+    };
+
+    // 封面（grid 叠放：图片 + 时长角标 + 播放浮层）
+    let cover: Element = grid((
+        Image::new_with_uri(&item.cover)
+            .stretch(Stretch::UniformToFill)
+            .height(160.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch),
+        // 时长角标（封面右下角，黑色半透明）
+        border(
+            text_block(&duration)
+                .font_size(11.0)
+                .foreground(white),
+        )
+        .background(Color {
+            a: 150,
+            r: 0,
+            g: 0,
+            b: 0,
+        })
+        .corner_radius(4.0)
+        .padding(4.0)
+        .margin(6.0)
+        .horizontal_alignment(HorizontalAlignment::Right)
+        .vertical_alignment(VerticalAlignment::Bottom),
+        // 播放浮层（hover 显示：粉色圆环 + 白三角，居中）
+        border(
+            text_block("▶")
+                .font_size(16.0)
+                .foreground(white)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center),
+        )
+        .background(Color {
+            a: 110,
+            r: 0xFB,
+            g: 0x72,
+            b: 0x99,
+        })
+        .border_brush(BILI_PINK)
+        .border_thickness(Thickness::uniform(2.0))
+        .corner_radius(24.0)
+        .width(48.0)
+        .height(48.0)
+        .opacity(if hovered { 1.0 } else { 0.0 })
+        .with_opacity_transition(Duration::from_millis(150))
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center),
+    ))
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .into();
+    let cover = border(cover).corner_radius(8.0);
+
     border(
         vstack((
-            // 封面（16:9 圆角，撑满列宽）
+            cover,
+            // 播放量
+            caption(format!("{}播放", fmt_count(item.view)))
+                .foreground(TEXT_SECONDARY)
+                .font_size(11.0),
+            // 分区/推荐理由标签（灰色圆角，hover 变粉）
             border(
-                Image::new_with_uri(&item.cover)
-                    .stretch(Stretch::UniformToFill)
-                    .height(160.0)
-                    .horizontal_alignment(HorizontalAlignment::Stretch),
+                text_block(reason)
+                    .font_size(11.0)
+                    .foreground(if hovered { BILI_PINK } else { TEXT_SECONDARY }),
             )
-            .corner_radius(8.0),
-            // 时长 · 播放量
-            caption(format!(
-                "{} · {}播放",
-                fmt_duration(item.duration_secs),
-                fmt_count(item.view)
-            ))
-            .foreground(TEXT_SECONDARY)
-            .font_size(11.0),
-            // 推荐理由标签
-            text_block(reason).font_size(12.0).foreground(BILI_PINK),
-            // 标题
+            .background(Color {
+                a: 40,
+                r: 0xFB,
+                g: 0x72,
+                b: 0x99,
+            })
+            .corner_radius(4.0)
+            .padding(4.0)
+            .horizontal_alignment(HorizontalAlignment::Left),
+            // 标题（hover 变粉提示可点）
             text_block(&item.title)
                 .font_size(14.0)
                 .bold()
                 .wrap()
-                .foreground(TEXT_PRIMARY),
+                .foreground(if hovered { BILI_PINK } else { TEXT_PRIMARY }),
             // UP主
             text_block(&item.up_name)
                 .font_size(12.0)
@@ -163,8 +252,10 @@ fn feed_card(item: &FeedItem, on_open: impl Fn(String) + Clone + 'static) -> Ele
     )
     .corner_radius(8.0)
     .background(CARD_BG)
-    .border_brush(CARD_BORDER)
+    .border_brush(if hovered { BILI_PINK } else { CARD_BORDER })
     .border_thickness(Thickness::uniform(1.0))
     .on_tapped(move || on_open(bvid.clone()))
+    .on_pointer_entered(move |_info| on_enter())
+    .on_pointer_exited(on_exit)
     .into()
 }

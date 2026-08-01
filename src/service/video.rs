@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use bpi_rs::danmaku::danmaku_xml::DanmakuXmlListParams;
+use bpi_rs::search::SearchVideoParams;
 use bpi_rs::video::params::{
     VideoDescParams, VideoHomepageRecommendationsParams, VideoPlayUrlParams,
     VideoRelatedParams, VideoViewParams,
@@ -10,8 +11,8 @@ use bpi_rs::video::params::{
 use bpi_rs::ids::{Bvid, Cid};
 use erika::danmaku::{DanmakuColor, DanmakuItem, DanmakuMode, DanmakuTimeline};
 
-use crate::cdn::{self, CDN};
-use crate::model::{FeedItem, PageModel, RelatedItem, VideoDetailModel};
+use crate::cdn::{self, Cdn};
+use crate::model::{FeedItem, PageModel, PlayStream, RelatedItem, SearchResultItem, VideoDetailModel};
 use super::Service;
 
 /// 测速样本视频（固定 BVID/cid，参考 PiliPlus）
@@ -45,6 +46,29 @@ pub fn feed_page(fresh_idx: u32, fetch_row: u32) -> Result<Vec<FeedItem>, String
             .filter(|i| i.goto == "av")
             .map(FeedItem::from)
             .collect())
+    })
+}
+
+/// 搜索视频（按关键字分页）。
+///
+/// 返回 (结果列表, 总结果数)。`page` 从 1 起；分页结果直接追加，
+/// 由调用方决定是清空还是续传（页 1 时通常是新搜索）。
+pub fn search_videos(keyword: &str, page: u32) -> Result<(Vec<SearchResultItem>, u64), String> {
+    let service = Service::get();
+    service.block_on(async {
+        let params = SearchVideoParams::new(keyword)
+            .map_err(|e| e.to_string())?
+            .with_page(page)
+            .map_err(|e| e.to_string())?;
+        let data = service
+            .client()
+            .search()
+            .video(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        let total = data.num_results.max(0) as u64;
+        let items = data.result.unwrap_or_default();
+        Ok((items.into_iter().map(SearchResultItem::from).collect(), total))
     })
 }
 
@@ -101,11 +125,14 @@ pub fn video_detail(bvid: &str) -> Result<VideoDetailModel, String> {
             })
             .collect::<Vec<_>>();
 
-        // 播放地址（第一 P，MP4 直链，优先请求 1080P）
-        let (play_url, raw_play_url, qualities, current_qn) = if let Some(first) = pages.first() {
-            fetch_play_url(service, &bvid, first.cid, 80).await
+        // 播放地址（第一 P，DASH 双流优先 + MP4 兜底）。
+        // 请求 4K 档（qn=120 + fourk）：服务端按视频源与账号权限自动降级，
+        // actual_qn 即该视频实际最高可用画质（4K→120、1080P→80、720P→64），
+        // qualities 列表完整返回，画质选择器默认选中最高档而非固定 1080P。
+        let (play_stream, qualities) = if let Some(first) = pages.first() {
+            fetch_play_stream(service, &bvid, first.cid, 120).await
         } else {
-            (None, None, Vec::new(), 0)
+            Default::default()
         };
 
         Ok(VideoDetailModel {
@@ -127,10 +154,12 @@ pub fn video_detail(bvid: &str) -> Result<VideoDetailModel, String> {
             share: view.stat.share,
             pages,
             related,
-            play_url,
-            raw_play_url,
+            dash_video_url: play_stream.dash_video,
+            dash_audio_url: play_stream.dash_audio,
+            play_url: play_stream.mp4,
+            raw_play_url: play_stream.raw_mp4,
             qualities,
-            current_qn,
+            current_qn: play_stream.actual_qn,
         })
     })
 }
@@ -176,61 +205,189 @@ pub fn danmaku_timeline(cid: u64) -> Result<DanmakuTimeline, String> {
     })
 }
 
-/// 按 qn 拉取播放地址，返回 (CDN替换URL, 原始URL, 可用画质列表, 实际 qn)
-async fn fetch_play_url(
+/// MP4 直链请求：返回 (CDN替换URL, 原始URL, 实际 qn)。
+///
+/// DASH 双流任一缺失（无 DASH/音频流）时的单文件兜底。
+/// 服务端按账号权限对 qn 降级，返回的 `quality` 即实际生效画质。
+async fn fetch_mp4_url(
     service: &Service,
     bvid: &Bvid,
     cid: u64,
     qn: u64,
-) -> (Option<String>, Option<String>, Vec<(u64, String)>, u64) {
+) -> (Option<String>, Option<String>, u64) {
     let cid = match Cid::new(cid) {
         Ok(c) => c,
-        Err(_) => return (None, None, Vec::new(), 0),
+        Err(_) => return (None, None, 0),
     };
-    let params = VideoPlayUrlParams::from_bvid(bvid.clone(), cid).quality(qn);
-    match service
-        .client()
-        .video()
-        .play_url(params)
-        .await
-    {
+    // fourk 解锁 4K 请求位；qn 超限时服务端自动降级到可用档位。
+    // fnval=1 强制返回 durl（MP4 直链）——不设 fnval 时 B 站可能返回
+    // DASH 结构（durl 为空），MP4 兜底会拿到空地址。
+    let params = VideoPlayUrlParams::from_bvid(bvid.clone(), cid)
+        .quality(qn)
+        .format_flags(1)
+        .fourk(true);
+    match service.client().video().play_url(params).await {
         Ok(data) => {
             let raw = data.durl.and_then(|mut d| {
                 if d.is_empty() {
+                    eprintln!(
+                        "[play_url] MP4 兜底无 durl bvid={} cid={} qn={qn}",
+                        bvid.as_str(),
+                        cid.get()
+                    );
                     None
                 } else {
                     Some(d.remove(0).url)
                 }
             });
             let url = raw.as_deref().map(apply_cdn);
-            let qualities = data
+            (url, raw, data.quality)
+        }
+        Err(e) => {
+            eprintln!(
+                "[play_url] MP4 兜底失败 bvid={} cid={} qn={qn}: {e}",
+                bvid.as_str(),
+                cid.get()
+            );
+            (None, None, 0)
+        }
+    }
+}
+
+/// 按 qn 拉取可播放流：一次 DASH 请求（fnval=16+fourk）取流与完整画质
+/// 列表，一次 MP4 请求兜底。
+///
+/// DASH 视频流选择 avc1（H.264）：按服务端实际生效画质就近取档
+/// （登录=1080P，游客=720P），音频取首个 mp4a 流；两者都套用 CDN host
+/// 替换 + 去 bw 限速。画质列表只在 DASH 模式才返回完整档位
+/// （4K/1080P60/1080P/720P/480P/360P），MP4 模式永远只给两档。
+async fn fetch_play_stream(
+    service: &Service,
+    bvid: &Bvid,
+    cid: u64,
+    qn: u64,
+) -> (PlayStream, Vec<(u64, String)>) {
+    let cid = match Cid::new(cid) {
+        Ok(c) => c,
+        Err(_) => return Default::default(),
+    };
+    let mut stream = PlayStream::default();
+    let mut qualities = Vec::new();
+    let params = VideoPlayUrlParams::from_bvid(bvid.clone(), cid.clone())
+        .quality(qn)
+        .format_flags(16)
+        .fourk(true);
+    match service.client().video().play_url(params).await {
+        Ok(data) => {
+            stream.actual_qn = data.quality;
+            qualities = data
                 .accept_quality
                 .into_iter()
                 .zip(data.accept_description)
                 .collect();
-            (url, raw, qualities, data.quality)
+            if let Some(dash) = data.dash {
+                // 视频流：avc1 优先，按实际生效画质就近取档。B 站会把流的
+            // base_url 指向 mcdn 节点（/v1/resource/ 直链 403 不可用），但其
+            // backup_url 是普通 upos 直链（可播）。故对每个流优先取非 mcdn
+            // 地址（base_url 或第一个非 mcdn backup_url），再按
+            // (avc1 且画质≤实际生效) > avc1 > 画质最高 择优；全部 mcdn 且
+            // 无可用 backup 时兜底取首条 base_url。
+            let video_url = dash
+                .video
+                .iter()
+                .filter(|s| !s.base_url.is_empty())
+                .filter_map(|s| {
+                    let url = if !s.base_url.contains("/v1/resource/") {
+                        Some(s.base_url.clone())
+                    } else {
+                        s.backup_url
+                            .iter()
+                            .find(|u| !u.contains("/v1/resource/"))
+                            .cloned()
+                    };
+                    url.map(|u| (s, u))
+                })
+                .max_by_key(|(s, _)| {
+                    (
+                        s.codecs.starts_with("avc1") && s.id <= stream.actual_qn,
+                        s.codecs.starts_with("avc1"),
+                        s.id,
+                    )
+                })
+                .map(|(_, url)| url)
+                .or_else(|| {
+                    dash.video
+                        .iter()
+                        .find(|s| !s.base_url.is_empty())
+                        .map(|s| s.base_url.clone())
+                });
+            if let Some(url) = video_url {
+                stream.dash_video = Some(apply_cdn(&url));
+            }
+            // 音频流：音质最高优先。B 站把最高音质流（如 30280）的 base_url
+            // 指向 mcdn 节点（/v1/resource/ 直链 404/403 不可用），但其
+            // backup_url 是官方普通 upos 直链（可播）。故对每个流优先用非
+            // mcdn 的 base_url，否则用第一个非 mcdn 的 backup_url，取音质
+            // 最高者。音频走官方直链，不应用 CDN host 替换。
+            let audio_url = dash
+                .audio
+                .iter()
+                .filter(|s| !s.base_url.is_empty())
+                .filter_map(|s| {
+                    if !s.base_url.contains("/v1/resource/") {
+                        Some((s.id, s.base_url.clone()))
+                    } else {
+                        s.backup_url
+                            .iter()
+                            .find(|u| !u.contains("/v1/resource/"))
+                            .map(|u| (s.id, u.clone()))
+                    }
+                })
+                .max_by_key(|(id, _)| *id)
+                .map(|(_, url)| url)
+                .or_else(|| {
+                    dash.audio
+                        .iter()
+                        .find(|s| !s.base_url.is_empty())
+                        .map(|s| s.base_url.clone())
+                });
+            if let Some(url) = audio_url {
+                stream.dash_audio = Some(url);
+            }
+            } else {
+                eprintln!(
+                    "[play_url] DASH 无流数据 bvid={} cid={} qn={qn}",
+                    bvid.as_str(),
+                    cid.get()
+                );
+            }
         }
-        Err(_) => (None, None, Vec::new(), 0),
+        Err(e) => {
+            eprintln!(
+                "[play_url] DASH 拉流失败 bvid={} cid={} qn={qn}: {e}",
+                bvid.as_str(),
+                cid.get()
+            );
+        }
     }
+    // MP4 兜底：DASH 双流任一缺失（无 DASH/音频流）时提供单文件直链
+    let (mp4, raw_mp4, mp4_qn) = fetch_mp4_url(service, bvid, cid.get(), qn).await;
+    stream.mp4 = mp4;
+    stream.raw_mp4 = raw_mp4;
+    if stream.actual_qn == 0 {
+        stream.actual_qn = mp4_qn;
+    }
+    (stream, qualities)
 }
 
-/// 切换画质：重新拉取指定 qn 的播放地址
-pub fn play_url_for_qn(
-    bvid: &str,
-    cid: u64,
-    qn: u64,
-) -> Result<(Option<String>, Option<String>, u64), String> {
+/// 切换画质：重新拉取指定 qn 的可播放流（DASH 优先，MP4 兜底）。
+/// 服务端按权限降级，返回的 actual_qn 即生效画质。
+pub fn play_stream_for_qn(bvid: &str, cid: u64, qn: u64) -> Result<PlayStream, String> {
     let service = Service::get();
     service.block_on(async {
         let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
-        let (url, raw, _, actual) = fetch_play_url(service, &bvid, cid, qn).await;
-        Ok((url, raw, actual))
+        Ok(fetch_play_stream(service, &bvid, cid, qn).await.0)
     })
-}
-
-/// 构造非零 Cid（数值校验）
-fn first_cid(cid: u64) -> Result<Cid, String> {
-    Cid::new(cid).map_err(|e| e.to_string())
 }
 
 /// 播放 URL 预探测（HEAD，后台执行）：可连接性快速验证，
@@ -289,7 +446,7 @@ pub fn apply_cdn(url: &str) -> String {
             if u.set_host(Some(cdn.host)).is_ok() {
                 // mirror 域名标准 443；原 mcdn URL 的 :4483 端口必须清掉
                 let _ = u.set_port(None);
-                strip_bw(&u.to_string())
+                strip_bw(u.as_str())
             } else {
                 strip_bw(url)
             }
@@ -320,7 +477,7 @@ fn strip_bw(url: &str) -> String {
 /// 对单个 CDN 测速：下载样本视频流（最多 8MB / 15s），返回 MB/s
 /// 参考 PiliPlus：使用 DASH 视频流（dash baseUrl）测速——dash 走 CDN 优化节点，
 /// 速度更能反映真实 CDN 带宽（MP4 durl 直链会被限速/防盗链影响）
-pub fn cdn_speed_test(cdn: &CDN) -> Result<f64, String> {
+pub fn cdn_speed_test(cdn: &Cdn) -> Result<f64, String> {
     let service = Service::get();
     service.block_on(async {
         // 1. 拉取样本播放地址（DASH 流，低画质）

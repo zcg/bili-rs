@@ -31,6 +31,21 @@ impl From<RcmdItem> for FeedItem {
     }
 }
 
+/// 可播放流：DASH 双流（video/audio m4s）优先，MP4 直链兜底。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlayStream {
+    /// DASH 视频流（avc1 m4s，已应用 CDN）
+    pub dash_video: Option<String>,
+    /// DASH 音频流（m4s，已应用 CDN）
+    pub dash_audio: Option<String>,
+    /// MP4 直链（已应用 CDN）
+    pub mp4: Option<String>,
+    /// 原始 MP4（未替换 CDN host，CDN 源失败时回退用）
+    pub raw_mp4: Option<String>,
+    /// 服务端实际生效画质
+    pub actual_qn: u64,
+}
+
 /// 视频详情（UI 层模型）
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoDetailModel {
@@ -52,7 +67,11 @@ pub struct VideoDetailModel {
     pub pages: Vec<PageModel>,
     /// 相关视频
     pub related: Vec<RelatedItem>,
-    /// 播放地址（第一 P，MP4 直链）
+    /// DASH 视频流地址（avc1 m4s）
+    pub dash_video_url: Option<String>,
+    /// DASH 音频流地址（m4s）
+    pub dash_audio_url: Option<String>,
+    /// 播放地址（第一 P，MP4 直链兜底）
     pub play_url: Option<String>,
     /// 原始播放地址（未替换 CDN host，CDN 源失败时回退用）
     pub raw_play_url: Option<String>,
@@ -84,6 +103,79 @@ pub struct RelatedItem {
     pub up_name: String,
     pub view: u64,
     pub danmaku: u64,
+}
+
+/// 搜索结果项（视频，UI 层模型）
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchResultItem {
+    pub bvid: String,
+    pub aid: u64,
+    pub title: String,
+    pub cover: String,
+    pub duration_secs: u64,
+    pub up_name: String,
+    pub view: u64,
+    pub danmaku: u64,
+    /// 发布时间戳（秒）
+    pub pubdate_secs: u64,
+    /// 分区名称（如"游戏"）
+    pub typename: String,
+    /// 标签/简介摘要（搜索 API 的 tag 字段）
+    pub tag: String,
+}
+
+impl From<bpi_rs::search::Video> for SearchResultItem {
+    fn from(v: bpi_rs::search::Video) -> Self {
+        Self {
+            bvid: v.bvid,
+            aid: v.aid,
+            // 搜索 API 的标题带 <em class="keyword"> 高亮标签，需剥离
+            title: strip_html(&v.title),
+            cover: v.pic,
+            duration_secs: parse_duration_clock(&v.duration),
+            up_name: v.author,
+            view: v.play,
+            danmaku: v.danmaku,
+            pubdate_secs: v.pubdate,
+            typename: v.typename,
+            tag: v.tag,
+        }
+    }
+}
+
+/// 剥离 HTML 标签（搜索结果标题的 `<em class="keyword">` 等）
+fn strip_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '<' {
+            for c2 in chars.by_ref() {
+                if c2 == '>' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 解析 "mm:ss" / "h:mm:ss" 时钟格式 → 秒
+fn parse_duration_clock(s: &str) -> u64 {
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.len() {
+        3 => {
+            parts[0].parse::<u64>().unwrap_or(0) * 3600
+                + parts[1].parse::<u64>().unwrap_or(0) * 60
+                + parts[2].parse::<u64>().unwrap_or(0)
+        }
+        2 => {
+            parts[0].parse::<u64>().unwrap_or(0) * 60
+                + parts[1].parse::<u64>().unwrap_or(0)
+        }
+        _ => 0,
+    }
 }
 
 /// 秒数 → "12:34" / "1:02:03"

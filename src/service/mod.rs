@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 
 use bpi_rs::BpiClient;
 
+pub mod auth;
 pub mod video;
 
 pub struct Service {
@@ -24,9 +25,14 @@ impl Service {
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            let client = runtime
-                .block_on(async { BpiClient::builder().build() })
-                .expect("bpi client");
+            let client = runtime.block_on(async {
+                // 已登录用户：启动即注入持久化 cookie（登录状态跨会话保持）
+                let mut builder = BpiClient::builder();
+                if let Some(cookie) = auth::load_cookie() {
+                    builder = builder.cookie(cookie);
+                }
+                builder.build()
+            }).expect("bpi client");
             Service { runtime, client }
         });
     }

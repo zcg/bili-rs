@@ -7,36 +7,36 @@ use std::sync::OnceLock;
 
 /// 可选 CDN（name 持久化标识）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CDN {
+pub struct Cdn {
     pub name: &'static str,
     pub desc: &'static str,
     pub host: &'static str,
 }
 
-pub const CDN_LIST: &[CDN] = &[
-    CDN { name: "default", desc: "默认（B站自动分配）", host: "" },
-    CDN { name: "backup", desc: "备用 URL", host: "" },
-    CDN { name: "ali", desc: "ali（阿里云）", host: "upos-sz-mirrorali.bilivideo.com" },
-    CDN { name: "alib", desc: "alib（阿里云）", host: "upos-sz-mirroralib.bilivideo.com" },
-    CDN { name: "alio1", desc: "alio1（阿里云）", host: "upos-sz-mirroralio1.bilivideo.com" },
-    CDN { name: "cos", desc: "cos（腾讯云）", host: "upos-sz-mirrorcos.bilivideo.com" },
-    CDN { name: "cosb", desc: "cosb（腾讯云 VOD）", host: "upos-sz-mirrorcosb.bilivideo.com" },
-    CDN { name: "coso1", desc: "coso1（腾讯云）", host: "upos-sz-mirrorcoso1.bilivideo.com" },
-    CDN { name: "hw", desc: "hw（华为云融合CDN）", host: "upos-sz-mirrorhw.bilivideo.com" },
-    CDN { name: "hwb", desc: "hwb（华为云融合CDN）", host: "upos-sz-mirrorhwb.bilivideo.com" },
-    CDN { name: "hwo1", desc: "hwo1（华为云融合CDN）", host: "upos-sz-mirrorhwo1.bilivideo.com" },
-    CDN { name: "hw08c", desc: "08c（华为云融合CDN）", host: "upos-sz-mirror08c.bilivideo.com" },
-    CDN { name: "hw08h", desc: "08h（华为云融合CDN）", host: "upos-sz-mirror08h.bilivideo.com" },
-    CDN { name: "hw08ct", desc: "08ct（华为云融合CDN）", host: "upos-sz-mirror08ct.bilivideo.com" },
-    CDN { name: "tf_hw", desc: "tf_hw（华为云）", host: "upos-tf-all-hw.bilivideo.com" },
-    CDN { name: "tf_tx", desc: "tf_tx（腾讯云）", host: "upos-tf-all-tx.bilivideo.com" },
-    CDN { name: "akamai", desc: "akamai（Akamai海外）", host: "upos-hz-mirrorakam.akamaized.net" },
-    CDN { name: "aliov", desc: "aliov（阿里云海外）", host: "upos-sz-mirroraliov.bilivideo.com" },
-    CDN { name: "cosov", desc: "cosov（腾讯云海外）", host: "upos-sz-mirrorcosov.bilivideo.com" },
-    CDN { name: "hwov", desc: "hwov（华为云海外）", host: "upos-sz-mirrorhwov.bilivideo.com" },
+pub const CDN_LIST: &[Cdn] = &[
+    Cdn { name: "default", desc: "默认（B站自动分配）", host: "" },
+    Cdn { name: "backup", desc: "备用 URL", host: "" },
+    Cdn { name: "ali", desc: "ali（阿里云）", host: "upos-sz-mirrorali.bilivideo.com" },
+    Cdn { name: "alib", desc: "alib（阿里云）", host: "upos-sz-mirroralib.bilivideo.com" },
+    Cdn { name: "alio1", desc: "alio1（阿里云）", host: "upos-sz-mirroralio1.bilivideo.com" },
+    Cdn { name: "cos", desc: "cos（腾讯云）", host: "upos-sz-mirrorcos.bilivideo.com" },
+    Cdn { name: "cosb", desc: "cosb（腾讯云 VOD）", host: "upos-sz-mirrorcosb.bilivideo.com" },
+    Cdn { name: "coso1", desc: "coso1（腾讯云）", host: "upos-sz-mirrorcoso1.bilivideo.com" },
+    Cdn { name: "hw", desc: "hw（华为云融合CDN）", host: "upos-sz-mirrorhw.bilivideo.com" },
+    Cdn { name: "hwb", desc: "hwb（华为云融合CDN）", host: "upos-sz-mirrorhwb.bilivideo.com" },
+    Cdn { name: "hwo1", desc: "hwo1（华为云融合CDN）", host: "upos-sz-mirrorhwo1.bilivideo.com" },
+    Cdn { name: "hw08c", desc: "08c（华为云融合CDN）", host: "upos-sz-mirror08c.bilivideo.com" },
+    Cdn { name: "hw08h", desc: "08h（华为云融合CDN）", host: "upos-sz-mirror08h.bilivideo.com" },
+    Cdn { name: "hw08ct", desc: "08ct（华为云融合CDN）", host: "upos-sz-mirror08ct.bilivideo.com" },
+    Cdn { name: "tf_hw", desc: "tf_hw（华为云）", host: "upos-tf-all-hw.bilivideo.com" },
+    Cdn { name: "tf_tx", desc: "tf_tx（腾讯云）", host: "upos-tf-all-tx.bilivideo.com" },
+    Cdn { name: "akamai", desc: "akamai（Akamai海外）", host: "upos-hz-mirrorakam.akamaized.net" },
+    Cdn { name: "aliov", desc: "aliov（阿里云海外）", host: "upos-sz-mirroraliov.bilivideo.com" },
+    Cdn { name: "cosov", desc: "cosov（腾讯云海外）", host: "upos-sz-mirrorcosov.bilivideo.com" },
+    Cdn { name: "hwov", desc: "hwov（华为云海外）", host: "upos-sz-mirrorhwov.bilivideo.com" },
 ];
 
-pub fn find(name: &str) -> &'static CDN {
+pub fn find(name: &str) -> &'static Cdn {
     CDN_LIST
         .iter()
         .find(|c| c.name == name)
@@ -68,7 +68,7 @@ pub fn current_name() -> String {
 }
 
 /// 当前选择的 CDN
-pub fn current() -> &'static CDN {
+pub fn current() -> &'static Cdn {
     find(&current_name())
 }
 

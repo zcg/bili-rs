@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use windows_reactor::*;
 
-use crate::model::FeedItem;
+use crate::model::{FeedItem, SearchResultItem};
 use crate::player_window;
 use crate::service;
+use crate::service::auth::LoginUser;
 use crate::ui;
 
 /// 背景材质名 → 选项（持久化恢复）
@@ -28,6 +29,7 @@ fn backdrop_from_name(name: &str) -> ui::settings::BackdropOption {
 #[derive(Clone, PartialEq)]
 enum Route {
     Home,
+    Search(String),
     Me,
     Settings,
 }
@@ -40,7 +42,41 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let feed = cx.use_ref(Arc::new(Mutex::new(Vec::<FeedItem>::new())));
     let feed_error = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
     let feed_page = cx.use_state((1u32, 1u32));
+    // 刷新计数：点击刷新按钮 +1，强制 effect 重拉（分页值可能不变，
+    // 仅靠 set_page((1,1)) 在已是首页时不触发重渲染）
+    let feed_refresh = cx.use_state(0u32);
     let (feed_mutation, feed_trigger) = cx.use_mutation::<()>();
+
+    // 搜索数据（keyword 驱动；切走再切回保留上次结果）
+    let search_keyword = cx.use_state(String::new());
+    let search_items = cx.use_ref(Arc::new(Mutex::new(Vec::<SearchResultItem>::new())));
+    let search_total = cx.use_ref(Arc::new(Mutex::new(0u64)));
+    let search_error = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
+    let search_page = cx.use_state(1u32);
+    let (search_mutation, search_trigger) = cx.use_mutation::<()>();
+
+    // 登录：弹窗开关 + 登录态（从持久化 cookie 恢复）
+    let login_open = cx.use_state(false);
+    let logged_in = cx.use_state(crate::service::auth::is_logged_in());
+
+    // ===== 页面组件 hooks（固定序列）=====
+    // 路由切换时 app() 的 match 只改变"渲染哪个页面"，不改变 hook 槽位。
+    // 任何页面组件内部都不得再调用 cx.use_* —— hooks 必须全部在此声明，
+    // 否则切路由时槽位类型错配 → reactor panic（"hook called in different order"）。
+    // 首页/搜索页 hover 索引
+    let home_hover = cx.use_state(None::<usize>);
+    let search_hover = cx.use_state(None::<usize>);
+    // 我的页用户信息（后台 nav 接口；登录态变化时自动重拉）
+    let me_acct = cx.use_resource(
+        |(logged_in,): (bool,)| -> std::result::Result<Option<LoginUser>, String> {
+            if logged_in {
+                service::auth::nav()
+            } else {
+                Ok(None)
+            }
+        },
+        (logged_in.0,),
+    );
 
     // CDN 测速结果 + 请求开关 + 选择版本
     let cdn_speeds = cx.use_ref(Arc::new(Mutex::new(Vec::<(String, f64)>::new())));
@@ -55,8 +91,8 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let rendering = cx.use_ref::<Option<Rendering>>(None);
 
     // ===================== effects =====================
-    // 首页加载 / 滚动分页（仅 Route::Home 时执行）
-    cx.use_effect((feed_page.0, route.0.clone()), {
+    // 首页加载 / 滚动分页 / 刷新（仅 Route::Home 时执行）
+    cx.use_effect((feed_page.0, feed_refresh.0, route.0.clone()), {
         let feed = feed.borrow().clone();
         let feed_error = feed_error.borrow().clone();
         let trigger = feed_trigger.clone();
@@ -91,6 +127,45 @@ pub fn app(cx: &mut RenderCx) -> Element {
         }
     });
 
+    // 搜索：keyword/page 变化时拉取（页 1 清空续传，其余追加）
+    cx.use_effect((search_keyword.0.clone(), search_page.0), {
+        let kw = search_keyword.0.clone();
+        let items = search_items.borrow().clone();
+        let total = search_total.borrow().clone();
+        let err = search_error.borrow().clone();
+        let trigger = search_trigger.clone();
+        move || {
+            if kw.is_empty() {
+                return;
+            }
+            let kw2 = kw.clone();
+            let items2 = items.clone();
+            let total2 = total.clone();
+            let err2 = err.clone();
+            let trig = trigger.clone();
+            trig.fire(move || {
+                match service::video::search_videos(&kw2, search_page.0) {
+                    Ok((list, t)) => {
+                        let mut guard = items2.lock().unwrap();
+                        if search_page.0 == 1 {
+                            *guard = list;
+                        } else {
+                            guard.extend(list);
+                        }
+                        drop(guard);
+                        *total2.lock().unwrap() = t;
+                        *err2.lock().unwrap() = None;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        *err2.lock().unwrap() = Some(e.clone());
+                        Err(e)
+                    }
+                }
+            });
+        }
+    });
+
     // CDN 测速：串行执行（并行会分薄带宽导致每测速都很慢）
     cx.use_effect(cdn_test_request.0, {
         let speeds = cdn_speeds.borrow().clone();
@@ -106,22 +181,19 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     if cdn.host.is_empty() {
                         continue;
                     }
-                    match service::video::cdn_speed_test(&cdn) {
-                        Ok(mb_s) => {
-                            let mut guard = speeds2.lock().unwrap();
-                            if let Some(slot) = guard.iter_mut().find(|(n, _)| *n == cdn.name) {
-                                slot.1 = mb_s;
-                            } else {
-                                guard.push((cdn.name.to_string(), mb_s));
-                            }
-                            drop(guard);
-                            std::fs::write(
-                                std::env::temp_dir().join("bili-rs-cdn-test.log"),
-                                format!("{} ok {mb_s:.2} MB/s\n", cdn.name),
-                            )
-                            .ok();
+                    if let Ok(mb_s) = service::video::cdn_speed_test(cdn) {
+                        let mut guard = speeds2.lock().unwrap();
+                        if let Some(slot) = guard.iter_mut().find(|(n, _)| *n == cdn.name) {
+                            slot.1 = mb_s;
+                        } else {
+                            guard.push((cdn.name.to_string(), mb_s));
                         }
-                        Err(_) => {}
+                        drop(guard);
+                        std::fs::write(
+                            std::env::temp_dir().join("bili-rs-cdn-test.log"),
+                            format!("{} ok {mb_s:.2} MB/s\n", cdn.name),
+                        )
+                        .ok();
                     }
                 }
                 Ok(())
@@ -161,6 +233,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
     // ===================== 渲染 =====================
     let selected_tag = match &route.0 {
         Route::Home => "home",
+        Route::Search(_) => "search",
         Route::Me => "me",
         Route::Settings => "settings",
     }
@@ -169,7 +242,6 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let set_route = route.1.clone();
     let content: Element = match &route.0 {
         Route::Home => vstack((group(vec![ui::home::home_ui(
-            cx,
             feed.borrow().lock().unwrap().clone(),
             feed_error.borrow().lock().unwrap().clone(),
             {
@@ -186,17 +258,63 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 }
             },
             matches!(&feed_mutation, MutationState::Loading),
-        )])
-        .with_key("page:home"),))
+            home_hover.0,
+            {
+                let set = home_hover.1.clone();
+                move |h: Option<usize>| set.call(h)
+            },
+        )]),))
+        .with_key("page:home")
         .into(),
-        Route::Me => vstack((group(vec![ui::me::me_ui(cx, {
-            let set_route = set_route.clone();
-            move || set_route.call(Route::Settings)
-        })])
-        .with_key("page:me"),))
+        Route::Search(keyword) => vstack((group(vec![ui::search::search_ui(
+            keyword.clone(),
+            search_items.borrow().lock().unwrap().clone(),
+            *search_total.borrow().lock().unwrap(),
+            search_page.0,
+            search_error.borrow().lock().unwrap().clone(),
+            matches!(&search_mutation, MutationState::Loading),
+            {
+                // 点击结果 → 打开独立播放窗口
+                move |bvid: String| {
+                    player_window::open_player_window(bvid);
+                }
+            },
+            {
+                let set_page = search_page.1.clone();
+                move || {
+                    set_page.call(search_page.0 + 1);
+                }
+            },
+            search_hover.0,
+            {
+                let set = search_hover.1.clone();
+                move |h: Option<usize>| set.call(h)
+            },
+        )]),))
+        .with_key("page:search")
+        .into(),
+        Route::Me => vstack((group(vec![ui::me::me_ui(
+            logged_in.0,
+            me_acct.clone(),
+            {
+                let set_open = login_open.1.clone();
+                move || set_open.call(true)
+            },
+            {
+                let set_logged = logged_in.1.clone();
+                move || {
+                    let _ = crate::service::auth::logout();
+                    set_logged.call(false);
+                }
+            },
+            {
+                let set_route = set_route.clone();
+                move || set_route.call(Route::Settings)
+            },
+        )]),))
+        .with_key("page:me")
         .into(),
         Route::Settings => vstack((group(vec![ui::settings::settings_ui(
-            cx,
             &cdn_speeds.borrow().lock().unwrap().clone(),
             matches!(&cdn_mutation, MutationState::Loading),
             {
@@ -246,8 +364,8 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     set_version.call(cdn_version.0 + 1);
                 }
             },
-        )])
-        .with_key("page:settings"),))
+        )]),))
+        .with_key("page:settings")
         .into(),
     };
 
@@ -273,9 +391,24 @@ pub fn app(cx: &mut RenderCx) -> Element {
             })
             .pane_title("Bili-rs")
             .auto_suggest_placeholder("搜索视频 / UP主 / 分区……")
+            .on_query_submitted({
+                let set_route = route.1.clone();
+                let set_keyword = search_keyword.1.clone();
+                let set_page = search_page.1.clone();
+                move |keyword: String| {
+                    let kw = keyword.trim().to_string();
+                    if kw.is_empty() {
+                        return;
+                    }
+                    set_keyword.call(kw.clone());
+                    set_page.call(1); // 新搜索从第 1 页开始
+                    set_route.call(Route::Search(kw));
+                }
+            })
             .pane_display_mode(NavigationViewPaneDisplayMode::Left)
             .open_pane_length(200.0)
-            .settings_visible(false),
+            .settings_visible(false)
+            .back_button_visible(false),
     ))
     .into();
     let fps_overlay: Element = border(
@@ -296,11 +429,91 @@ pub fn app(cx: &mut RenderCx) -> Element {
     })
     .corner_radius(4.0)
     .padding(6.0)
-    .margin(8.0)
+    // 右上角标题栏按钮（最大化/最小化/关闭）下方：标题栏标准高度 ~48，
+    // top=60 让 FPS 落在标题栏下方那一小块，不重叠。
+    .margin(Thickness {
+        left: 0.0,
+        top: 60.0,
+        right: 8.0,
+        bottom: 0.0,
+    })
     .horizontal_alignment(HorizontalAlignment::Right)
-    .vertical_alignment(VerticalAlignment::Bottom)
+    .vertical_alignment(VerticalAlignment::Top)
     .into();
-    grid((main_content, fps_overlay)).into()
+    // 首页浮动刷新按钮（仅首页显示，右下角）：点击重置分页回第一页重拉。
+    // 叠加在主窗口根 grid（与 FPS 面板同层）——scroll_viewer 上叠放浮动
+    // 控件交互不可靠且随滚动区裁剪，根 grid 层固定视口右下角。
+    let home_refresh: Element = if matches!(&route.0, Route::Home) {
+        // 加载中显示白色转圈（ProgressRing），完成后恢复 ↻——给点击明确的
+        // 动画反馈，避免"以为没反应"连点触发多次刷新。
+        let loading = matches!(&feed_mutation, MutationState::Loading);
+        let inner: Element = if loading {
+            ProgressRing::indeterminate()
+                .width(22.0)
+                .height(22.0)
+                .foreground(Color {
+                    a: 255,
+                    r: 0xFF,
+                    g: 0xFF,
+                    b: 0xFF,
+                })
+                .into()
+        } else {
+            text_block("↻")
+                .font_size(22.0)
+                .foreground(Color {
+                    a: 255,
+                    r: 0xFF,
+                    g: 0xFF,
+                    b: 0xFF,
+                })
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into()
+        };
+        border(inner)
+            .background(Color {
+                a: 255,
+                r: 0xFB,
+                g: 0x72,
+                b: 0x99,
+            })
+            .corner_radius(24.0)
+            .width(48.0)
+            .height(48.0)
+            .margin(16.0)
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .on_tapped({
+                let set_page = feed_page.1.clone();
+                let set_refresh = feed_refresh.1.clone();
+                let refresh = feed_refresh.0;
+                move || {
+                    if loading {
+                        return; // 加载中忽略点击，防止连发刷新
+                    }
+                    set_page.call((1, 1));
+                    // 分页值可能在 (1,1) 不变，靠计数递增强制 effect 重拉
+                    set_refresh.call(refresh + 1);
+                }
+            })
+            .into()
+    } else {
+        Element::Empty
+    };
+    grid((main_content, home_refresh, fps_overlay, ui::login::login_dialog(
+        cx,
+        login_open.0,
+        {
+            let set_open = login_open.1.clone();
+            move || set_open.call(false)
+        },
+        {
+            let set_logged = logged_in.1.clone();
+            move || set_logged.call(true)
+        },
+    )))
+    .into()
 }
 
 /// 主窗口 UI 帧计数（FPS 面板）

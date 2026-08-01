@@ -3,7 +3,7 @@
 
 use windows_reactor::*;
 
-use crate::cdn::{self, CDN};
+use crate::cdn;
 
 /// 背景材质选项
 #[derive(Clone, Copy, PartialEq)]
@@ -14,40 +14,38 @@ pub enum BackdropOption {
     None,
 }
 
-impl BackdropOption {
-    pub fn desc(&self) -> &'static str {
-        match self {
-            Self::Mica => "Mica 云母",
-            Self::MicaAlt => "Mica Alt 云母（替代）",
-            Self::Acrylic => "Acrylic 亚克力",
-            Self::None => "无（不透明）",
-        }
-    }
-}
-
 const BILI_PINK: Color = Color {
     a: 255,
     r: 0xFB,
     g: 0x72,
     b: 0x99,
 };
+/// 深色亚克力背景上的浅色文字
 const TEXT_PRIMARY: Color = Color {
     a: 255,
-    r: 0x18,
-    g: 0x19,
-    b: 0x1C,
+    r: 0xEF,
+    g: 0xEF,
+    b: 0xF3,
 };
 const TEXT_SECONDARY: Color = Color {
     a: 255,
-    r: 0x61,
-    g: 0x66,
-    b: 0x6D,
+    r: 0xA2,
+    g: 0xA7,
+    b: 0xB0,
 };
+/// 卡片背景：全透明（亚克力透出），靠描边界定
 const CARD_BG: Color = Color {
-    a: 255,
+    a: 0,
     r: 0xF6,
     g: 0xF7,
     b: 0xFB,
+};
+/// 描边（半透明白）
+const CARD_BORDER: Color = Color {
+    a: 0x80,
+    r: 0xFF,
+    g: 0xFF,
+    b: 0xFF,
 };
 const SELECTED_BG: Color = Color {
     a: 40,
@@ -56,8 +54,8 @@ const SELECTED_BG: Color = Color {
     b: 0x99,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub fn settings_ui(
-    cx: &mut RenderCx,
     speeds: &[(String, f64)],
     testing: bool,
     on_select: impl Fn(String) + Clone + 'static,
@@ -67,7 +65,6 @@ pub fn settings_ui(
     on_backdrop: impl Fn(BackdropOption) + Clone + 'static,
     on_decode: impl Fn(String) + Clone + 'static,
 ) -> Element {
-    let _ = cx;
     let current = cdn::current_name();
 
     let mut rows: Vec<Element> = Vec::with_capacity(cdn::CDN_LIST.len());
@@ -103,6 +100,8 @@ pub fn settings_ui(
             )
             .corner_radius(8.0)
             .background(if selected { SELECTED_BG } else { CARD_BG })
+            .border_brush(if selected { BILI_PINK } else { CARD_BORDER })
+            .border_thickness(Thickness::uniform(1.0))
             .padding(12.0)
             .on_tapped(move || on_select(name.clone()))
             .into(),
@@ -197,6 +196,8 @@ fn decode_option_row(
     )
     .corner_radius(8.0)
     .background(if selected { SELECTED_BG } else { CARD_BG })
+    .border_brush(if selected { BILI_PINK } else { CARD_BORDER })
+    .border_thickness(Thickness::uniform(1.0))
     .padding(10.0)
     .on_tapped(on_click)
     .into()
@@ -214,6 +215,8 @@ fn backdrop_option_row(
     )
     .corner_radius(8.0)
     .background(if selected { SELECTED_BG } else { CARD_BG })
+    .border_brush(if selected { BILI_PINK } else { CARD_BORDER })
+    .border_thickness(Thickness::uniform(1.0))
     .padding(10.0)
     .on_tapped(on_click)
     .into()

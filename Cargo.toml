@@ -29,6 +29,10 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 url = "2"
 
+# --- QR 扫码登录（二维码渲染 → PNG） ---
+qrcode = { version = "0.14", default-features = false, features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 # --- Player kernel (Erika, native deps built via xtask) ---
 # libass 字幕栈未构建（--all），默认 feature 关闭；字幕后续需要时再开。
 erika = { path = "D:/Projects/Erika/crates/erika", default-features = false }

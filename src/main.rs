@@ -8,6 +8,7 @@ mod cdn;
 mod model;
 mod player;
 mod player_window;
+mod qr;
 mod service;
 mod ui;
 
@@ -69,7 +70,10 @@ fn main() -> windows_core::Result<()> {
     service::Service::init();
     // 背景材质：启动即应用设置页保存的选择（持久化）
     let saved = crate::cdn::backdrop_name();
-    let mut app = App::new().title("Bili-rs");
+    let mut app = App::new()
+        .title("Bili-rs")
+        // 初始尺寸 = 显示器工作区 70%（reactor 自动居中，维持屏幕长宽比）
+        .inner_size_ratio(0.7, 0.7);
     match saved.as_str() {
         "mica_alt" => {
             app = app.backdrop(Backdrop::MicaAlt);

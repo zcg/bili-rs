@@ -67,18 +67,30 @@ impl Player {
         // 增强缓冲：B站网络直链下载波动时避免画面冻结。
         // audio_lead_time 300ms 太小：B站直连抖动常达数百 ms，音频队列一空
         // 就周期性饥饿（"播一小段卡一下"）。1.5s 缓冲吸收波动。
-        let mut player_config = PlayerConfig::default();
-        player_config.video_frame_queue_capacity = 30;
-        player_config.audio_frame_queue_capacity = 30;
-        player_config.playback.timing.audio_lead_time = Duration::from_millis(1500);
         // 解码模式：设置页选择（默认硬件 D3D11VA；软解仅主动选择）。
         // Erika 的 D3D11VA 帧池已由宿主增大（ffmpeg.rs d3d11va_pool_size），
         // 吸收快 CDN 源的解码突发，避免帧池耗尽。
-        if crate::cdn::decode_mode() == "sw" {
-            player_config.playback.video_decode = erika::playback::VideoDecodePreference::Software;
-        }
-        let mut config = PresenterConfig::default();
-        config.player = player_config;
+        let player_config = PlayerConfig {
+            video_frame_queue_capacity: 30,
+            audio_frame_queue_capacity: 30,
+            playback: erika::playback::PlaybackSessionConfig {
+                timing: erika::playback::PlaybackTimingConfig {
+                    audio_lead_time: Duration::from_millis(1500),
+                    ..Default::default()
+                },
+                video_decode: if crate::cdn::decode_mode() == "sw" {
+                    erika::playback::VideoDecodePreference::Software
+                } else {
+                    erika::playback::VideoDecodePreference::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config = PresenterConfig {
+            player: player_config,
+            ..Default::default()
+        };
         PresenterRuntime::new(config)
             .map(|runtime| Self {
                 runtime,
@@ -111,8 +123,21 @@ impl Player {
     /// 打开播放地址（UI 线程同步网络 IO——调用前应置 render_paused；
     /// 4s 连接超时 + probe 预检保证快速失败）
     pub fn open(&mut self, url: &str) -> Result<(), String> {
+        self.open_streams(url, None)
+    }
+
+    /// 打开 DASH 双流（video + audio m4s，Erika 内核合并为统一时间轴）。
+    /// 与 `open` 相同的前置条件与超时策略。
+    pub fn open_dash(&mut self, video_url: &str, audio_url: &str) -> Result<(), String> {
+        self.open_streams(video_url, Some(audio_url))
+    }
+
+    fn open_streams(&mut self, url: &str, audio_url: Option<&str>) -> Result<(), String> {
         let started = std::time::Instant::now();
         let mut request = MediaRequest::new(url);
+        if let Some(audio) = audio_url {
+            request = request.with_audio_uri(audio);
+        }
         request = request.with_http_headers(
             BILI_HEADERS
                 .iter()
@@ -121,21 +146,25 @@ impl Player {
         );
         let result = self.runtime.open(request).map_err(|e| e.to_string());
         // open 结果日志（播放诊断；记录耗时——UI 线程阻塞时长）
+        let kind = if audio_url.is_some() { "DASH" } else { "MP4" };
         let _ = std::fs::write(
             std::env::temp_dir().join("bili-rs-open.log"),
             match &result {
                 Ok(_) => format!(
-                    "open OK in {:.0}ms: {url}\n",
+                    "open {kind} OK in {:.0}ms: {url}\n",
                     started.elapsed().as_millis()
                 ),
                 Err(e) => format!(
-                    "open FAILED in {:.0}ms: {e}\nurl={url}\n",
+                    "open {kind} FAILED in {:.0}ms: {e}\nurl={url}\n",
                     started.elapsed().as_millis()
                 ),
             },
         );
         if result.is_ok() {
-            self.opened = Some(url.to_string());
+            self.opened = Some(match audio_url {
+                Some(audio) => format!("{url}#{audio}"),
+                None => url.to_string(),
+            });
         }
         result
     }
@@ -189,7 +218,7 @@ impl Player {
 
     /// 设置弹幕时间线（分P/视频切换时重新设置）
     pub fn set_danmaku_timeline(&mut self, timeline: erika::danmaku::DanmakuTimeline) {
-        let _ = self.runtime.set_danmaku_timeline(timeline);
+        self.runtime.set_danmaku_timeline(timeline);
     }
 
     /// 弹幕显示开关
