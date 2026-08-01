@@ -422,11 +422,19 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let set_ended = ended.1.clone();
             let probe = url_probe.borrow().clone();
             let opened_ref = opened_once.clone();
+            let resume = resume_pos.clone();
+            let probe_mutation = probe_mutation.clone();
             move || {
                 if !matches!(detail_mutation, MutationState::Success(_)) {
                     return;
                 }
-                if play_requested.0 == 0 {
+                // 进入窗口即 open（不等点播放）：detail + probe 就绪就拉流缓存。
+                // probe 仍在探测（Idle/Loading）时等待其完成——成功或失败都放行
+                // （失败走原始地址兜底）。play_requested 仅作为额外重跑信号。
+                if matches!(
+                    probe_mutation,
+                    MutationState::Idle | MutationState::Loading
+                ) {
                     return;
                 }
                 let d = detail.lock().unwrap().clone();
@@ -461,6 +469,12 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     eprintln!("[play] URL 相同 → 直接 play");
                     let mut guard = player.borrow_mut();
                     if let Some(p) = guard.as_mut() {
+                        // 恢复上次进度（preload 阶段不 seek，改在真正播放时恢复）
+                        let saved = *resume.borrow();
+                        if saved > 1.0 {
+                            *resume.borrow_mut() = 0.0;
+                            p.seek(saved);
+                        }
                         p.play();
                     }
                     return;
@@ -472,6 +486,12 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     eprintln!("[play] opened_once=true → 直接 play（从暂停处继续）");
                     let mut guard = player.borrow_mut();
                     if let Some(p) = guard.as_mut() {
+                        // 恢复上次进度（preload 阶段不 seek，改在真正播放时恢复）
+                        let saved = *resume.borrow();
+                        if saved > 1.0 {
+                            *resume.borrow_mut() = 0.0;
+                            p.seek(saved);
+                        }
                         p.play();
                     }
                     return;
@@ -588,6 +608,11 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                 if play_requested.0 > 0 {
                                     eprintln!("[play] timer → play()");
                                     pp.play();
+                                } else {
+                                    // 进入窗口未点播放 → 预载第一段缓存（不播放），
+                                    // 用户点播放时命中缓存秒开。
+                                    eprintln!("[play] timer → preload()");
+                                    pp.preload(Duration::from_secs(60));
                                 }
                             }
                             set2.call(PlayState {

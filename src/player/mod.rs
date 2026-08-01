@@ -173,6 +173,13 @@ impl Player {
         let _ = self.runtime.play();
     }
 
+    /// 预载：提前缓存媒体前 `target` 时长的源数据（**不播放、不渲染、不发声**）。
+    /// 进入播放窗口即调用——用户点播放时命中缓存秒开。异步 open（Opening）
+    /// 进行中会排队，Ready 后自动执行；播放开始自动取消。
+    pub fn preload(&mut self, target: Duration) {
+        let _ = self.runtime.preload(target);
+    }
+
     pub fn pause(&mut self) {
         let _ = self.runtime.pause();
     }
