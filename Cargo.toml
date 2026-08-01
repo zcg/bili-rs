@@ -1,0 +1,40 @@
+[package]
+name = "bili-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# --- UI: windows-reactor (WinUI 3 declarative) ---
+windows-reactor = { path = "D:/Projects/windows-rs/crates/libs/reactor" }
+windows = { path = "D:/Projects/windows-rs/crates/libs/windows", features = [
+    "d3d11",
+    "d3dcommon",
+    "dxgi",
+    "minwindef",
+    "processenv",
+    "winnt",
+] }
+windows-core = { path = "D:/Projects/windows-rs/crates/libs/core" }
+windows-threading = { path = "D:/Projects/windows-rs/crates/libs/threading" }
+
+# --- Bilibili API ---
+bpi-rs = { path = "D:/Projects/bpi-rs" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+# --- CDN 测速 ---
+reqwest = { version = "0.12", default-features = false, features = [
+    "stream",
+    "http2",
+    "rustls-tls",
+] }
+url = "2"
+
+# --- Player kernel (Erika, native deps built via xtask) ---
+# libass 字幕栈未构建（--all），默认 feature 关闭；字幕后续需要时再开。
+erika = { path = "D:/Projects/Erika/crates/erika", default-features = false }
+
+[build-dependencies]
+windows-reactor-setup = { path = "D:/Projects/windows-rs/crates/libs/reactor-setup" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "allow"

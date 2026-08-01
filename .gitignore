@@ -1,0 +1,18 @@
+# Rust/Cargo 构建产物
+/target
+
+# AI 工具本地索引与会话缓存（不入库）
+.codegraph/
+.omo/
+.opencode/
+
+# 编辑器 / IDE
+.vscode/
+.idea/
+
+# 运行期诊断日志（GUI stderr 落盘）
+*.log
+
+# Windows 系统杂项
+Thumbs.db
+Desktop.ini

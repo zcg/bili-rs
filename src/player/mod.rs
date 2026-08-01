@@ -1,0 +1,279 @@
+//! 播放层：Erika presenter 封装（UI 线程渲染）
+//!
+//! SwapChainPanel 的交换链 Present 必须在 UI 线程（XAML 合成器线程亲和）——
+//! 后台线程渲染的画面合成器不读取（实测 render_video 在跑但黑屏）。
+//! 因此渲染循环在 UI 线程驱动；open 的网络 IO 阻塞通过 probe（后台 HEAD）
+//! + 4s 连接超时缓解：慢地址快速失败，不长时间卡死 UI。
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use erika::core::{MediaRequest, PlatformSurface, PlayerConfig, WgpuSurfaceHandle, WgpuSurfaceKind};
+use erika::presenter::{PresenterConfig, PresenterRuntime};
+
+/// B站播放地址防盗链所需的请求头。
+/// UA 必须用 Safari：B站 CDN 对 Chrome UA 限速（参考 PiliPlus，
+/// 测速代码同款结论）——Chrome UA 播放会周期性饥饿（一顿一顿）。
+const BILI_HEADERS: &[(&str, &str)] = &[
+    ("Referer", "https://www.bilibili.com"),
+    (
+        "User-Agent",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.2 Safari/605.1.15",
+    ),
+];
+
+pub struct Player {
+    runtime: PresenterRuntime,
+    /// 当前已打开的媒体地址
+    opened: Option<String>,
+    /// 渲染循环暂停（open 期间置 true，避免解码线程启动期与 present 并发竞态）
+    pub render_paused: AtomicBool,
+    /// 暂停开始时间（ms，防呆：超时自动恢复）
+    pub paused_since: AtomicU64,
+    /// 网络诊断差分采样：上次累计下载字节 / 采样时刻（ms）。供 `network_diag`
+    /// 计算实时下载速度（download_speed_bps）。
+    diag_last_bytes: AtomicU64,
+    diag_last_at_ms: AtomicU64,
+}
+
+/// 流诊断浮窗数据：播放器网络/缓冲实时状态（由 `erika::source` 全局诊断槽
+/// 提供，demux 线程写、此处 UI 线程读）。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NetworkDiag {
+    /// 媒体总长度（字节）；未知为 None
+    pub content_length: Option<u64>,
+    /// 已缓存窗口起点（字节）
+    pub cache_start: u64,
+    /// 已缓存窗口终点（字节，含）
+    pub cache_end: u64,
+    /// 正在下载的预取段数（多连接并行）
+    pub prefetch_in_flight: usize,
+    /// 累计已下载字节
+    pub downloaded_bytes: u64,
+    /// 实时下载速度（字节/秒，最近两次采样的差分）
+    pub download_speed_bps: f64,
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        eprintln!("[player] Player drop：停止播放");
+        let _ = self.runtime.stop();
+    }
+}
+
+impl Player {
+    pub fn new() -> Result<Self, String> {
+        // 增强缓冲：B站网络直链下载波动时避免画面冻结。
+        // audio_lead_time 300ms 太小：B站直连抖动常达数百 ms，音频队列一空
+        // 就周期性饥饿（"播一小段卡一下"）。1.5s 缓冲吸收波动。
+        let mut player_config = PlayerConfig::default();
+        player_config.video_frame_queue_capacity = 30;
+        player_config.audio_frame_queue_capacity = 30;
+        player_config.playback.timing.audio_lead_time = Duration::from_millis(1500);
+        // 解码模式：设置页选择（默认硬件 D3D11VA；软解仅主动选择）。
+        // Erika 的 D3D11VA 帧池已由宿主增大（ffmpeg.rs d3d11va_pool_size），
+        // 吸收快 CDN 源的解码突发，避免帧池耗尽。
+        if crate::cdn::decode_mode() == "sw" {
+            player_config.playback.video_decode = erika::playback::VideoDecodePreference::Software;
+        }
+        let mut config = PresenterConfig::default();
+        config.player = player_config;
+        PresenterRuntime::new(config)
+            .map(|runtime| Self {
+                runtime,
+                opened: None,
+                render_paused: AtomicBool::new(false),
+                paused_since: AtomicU64::new(0),
+                diag_last_bytes: AtomicU64::new(0),
+                diag_last_at_ms: AtomicU64::new(0),
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// attach SwapChainPanel surface（raw = ISwapChainPanelNative*，UI 线程）
+    pub fn attach_panel(&mut self, raw: *mut c_void, w: u32, h: u32) -> Result<(), String> {
+        let surface = PlatformSurface::Wgpu(WgpuSurfaceHandle::new(
+            WgpuSurfaceKind::WindowsSwapChainPanel,
+            raw as u64,
+            0,
+            w,
+            h,
+            1.0,
+        ));
+        self.runtime.attach_surface(surface).map_err(|e| e.to_string())
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        let _ = self.runtime.resize_surface(w, h, 1.0);
+    }
+
+    /// 打开播放地址（UI 线程同步网络 IO——调用前应置 render_paused；
+    /// 4s 连接超时 + probe 预检保证快速失败）
+    pub fn open(&mut self, url: &str) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let mut request = MediaRequest::new(url);
+        request = request.with_http_headers(
+            BILI_HEADERS
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        );
+        let result = self.runtime.open(request).map_err(|e| e.to_string());
+        // open 结果日志（播放诊断；记录耗时——UI 线程阻塞时长）
+        let _ = std::fs::write(
+            std::env::temp_dir().join("bili-rs-open.log"),
+            match &result {
+                Ok(_) => format!(
+                    "open OK in {:.0}ms: {url}\n",
+                    started.elapsed().as_millis()
+                ),
+                Err(e) => format!(
+                    "open FAILED in {:.0}ms: {e}\nurl={url}\n",
+                    started.elapsed().as_millis()
+                ),
+            },
+        );
+        if result.is_ok() {
+            self.opened = Some(url.to_string());
+        }
+        result
+    }
+
+    pub fn play(&mut self) {
+        let _ = self.runtime.play();
+    }
+
+    pub fn pause(&mut self) {
+        let _ = self.runtime.pause();
+    }
+
+    /// 停止播放（退出详情页时调用）
+    pub fn stop(&mut self) {
+        let _ = self.runtime.stop();
+        self.opened = None;
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.runtime.is_playing()
+    }
+
+    pub fn position(&self) -> f64 {
+        self.runtime.media_time().as_secs_f64()
+    }
+
+    pub fn duration(&self) -> Option<f64> {
+        self.runtime.duration().map(|d| d.as_secs_f64())
+    }
+
+    pub fn seek(&mut self, secs: f64) {
+        let _ = self.runtime.seek(Duration::from_secs_f64(secs));
+    }
+
+    pub fn set_rate(&mut self, rate: f64) {
+        let _ = self.runtime.set_playback_rate(rate);
+    }
+
+    pub fn set_volume(&mut self, volume: f64) {
+        self.runtime.set_volume(volume);
+    }
+
+    pub fn volume(&self) -> f64 {
+        self.runtime.volume()
+    }
+
+    /// 当前已打开的媒体地址
+    pub fn opened_url(&self) -> Option<&str> {
+        self.opened.as_deref()
+    }
+
+    /// 设置弹幕时间线（分P/视频切换时重新设置）
+    pub fn set_danmaku_timeline(&mut self, timeline: erika::danmaku::DanmakuTimeline) {
+        let _ = self.runtime.set_danmaku_timeline(timeline);
+    }
+
+    /// 弹幕显示开关
+    pub fn set_danmaku_enabled(&mut self, enabled: bool) {
+        self.runtime.set_danmaku_enabled(enabled);
+    }
+
+    /// 渲染循环（UI 渲染帧驱动；暂停期间跳过，超时自动恢复防呆）。
+    ///
+    /// 满频渲染：每个 UI 帧都调用 `render_tick`（Erika 内部按媒体时间对齐，
+    /// 重复帧无害——官方 demo 即满频调用）。**不能按视频帧率节流**：
+    /// 节流会把 60fps 视频砍到 30fps 渲染，60Hz 屏幕上每帧停留 2 个 vsync，
+    /// 视觉上"一顿一顿"。
+    ///
+    /// 返回本次 `render_tick` 耗时，供 FPS 面板诊断 UI 线程负担。
+    pub fn tick(&mut self) -> Option<Duration> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if self.render_paused.load(Ordering::Relaxed) {
+            // 防呆：暂停超过 1s 自动恢复（timer 异常/丢失时避免永久黑屏/帧池耗尽——
+            // 快 CDN 源 1s 内解码器会产满帧池导致解码卡死）
+            if now.saturating_sub(self.paused_since.load(Ordering::Relaxed)) > 1_000 {
+                self.render_paused.store(false, Ordering::Relaxed);
+            } else {
+                return None;
+            }
+        }
+        let started = std::time::Instant::now();
+        // 传真实 host 时间（对齐官方 demo：`render_tick(start.elapsed().as_secs_f64())`）
+        let host_secs = now as f64 / 1000.0;
+        let _ = self.runtime.render_tick(host_secs);
+        Some(started.elapsed())
+    }
+
+    /// 暂停渲染循环（open 前调用；记录暂停起始时间）
+    pub fn pause_rendering(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.paused_since.store(now, Ordering::Relaxed);
+        self.render_paused.store(true, Ordering::Relaxed);
+    }
+
+    /// 恢复渲染循环
+    pub fn resume_rendering(&self) {
+        self.render_paused.store(false, Ordering::Relaxed);
+    }
+
+    /// 解码/渲染统计
+    pub fn stats(&self) -> erika::presenter::PresenterStats {
+        self.runtime.stats()
+    }
+
+    /// 网络/缓冲诊断快照（流诊断浮窗数据源）。
+    ///
+    /// 读 `erika::source` 全局诊断槽；累计下载字节与上次采样差分得实时速度。
+    /// 无播放时（source 未创建/已销毁）返回零值——UI 据此显示"未在播放"。
+    pub fn network_diag(&self) -> NetworkDiag {
+        let snap = erika::source::source_diag_snapshot();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let last_bytes = self
+            .diag_last_bytes
+            .swap(snap.downloaded_bytes, Ordering::Relaxed);
+        let last_at = self.diag_last_at_ms.swap(now, Ordering::Relaxed);
+        let mut download_speed_bps = 0.0;
+        if last_at != 0 && now > last_at && snap.downloaded_bytes >= last_bytes {
+            let dt = (now - last_at) as f64 / 1000.0;
+            if dt > 0.0 {
+                download_speed_bps = (snap.downloaded_bytes - last_bytes) as f64 / dt;
+            }
+        }
+        NetworkDiag {
+            content_length: snap.content_length,
+            cache_start: snap.cache_start,
+            cache_end: snap.cache_end,
+            prefetch_in_flight: snap.prefetch_in_flight,
+            downloaded_bytes: snap.downloaded_bytes,
+            download_speed_bps,
+        }
+    }
+}

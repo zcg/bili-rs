@@ -1,0 +1,1613 @@
+//! 独立播放窗口（专用 UI 线程）
+//!
+//! 主窗口点卡片 → `run_thread_window_render` 在独立线程开播放窗口。
+//! 播放器渲染（Erika present）与控制 UI 全部独占该线程，主窗口的
+//! 拖拽/滚动/输入不再被播放渲染拖累（卡顿根治）。
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use windows_reactor::*;
+
+use crate::model::{RelatedItem, VideoDetailModel, fmt_count, fmt_duration};
+use crate::player::{NetworkDiag, Player};
+use crate::service;
+
+const BILI_PINK: Color = Color {
+    a: 255,
+    r: 0xFB,
+    g: 0x72,
+    b: 0x99,
+};
+const TEXT_PRIMARY: Color = Color {
+    a: 255,
+    r: 0x18,
+    g: 0x19,
+    b: 0x1C,
+};
+const TEXT_SECONDARY: Color = Color {
+    a: 255,
+    r: 0x61,
+    g: 0x66,
+    b: 0x6D,
+};
+const CARD_BG: Color = Color {
+    a: 255,
+    r: 0xF6,
+    g: 0xF7,
+    b: 0xFB,
+};
+
+/// 播放器 UI 状态（轮询 Erika 刷新）
+#[derive(Clone, PartialEq)]
+pub struct PlayState {
+    pub is_playing: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub volume: f64,
+    pub rate: f64,
+    pub danmaku_on: bool,
+    /// 缓冲中（open/拉流中，未就绪）
+    pub buffering: bool,
+}
+
+impl Default for PlayState {
+    fn default() -> Self {
+        Self {
+            is_playing: false,
+            position: 0.0,
+            duration: 0.0,
+            volume: 1.0,
+            rate: 1.0,
+            danmaku_on: true,
+            buffering: false,
+        }
+    }
+}
+
+// 当前播放窗口句柄（`WindowHandle` 为 `!Send`，须存于 UI 线程的 thread_local）。
+// 单播放窗口约束：窗口按引用存这里，打开新窗口前先关掉旧的——避免多个
+// `Player`/`PresenterRuntime` 并存抢占同一 UI 线程（卡顿 + reconciler mirror panic）。
+thread_local! {
+    static PLAYER_WINDOW: RefCell<Option<WindowHandle>> = RefCell::new(None);
+}
+
+/// 打开播放窗口（WinUI 3 窗口创建于当前 UI 线程）。
+/// 若已有播放窗口，先关闭（异步：旧窗口 Closed 事件随后卸载其组件树、stop 播放器）。
+pub fn open_player_window(bvid: String) {
+    PLAYER_WINDOW.with(|slot| {
+        if let Some(h) = slot.borrow().as_ref() {
+            eprintln!("[player_window] 单窗口约束：关闭已有播放窗口");
+            h.close();
+        }
+    });
+    match ReactorWindow::new()
+        .title("Bili-rs 播放")
+        .inner_size(1120.0, 820.0)
+        .render(move |cx| player_window(cx, bvid.clone()))
+    {
+        Ok(h) => {
+            PLAYER_WINDOW.with(|slot| *slot.borrow_mut() = Some(h));
+        }
+        Err(e) => eprintln!("[player_window] 打开播放窗口失败: {e}"),
+    }
+}
+
+/// 播放窗口根组件（专用线程的 reactor 树）
+fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
+    // ===================== hooks（固定序列） =====================
+    let bvid = cx.use_state(initial_bvid);
+    let player = cx.use_ref::<Option<Player>>(None);
+
+    let detail = cx.use_ref(Arc::new(Mutex::new(None::<VideoDetailModel>)));
+    let detail_error = cx.use_state(false);
+    let (detail_mutation, detail_trigger) = cx.use_mutation::<()>();
+    let play_state = cx.use_state(PlayState::default());
+    let play_timer = cx.use_ref::<Option<DispatcherTimer>>(None);
+    let one_shot_timers = cx.use_ref::<Vec<DispatcherTimer>>(Vec::new());
+    // 画质切换请求（非 0 执行）
+    let switch_qn = cx.use_state(0u64);
+    // 分P 切换请求（cid，0 表示无）
+    let switch_page = cx.use_state(0u64);
+    // 播放 URL 预探测结果（后台 HEAD，写入 Arc；完成信号用 probe_mutation
+    // 的 Success 状态触发 open effect 重跑——后台线程不能碰 SetState）
+    let url_probe = cx.use_ref(Arc::new(Mutex::new(None::<(String, bool)>)));
+    let (probe_mutation, probe_trigger) = cx.use_mutation::<()>();
+    let play_requested = cx.use_state(0u32);
+    // 弹幕时间线（后台拉取，加载完成后喂给 Erika）
+    let danmaku = cx.use_ref(Arc::new(Mutex::new(None::<erika::danmaku::DanmakuTimeline>)));
+    let (danmaku_mutation, danmaku_trigger) = cx.use_mutation::<()>();
+    // 全屏状态
+    let fullscreen = cx.use_state(false);
+    // 播放结束（显示相关推荐横幅）
+    let ended = cx.use_state(false);
+    // FPS 面板文本（每秒刷新）
+    let fps_text = cx.use_state("UI -- fps".to_string());
+    // 流诊断浮窗：开关 + 网络/解码快照（随 fps_timer 1s 采集，浮窗实时刷新）
+    let diag_open = cx.use_state(false);
+    let diag_net = cx.use_state(NetworkDiag::default());
+    let diag_stats = cx.use_state(erika::presenter::PresenterStats::default());
+    // 恢复播放进度（秒；open 完成后 seek）
+    let resume_pos = cx.use_ref(0.0f64);
+    // 当前媒体已 open 过（true → 点播放直接 play，不从新 open 从头播）。
+    // 用 use_ref：播放状态轮询（500ms）需读最新值——use_state 捕获快照会导致
+    // 轮询闭包里的值永远停在 effect 创建时（buffering 判定失灵）。
+    let opened_once = cx.use_ref(false);
+
+    // ===================== 渲染循环（UI 帧驱动） =====================
+    let rendering = cx.use_ref::<Option<Rendering>>(None);
+    cx.use_effect((), {
+        let rendering = rendering.clone();
+        let player = player.clone();
+        move || {
+            if let Ok(r) = on_rendering(move || {
+                // UI 帧计数（FPS 面板）+ 帧间隔统计（诊断一顿一顿）
+                UI_FRAMES.fetch_add(1, Ordering::Relaxed);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let last = LAST_FRAME_AT.swap(now_ms, Ordering::Relaxed);
+                if last != 0 {
+                    FRAME_INTERVAL_SUM.fetch_add(now_ms.saturating_sub(last), Ordering::Relaxed);
+                    FRAME_INTERVAL_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+                let mut guard = player.borrow_mut();
+                if let Some(p) = guard.as_mut() {
+                    if let Some(d) = p.tick() {
+                        TICK_US.store(d.as_micros() as u64, Ordering::Relaxed);
+                    }
+                }
+            }) {
+                rendering.set(Some(r));
+            }
+        }
+    });
+
+    // 每秒刷新 FPS 面板
+    // 注意：timer 必须由 use_ref 持有（drop 即停止）——绝不能 mem::forget 泄漏：
+    // 闭包捕获了 player 的 HookRef clone，泄漏会让 Player 在窗口关闭后永不 drop
+    // （解码/音频继续跑 = 关了还在播）。
+    let fps_timer = cx.use_ref::<Option<DispatcherTimer>>(None);
+    cx.use_effect((), {
+        let fps_timer = fps_timer.clone();
+        let set_fps = fps_text.1.clone();
+        let set_net = diag_net.1.clone();
+        let set_stats = diag_stats.1.clone();
+        let player = player.clone();
+        move || {
+            if let Ok(t) = DispatcherTimer::new(Duration::from_secs(1), move || {
+                static LAST_FRAMES: AtomicU64 = AtomicU64::new(0);
+                static LAST_RENDERED: AtomicU64 = AtomicU64::new(0);
+                let frames = UI_FRAMES.load(Ordering::Relaxed);
+                let ui_fps = frames.saturating_sub(LAST_FRAMES.swap(frames, Ordering::Relaxed));
+                let tick_ms = TICK_US.load(Ordering::Relaxed) as f64 / 1000.0;
+                // 播放渲染帧率：rendered_video_frames 微分
+                let mut video_fps = 0.0f64;
+                let mut stats = erika::presenter::PresenterStats::default();
+                if let Some(p) = player.borrow().as_ref() {
+                    stats = p.stats();
+                    video_fps = stats
+                        .rendered_video_frames
+                        .saturating_sub(LAST_RENDERED.swap(
+                            stats.rendered_video_frames,
+                            Ordering::Relaxed,
+                        )) as f64;
+                    // 流诊断浮窗数据：网络/缓冲快照（含下载速度差分）
+                    set_net.call(p.network_diag());
+                }
+                set_stats.call(stats);
+                set_fps.call(format!("UI {ui_fps} fps · tick {tick_ms:.1}ms · 视频 {video_fps:.0} fps"));
+                // 诊断：UI 帧间隔（Rendering 事件实际频率）
+                let count = FRAME_INTERVAL_COUNT.swap(0, Ordering::Relaxed);
+                if count > 0 {
+                    let sum = FRAME_INTERVAL_SUM.swap(0, Ordering::Relaxed);
+                    let avg = sum as f64 / count as f64;
+                    if avg > 1.0 {
+                        eprintln!(
+                            "[perf] UI 帧间隔均值 {avg:.1}ms（≈{:.0}fps，样本 {count}）",
+                            1000.0 / avg
+                        );
+                    }
+                }
+            }) {
+                *fps_timer.borrow_mut() = Some(t);
+            }
+        }
+    });
+
+    // ===================== 数据加载 =====================
+    // 详情加载（bvid 变化时重载）。
+    // fire 闭包在后台线程执行，只允许捕获 Send 数据（Arc<Mutex>），
+    // UI 状态重置放到下面的"bvid 变化"effect（UI 线程）。
+    cx.use_effect(bvid.0.clone(), {
+        let detail = detail.borrow().clone();
+        let trigger = detail_trigger.clone();
+        let bvid = bvid.0.clone();
+        move || {
+            let bvid2 = bvid.clone();
+            let trig = trigger.clone();
+            let detail2 = detail.clone();
+            trig.fire(move || match service::video::video_detail(&bvid2) {
+                Ok(d) => {
+                    *detail2.lock().unwrap() = Some(d);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            });
+        }
+    });
+
+    // bvid 变化 → 重置播放相关 UI 状态（UI 线程；先于 detail_mutation 完成）
+    cx.use_effect(bvid.0.clone(), {
+        let set_play = play_requested.1.clone();
+        let set_page = switch_page.1.clone();
+        let set_ended = ended.1.clone();
+        let set_error = detail_error.1.clone();
+        let opened_ref = opened_once.clone();
+        let probe = url_probe.borrow().clone();
+        let player = player.clone();
+        move || {
+            set_play.call(0);
+            set_page.call(0);
+            set_ended.call(false);
+            set_error.call(false);
+            *opened_ref.borrow_mut() = false;
+            *probe.lock().unwrap() = None;
+            // 停止旧媒体
+            let mut guard = player.borrow_mut();
+            if let Some(p) = guard.as_mut() {
+                p.stop();
+            }
+        }
+    });
+
+    // 弹幕拉取（详情加载完成且 cid 变化时重拉；后台线程只更新数据）
+    cx.use_effect((detail_mutation.clone(), bvid.0.clone(), switch_page.0), {
+        let detail = detail.borrow().clone();
+        let trigger = danmaku_trigger.clone();
+        let danmaku = danmaku.borrow().clone();
+        move || {
+            let d = detail.lock().unwrap().clone();
+            let Some(d) = d else { return };
+            let cid = d.current_cid;
+            let dm2 = danmaku.clone();
+            let trig = trigger.clone();
+            trig.fire(move || match service::video::danmaku_timeline(cid) {
+                Ok(timeline) => {
+                    *dm2.lock().unwrap() = Some(timeline);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            });
+        }
+    });
+
+    // 弹幕加载完成 → 喂给 Erika（UI 线程）
+    cx.use_effect((danmaku_mutation.clone(), bvid.0.clone()), {
+        let danmaku = danmaku.borrow().clone();
+        let player = player.clone();
+        let set_state = play_state.1.clone();
+        move || {
+            if !matches!(danmaku_mutation, MutationState::Success(_)) {
+                return;
+            }
+            let timeline = danmaku.lock().unwrap().clone();
+            let Some(timeline) = timeline else { return };
+            let mut guard = player.borrow_mut();
+            if let Some(p) = guard.as_mut() {
+                p.set_danmaku_timeline(timeline);
+            }
+            let mut cur = PlayState::default();
+            cur.danmaku_on = true;
+            set_state.call(cur);
+        }
+    });
+
+    // 详情加载完成 → 恢复上次播放进度（若保存过且未接近片尾）
+    cx.use_effect((detail_mutation.clone(), bvid.0.clone()), {
+        let detail = detail.borrow().clone();
+        let resume = resume_pos.clone();
+        let detail_mutation = detail_mutation.clone();
+        move || {
+            if !matches!(detail_mutation, MutationState::Success(_)) {
+                return;
+            }
+            let d = detail.lock().unwrap().clone();
+            let Some(d) = d else { return };
+            let saved = load_progress(&d.bvid);
+            let dur = d
+                .pages
+                .first()
+                .map(|p| p.duration_secs as f64)
+                .unwrap_or(f64::MAX);
+            if saved > 10.0 && saved < dur - 30.0 {
+                *resume.borrow_mut() = saved;
+            }
+        }
+    });
+
+    // 窗口关闭（组件卸载）→ 立即停播 + 保存进度
+    cx.use_effect_with_cleanup((), {
+        let player = player.clone();
+        let detail = detail.borrow().clone();
+        move || {
+            Some(move || {
+                eprintln!("[player-window] cleanup 执行：保存进度 + stop");
+                let saved_pos = {
+                    let guard = player.borrow();
+                    guard.as_ref().map(|p| p.position()).unwrap_or(0.0)
+                };
+                let bvid = detail.lock().unwrap().clone().map(|d| d.bvid);
+                if let Some(bvid) = bvid
+                    && saved_pos > 10.0
+                {
+                    save_progress(&bvid, saved_pos);
+                }
+                // 立即停止播放（关闭窗口后不得继续出声/解码）
+                let mut guard = player.borrow_mut();
+                if let Some(p) = guard.as_mut() {
+                    p.stop();
+                }
+            })
+        }
+    });
+
+    // 详情加载完成 → 后台预探测播放地址。
+    // 探测结果写 Arc；fire 完成 → probe_mutation = Success → open effect 重跑
+    cx.use_effect((detail_mutation.clone(), bvid.0.clone()), {
+        let detail = detail.borrow().clone();
+        let probe = url_probe.borrow().clone();
+        let trigger = probe_trigger.clone();
+        move || {
+            let d = detail.lock().unwrap().clone();
+            let Some(d) = d else { return };
+            let Some(url) = d.play_url.clone() else { return };
+            let probe2 = probe.clone();
+            let trig = trigger.clone();
+            trig.fire(move || {
+                let ok = service::video::probe_url(&url).is_ok();
+                *probe2.lock().unwrap() = Some((url, ok));
+                Ok(())
+            });
+        }
+    });
+
+    // 点击播放 → open（probe 门禁 + 延迟 play）
+    // deps 含 probe_mutation：探测完成（fire 结束）→ 此 effect 重跑，放行 open
+    cx.use_effect(
+        (
+            detail_mutation.clone(),
+            bvid.0.clone(),
+            play_requested.0,
+            probe_mutation.clone(),
+        ),
+        {
+            let detail = detail.borrow().clone();
+            let player = player.clone();
+            let detail_mutation = detail_mutation.clone();
+            let set_state = play_state.1.clone();
+            let set_ended = ended.1.clone();
+            let probe = url_probe.borrow().clone();
+            let opened_ref = opened_once.clone();
+            move || {
+                if !matches!(detail_mutation, MutationState::Success(_)) {
+                    return;
+                }
+                if play_requested.0 == 0 {
+                    return;
+                }
+                let d = detail.lock().unwrap().clone();
+                let Some(d) = d else { return };
+                let Some(url) = d.play_url.clone() else {
+                    eprintln!("[play] 无播放地址");
+                    return;
+                };
+                let opened_url = {
+                    let guard = player.borrow();
+                    guard.as_ref().and_then(|p| p.opened_url().map(String::from))
+                };
+                if opened_url.as_deref() == Some(url.as_str()) {
+                    eprintln!("[play] URL 相同 → 直接 play");
+                    let mut guard = player.borrow_mut();
+                    if let Some(p) = guard.as_mut() {
+                        p.play();
+                    }
+                    return;
+                }
+                let opened = *opened_ref.borrow();
+                eprintln!("[play] 重新 open（opened={opened} opened_url={:?} url={url}", opened_url.as_deref().map(|u| &u[..40.min(u.len())]));
+                // 已打开过（暂停后再播放）：直接 play，从暂停时刻继续
+                if opened {
+                    eprintln!("[play] opened_once=true → 直接 play（从暂停处继续）");
+                    let mut guard = player.borrow_mut();
+                    if let Some(p) = guard.as_mut() {
+                        p.play();
+                    }
+                    return;
+                }
+                // 未 open 过：点击播放 → 立即进入"缓冲中"（覆盖封面，反馈拉流/探测进度，
+                // 避免黑屏/封面残留等待无反馈）。open 完成（100ms timer）后清除。
+                {
+                    let mut cur = PlayState::default();
+                    cur.buffering = true;
+                    set_state.call(cur);
+                }
+                let probe_data = probe.lock().unwrap().clone();
+                if !probe_data.as_ref().is_some_and(|(u, _)| u == &url) {
+                    eprintln!("[play] 等待探测完成");
+                    return;
+                }
+                // 目标地址选择：探测通过 → CDN 替换地址；探测失败 → 直接回退
+                // 原始地址（mirror 域名 HEAD 不通大概率 GET 也不通）
+                let target = if probe_data.as_ref().is_some_and(|(_, ok)| !*ok) {
+                    eprintln!("[play] 探测失败 → 回退原始地址");
+                    d.raw_play_url.clone().unwrap_or_else(|| url.clone())
+                } else {
+                    url.clone()
+                };
+                set_ended.call(false);
+                let mut guard = player.borrow_mut();
+                if let Some(p) = guard.as_mut() {
+                    p.pause_rendering();
+                    // 诊断日志：host 类型（mirror 域名 vs 官方 mcdn/upos）
+                    let host_kind = if target.contains("mirror") {
+                        "mirror"
+                    } else if target.contains("mcdn") || target.contains("mountaintoys") {
+                        "mcdn"
+                    } else {
+                        "upos"
+                    };
+                    eprintln!("[play] open target host={host_kind}");
+                    match p.open(&target) {
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("open failed: {e}");
+                            // CDN host 替换的地址打不开 → 回退原始地址重试一次
+                            if let Some(raw) = d.raw_play_url.clone()
+                                && raw != target
+                            {
+                                eprintln!("[play] CDN 地址失败 → 回退原始地址");
+                                if let Err(e2) = p.open(&raw) {
+                                    eprintln!("raw open failed: {e2}");
+                                    p.resume_rendering();
+                                    return;
+                                }
+                            } else {
+                                p.resume_rendering();
+                                return;
+                            }
+                        }
+                    }
+                    let p2 = player.clone();
+                    let set2 = set_state.clone();
+                    let resume = resume_pos.clone();
+                    let opened2 = opened_ref.clone();
+                    if let Ok(timer) = DispatcherTimer::new_one_shot(
+                        Duration::from_millis(100),
+                        move || {
+                            eprintln!(
+                                "[play] timer 触发（play_requested={} 捕获值）",
+                                play_requested.0
+                            );
+                            *opened2.borrow_mut() = true;
+                            let mut g = p2.borrow_mut();
+                            if let Some(pp) = g.as_mut() {
+                                pp.resume_rendering();
+                                // 恢复上次进度（若有；用完清零）
+                                let saved = *resume.borrow();
+                                if saved > 1.0 {
+                                    *resume.borrow_mut() = 0.0;
+                                    pp.seek(saved);
+                                }
+                                if play_requested.0 > 0 {
+                                    eprintln!("[play] timer → play()");
+                                    pp.play();
+                                }
+                            }
+                            let mut cur = PlayState::default();
+                            cur.is_playing = true;
+                            cur.buffering = false; // open 完成 → 清除"缓冲中"
+                            set2.call(cur);
+                        },
+                    ) {
+                        one_shot_timers.borrow_mut().push(timer);
+                    }
+                } else {
+                    eprintln!("[play] Player 未创建（SwapChainPanel 未挂载）");
+                }
+            }
+        },
+    );
+
+    // 画质切换：拉新 qn 地址 → 更新 detail → open effect 重开
+    cx.use_effect((switch_qn.0, detail_mutation.clone()), {
+        let detail = detail.borrow().clone();
+        let trigger = detail_trigger.clone();
+        let bvid = bvid.0.clone();
+        let switch_page = switch_page.0;
+        let opened_ref = opened_once.clone();
+        move || {
+            let qn = switch_qn.0;
+            if qn == 0 {
+                return;
+            }
+            *opened_ref.borrow_mut() = false; // 新地址 → 重新 open
+            let d = detail.lock().unwrap().clone();
+            let Some(d) = d else { return };
+            if d.current_qn == qn {
+                return;
+            }
+            let detail2 = detail.clone();
+            let trig = trigger.clone();
+            let bvid2 = bvid.clone();
+            let cid = switch_page;
+            let cid = if cid != 0 { cid } else { d.cid };
+            trig.fire(move || {
+                match service::video::play_url_for_qn(&bvid2, cid, qn) {
+                    Ok((url, raw, actual_qn)) => {
+                        let mut guard = detail2.lock().unwrap();
+                        if let Some(model) = guard.as_mut() {
+                            model.play_url = url;
+                            model.raw_play_url = raw;
+                            model.current_qn = actual_qn;
+                        }
+                        drop(guard);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            });
+        }
+    });
+
+    // 分P 切换：拉新 cid 地址 → 更新 detail + 重新探测 + 重开
+    cx.use_effect((switch_page.0, detail_mutation.clone()), {
+        let detail = detail.borrow().clone();
+        let trigger = detail_trigger.clone();
+        let probe = url_probe.borrow().clone();
+        let bvid = bvid.0.clone();
+        let switch_page = switch_page.0;
+        let opened_ref = opened_once.clone();
+        move || {
+            let cid = switch_page;
+            if cid == 0 {
+                return;
+            }
+            *opened_ref.borrow_mut() = false; // 新媒体 → 重新 open
+            let d = detail.lock().unwrap().clone();
+            let Some(d) = d else { return };
+            if d.current_cid == cid {
+                return; // 已切换
+            }
+            let detail2 = detail.clone();
+            let trig = trigger.clone();
+            let probe2 = probe.clone();
+            let bvid2 = bvid.clone();
+            trig.fire(move || {
+                match service::video::play_url_for_qn(&bvid2, cid, 80) {
+                    Ok((url, raw, actual_qn)) => {
+                        let mut guard = detail2.lock().unwrap();
+                        if let Some(model) = guard.as_mut() {
+                            model.play_url = url;
+                            model.raw_play_url = raw;
+                            model.current_qn = actual_qn;
+                            model.current_cid = cid;
+                        }
+                        drop(guard);
+                        *probe2.lock().unwrap() = None; // 重新探测
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            });
+        }
+    });
+
+    // 播放状态轮询（500ms）；检测播放结束
+    cx.use_effect(bvid.0.clone(), {
+        let player = player.clone();
+        let set_state = play_state.1.clone();
+        let timer_ref = play_timer.clone();
+        let set_ended = ended.1.clone();
+        let get_ended = ended.0;
+        let opened_ref = opened_once.clone();
+        move || {
+            let p2 = player.clone();
+            let set2 = set_state.clone();
+            let t_ref = timer_ref.clone();
+            let set_end = set_ended.clone();
+            let was_ended = get_ended;
+            let opened_ref = opened_ref.clone();
+            static LAST_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
+            static ENDED_ONCE: AtomicBool = AtomicBool::new(false);
+            if let Ok(t) = DispatcherTimer::new(Duration::from_millis(500), move || {
+                let mut guard = p2.borrow_mut();
+                if let Some(p) = guard.as_mut() {
+                    let pos = p.position();
+                    let playing = p.is_playing();
+                    let dur = p.duration().unwrap_or(0.0);
+                    // 播放结束：进度到末尾且停止
+                    if !playing && dur > 0.0 && pos >= dur - 0.8 && pos > 1.0 {
+                        if !ENDED_ONCE.swap(true, Ordering::Relaxed) {
+                            set_end.call(true);
+                        }
+                    } else if playing {
+                        ENDED_ONCE.store(false, Ordering::Relaxed);
+                    }
+                    // 进度条拖拽检测：LAST_VALUE_AT 只在**用户真实拖拽**时刷新（程序
+                    // 刷新的 ValueChanged 已按时间戳过滤）。用户拖拽中每次值变化
+                    // 刷新 → age <1200 → 显示值保持拖拽值。松手后无新值变化 → age 增长
+                    // → 判定"拖拽停止"，若目标偏离播放位置 > 0.8s 才 seek（避免偶发
+                    // 误判触发 seek 风暴）。
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let value_age = now_ms.saturating_sub(LAST_VALUE_AT.load(Ordering::Relaxed));
+                    let dragging = value_age < 1200;
+                    let shown_pos = if dragging {
+                        LAST_SHOWN_POS.load(Ordering::Relaxed) as f64 / 1000.0
+                    } else {
+                        LAST_SHOWN_POS.store((pos * 1000.0) as u64, Ordering::Relaxed);
+                        pos
+                    };
+                    // 拖拽停止（值变化停顿 600ms）→ 一次性 seek 到最终拖拽位置。
+                    // on_pointer_released 会被 WinUI Slider 标记为已处理而不触发，
+                    // 不能依赖指针事件——用值变化停顿来判定松手。
+                    if value_age > 600 && DRAG_ACTIVE.swap(false, Ordering::Relaxed) {
+                        let target_ms = LAST_SHOWN_POS.load(Ordering::Relaxed);
+                        let pos_ms = (pos * 1000.0) as u64;
+                        if target_ms.abs_diff(pos_ms) > 800 {
+                            let target = target_ms as f64 / 1000.0;
+                            eprintln!("[seek] 拖拽停止 → seek {target:.1}s (pos={pos:.1})");
+                            p.seek(target);
+                        }
+                    }
+                    let key = (playing as u64) << 63 | (shown_pos as u64);
+                    if key == LAST_KEY.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    LAST_KEY.store(key, Ordering::Relaxed);
+                    let mut cur = PlayState::default();
+                    cur.is_playing = playing;
+                    cur.position = shown_pos;
+                    cur.duration = dur;
+                    cur.volume = p.volume();
+                    cur.danmaku_on = true;
+                    // 缓冲中：open/拉流未就绪（时长未知且未播放）。
+                    // 读最新 opened 值（use_ref）——若用 use_state 快照会永远停在
+                    // effect 创建时的 false，导致"缓冲中"从不显示
+                    cur.buffering = !playing && dur <= 0.0 && *opened_ref.borrow();
+                    // 程序更新 Slider：记录时间戳。reconciler 在下一 UI 帧异步应用
+                    // Slider.Value，on_value_changed 那时才触发——布尔标志会提前复位，
+                    // 必须用时间戳让回调识别程序刷新（循环播放根因）。
+                    LAST_PROG_UPDATE_AT.store(now_ms, Ordering::Relaxed);
+                    set2.call(cur);
+                }
+                let _ = was_ended;
+            }) {
+                *t_ref.borrow_mut() = Some(t);
+            }
+        }
+    });
+
+    // ===================== 渲染 =====================
+    // 加载中 / 失败
+    if detail.borrow().lock().unwrap().is_none() {
+        let children: Vec<Element> = [
+            Some(ProgressRing::indeterminate().width(48.0).height(48.0).into()),
+            Some(
+                text_block(if detail_error.0 { "加载失败" } else { "正在加载视频…" })
+                    .foreground(TEXT_SECONDARY)
+                    .into(),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        return vstack(children)
+            .spacing(12.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into();
+    }
+
+    let detail_data = detail
+        .borrow()
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("checked");
+
+    let set_bvid = bvid.1.clone();
+    let set_play = play_state.1.clone();
+    let set_fullscreen = fullscreen.1.clone();
+
+    // 布局：标题栏 + 播放器区 + 信息区 + FPS 面板
+    let body = vstack((
+        hstack((
+            text_block(&detail_data.title).font_size(16.0).bold().wrap(),
+        )),
+        hstack((
+            player_area(
+                cx,
+                player.clone(),
+                (play_state.0.clone(), set_play.clone()),
+                &detail_data,
+                danmaku.clone(),
+                {
+                    // 播放请求计数 +1 → open effect 触发（不能只更新按钮状态）
+                    let set_req = play_requested.1.clone();
+                    move || set_req.call(play_requested.0 + 1)
+                },
+                {
+                    let set_qn = switch_qn.1.clone();
+                    move |qn: u64| set_qn.call(qn)
+                },
+                {
+                    let set_page = switch_page.1.clone();
+                    move |cid: u64| set_page.call(cid)
+                },
+                (fullscreen.0, fullscreen.1.clone()),
+                (ended.0, ended.1.clone()),
+            ),
+            related_panel(cx, &detail_data.related, {
+                let set_bvid = set_bvid.clone();
+                move |new_bvid: String| {
+                    set_bvid.call(new_bvid);
+                }
+            }),
+        ))
+        .spacing(16.0),
+        info_section(cx, &detail_data),
+    ))
+    .spacing(12.0)
+    .padding(16.0);
+
+    // FPS 面板（右下角叠加）
+    let body_element: Element = body.into();
+    let fps_overlay: Element = border(
+        text_block(&fps_text.0)
+            .font_size(11.0)
+            .foreground(Color {
+                a: 230,
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            }),
+    )
+    .background(Color {
+        a: 140,
+        r: 0x10,
+        g: 0x10,
+        b: 0x14,
+    })
+    .corner_radius(4.0)
+    .padding(6.0)
+    .horizontal_alignment(HorizontalAlignment::Right)
+    .vertical_alignment(VerticalAlignment::Bottom)
+    .into();
+
+    // 流诊断小浮窗（右下角，FPS 面板下方）：实时流状态摘要，点击展开大浮窗。
+    let net = diag_net.0;
+    let total_mb = net
+        .content_length
+        .map(|b| b as f64 / 1_048_576.0)
+        .unwrap_or(0.0);
+    let cache_mb = (net.cache_end.saturating_sub(net.cache_start)) as f64 / 1_048_576.0;
+    let speed_mb = net.download_speed_bps / 1_048_576.0;
+    let has_media = total_mb > 0.0;
+    let status = if play_state.0.buffering {
+        "● 缓冲"
+    } else if play_state.0.is_playing {
+        "● 播放"
+    } else {
+        "○ 暂停"
+    };
+    let diag_summary = if has_media {
+        format!(
+            "{status} · 缓存 {cache_mb:.1}/{total_mb:.0}MB · {speed_mb:.1}MB/s · {n}段",
+            n = net.prefetch_in_flight
+        )
+    } else {
+        format!("{status} · 未播放")
+    };
+    let set_diag = diag_open.1.clone();
+    let diag_btn: Element = button(diag_summary)
+        .subtle()
+        .on_click(move || set_diag.call(!diag_open.0))
+        .padding(8.0)
+        .into();
+    let corner: Element = vstack((fps_overlay, diag_btn))
+        .spacing(6.0)
+        .horizontal_alignment(HorizontalAlignment::Right)
+        .vertical_alignment(VerticalAlignment::Bottom)
+        .margin(8.0)
+        .into();
+
+    // 流诊断大浮窗（点击小浮窗展开）：覆盖播放区中央，显示完整流状态。
+    // 外层固定 border（内容 Empty ↔ 面板），避免 overlay 结构切换触发 mirror bug。
+    let diag_overlay: Element = border(if diag_open.0 {
+        let close = diag_open.1.clone();
+        diagnostic_panel(
+            &play_state.0,
+            &detail_data,
+            net,
+            diag_stats.0,
+            move || close.call(false),
+        )
+    } else {
+        Element::Empty
+    })
+    .background(Color {
+        a: 0,
+        r: 0x10,
+        g: 0x12,
+        b: 0x16,
+    })
+    .horizontal_alignment(HorizontalAlignment::Center)
+    .vertical_alignment(VerticalAlignment::Center)
+    .into();
+    grid((body_element, corner, diag_overlay)).into()
+}
+
+/// 流诊断面板行：左标签 + 右值
+fn diag_row(label: &str, value: String) -> Element {
+    hstack((
+        text_block(label)
+            .font_size(12.0)
+            .foreground(TEXT_SECONDARY)
+            .width(96.0),
+        text_block(value)
+            .font_size(12.0)
+            .foreground(Color {
+                a: 255,
+                r: 0xE6,
+                g: 0xE8,
+                b: 0xED,
+            })
+            .wrap(),
+    ))
+    .spacing(8.0)
+    .into()
+}
+
+/// 流诊断大浮窗面板：实时显示播放/网络/解码状态（网页播放器调试面板的本地版）。
+/// 数据来自 500ms play_state 轮询 + 1s 网络/解码快照（`diag_net`/`diag_stats`）。
+#[allow(clippy::too_many_arguments)]
+fn diagnostic_panel(
+    play: &PlayState,
+    detail: &VideoDetailModel,
+    net: NetworkDiag,
+    stats: erika::presenter::PresenterStats,
+    on_close: impl Fn() + 'static,
+) -> Element {
+    let pos = play.position;
+    let dur = play.duration;
+    let pos_pct = if dur > 0.0 {
+        (pos / dur * 100.0).min(100.0)
+    } else {
+        0.0
+    };
+    let total_bytes = net.content_length.unwrap_or(0);
+    let total_mb = total_bytes as f64 / 1_048_576.0;
+    let cache_mb = (net.cache_end.saturating_sub(net.cache_start)) as f64 / 1_048_576.0;
+    let cache_pct = if total_bytes > 0 {
+        (net.cache_end as f64 / total_bytes as f64 * 100.0).min(100.0)
+    } else {
+        0.0
+    };
+    let speed_mb = net.download_speed_bps / 1_048_576.0;
+    let downloaded_mb = net.downloaded_bytes as f64 / 1_048_576.0;
+    let qn_text = detail
+        .qualities
+        .iter()
+        .find(|(q, _)| *q == detail.current_qn)
+        .map(|(_, s)| s.clone())
+        .unwrap_or_else(|| "未知".to_string());
+    let status_text = if play.buffering {
+        "缓冲中"
+    } else if play.is_playing {
+        "播放中"
+    } else {
+        "已暂停"
+    };
+    let white = Color {
+        a: 255,
+        r: 0xFF,
+        g: 0xFF,
+        b: 0xFF,
+    };
+
+    let body: Element = vstack(vec![
+        diag_row(
+            "进度",
+            format!(
+                "{} / {}（{:.0}%）",
+                fmt_duration(pos as u64),
+                fmt_duration(dur as u64),
+                pos_pct
+            ),
+        ),
+        diag_row("状态", status_text.to_string()),
+        diag_row("画质", qn_text),
+        diag_row("倍速", format!("×{:.2}", play.rate)),
+        diag_row("文件大小", format!("{total_mb:.1} MB")),
+        diag_row(
+            "已缓冲",
+            format!("{cache_mb:.1} MB（缓存到 {cache_pct:.0}%）"),
+        ),
+        ProgressBar::new(cache_pct).height(4.0).into(),
+        diag_row("下载速度", format!("{speed_mb:.2} MB/s")),
+        diag_row("预取 in-flight", format!("{} 段", net.prefetch_in_flight)),
+        diag_row("累计下载", format!("{downloaded_mb:.1} MB")),
+        diag_row("解码帧", stats.decoded_video_frames.to_string()),
+        diag_row("渲染帧", stats.rendered_video_frames.to_string()),
+        diag_row("背压丢弃", stats.video_frame_backpressure_drops.to_string()),
+        diag_row("渲染失败", stats.render_failures.to_string()),
+        diag_row("音频欠载", stats.audio_failures.to_string()),
+    ])
+    .spacing(8.0)
+    .into();
+
+    let header = grid((
+        text_block("流诊断")
+            .font_size(15.0)
+            .bold()
+            .foreground(white)
+            .grid_column(0)
+            .horizontal_alignment(HorizontalAlignment::Left),
+        button("✕ 关闭")
+            .subtle()
+            .on_click(on_close)
+            .grid_column(1)
+            .horizontal_alignment(HorizontalAlignment::Right),
+    ))
+    .columns([GridLength::Star(1.0), GridLength::Auto]);
+
+    border(vstack((header, body)).spacing(10.0))
+        .background(Color {
+            a: 240,
+            r: 0x1A,
+            g: 0x1C,
+            b: 0x21,
+        })
+        .border_brush(Color {
+            a: 255,
+            r: 0x2A,
+            g: 0x2D,
+            b: 0x34,
+        })
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(10.0)
+        .padding(16.0)
+        .width(400.0)
+        .into()
+}
+
+/// 播放器区：SwapChainPanel + 控制栏 + 分P 选集 + 结束横幅
+
+#[allow(clippy::too_many_arguments)]
+fn player_area(
+    cx: &mut RenderCx,
+    player: HookRef<Option<Player>>,
+    play: (PlayState, SetState<PlayState>),
+    detail: &VideoDetailModel,
+    danmaku: HookRef<Arc<Mutex<Option<erika::danmaku::DanmakuTimeline>>>>,
+    on_play_requested: impl Fn() + Clone + 'static,
+    on_qn_change: impl Fn(u64) + Clone + 'static,
+    on_page_change: impl Fn(u64) + Clone + 'static,
+    fullscreen: (bool, SetState<bool>),
+    ended: (bool, SetState<bool>),
+) -> Element {
+    let _ = cx;
+    let (play_state, set_play) = play;
+    let (is_fullscreen, set_fullscreen) = fullscreen;
+    let (is_ended, set_ended) = ended;
+    let is_playing = play_state.is_playing;
+    let danmaku_on = play_state.danmaku_on;
+
+    let player_surface = swap_chain_panel()
+        .on_mounted({
+            let player = player.clone();
+            let danmaku = danmaku.clone();
+            move |panel| {
+                let mut guard = player.borrow_mut();
+                if guard.is_some() {
+                    return; // 幂等
+                }
+                let raw = match panel.panel_native_raw() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("panel_native_raw failed: {e}");
+                        return;
+                    }
+                };
+                let mut p = match Player::new() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("Player::new failed: {e}");
+                        return;
+                    }
+                };
+                if let Err(e) = p.attach_panel(raw, 960, 540) {
+                    eprintln!("attach_panel failed: {e}");
+                    return;
+                }
+                // 补喂弹幕：弹幕可能在 Player 创建前就已加载完成，喂入 effect
+                // 那时因 player 尚未就绪而跳过——这里补上，避免播放中 danmaku_items=0
+                if let Some(timeline) = danmaku.borrow().lock().unwrap().as_ref().cloned() {
+                    p.set_danmaku_timeline(timeline);
+                }
+                *guard = Some(p);
+            }
+        })
+        .on_resize({
+            let player = player.clone();
+            move |w, h| {
+                let mut guard = player.borrow_mut();
+                if let Some(p) = guard.as_mut() {
+                    p.resize(w as u32, h as u32);
+                }
+            }
+        })
+        .width(960.0)
+        .height(540.0);
+    // swap_chain_panel 位置恒定（grid 结构不变）；封面/横幅/缓冲提示作为叠加层。
+    // 注意：overlay 必须是**固定结构**（外层 border 始终存在，内容动态）——
+    // overlay 元素类型在 Empty/Image/border 间切换会触发 reactor 的
+    // mirror 跟踪 bug（render fault：positional reconcile out of mirror bounds，
+    // 破坏组件树 → cleanup 失效 → 关闭窗口仍在播）。
+    let overlay_content: Element = if is_ended {
+        ended_overlay(detail, set_ended, |bvid| {
+            // 点击推荐横幅 → 切换视频（由上层 set_bvid 完成；这里仅转发占位）
+            let _ = bvid;
+        })
+    } else if play_state.buffering {
+        // 缓冲中提示（open/拉流未就绪）
+        vstack((
+            ProgressRing::indeterminate().width(28.0).height(28.0),
+            text_block("缓冲中…").font_size(13.0).foreground(Color {
+                a: 255,
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            }),
+        ))
+        .spacing(8.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .into()
+    } else if !is_playing {
+        Image::new_with_uri(&detail.cover)
+            .stretch(Stretch::UniformToFill)
+            .width(960.0)
+            .height(540.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .into()
+    } else {
+        Element::Empty
+    };
+    let overlay: Element = border(overlay_content)
+        .background(Color {
+            a: if is_ended || play_state.buffering { 160 } else { 0 },
+            r: 0x10,
+            g: 0x10,
+            b: 0x14,
+        })
+        .corner_radius(8.0)
+        .padding(if is_ended || play_state.buffering { 20.0 } else { 0.0 })
+        .width(960.0)
+        .height(540.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .into();
+    let surface_element: Element = grid((player_surface, overlay)).into();
+
+    vstack((
+        surface_element,
+        // 分P 选集（始终存在——结构固定，避免动态 child 触发 mirror bug）
+        page_selector(cx, detail, on_page_change),
+        // 控制栏
+        control_bar(
+            &play_state,
+            set_play.clone(),
+            player.clone(),
+            detail,
+            on_play_requested,
+            on_qn_change,
+            is_fullscreen,
+            set_fullscreen,
+        ),
+    ))
+    .spacing(8.0)
+    .into()
+}
+
+/// 播放结束推荐横幅（叠加在播放器区）
+fn ended_overlay(
+    detail: &VideoDetailModel,
+    _set_ended: SetState<bool>,
+    _on_switch: impl Fn(String) + 'static,
+) -> Element {
+    let cards: Vec<Element> = detail
+        .related
+        .iter()
+        .take(5)
+        .map(|item| {
+            let bvid = item.bvid.clone();
+            border(
+                hstack((
+                    Image::new_with_uri(&item.cover)
+                        .stretch(Stretch::UniformToFill)
+                        .width(120.0)
+                        .height(67.0),
+                    vstack((
+                        text_block(&item.title).font_size(12.0).wrap().width(180.0),
+                        caption(format!(
+                            "{} · {}播放",
+                            fmt_duration(item.duration_secs),
+                            fmt_count(item.view)
+                        ))
+                        .foreground(TEXT_SECONDARY)
+                        .font_size(10.0),
+                    ))
+                    .spacing(2.0),
+                ))
+                .spacing(6.0),
+            )
+            .corner_radius(6.0)
+            .padding(6.0)
+            .background(Color {
+                a: 230,
+                r: 0x14,
+                g: 0x14,
+                b: 0x18,
+            })
+            .on_tapped({
+                let _ = bvid;
+                move || {}
+            })
+            .into()
+        })
+        .collect();
+
+    border(
+        vstack((
+            text_block("播放结束，看看这些").font_size(14.0).bold().foreground(Color {
+                a: 255,
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            }),
+            scroll_viewer(hstack(cards).spacing(8.0)).height(90.0),
+        ))
+        .spacing(8.0),
+    )
+    .corner_radius(8.0)
+    .padding(12.0)
+    .background(Color {
+        a: 200,
+        r: 0x10,
+        g: 0x10,
+        b: 0x14,
+    })
+    .width(960.0)
+    .height(540.0)
+    .horizontal_alignment(HorizontalAlignment::Center)
+    .vertical_alignment(VerticalAlignment::Center)
+    .into()
+}
+
+/// 分P 选集（横向按钮列表；单 P 时显示空条——结构恒定）
+fn page_selector(
+    _cx: &mut RenderCx,
+    detail: &VideoDetailModel,
+    on_page_change: impl Fn(u64) + Clone + 'static,
+) -> Element {
+    if detail.pages.len() <= 1 {
+        return scroll_viewer(hstack(Vec::<Element>::new())).height(36.0).into();
+    }
+    let buttons: Vec<Element> = detail
+        .pages
+        .iter()
+        .map(|p| {
+            let cid = p.cid;
+            let label = if p.title.is_empty() {
+                format!("P{}", p.index)
+            } else {
+                format!("P{} {}", p.index, p.title)
+            };
+            let selected = detail.current_cid == cid;
+            let mut b = button(label);
+            if selected {
+                b = b.background(BILI_PINK).foreground(Color {
+                    a: 255,
+                    r: 0xFF,
+                    g: 0xFF,
+                    b: 0xFF,
+                });
+            }
+            b.on_click({
+                let on_page_change = on_page_change.clone();
+                move || on_page_change(cid)
+            })
+            .into()
+        })
+        .collect();
+    scroll_viewer(hstack(buttons).spacing(6.0)).height(36.0).into()
+}
+
+/// 控制栏：播放/暂停、进度、音量、倍速、弹幕开关、画质、全屏
+#[allow(clippy::too_many_arguments)]
+fn control_bar(
+    play: &PlayState,
+    set_play: SetState<PlayState>,
+    player: HookRef<Option<Player>>,
+    detail: &VideoDetailModel,
+    on_play_requested: impl Fn() + Clone + 'static,
+    on_qn_change: impl Fn(u64) + Clone + 'static,
+    is_fullscreen: bool,
+    set_fullscreen: SetState<bool>,
+) -> Element {
+    let is_playing = play.is_playing;
+    let rate = play.rate;
+    let volume = play.volume;
+    let danmaku_on = play.danmaku_on;
+    let position = play.position;
+    let duration = play.duration;
+    // 按钮 set_play 基于此快照改字段，保留 position/duration——
+    // 否则用 PlayState::default() 重建会把进度条/时间归零（整页刷新观感）。
+    let play_snapshot = play.clone();
+
+    let pos_text = format!(
+        "{} / {}",
+        fmt_duration(position as u64),
+        fmt_duration(duration as u64)
+    );
+
+    hstack((
+        // 播放/暂停
+        button(if is_playing { "⏸ 暂停" } else { "▶ 播放" })
+            .background(BILI_PINK)
+            .foreground(Color {
+                a: 255,
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            })
+            .on_click({
+                let player = player.clone();
+                let set = set_play.clone();
+                let on_play_requested = on_play_requested.clone();
+                let base = play_snapshot.clone();
+                move || {
+                    if is_playing {
+                        let mut guard = player.borrow_mut();
+                        if let Some(p) = guard.as_mut() {
+                            p.pause();
+                        }
+                    } else {
+                        on_play_requested();
+                    }
+                    let mut cur = base.clone();
+                    cur.is_playing = !is_playing;
+                    set.call(cur);
+                }
+            }),
+        // 进度条（拖拽 seek）：
+        // - 值变化（on_value_changed）→ 只记录显示位置与变化时间戳，**不在此 seek**。
+        //   注意 WinUI 程序设置 Slider.Value 也触发 ValueChanged（轮询 set position
+        //   会走到这里）。on_value_changed 按"距最近程序更新时间 <250ms"识别程序刷新
+        //   并忽略（用户拖拽才记录）——否则程序刷新持续刷新 LAST_VALUE_AT，拖拽判定
+        //   恒为真，松手后自动 seek 回卡住的显示值 → 画面反复拉回同一位置（"循环播放"）。
+        // - 松手检测在播放轮询里：值变化停顿 600ms 且目标偏离播放位置 > 0.8s → seek。
+        //   （on_pointer_released 会被 WinUI Slider 内部标记为已处理而不触发，不可依赖）
+        Slider::new(position)
+            .range(0.0, duration.max(1.0))
+            .step(1.0)
+            .width(360.0)
+            .on_value_changed({
+                move |v| {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    // 程序刷新（轮询 set position）→ reconciler 在下一 UI 帧应用属性，
+                    // on_value_changed 异步触发。用时间戳判定：距最近程序更新 250ms
+                    // 内的值变化视为程序刷新（忽略），之外才是用户真实拖拽。
+                    if now_ms.saturating_sub(LAST_PROG_UPDATE_AT.load(Ordering::Relaxed)) < 250 {
+                        return;
+                    }
+                    LAST_SHOWN_POS.store((v * 1000.0) as u64, Ordering::Relaxed);
+                    eprintln!("[slider] 用户拖拽 v={v:.2}s");
+                    LAST_VALUE_AT.store(now_ms, Ordering::Relaxed);
+                    DRAG_ACTIVE.store(true, Ordering::Relaxed);
+                }
+            }),
+        text_block(pos_text).font_size(12.0).foreground(TEXT_SECONDARY),
+        // 倍速（B站风格：下拉选档位，显示当前倍速）
+        {
+            const RATES: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+            let current_idx = RATES
+                .iter()
+                .position(|r| (*r - rate).abs() < 0.01)
+                .unwrap_or(2) as i32;
+            let items: Vec<String> =
+                RATES.iter().map(|r| format!("{r:.2}x")).collect();
+            ComboBox::new(items)
+                .header("倍速")
+                .selected_index(current_idx)
+                .on_selection_changed({
+                    let player = player.clone();
+                    let set = set_play.clone();
+                    let base = play_snapshot.clone();
+                    move |idx: i32| {
+                        if idx >= 0 {
+                            if let Some(r) = RATES.get(idx as usize) {
+                                let mut guard = player.borrow_mut();
+                                if let Some(p) = guard.as_mut() {
+                                    p.set_rate(*r);
+                                }
+                                let mut cur = base.clone();
+                                cur.rate = *r;
+                                set.call(cur);
+                            }
+                        }
+                    }
+                })
+        },
+        // 弹幕开关（接 Erika set_danmaku_enabled）
+        toggle_button("弹幕", danmaku_on).on_checked({
+            let player = player.clone();
+            let set = set_play.clone();
+            let base = play_snapshot.clone();
+            move |on| {
+                let mut guard = player.borrow_mut();
+                if let Some(p) = guard.as_mut() {
+                    let _ = p.set_danmaku_enabled(on);
+                }
+                let mut cur = base.clone();
+                cur.danmaku_on = on;
+                set.call(cur);
+            }
+        }),
+        // 音量
+        Slider::new(volume)
+            .range(0.0, 1.0)
+            .step(0.05)
+            .width(100.0)
+            .on_value_changed({
+                let player = player.clone();
+                let set = set_play.clone();
+                let base = play_snapshot.clone();
+                move |v| {
+                    let mut guard = player.borrow_mut();
+                    if let Some(p) = guard.as_mut() {
+                        p.set_volume(v);
+                    }
+                    let mut cur = base.clone();
+                    cur.volume = v;
+                    set.call(cur);
+                }
+            }),
+        // 画质
+        quality_combo(detail, on_qn_change),
+        // 全屏
+        button(if is_fullscreen { "⤢ 退出全屏" } else { "⛶ 全屏" }).on_click({
+            let set_fs = set_fullscreen.clone();
+            move || {
+                let next = !is_fullscreen;
+                set_presenter(if next {
+                    PresenterKind::FullScreen
+                } else {
+                    PresenterKind::Default
+                });
+                set_fs.call(next);
+            }
+        }),
+    ))
+    .spacing(10.0)
+    .into()
+}
+
+/// 画质下拉
+fn quality_combo(
+    detail: &VideoDetailModel,
+    on_qn_change: impl Fn(u64) + Clone + 'static,
+) -> Element {
+    if detail.qualities.is_empty() {
+        return button("画质 自动").enabled(false).into();
+    }
+    let items: Vec<String> = detail
+        .qualities
+        .iter()
+        .map(|(_, desc)| desc.clone())
+        .collect();
+    let snapshot: Vec<(u64, String)> = detail.qualities.clone();
+    let current_idx = detail
+        .qualities
+        .iter()
+        .position(|(qn, _)| *qn == detail.current_qn)
+        .unwrap_or(0) as i32;
+
+    ComboBox::new(items)
+        .header("画质")
+        .selected_index(current_idx)
+        .on_selection_changed({
+            let snapshot = snapshot.clone();
+            let on_qn_change = on_qn_change.clone();
+            move |idx: i32| {
+                if idx >= 0 {
+                    if let Some((qn, _)) = snapshot.get(idx as usize) {
+                        on_qn_change(*qn);
+                    }
+                }
+            }
+        })
+        .into()
+}
+
+/// 相关视频栏（点击切换当前播放）
+fn related_panel(
+    _cx: &mut RenderCx,
+    items: &[RelatedItem],
+    on_switch: impl Fn(String) + Clone + 'static,
+) -> Element {
+    let cards: Vec<Element> = items
+        .iter()
+        .map(|item| {
+            let bvid = item.bvid.clone();
+            let on_switch = on_switch.clone();
+            border(
+                hstack((
+                    Image::new_with_uri(&item.cover)
+                        .stretch(Stretch::UniformToFill)
+                        .width(160.0)
+                        .height(90.0),
+                    vstack((
+                        text_block(&item.title).font_size(13.0).bold().wrap().width(140.0),
+                        caption(format!(
+                            "{} · {}播放",
+                            fmt_duration(item.duration_secs),
+                            fmt_count(item.view)
+                        ))
+                        .foreground(TEXT_SECONDARY)
+                        .font_size(11.0),
+                    ))
+                    .spacing(4.0),
+                ))
+                .spacing(8.0),
+            )
+            .corner_radius(8.0)
+            .padding(8.0)
+            .on_tapped(move || on_switch(bvid.clone()))
+            .into()
+        })
+        .collect();
+
+    vstack((
+        title("相关视频").font_size(16.0),
+        scroll_viewer(vstack(cards).spacing(8.0)).height(540.0),
+    ))
+    .spacing(8.0)
+    .width(300.0)
+    .into()
+}
+
+/// 信息区：UP主、操作栏、简介
+fn info_section(_cx: &mut RenderCx, detail: &VideoDetailModel) -> Element {
+    vstack((
+        hstack((
+            border(Element::Empty)
+                .width(36.0)
+                .height(36.0)
+                .background(TEXT_SECONDARY)
+                .corner_radius(18.0),
+            text_block(&detail.up_name).font_size(14.0).bold().foreground(TEXT_PRIMARY),
+            caption(format!(
+                "· {}播放 · {}弹幕",
+                fmt_count(detail.view),
+                fmt_count(detail.danmaku)
+            ))
+            .foreground(TEXT_SECONDARY),
+        ))
+        .spacing(8.0),
+        hstack((
+            button(format!("👍 {}", fmt_count(detail.like))),
+            button(format!("投币 {}", fmt_count(detail.coin))),
+            button(format!("⭐ {}", fmt_count(detail.favorite))),
+            button(format!("分享 {}", fmt_count(detail.share))),
+        ))
+        .spacing(8.0),
+        border(
+            text_block(if detail.desc.is_empty() {
+                "该视频暂无简介"
+            } else {
+                &detail.desc
+            })
+            .wrap()
+            .foreground(TEXT_PRIMARY)
+            .font_size(13.0)
+            .width(700.0),
+        )
+        .corner_radius(8.0)
+        .background(CARD_BG)
+        .padding(12.0),
+    ))
+    .spacing(12.0)
+    .into()
+}
+
+// ---- 播放进度记忆（%TEMP%\bili-rs\progress.json）----
+
+fn progress_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("bili-rs").join("progress.json")
+}
+
+/// 保存播放进度（关闭播放窗口时）
+fn save_progress(bvid: &str, secs: f64) {
+    let path = progress_path();
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    // 简单 KV：每行 "bvid=secs"，避免引入 JSON 依赖
+    let mut map: std::collections::HashMap<String, f64> = std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| {
+            s.lines()
+                .filter_map(|line| {
+                    let (k, v) = line.split_once('=')?;
+                    Some((k.to_string(), v.trim().parse::<f64>().ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    map.insert(bvid.to_string(), secs.round());
+    let out = map
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = std::fs::write(&path, out);
+}
+
+/// 读取播放进度
+fn load_progress(bvid: &str) -> f64 {
+    std::fs::read_to_string(progress_path())
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once('=')?;
+                    (k == bvid).then(|| v.trim().parse::<f64>().ok()).flatten()
+                })
+        })
+        .unwrap_or(0.0)
+}
+
+// ---- FPS 面板共享计数 ----
+static UI_FRAMES: AtomicU64 = AtomicU64::new(0);
+static TICK_US: AtomicU64 = AtomicU64::new(0);
+// ---- UI 帧间隔统计（诊断一顿一顿）----
+static LAST_FRAME_AT: AtomicU64 = AtomicU64::new(0);
+static FRAME_INTERVAL_SUM: AtomicU64 = AtomicU64::new(0);
+static FRAME_INTERVAL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+// ---- 进度条拖拽状态 ----
+/// 轮询显示的位置（ms；拖拽期间保持用户拖拽值）
+static LAST_SHOWN_POS: AtomicU64 = AtomicU64::new(0);
+/// 最近一次 Slider 值变化时间戳（ms）。任何 ValueChanged 都刷新——含轮询
+/// 程序刷新（播放中持续刷新抑制 seek）；用户拖拽停止后不再刷新，轮询据此
+/// 检测"松手"再 seek（on_pointer_released 被 Slider 处理，不可依赖）。
+static LAST_VALUE_AT: AtomicU64 = AtomicU64::new(0);
+/// 拖拽活跃：值变化停顿 600ms 且目标偏离播放位置 > 0.8s 时判定为松手，seek 一次。
+static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 最近一次程序更新 Slider 的时间戳（ms）。WinUI 程序设置 Slider.Value 也触发
+/// ValueChanged，且 reconciler 在下一 UI 帧**异步**应用属性——布尔标志会在
+/// set2.call 返回后复位、等 on_value_changed 触发时已失效。改用时间戳：
+/// on_value_changed 距最近程序更新 250ms 内的值变化视为程序刷新（忽略），之外
+/// 才是用户真实拖拽。若误判，拖拽判定恒为真，松手后自动 seek 回卡住的显示值 →
+/// 画面反复拉回同一位置（"循环播放"根因）。
+static LAST_PROG_UPDATE_AT: AtomicU64 = AtomicU64::new(0);
