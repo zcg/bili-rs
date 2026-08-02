@@ -54,6 +54,12 @@ const WHITE: Color = Color {
     b: 0xFF,
 };
 
+/// open_live 后等待真正播放的宽限期：Erika 的 `open` 是异步提交（返回 OK 只是
+/// 排队后台 open），bg_open HTTP 连接 + FLV demux + 首帧解码需 1~2s 才真正进入
+/// Playing。此期间轮询 `is_playing()=false` 会把正在连接的直播误报为断流。
+/// 10s 足够覆盖慢网络；超出仍未播放才视为断流（连接失败/主播下播）。
+const OPEN_CONNECT_GRACE: Duration = Duration::from_secs(10);
+
 /// 直播播放器 UI 状态（按钮/音量快照）
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct LivePlayState {
@@ -117,8 +123,13 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
     // 断流标记（!is_playing && 非用户暂停 && 已成功 open）
     let disconnected = cx.use_state(false);
     let open_error = cx.use_state(None::<String>);
-    // open 请求计数：SwapChainPanel 挂载置 1 / 详情拉到流地址置 1 / 重连再 +1
-    let open_req = cx.use_state(0u32);
+    // open 请求计数：SwapChainPanel 挂载置 1 / 详情拉到流地址再 +1 / 重连再 +1。
+    // 用 use_reducer 递增：on_mounted 先 +1 可能因详情未就绪静默跳过，详情就绪后
+    // 第二次 +1 保证 open effect 必然重跑（use_state 相同值去重会吞掉第二次触发）。
+    let open_req = cx.use_reducer(0u32);
+    // 连接宽限期起点（Player 挂载 / open_live 成功 / 重连时刷新）。宽限期内
+    // 轮询不报断流——open 为异步提交，真正 Playing 前 is_playing=false。
+    let open_grace = cx.use_ref(None::<std::time::Instant>);
     // 直播间详情（后台拉取）：标题/主播/流地址
     let detail = cx.use_ref(Arc::new(Mutex::new(None::<LiveRoomDetail>)));
     let detail_err = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
@@ -169,7 +180,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         let set_title = title.1.clone();
         let set_up = up_name.1.clone();
         let set_err = open_error.1.clone();
-        let set_open_req = open_req.1.clone();
+        let inc_open_req = open_req.1.clone();
         move || {
             if !matches!(dm, MutationState::Success(_)) {
                 return;
@@ -182,7 +193,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
             set_up.call(d.up_name.clone());
             if d.live_status == 1 && d.stream_url.is_some() {
                 crate::diag("[live_window] 详情成功且有流，触发 open_live");
-                set_open_req.call(1);
+                inc_open_req.call(|r| r + 1);
             } else {
                 crate::diag("[live_window] 未开播或无流地址");
                 set_err.call(Some("主播当前未开播，或直播流地址获取失败".to_string()));
@@ -200,6 +211,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         let set_err = open_error.1.clone();
         let set_disc = disconnected.1.clone();
         let paused_ref = paused_ref.clone();
+        let grace = open_grace.clone();
         move || {
             if req == 0 {
                 return; // 初始 0：不 open（等详情/挂载触发）
@@ -211,6 +223,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
                 .as_ref()
                 .and_then(|d| d.stream_url.clone());
             let Some(url) = url else {
+                crate::diag("[live_window] open effect：流地址未就绪，静默跳过");
                 return;
             };
             let mut guard = player.borrow_mut();
@@ -218,6 +231,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
                 crate::diag("[live_window] Player 未创建（SwapChainPanel 未挂载）");
                 return;
             };
+            crate::diag(format!("[live_window] open effect req={req} 执行 open_live"));
             p.pause_rendering();
             crate::diag("[live_window] open_live 开始（UI 线程同步）");
             match p.open_live(&url) {
@@ -225,6 +239,8 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
                     p.resume_rendering();
                     p.play();
                     *paused_ref.borrow_mut() = false;
+                    // 刷新连接宽限期：open 为异步提交，真正 Playing 前不断流
+                    *grace.borrow_mut() = Some(std::time::Instant::now());
                     set_disc.call(false);
                     set_err.call(None);
                     set_state.call(LivePlayState {
@@ -232,7 +248,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
                         volume: p.volume(),
                         paused_by_user: false,
                     });
-                    crate::diag("[live_window] 直播已连接");
+                    crate::diag("[live_window] 直播已连接（等 bg_open + 首帧）");
                 }
                 Err(e) => {
                     p.resume_rendering();
@@ -270,12 +286,14 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         let set_state = play_state.1.clone();
         let set_disc = disconnected.1.clone();
         let paused_ref = paused_ref.clone();
+        let open_grace = open_grace.clone();
         let timer_ref = poll_timer.clone();
         move || {
             let p2 = player.clone();
             let set2 = set_state.clone();
             let set_disc = set_disc.clone();
             let paused_ref = paused_ref.clone();
+            let grace = open_grace.clone();
             let t_ref = timer_ref.clone();
             static LAST_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
             if let Ok(t) = DispatcherTimer::new(Duration::from_millis(500), move || {
@@ -283,12 +301,25 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
                 if let Some(p) = guard.as_mut() {
                     let playing = p.is_playing();
                     let user_paused = *paused_ref.borrow();
-                    set_disc.call(!playing && !user_paused);
-                    let key = (playing as u64) << 63 | (user_paused as u64);
+                    // 宽限期内（Player 挂载 / open_live 成功 / 重连后）不报断流：
+                    // open 异步提交，真正 Playing 前 is_playing=false。
+                    let within_grace = grace
+                        .borrow()
+                        .map(|g| g.elapsed() < OPEN_CONNECT_GRACE)
+                        .unwrap_or(false);
+                    let disc = !playing && !user_paused && !within_grace;
+                    set_disc.call(disc);
+                    let key = (playing as u64) << 62
+                        | (user_paused as u64) << 61
+                        | (within_grace as u64) << 60;
                     if key == LAST_KEY.load(Ordering::Relaxed) {
                         return;
                     }
                     LAST_KEY.store(key, Ordering::Relaxed);
+                    crate::diag(format!(
+                        "[live_window] 轮询状态翻转 playing={playing} paused={user_paused} grace={within_grace} disc={disc} pos={:.2}s",
+                        p.position()
+                    ));
                     set2.call(LivePlayState {
                         is_playing: playing,
                         volume: p.volume(),
@@ -327,18 +358,20 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         let set_state = play_state.1.clone();
         let paused_ref = paused_ref.clone();
         let disc = disconnected.0;
-        let set_open_req = open_req.1.clone();
-        let req = open_req.0;
+        let inc_open_req = open_req.1.clone();
+        let grace = open_grace.clone();
         move || {
             let mut guard = player.borrow_mut();
             let Some(p) = guard.as_mut() else {
                 return;
             };
             if disc {
-                // 断流 → 重新 open（重连）
+                // 断流 → 重新 open（重连）；刷新宽限期等待 bg_open + 首帧
                 crate::diag("[live_window] 断流重连");
-                set_open_req.call(req + 1);
+                *grace.borrow_mut() = Some(std::time::Instant::now());
+                inc_open_req.call(|r| r + 1);
             } else if p.is_playing() {
+                crate::diag("[live_window] 用户点击暂停");
                 p.pause();
                 *paused_ref.borrow_mut() = true;
                 set_state.call(LivePlayState {
@@ -347,6 +380,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
                     paused_by_user: true,
                 });
             } else {
+                crate::diag("[live_window] 用户点击播放");
                 p.play();
                 *paused_ref.borrow_mut() = false;
                 set_state.call(LivePlayState {
@@ -389,9 +423,19 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
     };
     // 断流重连（仅重新 open，不重新拉详情）
     let on_reconnect = {
-        let set_open_req = open_req.1.clone();
-        let req = open_req.0;
-        move || set_open_req.call(req + 1)
+        let inc_open_req = open_req.1.clone();
+        let grace = open_grace.clone();
+        move || {
+            // 刷新连接宽限期：重连同样要等 bg_open + 首帧
+            *grace.borrow_mut() = Some(std::time::Instant::now());
+            inc_open_req.call(|r| {
+                crate::diag(format!(
+                    "[live_window] on_reconnect 触发 open_req {r} → {}",
+                    r + 1
+                ));
+                r + 1
+            })
+        }
     };
 
     // 顶部标题栏：返回 + 标题 + 主播 + "● 直播中"角标
@@ -442,7 +486,8 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
     let surface = swap_chain_panel()
         .on_mounted({
             let player = player.clone();
-            let set_open_req = open_req.1.clone();
+            let inc_open_req = open_req.1.clone();
+            let grace = open_grace.clone();
             move |panel| {
                 crate::diag("[live_window] on_mounted：开始创建 Player");
                 let mut guard = player.borrow_mut();
@@ -470,8 +515,10 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
                 }
                 crate::diag("[live_window] on_mounted：attach_panel 完成，触发 open");
                 *guard = Some(p);
-                // Player 就绪 → 触发 open effect（详情拉到流地址后实际 open）
-                set_open_req.call(1);
+                // 从 Player 创建起进入连接宽限期（open 前 / 异步 open 期间不断流）
+                *grace.borrow_mut() = Some(std::time::Instant::now());
+                // Player 就绪 → 递增 open_req（详情拉到流地址后第二次递增实际 open）
+                inc_open_req.call(|r| r + 1);
             }
         })
         .on_resize({
