@@ -1,9 +1,10 @@
-//! 首页：规则多列网格（PiliPlus 式）+ "上次看到这里"分隔卡 + 滚动分页
+//! 首页：瀑布流（Masonry）网格 + "上次看到这里"分隔卡 + 滚动分页
 //!
 //! 数据流在 app.rs（hooks 固定序列），本模块为纯渲染函数。
 //! 列数由 app.rs 按窗口宽度连续自适应计算传入，封面 16:10 随列宽变化。
 //! 刷新（PiliPlus 式）：新推荐整体置顶、旧内容续尾，交界处插"上次看到这里"
 //! 分隔卡（点击刷新）——新拼旧、首尾拼接成连续流，滚轮上下滚动浏览。
+//! 瀑布效果：每张卡插入当前最矮列，标题行数不同 → 列底参差错落。
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -105,21 +106,21 @@ pub fn home_ui(
         .into();
     }
 
-    // PiliPlus 式布局：新内容置顶网格 + 时间轴分隔标记 + 旧内容续尾网格。
-    // 未刷新（break_at 为 None）时整块一个网格；分隔标记越界则忽略。
+    // 瀑布流（Masonry）布局：新内容置顶 + 时间轴分隔标记 + 旧内容续尾。
+    // 未刷新（break_at 为 None）时整块一个瀑布；分隔标记越界则忽略。
     let content: Element = match break_at.filter(|b| *b < items.len()) {
         Some(b) => {
             let (new_part, old_part) = items.split_at(b);
             vstack((
-                columns_grid(cols, cover_height, new_part, 0, on_open.clone(), hover, set_hover.clone()),
+                masonry_columns(cols, cover_height, new_part, 0, on_open.clone(), hover, set_hover.clone()),
                 break_marker(break_time.clone(), on_refresh.clone()),
-                columns_grid(cols, cover_height, old_part, b, on_open.clone(), hover, set_hover.clone()),
+                masonry_columns(cols, cover_height, old_part, b, on_open.clone(), hover, set_hover.clone()),
             ))
             .spacing(12.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .into()
         }
-        None => columns_grid(cols, cover_height, &items, 0, on_open.clone(), hover, set_hover.clone()),
+        None => masonry_columns(cols, cover_height, &items, 0, on_open.clone(), hover, set_hover.clone()),
     };
 
     // 无限滚动：接近底部加载下一页；贴顶时向上滚轮（delta>0）触发刷新。
@@ -182,9 +183,10 @@ pub fn home_ui(
         .into()
 }
 
-/// 规则多列网格（PiliPlus 式）：卡片按 `i % cols` 均匀落列，列内顺序排列。
+/// 瀑布流（Masonry）网格：每张卡插入当前"最矮"的列，标题行数不同的卡
+/// 使各列底部参差错落，形成上下瀑布效果（PiliPlus 规则网格 → 错落瀑布）。
 /// `base` 是这段在全局 items 里的起始索引（用于 hover 反馈定位）。
-fn columns_grid<F1, F2>(
+fn masonry_columns<F1, F2>(
     cols: usize,
     cover_height: f64,
     items: &[FeedItem],
@@ -197,10 +199,18 @@ where
     F1: Fn(String) + Clone + 'static,
     F2: Fn(Option<usize>) + Clone + 'static,
 {
-    let mut columns_vec: Vec<Vec<Element>> = vec![Vec::new(); cols];
+    let mut col_elems: Vec<Vec<Element>> = vec![Vec::new(); cols];
+    // 各列已用高度（估算卡片高度，找最矮列插入）
+    let mut col_heights: Vec<f64> = vec![0.0; cols];
     for (i, item) in items.iter().enumerate() {
         let gi = base + i;
-        columns_vec[i % cols].push(feed_card(
+        let col = col_heights
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(c, _)| c)
+            .unwrap_or(0);
+        col_elems[col].push(feed_card(
             item,
             cover_height,
             on_open.clone(),
@@ -214,8 +224,9 @@ where
                 move || set(None)
             },
         ));
+        col_heights[col] += estimate_card_height(item, cover_height);
     }
-    let children: Vec<Element> = columns_vec
+    let children: Vec<Element> = col_elems
         .into_iter()
         .enumerate()
         .map(|(col, cards)| {
@@ -230,6 +241,19 @@ where
         .columns(std::iter::repeat_n(GridLength::STAR, cols))
         .column_spacing(16.0)
         .into()
+}
+
+/// 估算单张卡片高度（Masonry 列分配用）：封面 + 文本区。
+/// 封面固定 cover_height（16:10），文本区 ≈ 播放量行 + 标签 + 标题(1~2 行)
+/// + UP 名 + 内边距与间距。标题行数按列宽与字符数粗估（标题 wrap 行数决定
+/// 列间高度差 → 瀑布参差）。
+fn estimate_card_height(item: &FeedItem, cover_height: f64) -> f64 {
+    let col_w = cover_height * 16.0 / 10.0; // 封面 16:10 → 列宽
+    let text_w = (col_w - 24.0).max(60.0); // 去掉卡片左右 padding
+    let per_line = (text_w / 15.0).max(6.0) as usize; // 标题 15px，中文字符≈15px 宽
+    let len = item.title.chars().count();
+    let lines = ((len + per_line - 1) / per_line).clamp(1, 3);
+    cover_height + 125.0 + lines as f64 * 20.0
 }
 
 /// "上次看到这里"横向分隔线：左右细线横跨全宽 + 中间文字 + 刷新时间，
