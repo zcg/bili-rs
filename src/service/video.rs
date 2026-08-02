@@ -9,7 +9,7 @@ use bpi_rs::video::params::{
     VideoRelatedParams, VideoViewParams, VideoId,
 };
 use bpi_rs::video::{VideoCoinParams, VideoFavoriteParams, VideoLikeParams, VideoShareParams};
-use bpi_rs::ids::{Bvid, Cid};
+use bpi_rs::ids::{Bvid, Cid, Mid};
 use erika::danmaku::{DanmakuColor, DanmakuItem, DanmakuMode, DanmakuTimeline};
 
 use crate::cdn::{self, Cdn};
@@ -557,6 +557,52 @@ pub fn favorite_video(aid: u64, media_id: u64) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
+    })
+}
+
+/// 关注/取关 UP 主（账号联动；需登录）。`fid` 为目标 UP 主 mid。
+pub fn follow_up(fid: u64, follow: bool) -> Result<(), String> {
+    let service = Service::get();
+    service.block_on(async {
+        let action = if follow {
+            bpi_rs::user::RelationAction::Follow
+        } else {
+            bpi_rs::user::RelationAction::Unfollow
+        };
+        let params = bpi_rs::user::UserModifyRelationParams::new(fid, action)
+            .map_err(|e| e.to_string())?
+            // 来源：视频页（B站会按来源统计，页面右上角关注按钮即此来源）
+            .source(bpi_rs::user::RelationSource::Video);
+        service
+            .client()
+            .user()
+            .modify_relation(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+/// 查询当前账号与 UP 主的关注关系（是否已关注）。
+/// `/x/relation` 返回 relation.attribute：1=已关注。未登录/失败返回 Err。
+pub fn up_followed(fid: u64) -> Result<bool, String> {
+    let service = Service::get();
+    service.block_on(async {
+        let mid = Mid::new(fid).map_err(|e| e.to_string())?;
+        let params = bpi_rs::user::UserRelationQueryParams::new(mid);
+        let detail = service
+            .client()
+            .user()
+            .relation_detail(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        // relation 为 null（接口异常/未登录）时按未关注处理，不当作错误
+        let followed = detail
+            .relation
+            .and_then(|v| v.get("attribute").and_then(|attr| attr.as_u64()))
+            .map(|attr| attr == 1)
+            .unwrap_or(false);
+        Ok(followed)
     })
 }
 

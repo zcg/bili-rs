@@ -228,6 +228,95 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         }
     });
 
+    // ===================== 关注 UP 主（账号联动） =====================
+    // 进入页面/换视频（detail_mutation 变 Success）→ 查当前 UP 关注状态；
+    // 点击关注按钮 → 真实 modify_relation，成功后本地反转 followed。
+    let followed = cx.use_state(false);
+    // 关注状态查询结果槽（后台线程写入 → UI 线程 effect 读，避免 SetState 跨线程）
+    let follow_sync = cx.use_ref(Arc::new(Mutex::new(None::<bool>)));
+    let (follow_query_mutation, follow_query_trigger) = cx.use_mutation::<()>();
+    let follow_action_req = cx.use_state(0u32);
+    let (follow_mutation, follow_trigger) = cx.use_mutation::<()>();
+    // 依赖 detail_mutation：detail 重新加载成功（换视频）时查询新 UP 关注状态
+    let dm = detail_mutation.clone();
+    cx.use_effect(dm.clone(), {
+        let detail = detail.borrow().clone();
+        let sync = follow_sync.borrow().clone();
+        let trig = follow_query_trigger.clone();
+        move || {
+            if !matches!(&dm, MutationState::Success(_)) {
+                return;
+            }
+            let Some(d) = detail.lock().unwrap().clone() else {
+                return;
+            };
+            let fid = d.up_mid;
+            if fid == 0 {
+                return;
+            }
+            let s = sync.clone();
+            let t = trig.clone();
+            t.fire(move || match crate::service::video::up_followed(fid) {
+                Ok(v) => {
+                    *s.lock().unwrap() = Some(v);
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("[follow] 关注状态查询失败: {e}");
+                    Err(e)
+                }
+            });
+        }
+    });
+    // UI 线程：查询成功 → 把结果同步到 followed
+    cx.use_effect(follow_query_mutation.clone(), {
+        let sync = follow_sync.borrow().clone();
+        let fol = followed.1.clone();
+        let fq = follow_query_mutation.clone();
+        move || {
+            if matches!(&fq, MutationState::Success(_)) {
+                if let Some(v) = sync.lock().unwrap().take() {
+                    fol.call(v);
+                }
+            }
+        }
+    });
+    // 关注/取关操作：请求计数触发；成功后 UI 线程反转 followed（服务器已生效）
+    cx.use_effect(follow_action_req.0, {
+        let detail = detail.borrow().clone();
+        let fol_val = followed.0;
+        let trig = follow_trigger.clone();
+        move || {
+            if follow_action_req.0 == 0 {
+                return;
+            }
+            let Some(d) = detail.lock().unwrap().clone() else {
+                return;
+            };
+            let fid = d.up_mid;
+            if fid == 0 {
+                return;
+            }
+            let target = !fol_val;
+            let t = trig.clone();
+            t.fire(move || {
+                crate::service::video::follow_up(fid, target)?;
+                Ok(())
+            });
+        }
+    });
+    // UI 线程：操作成功 → 本地反转
+    cx.use_effect(follow_mutation.clone(), {
+        let fol = followed.1.clone();
+        let fol_val = followed.0;
+        let fm = follow_mutation.clone();
+        move || {
+            if matches!(&fm, MutationState::Success(_)) {
+                fol.call(!fol_val);
+            }
+        }
+    });
+
     // ===================== 弹幕发送（控制栏输入条；账号联动） =====================
     // 输入受控但值存 use_ref：on_text_changed 写 ref（同步、不触发重渲染），渲染读
     // ref 传 value。reconciler 对相同 Text 不 set → 不丢用户输入、不循环。
@@ -1347,6 +1436,14 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     let req = fav_load_req.0;
                     move || set_req.call(req + 1)
                 },
+                // 关注 UP 主（账号联动）
+                followed.0,
+                &follow_mutation,
+                {
+                    let set_req = follow_action_req.1.clone();
+                    let req = follow_action_req.0;
+                    move || set_req.call(req + 1)
+                },
             )
             .grid_row(1),
         ))
@@ -2379,6 +2476,10 @@ fn info_section(
     on_toggle_fav: impl Fn() + Clone + 'static,
     on_add_fav: impl Fn(u64) + Clone + 'static,
     on_refresh_fav: impl Fn() + Clone + 'static,
+    // 关注 UP 主（账号联动）
+    followed: bool,
+    follow_state: &MutationState<()>,
+    on_toggle_follow: impl Fn() + Clone + 'static,
 ) -> Element {
     // UP主头像：真实 up_face 圆形。Border 圆角会裁剪 Image 子内容（首页封面
     // 圆角已验证），radius=18 即完整圆形。face 缺失时回退灰色占位圆。
@@ -2419,11 +2520,31 @@ fn info_section(
         .spacing(8.0)
         .grid_column(0)
         .horizontal_alignment(HorizontalAlignment::Left),
-        button("＋ 关注")
-            .accent()
-            .grid_column(1)
-            .horizontal_alignment(HorizontalAlignment::Right)
-            .vertical_alignment(VerticalAlignment::Center),
+        // 关注/已关注（真实账号接口；操作中/失败反馈到文字）
+        {
+            let mut btn_el = button(match follow_state {
+                MutationState::Loading => "操作中…",
+                MutationState::Error(_) => "失败（未登录）",
+                _ => {
+                    if followed {
+                        "已关注"
+                    } else {
+                        "＋ 关注"
+                    }
+                }
+            });
+            if !followed {
+                btn_el = btn_el.accent();
+            }
+            btn_el
+                .grid_column(1)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Center)
+                .on_click({
+                    let on = on_toggle_follow.clone();
+                    move || on()
+                })
+        },
     ))
     .columns([GridLength::Auto, GridLength::STAR])
     .horizontal_alignment(HorizontalAlignment::Stretch);
