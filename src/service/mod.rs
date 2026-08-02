@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use bpi_rs::BpiClient;
 
 pub mod auth;
+pub mod comment;
 pub mod video;
 
 pub struct Service {

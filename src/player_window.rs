@@ -5,13 +5,14 @@
 //! 拖拽/滚动/输入不再被播放渲染拖累（卡顿根治）。
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows_reactor::*;
 
-use crate::model::{RelatedItem, VideoDetailModel, fmt_count, fmt_duration};
+use crate::model::{CommentItem, RelatedItem, VideoDetailModel, fmt_count, fmt_duration};
 use crate::player::{NetworkDiag, Player};
 use crate::service;
 
@@ -158,6 +159,19 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let controls_visible = cx.use_state(true);
     let controls_hide_timer = cx.use_ref::<Option<DispatcherTimer>>(None);
 
+    // ===================== 评论区（M4 楼中楼） =====================
+    // 主评论：列表 + 当前页 + 总条数 + 错误标记；二级回复：展开的根 rpid
+    // + 各根已加载回复缓存（点展开懒加载，重复点击不重复拉）。
+    let comments = cx.use_ref(Arc::new(Mutex::new(Vec::<CommentItem>::new())));
+    let comment_page = cx.use_state(1u32);
+    let comment_total = cx.use_ref(Arc::new(Mutex::new(0u64)));
+    // 加载失败标记（后台线程写入，须 Arc<Mutex> 而非 SetState）
+    let comment_error = cx.use_ref(Arc::new(Mutex::new(false)));
+    let (comment_mutation, comment_trigger) = cx.use_mutation::<()>();
+    let expanded_root = cx.use_state(0i64);
+    let replies_map =
+        cx.use_ref(Arc::new(Mutex::new(HashMap::<i64, Vec<CommentItem>>::new())));
+
     // ===================== 渲染循环（UI 帧驱动） =====================
     let rendering = cx.use_ref::<Option<Rendering>>(None);
     cx.use_effect((), {
@@ -271,6 +285,12 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let opened_ref = opened_once.clone();
         let probe = url_probe.borrow().clone();
         let player = player.clone();
+        let comments = comments.borrow().clone();
+        let comment_total = comment_total.borrow().clone();
+        let set_comment_page = comment_page.1.clone();
+        let comment_error = comment_error.borrow().clone();
+        let set_expanded = expanded_root.1.clone();
+        let replies_map = replies_map.borrow().clone();
         move || {
             set_play.call(0);
             set_page.call(0);
@@ -278,6 +298,13 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             set_error.call(false);
             *opened_ref.borrow_mut() = false;
             *probe.lock().unwrap() = None;
+            // 重置评论区（新视频）
+            *comments.lock().unwrap() = Vec::new();
+            *comment_total.lock().unwrap() = 0;
+            set_comment_page.call(1);
+            *comment_error.lock().unwrap() = false;
+            set_expanded.call(0);
+            *replies_map.lock().unwrap() = HashMap::new();
             // 停止旧媒体
             let mut guard = player.borrow_mut();
             if let Some(p) = guard.as_mut() {
@@ -325,6 +352,74 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             set_state.call(PlayState {
                 danmaku_on: true,
                 ..Default::default()
+            });
+        }
+    });
+
+    // ===== 评论区（M4 楼中楼） =====
+    // 主评论列表：cid 就绪 + 翻页时拉取。fire 完成（mutation 变化）触发 UI 重渲染。
+    cx.use_effect(
+        (
+            detail_mutation.clone(),
+            bvid.0.clone(),
+            switch_page.0,
+            comment_page.0,
+        ),
+        {
+            let detail = detail.borrow().clone();
+            let comments = comments.borrow().clone();
+            let total = comment_total.borrow().clone();
+            let trigger = comment_trigger.clone();
+            let set_error = comment_error.borrow().clone();
+            move || {
+                let d = detail.lock().unwrap().clone();
+                let Some(d) = d else { return };
+                let cid = d.current_cid;
+                let page = comment_page.0;
+                let comments2 = comments.clone();
+                let total2 = total.clone();
+                let trig = trigger.clone();
+                let err2 = set_error.clone();
+                trig.fire(move || match service::comment::list(cid, page) {
+                    Ok((items, t)) => {
+                        *comments2.lock().unwrap() = items;
+                        *total2.lock().unwrap() = t;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        *err2.lock().unwrap() = true;
+                        Err(e)
+                    }
+                });
+            }
+        },
+    );
+
+    // 二级回复：展开某根评论时懒加载（缓存命中不重复拉）。
+    // fire 复用 comment_trigger（mutation 变化统一驱动 UI 重渲染）。
+    cx.use_effect(expanded_root.0, {
+        let detail = detail.borrow().clone();
+        let replies_map = replies_map.borrow().clone();
+        let trigger = comment_trigger.clone();
+        move || {
+            let root = expanded_root.0;
+            if root == 0 {
+                return;
+            }
+            if replies_map.lock().unwrap().contains_key(&root) {
+                return; // 已展开过，命中缓存
+            }
+            let d = detail.lock().unwrap().clone();
+            let Some(d) = d else { return };
+            let cid = d.current_cid;
+            let map2 = replies_map.clone();
+            let trig = trigger.clone();
+            trig.fire(move || match service::comment::replies(cid, root) {
+                Ok(items) => {
+                    map2.lock().unwrap().insert(root, items);
+                    Ok(())
+                }
+                Err(e) => Err(e),
             });
         }
     });
@@ -894,6 +989,12 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let set_bvid = bvid.1.clone();
     let set_play = play_state.1.clone();
 
+    // 评论区渲染数据快照（comment_mutation 状态变化驱动重渲染）
+    let comment_items = comments.borrow().lock().unwrap().clone();
+    let comment_total_val = *comment_total.borrow().lock().unwrap();
+    let comment_replies = replies_map.borrow().lock().unwrap().clone();
+    let comment_loading = matches!(&comment_mutation, MutationState::Loading);
+
     // 布局：标题栏 + 播放器区 + 信息区 + FPS 面板
     let body = grid((
         hstack((
@@ -945,10 +1046,36 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         .column_spacing(16.0)
         .grid_row(1),
         info_section(cx, &detail_data).grid_row(2),
+        comment_section(
+            &comment_items,
+            comment_total_val,
+            *comment_error.borrow().lock().unwrap(),
+            comment_page.0,
+            comment_loading,
+            {
+                let set_page = comment_page.1.clone();
+                move |p: u32| set_page.call(p)
+            },
+            expanded_root.0,
+            &comment_replies,
+            {
+                let set_expanded = expanded_root.1.clone();
+                move |root: i64| {
+                    let next = if expanded_root.0 == root { 0 } else { root };
+                    set_expanded.call(next);
+                }
+            },
+        )
+        .grid_row(3),
     ))
-    // grid rows [Auto, Star, Auto]：主区 Star 行填满窗口剩余高度，播放器
+    // grid rows [Auto, Star, Auto, Auto]：主区 Star 行填满窗口剩余高度，播放器
     // 视频区随窗口缩放/最大化（vstack/StackPanel 主轴不拉伸，视频区会塌缩）。
-    .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+    .rows([
+        GridLength::Auto,
+        GridLength::STAR,
+        GridLength::Auto,
+        GridLength::Auto,
+    ])
     .row_spacing(12.0)
     .padding(16.0);
 
@@ -1911,6 +2038,237 @@ fn info_section(_cx: &mut RenderCx, detail: &VideoDetailModel) -> Element {
     ))
     .spacing(12.0)
     .into()
+}
+
+/// 评论区（M4 楼中楼）：一级评论列表 + 二级回复展开 + 分页。
+///
+/// 纯渲染：数据与回调由播放窗口传入（hooks 固定在 player_window 顶层固定序列）。
+/// 列表区固定高度内部滚动——评论多时不撑爆窗口、视频区不被无限挤压。
+fn comment_section(
+    comments: &[CommentItem],
+    total: u64,
+    error: bool,
+    page: u32,
+    loading: bool,
+    on_page: impl Fn(u32) + Clone + 'static,
+    expanded: i64,
+    replies_map: &HashMap<i64, Vec<CommentItem>>,
+    on_toggle_replies: impl Fn(i64) + Clone + 'static,
+) -> Element {
+    let pages = ((total + 19) / 20).max(1) as u32;
+    let title_row = hstack((
+        text_block(format!("评论 · {}", fmt_count(total)))
+            .font_size(14.0)
+            .bold()
+            .foreground(TEXT_PRIMARY),
+        if loading {
+            ProgressRing::indeterminate()
+                .width(14.0)
+                .height(14.0)
+                .into()
+        } else {
+            Element::Empty
+        },
+    ))
+    .spacing(6.0);
+
+    let list: Element = if comments.is_empty() {
+        text_block(if error { "评论加载失败" } else { "暂无评论" })
+            .font_size(13.0)
+            .foreground(TEXT_SECONDARY)
+            .into()
+    } else {
+        vstack(
+            comments
+                .iter()
+                .map(|c| {
+                    comment_item(
+                        c,
+                        expanded,
+                        replies_map.get(&c.rpid),
+                        on_toggle_replies.clone(),
+                    )
+                })
+                .collect::<Vec<Element>>(),
+        )
+        .spacing(10.0)
+        .into()
+    };
+
+    let pager: Element = if pages > 1 {
+        hstack((
+            button("上一页")
+                .subtle()
+                .on_click({
+                    let on_page = on_page.clone();
+                    move || on_page(page.saturating_sub(1).max(1))
+                }),
+            caption(format!("{page}/{pages}")).foreground(TEXT_SECONDARY),
+            button("下一页").subtle().on_click({
+                let on_page = on_page.clone();
+                move || on_page((page + 1).min(pages))
+            }),
+        ))
+        .spacing(8.0)
+        .into()
+    } else {
+        Element::Empty
+    };
+
+    border(
+        vstack((title_row, scroll_viewer(list).height(220.0), pager)).spacing(8.0),
+    )
+    .corner_radius(8.0)
+    .background(CARD_BG)
+    .padding(12.0)
+    .into()
+}
+
+/// 单条一级评论（含楼中楼展开区）。
+fn comment_item(
+    c: &CommentItem,
+    expanded: i64,
+    replies: Option<&Vec<CommentItem>>,
+    on_toggle: impl Fn(i64) + Clone + 'static,
+) -> Element {
+    let rpid = c.rpid;
+    let is_expanded = expanded == rpid;
+    // 楼中楼：一级展开二级回复（二级不嵌套，由独立函数渲染）
+    let replies_section: Element = if is_expanded {
+        match replies {
+            Some(list) if !list.is_empty() => vstack(
+                list.iter()
+                    .map(comment_reply_item)
+                    .collect::<Vec<Element>>(),
+            )
+            .spacing(4.0)
+            .into(),
+            _ => text_block("暂无更多回复")
+                .font_size(12.0)
+                .foreground(TEXT_SECONDARY)
+                .into(),
+        }
+    } else {
+        Element::Empty
+    };
+    let btn_text = if is_expanded {
+        "收起回复".to_string()
+    } else if c.reply_count > 0 {
+        format!("{} 条回复", fmt_count(c.reply_count.max(0) as u64))
+    } else {
+        "回复".to_string()
+    };
+    vstack((
+        hstack((
+            Image::new_with_uri(&c.avatar)
+                .stretch(Stretch::UniformToFill)
+                .width(28.0)
+                .height(28.0),
+            vstack((
+                text_block(&c.uname)
+                    .font_size(12.0)
+                    .bold()
+                    .foreground(TEXT_PRIMARY),
+                text_block(&c.message)
+                    .font_size(12.0)
+                    .wrap()
+                    .foreground(TEXT_PRIMARY),
+                hstack((
+                    caption(format!("👍 {}", fmt_count(c.like.max(0) as u64)))
+                        .foreground(TEXT_SECONDARY),
+                    caption(fmt_comment_time(c.ctime)).foreground(TEXT_SECONDARY),
+                    button(btn_text)
+                        .subtle()
+                        .on_click({
+                            let on_toggle = on_toggle.clone();
+                            move || on_toggle(rpid)
+                        }),
+                ))
+                .spacing(8.0),
+                replies_section,
+            ))
+            .spacing(2.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch),
+        ))
+        .spacing(6.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch),
+    ))
+    .into()
+}
+
+/// 单条二级回复（楼中楼缩进展示；不嵌套）。
+fn comment_reply_item(r: &CommentItem) -> Element {
+    vstack((
+        hstack((
+            Image::new_with_uri(&r.avatar)
+                .stretch(Stretch::UniformToFill)
+                .width(24.0)
+                .height(24.0),
+            vstack((
+                text_block(&r.uname)
+                    .font_size(11.0)
+                    .bold()
+                    .foreground(TEXT_PRIMARY),
+                text_block(&r.message)
+                    .font_size(11.0)
+                    .wrap()
+                    .foreground(TEXT_PRIMARY),
+                hstack((
+                    caption(format!("👍 {}", fmt_count(r.like.max(0) as u64)))
+                        .foreground(TEXT_SECONDARY),
+                    caption(fmt_comment_time(r.ctime)).foreground(TEXT_SECONDARY),
+                ))
+                .spacing(8.0),
+            ))
+            .spacing(1.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch),
+        ))
+        .spacing(6.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch),
+    ))
+    .margin(Thickness {
+        left: 36.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    })
+    .into()
+}
+
+/// 评论时间：<7 天显示相对时间，否则 "MM-DD"。
+fn fmt_comment_time(ctime: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let diff = now.saturating_sub(ctime).max(0);
+    if diff < 60 {
+        "刚刚".to_string()
+    } else if diff < 3600 {
+        format!("{}分钟前", diff / 60)
+    } else if diff < 86400 {
+        format!("{}小时前", diff / 3600)
+    } else if diff < 86400 * 7 {
+        format!("{}天前", diff / 86400)
+    } else {
+        let (_, m, d) = civil_from_days(ctime.div_euclid(86400));
+        format!("{m:02}-{d:02}")
+    }
+}
+
+/// 自 1970-01-01 的天数 → (年, 月, 日)（Howard Hinnant civil_from_days，UTC）。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
 }
 
 // ---- 播放进度记忆（%TEMP%\bili-rs\progress.json）----

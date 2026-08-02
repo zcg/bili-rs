@@ -105,6 +105,27 @@ pub struct RelatedItem {
     pub danmaku: u64,
 }
 
+/// 评论条目（UI 层模型，评论区楼中楼）
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommentItem {
+    /// 评论 rpid
+    pub rpid: i64,
+    /// 根评论 rpid（一级评论为 0）
+    pub root: i64,
+    /// 发送者昵称
+    pub uname: String,
+    /// 发送者头像 URL
+    pub avatar: String,
+    /// 评论内容
+    pub message: String,
+    /// 获赞数
+    pub like: i64,
+    /// 发送时间戳（秒）
+    pub ctime: i64,
+    /// 回复数（一级评论）
+    pub reply_count: i64,
+}
+
 /// 搜索结果项（视频，UI 层模型）
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchResultItem {
