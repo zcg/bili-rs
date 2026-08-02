@@ -13,6 +13,9 @@
 # 运行期诊断日志（GUI stderr 落盘）
 *.log
 
+# MSIX 打包产物（包体 + 布局副本 + 自签名证书私钥，均不入库）
+/msix/
+
 # Windows 系统杂项
 Thumbs.db
 Desktop.ini
