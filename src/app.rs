@@ -61,6 +61,9 @@ pub fn app(cx: &mut RenderCx) -> Element {
     // 注册一次，回调须读共享值而非捕获 bool 快照，否则分页/贴顶判断失效）
     let feed_loading = cx.use_ref(Arc::new(Mutex::new(false)));
     let feed_at_top = cx.use_ref(Arc::new(Mutex::new(true)));
+    // 下拉刷新（RefreshContainer）：home_ui 回调存入 deferral，异步刷新完成
+    // 后 fire 线程 complete() 收回指示器
+    let feed_pull = cx.use_ref(Arc::new(Mutex::new(None::<windows_reactor::RefreshDeferral>)));
 
     // 搜索数据（keyword 驱动；切走再切回保留上次结果）
     let search_keyword = cx.use_state(String::new());
@@ -209,6 +212,21 @@ pub fn app(cx: &mut RenderCx) -> Element {
             }
             *init.lock().unwrap() = true;
             fire();
+        }
+    });
+
+    // 下拉刷新指示器收回（UI 线程）：feed 拉取完成（成功或失败）时 complete()
+    // 之前 home_ui 的 RefreshContainer 回调存的 deferral。Deferral 是 STA COM
+    // 对象，必须在 UI 线程 Complete——不能直接放在 fire（后台 block_on 线程）。
+    cx.use_effect(feed_mutation.clone(), {
+        let pull = feed_pull.borrow().clone();
+        let state = feed_mutation.clone();
+        move || {
+            let done = matches!(state, MutationState::Success(_))
+                || matches!(state, MutationState::Error(_));
+            if done && let Some(d) = pull.lock().unwrap().take() {
+                d.complete();
+            }
         }
     });
 
@@ -430,6 +448,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
                         fire();
                     }
                 },
+                feed_pull.borrow().clone(),
                 feed_loading.borrow().clone(),
                 feed_at_top.borrow().clone(),
                 home_hover.0,

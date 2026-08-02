@@ -228,6 +228,110 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         }
     });
 
+    // ===================== 弹幕发送（控制栏输入条；账号联动） =====================
+    // 输入受控但值存 use_ref：on_text_changed 写 ref（同步、不触发重渲染），渲染读
+    // ref 传 value。reconciler 对相同 Text 不 set → 不丢用户输入、不循环。
+    // 发送按钮把 msg 写入 pending_danmaku 并递增 req，effect 读取发送（避免清空
+    // 输入与 effect 读值之间的竞态）。
+    let danmaku_input = cx.use_ref(Arc::new(Mutex::new(String::new())));
+    let pending_danmaku = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
+    let danmaku_send_req = cx.use_state(0u32);
+    let (danmaku_send_mutation, danmaku_send_trigger) = cx.use_mutation::<()>();
+    cx.use_effect(danmaku_send_req.0, {
+        let detail = detail.borrow().clone();
+        let pending = pending_danmaku.borrow().clone();
+        let input = danmaku_input.borrow().clone();
+        let trig = danmaku_send_trigger.clone();
+        move || {
+            if danmaku_send_req.0 == 0 {
+                return;
+            }
+            let Some(msg) = pending.lock().unwrap().take() else {
+                return;
+            };
+            let Some(d) = detail.lock().unwrap().clone() else {
+                return;
+            };
+            let bvid = d.bvid;
+            let cid = d.cid;
+            // 弹幕时间点 = 当前播放位置（req 变化时 effect 重建捕获最新快照）
+            let progress_ms = (play_state.0.position.max(0.0) * 1000.0) as u32;
+            let t = trig.clone();
+            let input2 = input.clone();
+            t.fire(move || {
+                crate::service::video::send_danmaku(&bvid, cid, &msg, progress_ms)?;
+                // 发送成功 → 清空输入框（mutation Success 重渲染时读到空 → set 空）
+                *input2.lock().unwrap() = String::new();
+                Ok(())
+            });
+        }
+    });
+
+    // ===================== 评论 / 回复发送（评论区；账号联动） =====================
+    // comment_input 顶部一级评论；reply_input 楼中楼回复。reply_target 记录当前
+    // 展开回复框的 (root 一级 rpid, parent 二级 rpid, 被回复用户名)；None=收起。
+    let comment_input = cx.use_ref(Arc::new(Mutex::new(String::new())));
+    let reply_input = cx.use_ref(Arc::new(Mutex::new(String::new())));
+    let reply_target = cx.use_state(None::<(i64, i64, String)>);
+    // 待发送评论：(内容, root, parent, 被回复用户名)
+    let pending_comment = cx.use_ref(Arc::new(Mutex::new(None::<(String, i64, i64, String)>)));
+    let comment_send_req = cx.use_state(0u32);
+    let (comment_send_mutation, comment_send_trigger) = cx.use_mutation::<()>();
+    cx.use_effect(comment_send_req.0, {
+        let detail = detail.borrow().clone();
+        let pending = pending_comment.borrow().clone();
+        let trig = comment_send_trigger.clone();
+        move || {
+            if comment_send_req.0 == 0 {
+                return;
+            }
+            let Some((msg, root, parent, _name)) = pending.lock().unwrap().take() else {
+                return;
+            };
+            let Some(d) = detail.lock().unwrap().clone() else {
+                return;
+            };
+            let aid = d.aid;
+            let t = trig.clone();
+            t.fire(move || {
+                crate::service::comment::add(aid, &msg, root, parent)?;
+                Ok(())
+            });
+        }
+    });
+    // 评论发送成功 → 重载当前页（新评论/回复上屏）
+    cx.use_effect(comment_send_mutation.clone(), {
+        let detail = detail.borrow().clone();
+        let comments = comments.borrow().clone();
+        let total = comment_total.borrow().clone();
+        let trig = comment_trigger.clone();
+        let state = comment_send_mutation.clone(); // 闭包内 clone 快照，不 move 原值
+        move || {
+            if !matches!(state, MutationState::Success(_)) {
+                return;
+            }
+            let Some(d) = detail.lock().unwrap().clone() else {
+                return;
+            };
+            let aid = d.aid;
+            let page = comment_page.0;
+            let comments2 = comments.clone();
+            let total2 = total.clone();
+            let t = trig.clone();
+            t.fire(move || match service::comment::list(aid, page) {
+                Ok((items, count)) => {
+                    *comments2.lock().unwrap() = items;
+                    *total2.lock().unwrap() = count;
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("[comment] 发送后刷新失败: {e}");
+                    Err(e)
+                }
+            });
+        }
+    });
+
     // ===================== 渲染循环（UI 帧驱动） =====================
     let rendering = cx.use_ref::<Option<Rendering>>(None);
     cx.use_effect((), {
@@ -1129,6 +1233,26 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 },
                 (controls_visible.0, controls_visible.1.clone(), controls_hide_timer.clone()),
                 diag_btn,
+                // 弹幕发送：请求计数触发 effect → 读取 pending 调真实接口
+                &danmaku_send_mutation,
+                {
+                    let set_req = danmaku_send_req.1.clone();
+                    let req = danmaku_send_req.0;
+                    let pending = pending_danmaku.borrow().clone();
+                    let input = danmaku_input.borrow().clone();
+                    move || {
+                        let msg = input.lock().unwrap().clone();
+                        if msg.trim().is_empty() {
+                            return;
+                        }
+                        *pending.lock().unwrap() = Some(msg);
+                        set_req.call(req + 1);
+                    }
+                },
+                {
+                    let input = danmaku_input.borrow().clone();
+                    move |s: String| *input.lock().unwrap() = s
+                },
             )
             .grid_row(0),
             info_section(
@@ -1182,6 +1306,68 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     let next = if expanded_root.0 == root { 0 } else { root };
                     set_expanded.call(next);
                 }
+            },
+            // 发表一级评论（账号联动）：输入受控值 / 发送状态 / 输入回调 / 发送回调
+            comment_input.borrow().lock().unwrap().clone(),
+            &comment_send_mutation,
+            {
+                let input = comment_input.borrow().clone();
+                move |s: String| *input.lock().unwrap() = s
+            },
+            {
+                let input = comment_input.borrow().clone();
+                let pending = pending_comment.borrow().clone();
+                let set_req = comment_send_req.1.clone();
+                let req = comment_send_req.0;
+                let set_target = reply_target.1.clone();
+                move || {
+                    let msg = input.lock().unwrap().clone();
+                    if msg.trim().is_empty() {
+                        return;
+                    }
+                    *pending.lock().unwrap() = Some((msg, 0, 0, String::new()));
+                    set_req.call(req + 1);
+                    set_target.call(None); // 收起楼中楼回复框
+                }
+            },
+            // 楼中楼"回复"：目标 / 输入受控值 / 输入回调 / 点回复展开 / 发送 / 取消
+            reply_target.0.clone(),
+            reply_input.borrow().lock().unwrap().clone(),
+            {
+                let input = reply_input.borrow().clone();
+                move |s: String| *input.lock().unwrap() = s
+            },
+            {
+                let set_target = reply_target.1.clone();
+                let input = reply_input.borrow().clone();
+                move |(root, parent, name): (i64, i64, String)| {
+                    *input.lock().unwrap() = String::new();
+                    set_target.call(Some((root, parent, name)));
+                }
+            },
+            {
+                let input = reply_input.borrow().clone();
+                let pending = pending_comment.borrow().clone();
+                let set_req = comment_send_req.1.clone();
+                let req = comment_send_req.0;
+                let set_target = reply_target.1.clone();
+                let target = reply_target.0.clone();
+                move || {
+                    let msg = input.lock().unwrap().clone();
+                    if msg.trim().is_empty() {
+                        return;
+                    }
+                    let Some((root, parent, name)) = target.clone() else {
+                        return;
+                    };
+                    *pending.lock().unwrap() = Some((msg, root, parent, name));
+                    set_req.call(req + 1);
+                    set_target.call(None);
+                }
+            },
+            {
+                let set_target = reply_target.1.clone();
+                move || set_target.call(None)
             },
         )
         .grid_row(1)
@@ -1534,6 +1720,10 @@ fn player_area(
     on_switch_video: impl Fn(String) + Clone + 'static,
     controls: (bool, SetState<bool>, HookRef<Option<DispatcherTimer>>),
     diag_float: Element,
+    // 弹幕发送（控制栏输入条）：状态 / 发送回调 / 输入回调
+    danmaku_send_state: &MutationState<()>,
+    on_send_danmaku: impl Fn() + Clone + 'static,
+    on_danmaku_typed: impl Fn(String) + Clone + 'static,
 ) -> Element {
     let _ = cx;
     let (play_state, set_play) = play;
@@ -1671,17 +1861,27 @@ fn player_area(
     .into();
 
     let page_select = page_selector(cx, detail, on_page_change);
-    // 控制栏（自动隐藏：鼠标静止 2.5s 渐隐，进入控制栏/移动恢复）
-    let control_bar_element: Element = border(control_bar(
-        &play_state,
-        set_play.clone(),
-        player.clone(),
-        detail,
-        on_play_requested,
-        on_qn_change,
-        is_fullscreen,
-        set_fullscreen,
-    ))
+    // 控制栏 + 弹幕输入条（自动隐藏：鼠标静止 2.5s 渐隐，进入控制栏/移动恢复）
+    let control_bar_element: Element = border(
+        vstack((
+            control_bar(
+                &play_state,
+                set_play.clone(),
+                player.clone(),
+                detail,
+                on_play_requested,
+                on_qn_change,
+                is_fullscreen,
+                set_fullscreen,
+            ),
+            danmaku_input_bar(
+                danmaku_send_state,
+                on_send_danmaku,
+                on_danmaku_typed,
+            ),
+        ))
+        .spacing(8.0),
+    )
     .opacity(if controls_visible || is_ended { 1.0 } else { 0.0 })
     .with_opacity_transition(Duration::from_millis(200))
     .on_pointer_moved({
@@ -2242,6 +2442,17 @@ fn side_panel(
     expanded: i64,
     replies_map: &HashMap<i64, Vec<CommentItem>>,
     on_toggle: impl Fn(i64) + Clone + 'static,
+    // 发表评论 / 回复（账号联动）：见 comment_section
+    comment_input: String,
+    send_state: &MutationState<()>,
+    on_comment_typed: impl Fn(String) + Clone + 'static,
+    on_send_comment: impl Fn() + Clone + 'static,
+    reply_target: Option<(i64, i64, String)>,
+    reply_input: String,
+    on_reply_typed: impl Fn(String) + Clone + 'static,
+    on_open_reply: impl Fn((i64, i64, String)) + Clone + 'static,
+    on_send_reply: impl Fn() + Clone + 'static,
+    on_cancel_reply: impl Fn() + Clone + 'static,
 ) -> Element {
     let content: Element = if active == 0 {
         related_list(related, on_switch)
@@ -2256,6 +2467,16 @@ fn side_panel(
             expanded,
             replies_map,
             on_toggle,
+            comment_input,
+            send_state,
+            on_comment_typed,
+            on_send_comment,
+            reply_target,
+            reply_input,
+            on_reply_typed,
+            on_open_reply,
+            on_send_reply,
+            on_cancel_reply,
         )
     };
     // tab 头 Auto 行 + 内容 Star 行：内容填满右列剩余高度。
@@ -2292,6 +2513,7 @@ fn tab_button(
 ///
 /// 纯渲染：数据与回调由播放窗口传入（hooks 固定在 player_window 顶层固定序列）。
 /// 列表区固定高度内部滚动——评论多时不撑爆窗口、视频区不被无限挤压。
+#[allow(clippy::too_many_arguments)]
 fn comment_section(
     comments: &[CommentItem],
     total: u64,
@@ -2302,6 +2524,17 @@ fn comment_section(
     expanded: i64,
     replies_map: &HashMap<i64, Vec<CommentItem>>,
     on_toggle_replies: impl Fn(i64) + Clone + 'static,
+    // 发表评论 / 回复（账号联动）
+    comment_input: String,
+    send_state: &MutationState<()>,
+    on_comment_typed: impl Fn(String) + Clone + 'static,
+    on_send_comment: impl Fn() + Clone + 'static,
+    reply_target: Option<(i64, i64, String)>,
+    reply_input: String,
+    on_reply_typed: impl Fn(String) + Clone + 'static,
+    on_open_reply: impl Fn((i64, i64, String)) + Clone + 'static,
+    on_send_reply: impl Fn() + Clone + 'static,
+    on_cancel_reply: impl Fn() + Clone + 'static,
 ) -> Element {
     let pages = ((total + 19) / 20).max(1) as u32;
     let title_row = hstack((
@@ -2320,6 +2553,30 @@ fn comment_section(
     ))
     .spacing(6.0);
 
+    // 顶部"发表评论"输入条（账号联动；发送中禁点，成功短暂显示 ✓）
+    let send_btn_text = match send_state {
+        MutationState::Loading => "发送中…".to_string(),
+        MutationState::Success(_) => "✓ 已发送".to_string(),
+        _ => "发送".to_string(),
+    };
+    let top_input = hstack((
+        text_box(comment_input)
+            .placeholder_text("发一条友善的评论…")
+            .on_text_changed({
+                let on_typed = on_comment_typed.clone();
+                move |s: String| on_typed(s)
+            })
+            .horizontal_alignment(HorizontalAlignment::Stretch),
+        button(send_btn_text)
+            .on_click({
+                let on_send = on_send_comment.clone();
+                move || on_send()
+            })
+            .enabled(!matches!(send_state, MutationState::Loading)),
+    ))
+    .spacing(8.0)
+    .horizontal_alignment(HorizontalAlignment::Stretch);
+
     // 列表区填满右列剩余高度（tab 内容），内部滚动；加载失败/暂无/有内容
     // 切换时容器高度不变，不挤压左列播放器区。
     let inner: Element = if comments.is_empty() {
@@ -2337,6 +2594,12 @@ fn comment_section(
                         expanded,
                         replies_map.get(&c.rpid),
                         on_toggle_replies.clone(),
+                        reply_target.clone(),
+                        reply_input.clone(),
+                        on_reply_typed.clone(),
+                        on_open_reply.clone(),
+                        on_send_reply.clone(),
+                        on_cancel_reply.clone(),
                     )
                 })
                 .collect::<Vec<Element>>(),
@@ -2369,7 +2632,7 @@ fn comment_section(
     };
 
     border(
-        vstack((title_row, list, pager)).spacing(8.0),
+        vstack((title_row, top_input, list, pager)).spacing(8.0),
     )
     .corner_radius(8.0)
     .background(CARD_BG)
@@ -2379,12 +2642,19 @@ fn comment_section(
     .into()
 }
 
-/// 单条一级评论（含楼中楼展开区）。
+/// 单条一级评论（含楼中楼展开区 + "回复"输入框）。
+#[allow(clippy::too_many_arguments)]
 fn comment_item(
     c: &CommentItem,
     expanded: i64,
     replies: Option<&Vec<CommentItem>>,
     on_toggle: impl Fn(i64) + Clone + 'static,
+    reply_target: Option<(i64, i64, String)>,
+    reply_input: String,
+    on_reply_typed: impl Fn(String) + Clone + 'static,
+    on_open_reply: impl Fn((i64, i64, String)) + Clone + 'static,
+    on_send_reply: impl Fn() + Clone + 'static,
+    on_cancel_reply: impl Fn() + Clone + 'static,
 ) -> Element {
     let rpid = c.rpid;
     let is_expanded = expanded == rpid;
@@ -2393,7 +2663,18 @@ fn comment_item(
         match replies {
             Some(list) if !list.is_empty() => vstack(
                 list.iter()
-                    .map(comment_reply_item)
+                    .map(|r| {
+                        comment_reply_item(
+                            r,
+                            rpid,
+                            reply_target.clone(),
+                            reply_input.clone(),
+                            on_reply_typed.clone(),
+                            on_open_reply.clone(),
+                            on_send_reply.clone(),
+                            on_cancel_reply.clone(),
+                        )
+                    })
                     .collect::<Vec<Element>>(),
             )
             .spacing(4.0)
@@ -2412,6 +2693,22 @@ fn comment_item(
         format!("{} 条回复", fmt_count(c.reply_count.max(0) as u64))
     } else {
         "回复".to_string()
+    };
+    // 本条评论的回复框（root=rpid, parent=0）
+    let reply_is_open = reply_target
+        .as_ref()
+        .map(|(r, p, _)| *r == rpid && *p == 0)
+        .unwrap_or(false);
+    let reply_box: Element = if reply_is_open {
+        reply_input_box(
+            format!("回复 @{}", c.uname),
+            reply_input,
+            on_reply_typed,
+            on_send_reply,
+            on_cancel_reply,
+        )
+    } else {
+        Element::Empty
     };
     vstack((
         hstack((
@@ -2438,9 +2735,21 @@ fn comment_item(
                             let on_toggle = on_toggle.clone();
                             move || on_toggle(rpid)
                         }),
+                    button("回复")
+                        .subtle()
+                        .on_click({
+                            let on_open = on_open_reply.clone();
+                            let uname = c.uname.clone();
+                            // 闭包内 clone 局部副本，避免 move 走 uname 导致 FnOnce
+                            move || {
+                                let u = uname.clone();
+                                on_open((rpid, 0, u))
+                            }
+                        }),
                 ))
                 .spacing(8.0),
                 replies_section,
+                reply_box,
             ))
             .spacing(2.0)
             .horizontal_alignment(HorizontalAlignment::Stretch),
@@ -2451,8 +2760,34 @@ fn comment_item(
     .into()
 }
 
-/// 单条二级回复（楼中楼缩进展示；不嵌套）。
-fn comment_reply_item(r: &CommentItem) -> Element {
+/// 单条二级回复（楼中楼缩进展示；不嵌套）。带"回复"按钮 + 回复框。
+#[allow(clippy::too_many_arguments)]
+fn comment_reply_item(
+    r: &CommentItem,
+    root: i64,
+    reply_target: Option<(i64, i64, String)>,
+    reply_input: String,
+    on_reply_typed: impl Fn(String) + Clone + 'static,
+    on_open_reply: impl Fn((i64, i64, String)) + Clone + 'static,
+    on_send_reply: impl Fn() + Clone + 'static,
+    on_cancel_reply: impl Fn() + Clone + 'static,
+) -> Element {
+    let rpid = r.rpid;
+    let reply_is_open = reply_target
+        .as_ref()
+        .map(|(rt, p, _)| *rt == root && *p == rpid)
+        .unwrap_or(false);
+    let reply_box: Element = if reply_is_open {
+        reply_input_box(
+            format!("回复 @{}", r.uname),
+            reply_input,
+            on_reply_typed,
+            on_send_reply,
+            on_cancel_reply,
+        )
+    } else {
+        Element::Empty
+    };
     vstack((
         hstack((
             Image::new_with_uri(&r.avatar)
@@ -2472,6 +2807,16 @@ fn comment_reply_item(r: &CommentItem) -> Element {
                     caption(format!("👍 {}", fmt_count(r.like.max(0) as u64)))
                         .foreground(TEXT_SECONDARY),
                     caption(fmt_comment_time(r.ctime)).foreground(TEXT_SECONDARY),
+                    button("回复")
+                        .subtle()
+                        .on_click({
+                            let on_open = on_open_reply.clone();
+                            let uname = r.uname.clone();
+                            move || {
+                                let u = uname.clone();
+                                on_open((root, rpid, u))
+                            }
+                        }),
                 ))
                 .spacing(8.0),
             ))
@@ -2480,6 +2825,7 @@ fn comment_reply_item(r: &CommentItem) -> Element {
         ))
         .spacing(6.0)
         .horizontal_alignment(HorizontalAlignment::Stretch),
+        reply_box,
     ))
     .margin(Thickness {
         left: 36.0,
@@ -2487,6 +2833,58 @@ fn comment_reply_item(r: &CommentItem) -> Element {
         right: 0.0,
         bottom: 0.0,
     })
+    .into()
+}
+
+/// 楼中楼回复输入框：受控输入 + 发送/取消。
+fn reply_input_box(
+    placeholder: String,
+    value: String,
+    on_typed: impl Fn(String) + Clone + 'static,
+    on_send: impl Fn() + Clone + 'static,
+    on_cancel: impl Fn() + Clone + 'static,
+) -> Element {
+    hstack((
+        text_box(value)
+            .placeholder_text(placeholder)
+            .on_text_changed({
+                let on_typed = on_typed.clone();
+                move |s: String| on_typed(s)
+            })
+            .horizontal_alignment(HorizontalAlignment::Stretch),
+        button("发送").on_click(move || on_send()),
+        button("取消").subtle().on_click(move || on_cancel()),
+    ))
+    .spacing(8.0)
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .into()
+}
+
+/// 控制栏下方弹幕输入条：输入框 + 发送（发送中禁点，成功显示 ✓）。
+fn danmaku_input_bar(
+    send_state: &MutationState<()>,
+    on_send: impl Fn() + Clone + 'static,
+    on_typed: impl Fn(String) + Clone + 'static,
+) -> Element {
+    let btn_text = match send_state {
+        MutationState::Loading => "发送中…".to_string(),
+        MutationState::Success(_) => "✓ 已发送".to_string(),
+        _ => "发送".to_string(),
+    };
+    hstack((
+        text_box(String::new())
+            .placeholder_text("发个友善的弹幕见证当下…")
+            .on_text_changed({
+                let on_typed = on_typed.clone();
+                move |s: String| on_typed(s)
+            })
+            .horizontal_alignment(HorizontalAlignment::Stretch),
+        button(btn_text)
+            .on_click(move || on_send())
+            .enabled(!matches!(send_state, MutationState::Loading)),
+    ))
+    .spacing(8.0)
+    .horizontal_alignment(HorizontalAlignment::Stretch)
     .into()
 }
 

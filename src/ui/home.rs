@@ -69,6 +69,8 @@ pub fn home_ui(
     on_open: impl Fn(String) + Clone + 'static,
     load_more: impl Fn() + Clone + 'static,
     on_refresh: impl Fn() + Clone + 'static,
+    // 下拉刷新（RefreshContainer）：共享槽位存 deferral，app 异步刷新完成后 complete()
+    pull_deferral: Arc<Mutex<Option<RefreshDeferral>>>,
     is_loading: Arc<Mutex<bool>>,
     at_top: Arc<Mutex<bool>>,
     hover: Option<usize>,
@@ -159,7 +161,25 @@ pub fn home_ui(
         // 否则高度=内容高度，不满一屏时无法滚动/分页）
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch);
-    sv.into()
+
+    // 真·下拉刷新（RefreshContainer，Windows App SDK 原生手势）：手势下拉触发
+    // 回调——先存 deferral 保持"刷新中"指示器，再触发 on_refresh()；app 异步
+    // 拉完数据后 complete() 收回指示器。保留原有滚轮贴顶刷新（鼠标无触摸屏）。
+    RefreshContainer::new(sv)
+        .pull_direction(RefreshPullDirection::TopToBottom)
+        .on_refresh_requested({
+            let on_refresh = on_refresh.clone();
+            let deferral = pull_deferral.clone();
+            move |req: RefreshRequest| {
+                if let Some(d) = req.deferral() {
+                    *deferral.lock().unwrap() = Some(d);
+                }
+                on_refresh();
+            }
+        })
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .into()
 }
 
 /// 规则多列网格（PiliPlus 式）：卡片按 `i % cols` 均匀落列，列内顺序排列。

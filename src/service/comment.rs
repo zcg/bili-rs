@@ -4,7 +4,7 @@
 //! 注意：B 站评论接口对 type=1 视频的 oid 是 aid（av 号对应 ID），不是分 P 的
 //! cid——用 cid 会返回 -404「啥都木有」。评论区按视频整体（aid）划分，不分 P。
 
-use bpi_rs::comment::{CommentListParams, CommentRepliesParams, CommentSort, CommentTarget};
+use bpi_rs::comment::{CommentAddParams, CommentListParams, CommentRepliesParams, CommentSort, CommentTarget, CommentType};
 
 use crate::model::CommentItem;
 use crate::service::Service;
@@ -76,6 +76,29 @@ pub fn replies(aid: u64, root: i64) -> Result<Vec<CommentItem>, String> {
             .into_iter()
             .map(to_item)
             .collect())
+    })
+}
+
+/// 发表评论 / 回复（账号联动；需登录）。
+/// root==0 && parent==0 → 一级评论；root>0 → 楼中楼回复（parent 为被回复的二级评论，0 表示直接回根评论）。
+pub fn add(aid: u64, message: &str, root: i64, parent: i64) -> Result<(), String> {
+    let service = Service::get();
+    service.block_on(async {
+        let mut params = CommentAddParams::new(CommentType::Video, aid, message.to_string())
+            .map_err(|e| e.to_string())?;
+        if root > 0 {
+            params = params.root(root as u64).map_err(|e| e.to_string())?;
+        }
+        if parent > 0 {
+            params = params.parent(parent as u64).map_err(|e| e.to_string())?;
+        }
+        service
+            .client()
+            .comment()
+            .add(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
     })
 }
 

@@ -506,6 +506,27 @@ pub fn coin_video(bvid: &str) -> Result<(), String> {
     })
 }
 
+/// 发送弹幕（账号联动；需登录，csrf 校验失败即未登录）。
+/// `progress_ms` 为弹幕在视频中的时间点（毫秒）。
+pub fn send_danmaku(bvid: &str, cid: u64, msg: &str, progress_ms: u32) -> Result<(), String> {
+    let service = Service::get();
+    service.block_on(async {
+        let cid = Cid::new(cid).map_err(|e| e.to_string())?;
+        let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
+        let params = bpi_rs::danmaku::DanmakuSendParams::new(cid, msg)
+            .map_err(|e| e.to_string())?
+            .bvid(bvid)
+            .progress(progress_ms);
+        service
+            .client()
+            .danmaku()
+            .send(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
 /// 分享（记录分享；账号联动）
 pub fn share_video(bvid: &str) -> Result<(), String> {
     let service = Service::get();
