@@ -6,8 +6,9 @@ use bpi_rs::danmaku::danmaku_xml::DanmakuXmlListParams;
 use bpi_rs::search::SearchVideoParams;
 use bpi_rs::video::params::{
     VideoDescParams, VideoHomepageRecommendationsParams, VideoPlayUrlParams,
-    VideoRelatedParams, VideoViewParams,
+    VideoRelatedParams, VideoViewParams, VideoId,
 };
+use bpi_rs::video::{VideoCoinParams, VideoLikeParams, VideoShareParams};
 use bpi_rs::ids::{Bvid, Cid};
 use erika::danmaku::{DanmakuColor, DanmakuItem, DanmakuMode, DanmakuTimeline};
 
@@ -472,6 +473,53 @@ fn strip_bw(url: &str) -> String {
         }
         Err(_) => url.to_string(),
     }
+}
+
+/// 点赞 / 取消点赞（账号联动；未登录返回错误）
+pub fn like_video(bvid: &str, like: bool) -> Result<(), String> {
+    let service = Service::get();
+    service.block_on(async {
+        let params = VideoLikeParams::from_bvid(bvid, if like { 1 } else { 0 })
+            .map_err(|e| e.to_string())?;
+        service
+            .client()
+            .video()
+            .like(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+/// 投币（投 1 币；账号联动）
+pub fn coin_video(bvid: &str) -> Result<(), String> {
+    let service = Service::get();
+    service.block_on(async {
+        let params = VideoCoinParams::from_bvid(bvid, 1).map_err(|e| e.to_string())?;
+        service
+            .client()
+            .video()
+            .coin(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+/// 分享（记录分享；账号联动）
+pub fn share_video(bvid: &str) -> Result<(), String> {
+    let service = Service::get();
+    service.block_on(async {
+        let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
+        let params = VideoShareParams::new(VideoId::Bvid(bvid));
+        service
+            .client()
+            .video()
+            .share(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
 }
 
 /// 对单个 CDN 测速：下载样本视频流（最多 8MB / 15s），返回 MB/s

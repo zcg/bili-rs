@@ -115,6 +115,14 @@ pub fn open_player_window(bvid: String) {
     }
 }
 
+/// 操作栏账号动作（点赞/投币/分享）：真实接口，mutation 反馈到按钮
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayAction {
+    Like,
+    Coin,
+    Share,
+}
+
 /// 播放窗口根组件（专用线程的 reactor 树）
 fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // ===================== hooks（固定序列） =====================
@@ -189,6 +197,33 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             t.fire(move || {
                 crate::service::fav::add_toview(&b)?;
                 Ok(())
+            });
+        }
+    });
+
+    // 操作栏账号动作（点赞/投币/分享）：请求计数触发 effect 调真实接口。
+    // mutation 携带动作类型（Success(act)/Loading 按动作区分按钮反馈）。
+    let action_req = cx.use_state(None::<(PlayAction, u32)>);
+    let (action_mutation, action_trigger) = cx.use_mutation::<PlayAction>();
+    cx.use_effect(action_req.0.clone(), {
+        let detail = detail.borrow().clone();
+        let trig = action_trigger.clone();
+        move || {
+            let Some((act, _)) = action_req.0.clone() else {
+                return;
+            };
+            let Some(d) = detail.lock().unwrap().clone() else {
+                return;
+            };
+            let bvid = d.bvid;
+            let t = trig.clone();
+            t.fire(move || {
+                match act {
+                    PlayAction::Like => crate::service::video::like_video(&bvid, true)?,
+                    PlayAction::Coin => crate::service::video::coin_video(&bvid)?,
+                    PlayAction::Share => crate::service::video::share_video(&bvid)?,
+                };
+                Ok(act)
             });
         }
     });
@@ -1103,6 +1138,14 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 {
                     let set_req = toview_req.1.clone();
                     move || set_req.call(toview_req.0 + 1)
+                },
+                &action_req.0,
+                &action_mutation,
+                {
+                    let set_req = action_req.1.clone();
+                    move |act: PlayAction| {
+                        set_req.call(Some((act, action_req.0.map(|(_, n)| n + 1).unwrap_or(0))));
+                    }
                 },
             )
             .grid_row(1),
@@ -2049,6 +2092,9 @@ fn info_section(
     detail: &VideoDetailModel,
     toview_state: &MutationState<()>,
     on_add_toview: impl Fn() + Clone + 'static,
+    action_req: &Option<(PlayAction, u32)>,
+    action_state: &MutationState<PlayAction>,
+    on_action: impl Fn(PlayAction) + Clone + 'static,
 ) -> Element {
     // UP主头像：真实 up_face 圆形。Border 圆角会裁剪 Image 子内容（首页封面
     // 圆角已验证），radius=18 即完整圆形。face 缺失时回退灰色占位圆。
@@ -2101,10 +2147,38 @@ fn info_section(
     vstack((
         up_row,
         hstack((
-            button(format!("👍 {}", fmt_count(detail.like))),
-            button(format!("投币 {}", fmt_count(detail.coin))),
+            // 点赞/投币/分享：真实账号接口（未登录时报错提示到按钮文字）
+            button(action_btn_label(
+                PlayAction::Like,
+                action_req,
+                action_state,
+                format!("👍 {}", fmt_count(detail.like)),
+            ))
+            .on_click({
+                let on = on_action.clone();
+                move || on(PlayAction::Like)
+            }),
+            button(action_btn_label(
+                PlayAction::Coin,
+                action_req,
+                action_state,
+                format!("投币 {}", fmt_count(detail.coin)),
+            ))
+            .on_click({
+                let on = on_action.clone();
+                move || on(PlayAction::Coin)
+            }),
             button(format!("⭐ {}", fmt_count(detail.favorite))),
-            button(format!("分享 {}", fmt_count(detail.share))),
+            button(action_btn_label(
+                PlayAction::Share,
+                action_req,
+                action_state,
+                format!("分享 {}", fmt_count(detail.share)),
+            ))
+            .on_click({
+                let on = on_action.clone();
+                move || on(PlayAction::Share)
+            }),
             // 稍后再看：真实接口（historytoview add_toview）；mutation 状态反馈
             button(match toview_state {
                 MutationState::Loading => "稍后再看…",
@@ -2134,6 +2208,23 @@ fn info_section(
     .spacing(12.0)
     .horizontal_alignment(HorizontalAlignment::Stretch)
     .into()
+}
+
+/// 账号操作按钮文字：按 mutation 状态 + 当前请求动作给出反馈。
+/// 三个操作共享一个 mutation，用 req 里的动作类型区分当前在操作哪个。
+fn action_btn_label(
+    action: PlayAction,
+    req: &Option<(PlayAction, u32)>,
+    state: &MutationState<PlayAction>,
+    idle: String,
+) -> String {
+    let current = req.as_ref().map(|(a, _)| *a) == Some(action);
+    match state {
+        MutationState::Loading if current => "操作中…".to_string(),
+        MutationState::Success(a) if *a == action => "✓ 完成".to_string(),
+        MutationState::Error(_) if current => "失败（未登录）".to_string(),
+        _ => idle,
+    }
 }
 
 /// 右侧 tab 面板：相关视频 / 评论 左右切换。tab 头 + 内容容器填满右列高度。
