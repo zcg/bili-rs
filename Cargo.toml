@@ -19,7 +19,7 @@ windows-threading = { path = "D:/Projects/windows-rs/crates/libs/threading" }
 
 # --- Bilibili API ---
 bpi-rs = { path = "D:/Projects/bpi-rs" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 
 # --- CDN 测速 ---
 reqwest = { version = "0.12", default-features = false, features = [

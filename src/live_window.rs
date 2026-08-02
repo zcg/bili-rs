@@ -15,6 +15,7 @@ use windows_reactor::*;
 
 use crate::model::LiveRoomDetail;
 use crate::player::Player;
+use crate::service::live::{start_danmaku_stream, LiveDanmakuEvent, LiveDanmakuStream};
 
 /// B站品牌粉
 const BILI_PINK: Color = Color {
@@ -67,6 +68,43 @@ struct LivePlayState {
     volume: f64,
     /// 用户主动暂停（区分断流：断流时 is_playing=false 但未暂停）
     paused_by_user: bool,
+}
+
+/// 弹幕面板条目（普通弹幕 / 系统消息）
+#[derive(Debug, Clone, PartialEq)]
+enum DanmakuItem {
+    /// 普通弹幕：用户名 + 文本 + 弹幕颜色
+    Danmaku {
+        uname: String,
+        text: String,
+        color: u32,
+    },
+    /// 系统消息（礼物/SC/进场/上舰，已格式化文本）
+    System { text: String },
+}
+
+/// 弹幕面板保留的最大条数（超出丢弃最早弹幕）
+const MAX_DANMAKU_LINES: usize = 120;
+/// 弹幕面板高度（视频区底部半透明条）
+const DANMAKU_PANEL_HEIGHT: f64 = 220.0;
+/// 弹幕 drain 定时器间隔
+const DANMAKU_POLL_MS: u64 = 250;
+/// 系统消息金色
+const GOLD: Color = Color {
+    a: 255,
+    r: 0xFF,
+    g: 0xC7,
+    b: 0x53,
+};
+
+/// 弹幕颜色 u32 → Color
+fn danmaku_color(v: u32) -> Color {
+    Color {
+        a: 255,
+        r: ((v >> 16) & 0xFF) as u8,
+        g: ((v >> 8) & 0xFF) as u8,
+        b: (v & 0xFF) as u8,
+    }
 }
 
 // 当前直播窗口句柄（`WindowHandle` 为 `!Send`，须存于 UI 线程 thread_local）
@@ -138,6 +176,69 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
     // 标题/主播名（详情拉取成功后更新显示）
     let title = cx.use_state(String::new());
     let up_name = cx.use_state(String::new());
+    // 实时弹幕：后台线程维持 WS（自动重连），DispatcherTimer 批量 drain 到
+    // 弹幕列表（新弹幕在顶部，保留最近 MAX_DANMAKU_LINES 条）。
+    let danmaku_stream = cx.use_ref(None::<Arc<LiveDanmakuStream>>);
+    let danmaku_items = cx.use_ref(Arc::new(Mutex::new(Vec::<DanmakuItem>::new())));
+    let danmaku_timer = cx.use_ref::<Option<DispatcherTimer>>(None);
+    let (danmaku_mutation, danmaku_trigger) = cx.use_mutation::<()>();
+    let _ = danmaku_mutation;
+
+    // 进入直播间 → 启动实时弹幕后台线程（断线自动重连；窗口关闭时 stop）
+    cx.use_effect_with_cleanup((), {
+        let stream_ref = danmaku_stream.clone();
+        move || {
+            crate::diag(format!("[live_window] 启动实时弹幕流 room_id={room_id}"));
+            let stream = start_danmaku_stream(room_id);
+            *stream_ref.borrow_mut() = Some(Arc::new(stream));
+            Some(move || {
+                crate::diag("[live_window] 关闭实时弹幕流");
+                if let Some(s) = stream_ref.borrow_mut().take() {
+                    s.stop();
+                }
+            })
+        }
+    });
+
+    // DispatcherTimer 每 250ms drain 弹幕队列 → 追加到弹幕列表 → fire 触发重渲染
+    cx.use_effect((), {
+        let stream_ref = danmaku_stream.clone();
+        let items = danmaku_items.clone();
+        let trig = danmaku_trigger.clone();
+        let t_ref = danmaku_timer.clone();
+        move || {
+            let stream_ref = stream_ref.clone();
+            let items = items.clone();
+            let trig = trig.clone();
+            let t_ref = t_ref.clone();
+            if let Ok(t) = DispatcherTimer::new(Duration::from_millis(DANMAKU_POLL_MS), move || {
+                let mut changed = false;
+                if let Some(s) = stream_ref.borrow().as_ref() {
+                    let items_ref = items.borrow();
+                    let mut list = items_ref.lock().unwrap();
+                    for ev in s.drain() {
+                        match ev {
+                            LiveDanmakuEvent::Danmaku { uname, text, color } => {
+                                list.insert(0, DanmakuItem::Danmaku { uname, text, color });
+                            }
+                            LiveDanmakuEvent::System { text } => {
+                                list.insert(0, DanmakuItem::System { text });
+                            }
+                        }
+                        if list.len() > MAX_DANMAKU_LINES {
+                            list.truncate(MAX_DANMAKU_LINES);
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    trig.fire(move || Ok(()));
+                }
+            }) {
+                *t_ref.borrow_mut() = Some(t);
+            }
+        }
+    });
 
     // 拉取直播间详情（进入窗口 / 重试；detail_req 递增触发）
     cx.use_effect(detail_req.0, {
@@ -181,6 +282,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         let set_up = up_name.1.clone();
         let set_err = open_error.1.clone();
         let inc_open_req = open_req.1.clone();
+        let items = danmaku_items.clone();
         move || {
             if !matches!(dm, MutationState::Success(_)) {
                 return;
@@ -191,6 +293,25 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
             };
             set_title.call(d.title.clone());
             set_up.call(d.up_name.clone());
+            // 历史弹幕合并：详情拉取成功且弹幕列表尚空时，用历史弹幕初始化
+            // （列表为旧→新；实时弹幕从顶部插入，历史垫底）。
+            {
+                let items_ref = items.borrow();
+                let mut list = items_ref.lock().unwrap();
+                if list.is_empty() && !d.danmaku.is_empty() {
+                    for h in &d.danmaku {
+                        list.push(DanmakuItem::Danmaku {
+                            uname: h.uname.clone(),
+                            text: h.message.clone(),
+                            color: 0xFFFFFF,
+                        });
+                    }
+                    crate::diag(format!(
+                        "[live_window] 合并历史弹幕 {} 条",
+                        d.danmaku.len()
+                    ));
+                }
+            }
             if d.live_status == 1 && d.stream_url.is_some() {
                 crate::diag("[live_window] 详情成功且有流，触发 open_live");
                 inc_open_req.call(|r| r + 1);
@@ -588,7 +709,62 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
         .into();
-    let video_area: Element = grid((surface, overlay))
+
+    // 弹幕面板：叠加在视频区底部（grid 第三层，overlay 之下）。
+    // 新弹幕在顶部，保留最近 N 条；可滚动查看更早弹幕；半透明黑底。
+    // 无弹幕时高度为 0（保持 grid 子节点数恒定，避免 Empty 触发位置型 reconcile 换位）。
+    let danmaku_rows: Vec<Element> = danmaku_items
+        .borrow()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|it| match it {
+            DanmakuItem::Danmaku { uname, text, color } => hstack((
+                text_block(format!("{uname}："))
+                    .font_size(13.0)
+                    .bold()
+                    .foreground(BILI_PINK),
+                text_block(text)
+                    .font_size(13.0)
+                    .foreground(danmaku_color(*color))
+                    .wrap(),
+            ))
+            .spacing(6.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .into(),
+            DanmakuItem::System { text } => text_block(text)
+                .font_size(13.0)
+                .foreground(GOLD)
+                .wrap()
+                .into(),
+        })
+        .collect();
+    let danmaku_empty = danmaku_rows.is_empty();
+    let danmaku_layer: Element = border(
+        scroll_viewer(
+            vstack(danmaku_rows)
+                .spacing(4.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch),
+        )
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch),
+    )
+    .background(Color {
+        a: 0xC0,
+        r: 0x0B,
+        g: 0x0B,
+        b: 0x0B,
+    })
+    .corner_radius(8.0)
+    .height(if danmaku_empty {
+        0.0
+    } else {
+        DANMAKU_PANEL_HEIGHT
+    })
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .vertical_alignment(VerticalAlignment::Bottom)
+    .into();
+    let video_area: Element = grid((surface, danmaku_layer, overlay))
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
         .into();
