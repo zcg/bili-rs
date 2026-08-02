@@ -5,6 +5,7 @@
 
 mod app;
 mod cdn;
+mod img_cache;
 mod model;
 mod player;
 mod player_window;
@@ -68,6 +69,8 @@ fn main() -> windows_core::Result<()> {
         }
     }
     service::Service::init();
+    // 封面图片磁盘缓存：建目录 + 启动清理过期文件（使用过程中保留）
+    img_cache::init();
     // 背景材质：启动即应用设置页保存的选择（持久化）
     let saved = crate::cdn::backdrop_name();
     let mut app = App::new()

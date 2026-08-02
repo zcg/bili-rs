@@ -40,14 +40,24 @@ pub fn app(cx: &mut RenderCx) -> Element {
     // 窗口客户区尺寸（DIP；resize 时自动重渲染——首页瀑布流列数随宽度调整）
     let inner_size = cx.use_inner_size();
 
-    // 首页数据
+    // 首页数据（PiliPlus 式：统一 fire 通道处理 首屏/分页/刷新）
     let feed = cx.use_ref(Arc::new(Mutex::new(Vec::<FeedItem>::new())));
     let feed_error = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
-    let feed_page = cx.use_state((1u32, 1u32));
-    // 刷新计数：点击刷新按钮 +1，强制 effect 重拉（分页值可能不变，
-    // 仅靠 set_page((1,1)) 在已是首页时不触发重渲染）
-    let feed_refresh = cx.use_state(0u32);
+    // "上次看到这里"分隔卡索引（刷新后新内容条数；None = 无分隔卡）
+    let feed_break = cx.use_ref(Arc::new(Mutex::new(None::<usize>)));
+    // 下一页分页游标（fresh_idx, fetch_row），每次成功 +12/+1
+    let feed_cursor = cx.use_ref(Arc::new(Mutex::new((1u32, 1u32))));
+    // 下次 fire 是否走刷新（true：新置顶 + 旧续尾 + 分隔卡 + 游标重置）
+    let feed_refresh = cx.use_ref(Arc::new(Mutex::new(false)));
+    // "上次看到这里"刷新时间戳（分隔线中间显示；None = 尚未刷新）
+    let feed_break_time = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
+    // 首屏是否已加载（防切走再切回重复拉首屏）
+    let feed_init = cx.use_ref(Arc::new(Mutex::new(false)));
     let (feed_mutation, feed_trigger) = cx.use_mutation::<()>();
+    // 首页滚动交互共享状态（on_view_changed 事件只在 ScrollViewer 首次 mount
+    // 注册一次，回调须读共享值而非捕获 bool 快照，否则分页/贴顶判断失效）
+    let feed_loading = cx.use_ref(Arc::new(Mutex::new(false)));
+    let feed_at_top = cx.use_ref(Arc::new(Mutex::new(true)));
 
     // 搜索数据（keyword 驱动；切走再切回保留上次结果）
     let search_keyword = cx.use_state(String::new());
@@ -93,39 +103,92 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let rendering = cx.use_ref::<Option<Rendering>>(None);
 
     // ===================== effects =====================
-    // 首页加载 / 滚动分页 / 刷新（仅 Route::Home 时执行）
-    cx.use_effect((feed_page.0, feed_refresh.0, route.0.clone()), {
+    // 首页加载统一 fire 通道（PiliPlus 式）：游标指向哪页拉哪页；刷新时新推荐
+    // 整体置顶、旧内容续尾（旧列表过长只留前 50）、交界插"上次看到这里"分隔卡、
+    // 分页游标重置回第 2 页。所有状态走 Arc<Mutex>（fire 闭包要求 Send）。
+    // 显式标注 Rc<dyn Fn()>：固定 Fn 类型（闭包本身借用 trig，是 Fn 不是
+    // FnOnce），否则编译器在 on_tapped 的 IntoUnitCallback（要求 Fn）处
+    // 因未固化的闭包推断报 E0525。
+    let fire_feed: std::rc::Rc<dyn Fn()> = std::rc::Rc::new({
         let feed = feed.borrow().clone();
-        let feed_error = feed_error.borrow().clone();
-        let trigger = feed_trigger.clone();
-        let route = route.0.clone();
+        let err = feed_error.borrow().clone();
+        let break_ref = feed_break.borrow().clone();
+        let cursor = feed_cursor.borrow().clone();
+        let refresh_flag = feed_refresh.borrow().clone();
+        let break_time = feed_break_time.borrow().clone();
+        let trig = feed_trigger.clone();
         move || {
-            if !matches!(&route, Route::Home) {
-                return;
-            }
-            let (fresh_idx, fetch_row) = feed_page.0;
-            let feed2 = feed.clone();
-            let err2 = feed_error.clone();
-            let trig = trigger.clone();
+            // 每次调用克隆局部副本再交给内层闭包：内层 move 捕获局部，外层
+            // 环境只被借用（clone 读取），外层因此实现 Fn 而非 FnOnce。
+            let feed = feed.clone();
+            let err = err.clone();
+            let break_ref = break_ref.clone();
+            let cursor = cursor.clone();
+            let refresh_flag = refresh_flag.clone();
+            let break_time = break_time.clone();
+            let trig = trig.clone();
             trig.fire(move || {
+                let is_refresh = *refresh_flag.lock().unwrap();
+                let (fresh_idx, fetch_row) = *cursor.lock().unwrap();
                 match service::video::feed_page(fresh_idx, fetch_row) {
                     Ok(list) => {
-                        let mut guard = feed2.lock().unwrap();
-                        if fresh_idx == 1 && fetch_row == 1 {
-                            *guard = list;
+                        // 后台预下载本页封面到磁盘缓存：下次渲染直接读本地文件
+                        crate::img_cache::ensure_cached(
+                            list.iter().map(|it| it.cover.clone()).collect(),
+                        );
+                        let mut guard = feed.lock().unwrap();
+                        if is_refresh {
+                            // 刷新：新数据整体置顶，旧内容续尾，分隔卡插交界
+                            let old = std::mem::take(&mut *guard);
+                            let mut combined = list;
+                            let b = combined.len();
+                            if old.len() > 200 {
+                                combined.extend(old.into_iter().take(50));
+                            } else {
+                                combined.extend(old);
+                            }
+                            *guard = combined;
+                            drop(guard);
+                            *break_ref.lock().unwrap() = Some(b);
+                            *break_time.lock().unwrap() = Some(now_break_time());
+                            *cursor.lock().unwrap() = (13, 2);
+                            *refresh_flag.lock().unwrap() = false;
                         } else {
-                            guard.extend(list);
+                            if (fresh_idx, fetch_row) == (1, 1) {
+                                *guard = list; // 首屏：整体赋值
+                                *break_ref.lock().unwrap() = None;
+                            } else {
+                                guard.extend(list); // 分页：末尾追加
+                            }
+                            drop(guard);
+                            *cursor.lock().unwrap() = (fresh_idx + 12, fetch_row + 1);
                         }
-                        drop(guard);
-                        *err2.lock().unwrap() = None;
+                        *err.lock().unwrap() = None;
                         Ok(())
                     }
                     Err(e) => {
-                        *err2.lock().unwrap() = Some(e.clone());
+                        *err.lock().unwrap() = Some(e.clone());
                         Err(e)
                     }
                 }
             });
+        }
+    });
+
+    // 首页首屏加载（仅 Route::Home 且未加载过时执行一次；切走再切回保留列表）
+    cx.use_effect(route.0.clone(), {
+        let route = route.0.clone();
+        let init = feed_init.borrow().clone();
+        let fire = fire_feed.clone();
+        move || {
+            if !matches!(&route, Route::Home) {
+                return;
+            }
+            if *init.lock().unwrap() {
+                return;
+            }
+            *init.lock().unwrap() = true;
+            fire();
         }
     });
 
@@ -244,16 +307,24 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let set_route = route.1.clone();
     let content: Element = match &route.0 {
         Route::Home => {
-            // 瀑布流列数随窗口宽度动态调整：默认窗口（工作区 70%≈900DIP）4 列，
-            // 拉大逐步增列，最大化（≥1180DIP）6 列。分档避免 resize 时列数抖动。
-            let cols = match inner_size.width {
-                w if w < 980.0 => 4,
-                w if w < 1180.0 => 5,
-                _ => 6,
-            };
-            vstack((group(vec![ui::home::home_ui(
+            // 列数随窗口宽度连续自适应（PiliPlus 式）：内容区宽 = 窗口客户区宽
+            // - 导航栏 200 - scroll_viewer 内边距 32 - 滚动条 ~12；卡片最大宽 240
+            // （列间距 16），列数 = ceil((内容宽+16)/256)。封面 16:10 随列宽变化。
+            let content_w = (inner_size.width - 244.0).max(220.0);
+            let cols = (((content_w + 16.0) / 256.0).ceil() as usize).max(2);
+            let col_w = (content_w - 16.0 * (cols as f64 - 1.0)) / cols as f64;
+            let cover_height = col_w / 1.6;
+            // 同步当前加载态到共享 Arc（home_ui 滚动回调动态读取，非快照）
+            *feed_loading.borrow().lock().unwrap() =
+                matches!(&feed_mutation, MutationState::Loading);
+            // grid 单 cell：子元素默认 Stretch 填满 NavigationView 内容区，
+            // 否则首页 scroll_viewer 高度=内容高度，不满一屏时无法滚动/分页。
+            grid((ui::home::home_ui(
                 cols,
+                cover_height,
                 feed.borrow().lock().unwrap().clone(),
+                *feed_break.borrow().lock().unwrap(),
+                feed_break_time.borrow().lock().unwrap().clone(),
                 feed_error.borrow().lock().unwrap().clone(),
                 {
                     // 点击卡片 → 打开独立播放窗口
@@ -262,19 +333,36 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     }
                 },
                 {
-                    let set_page = feed_page.1.clone();
+                    let fire = fire_feed.clone();
+                    move || fire()
+                },
+                {
+                    // 下拉刷新（贴顶向上滚轮触发，与右下角刷新按钮同逻辑）：
+                    // 设刷新标志 + fire——PiliPlus 式：新推荐整体置顶、旧内容续尾、
+                    // 交界插"上次看到这里"分隔卡，分页游标重置
+                    let fire = fire_feed.clone();
+                    let refresh_flag = feed_refresh.borrow().clone();
+                    let loading = matches!(&feed_mutation, MutationState::Loading);
                     move || {
-                        let (fresh_idx, fetch_row) = feed_page.0;
-                        set_page.call((fresh_idx + 12, fetch_row + 1));
+                        if loading {
+                            return; // 加载中忽略，防连发
+                        }
+                        *refresh_flag.lock().unwrap() = true;
+                        fire();
                     }
                 },
-                matches!(&feed_mutation, MutationState::Loading),
+                feed_loading.borrow().clone(),
+                feed_at_top.borrow().clone(),
                 home_hover.0,
                 {
                     let set = home_hover.1.clone();
                     move |h: Option<usize>| set.call(h)
                 },
-            )]),))
+            ),))
+            // Star 行显式撑满 NavigationView 内容区：scroll_viewer 高度=
+            // 视口高度，内容超出才可滚动分页（不依赖 grid 默认 Auto 行）
+            .columns([GridLength::STAR])
+            .rows([GridLength::STAR])
             .with_key("page:home")
             .into()
         }
@@ -497,16 +585,14 @@ pub fn app(cx: &mut RenderCx) -> Element {
             .horizontal_alignment(HorizontalAlignment::Right)
             .vertical_alignment(VerticalAlignment::Bottom)
             .on_tapped({
-                let set_page = feed_page.1.clone();
-                let set_refresh = feed_refresh.1.clone();
-                let refresh = feed_refresh.0;
+                let fire = fire_feed.clone();
+                let refresh_flag = feed_refresh.borrow().clone();
                 move || {
                     if loading {
                         return; // 加载中忽略点击，防止连发刷新
                     }
-                    set_page.call((1, 1));
-                    // 分页值可能在 (1,1) 不变，靠计数递增强制 effect 重拉
-                    set_refresh.call(refresh + 1);
+                    *refresh_flag.lock().unwrap() = true;
+                    fire();
                 }
             })
             .into()
@@ -530,3 +616,33 @@ pub fn app(cx: &mut RenderCx) -> Element {
 
 /// 主窗口 UI 帧计数（FPS 面板）
 static MAIN_UI_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// 首页"上次看到这里"刷新时间戳：直接从系统取本地时间 `MM-DD HH:MM`
+fn now_break_time() -> String {
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    unsafe extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTime);
+    }
+    let mut t = SystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    unsafe { GetLocalTime(&mut t) };
+    format!("{:02}-{:02} {:02}:{:02}", t.month, t.day, t.hour, t.minute)
+}

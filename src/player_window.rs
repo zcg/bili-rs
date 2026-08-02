@@ -171,6 +171,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let expanded_root = cx.use_state(0i64);
     let replies_map =
         cx.use_ref(Arc::new(Mutex::new(HashMap::<i64, Vec<CommentItem>>::new())));
+    // 右侧 tab：0=相关视频，1=评论
+    let active_tab = cx.use_state(0u32);
 
     // ===================== 渲染循环（UI 帧驱动） =====================
     let rendering = cx.use_ref::<Option<Rendering>>(None);
@@ -374,19 +376,21 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             move || {
                 let d = detail.lock().unwrap().clone();
                 let Some(d) = d else { return };
-                let cid = d.current_cid;
+                // 评论区按视频整体划分：oid 用 aid，不用分 P 的 cid
+                let aid = d.aid;
                 let page = comment_page.0;
                 let comments2 = comments.clone();
                 let total2 = total.clone();
                 let trig = trigger.clone();
                 let err2 = set_error.clone();
-                trig.fire(move || match service::comment::list(cid, page) {
+                trig.fire(move || match service::comment::list(aid, page) {
                     Ok((items, t)) => {
                         *comments2.lock().unwrap() = items;
                         *total2.lock().unwrap() = t;
                         Ok(())
                     }
                     Err(e) => {
+                        eprintln!("[comment] list aid={aid} page={page} 失败: {e}");
                         *err2.lock().unwrap() = true;
                         Err(e)
                     }
@@ -411,15 +415,19 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             }
             let d = detail.lock().unwrap().clone();
             let Some(d) = d else { return };
-            let cid = d.current_cid;
+            // 二级回复同主评论：oid 用 aid
+            let aid = d.aid;
             let map2 = replies_map.clone();
             let trig = trigger.clone();
-            trig.fire(move || match service::comment::replies(cid, root) {
+            trig.fire(move || match service::comment::replies(aid, root) {
                 Ok(items) => {
                     map2.lock().unwrap().insert(root, items);
                     Ok(())
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    eprintln!("[comment] replies aid={aid} root={root} 失败: {e}");
+                    Err(e)
+                }
             });
         }
     });
@@ -995,115 +1003,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let comment_replies = replies_map.borrow().lock().unwrap().clone();
     let comment_loading = matches!(&comment_mutation, MutationState::Loading);
 
-    // 布局：标题栏 + 播放器区 + 信息区 + FPS 面板
-    let body = grid((
-        hstack((
-            text_block(&detail_data.title).font_size(16.0).bold().wrap(),
-        ))
-        .grid_row(0),
-        // 左侧播放器 + 右侧相关视频：grid 双列，播放器 Star 列自适应拉伸、
-        // 相关视频固定 300 宽紧贴右缘。窗口缩放时播放器区随剩余宽度伸缩，
-        // 相关视频始终靠右（hstack 固定宽度会被挤裁）。
-        grid((
-            player_area(
-                cx,
-                player.clone(),
-                (play_state.0.clone(), set_play.clone()),
-                &detail_data,
-                danmaku.clone(),
-                {
-                    // 播放请求计数 +1 → open effect 触发（不能只更新按钮状态）
-                    let set_req = play_requested.1.clone();
-                    move || set_req.call(play_requested.0 + 1)
-                },
-                {
-                    let set_qn = switch_qn.1.clone();
-                    move |qn: u64| set_qn.call(qn)
-                },
-                {
-                    let set_page = switch_page.1.clone();
-                    move |cid: u64| set_page.call(cid)
-                },
-                (fullscreen.0, fullscreen.1.clone()),
-                (ended.0, ended.1.clone()),
-                {
-                    // 切换视频（结束横幅 / 相关视频）：重置详情重新加载
-                    let set_bvid = set_bvid.clone();
-                    move |new_bvid: String| set_bvid.call(new_bvid)
-                },
-                (controls_visible.0, controls_visible.1.clone(), controls_hide_timer.clone()),
-            )
-            .grid_column(0),
-            related_panel(cx, &detail_data.related, {
-                let set_bvid = set_bvid.clone();
-                move |new_bvid: String| {
-                    set_bvid.call(new_bvid);
-                }
-            })
-            .grid_column(1),
-        ))
-        .columns([GridLength::STAR, GridLength::Pixel(300.0)])
-        .column_spacing(16.0)
-        .grid_row(1),
-        info_section(cx, &detail_data).grid_row(2),
-        comment_section(
-            &comment_items,
-            comment_total_val,
-            *comment_error.borrow().lock().unwrap(),
-            comment_page.0,
-            comment_loading,
-            {
-                let set_page = comment_page.1.clone();
-                move |p: u32| set_page.call(p)
-            },
-            expanded_root.0,
-            &comment_replies,
-            {
-                let set_expanded = expanded_root.1.clone();
-                move |root: i64| {
-                    let next = if expanded_root.0 == root { 0 } else { root };
-                    set_expanded.call(next);
-                }
-            },
-        )
-        .grid_row(3),
-    ))
-    // grid rows [Auto, Star, Auto, Auto]：主区 Star 行填满窗口剩余高度，播放器
-    // 视频区随窗口缩放/最大化（vstack/StackPanel 主轴不拉伸，视频区会塌缩）。
-    .rows([
-        GridLength::Auto,
-        GridLength::STAR,
-        GridLength::Auto,
-        GridLength::Auto,
-    ])
-    .row_spacing(12.0)
-    .padding(16.0);
-
-    // FPS 面板（右下角叠加）
-    let body_element: Element = body.into();
-    let fps_overlay: Element = border(
-        text_block(&fps_text.0)
-            .font_size(11.0)
-            .foreground(Color {
-                a: 230,
-                r: 0xFF,
-                g: 0xFF,
-                b: 0xFF,
-            }),
-    )
-    .background(Color {
-        a: 140,
-        r: 0x10,
-        g: 0x10,
-        b: 0x14,
-    })
-    .corner_radius(4.0)
-    .padding(6.0)
-    .horizontal_alignment(HorizontalAlignment::Right)
-    .vertical_alignment(VerticalAlignment::Bottom)
-    .into();
-
-    // 流诊断小浮窗（右下角，FPS 面板下方）：实时流状态摘要，点击展开大浮窗。
+    // 流诊断小浮窗（叠在视频区左上角）：实时流状态摘要，点击展开大浮窗。
     let net = diag_net.0;
     let total_mb = net
         .content_length
@@ -1133,12 +1033,124 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         .on_click(move || set_diag.call(!diag_open.0))
         .padding(8.0)
         .into();
-    let corner: Element = vstack((fps_overlay, diag_btn))
-        .spacing(6.0)
+
+    // 布局：标题整行 + 左列（播放器/简介）+ 右列（相关视频/评论 tab 切换）。
+    // 左列是 grid：播放器 Star 行（占满剩余高度）+ 简介 Auto 行（固定在下）。
+    //   不能用 vstack——StackPanel 主轴不拉伸子元素，播放后 surface 的 desired
+    //   高度塌缩为 0（SwapChainPanel 无内容），视频区会消失、控制栏上移。
+    // 右列 320 宽固定，tab 内容（相关视频/评论）填满右列剩余高度。
+    let body = grid((
+        text_block(&detail_data.title)
+            .font_size(20.0)
+            .bold()
+            .wrap()
+            .grid_row(0)
+            .grid_column_span(2),
+        grid((
+            player_area(
+                cx,
+                player.clone(),
+                (play_state.0.clone(), set_play.clone()),
+                &detail_data,
+                danmaku.clone(),
+                {
+                    // 播放请求计数 +1 → open effect 触发（不能只更新按钮状态）
+                    let set_req = play_requested.1.clone();
+                    move || set_req.call(play_requested.0 + 1)
+                },
+                {
+                    let set_qn = switch_qn.1.clone();
+                    move |qn: u64| set_qn.call(qn)
+                },
+                {
+                    let set_page = switch_page.1.clone();
+                    move |cid: u64| set_page.call(cid)
+                },
+                (fullscreen.0, fullscreen.1.clone()),
+                (ended.0, ended.1.clone()),
+                {
+                    // 切换视频（结束横幅 / 相关视频）：重置详情重新加载
+                    let set_bvid = set_bvid.clone();
+                    move |new_bvid: String| set_bvid.call(new_bvid)
+                },
+                (controls_visible.0, controls_visible.1.clone(), controls_hide_timer.clone()),
+                diag_btn,
+            )
+            .grid_row(0),
+            info_section(cx, &detail_data).grid_row(1),
+        ))
+        .rows([GridLength::STAR, GridLength::Auto])
+        .row_spacing(12.0)
+        .grid_row(1)
+        .grid_column(0),
+        side_panel(
+            active_tab.0,
+            {
+                let set_tab = active_tab.1.clone();
+                move |t: u32| set_tab.call(t)
+            },
+            &detail_data.related,
+            {
+                let set_bvid = set_bvid.clone();
+                move |new_bvid: String| set_bvid.call(new_bvid)
+            },
+            &comment_items,
+            comment_total_val,
+            *comment_error.borrow().lock().unwrap(),
+            comment_page.0,
+            comment_loading,
+            {
+                let set_page = comment_page.1.clone();
+                move |p: u32| set_page.call(p)
+            },
+            expanded_root.0,
+            &comment_replies,
+            {
+                let set_expanded = expanded_root.1.clone();
+                move |root: i64| {
+                    let next = if expanded_root.0 == root { 0 } else { root };
+                    set_expanded.call(next);
+                }
+            },
+        )
+        .grid_row(1)
+        .grid_column(1),
+    ))
+    .columns([GridLength::STAR, GridLength::Pixel(320.0)])
+    .column_spacing(16.0)
+    .rows([GridLength::Auto, GridLength::STAR])
+    .row_spacing(12.0)
+    .padding(16.0);
+
+    // FPS 面板（右上角叠加，与诊断小浮窗一起挂在窗口右上角）
+    let body_element: Element = body.into();
+    let fps_overlay: Element = border(
+        text_block(&fps_text.0)
+            .font_size(11.0)
+            .foreground(Color {
+                a: 230,
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            }),
+    )
+    .background(Color {
+        a: 140,
+        r: 0x10,
+        g: 0x10,
+        b: 0x14,
+    })
+    .corner_radius(4.0)
+    .padding(6.0)
+    .horizontal_alignment(HorizontalAlignment::Right)
+    .vertical_alignment(VerticalAlignment::Top)
+    .into();
+
+    // FPS 面板（右上角叠加；诊断小浮窗已移入视频区左上角）
+    let corner: Element = fps_overlay
         .horizontal_alignment(HorizontalAlignment::Right)
-        .vertical_alignment(VerticalAlignment::Bottom)
-        .margin(8.0)
-        .into();
+        .vertical_alignment(VerticalAlignment::Top)
+        .margin(8.0);
 
     // 流诊断大浮窗（点击小浮窗展开）：覆盖播放区中央，显示完整流状态。
     // 外层固定 border（内容 Empty ↔ 面板），避免 overlay 结构切换触发 mirror bug。
@@ -1450,6 +1462,7 @@ fn player_area(
     ended: (bool, SetState<bool>),
     on_switch_video: impl Fn(String) + Clone + 'static,
     controls: (bool, SetState<bool>, HookRef<Option<DispatcherTimer>>),
+    diag_float: Element,
 ) -> Element {
     let _ = cx;
     let (play_state, set_play) = play;
@@ -1574,7 +1587,17 @@ fn player_area(
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
         .into();
-    let surface_element: Element = grid((surface, overlay)).into();
+    // 视频区左上角叠加诊断小浮窗（用户要求：统计浮窗放视频区左上角）。
+    // 固定结构（surface/overlay/diag_float 三层始终存在），不触发 mirror bug。
+    let surface_element: Element = grid((
+        surface,
+        overlay,
+        diag_float
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .vertical_alignment(VerticalAlignment::Top)
+            .margin(8.0),
+    ))
+    .into();
 
     let page_select = page_selector(cx, detail, on_page_change);
     // 控制栏（自动隐藏：鼠标静止 2.5s 渐隐，进入控制栏/移动恢复）
@@ -1943,12 +1966,8 @@ fn quality_combo(
         .into()
 }
 
-/// 相关视频栏（点击切换当前播放）
-fn related_panel(
-    _cx: &mut RenderCx,
-    items: &[RelatedItem],
-    on_switch: impl Fn(String) + Clone + 'static,
-) -> Element {
+/// 相关视频列表（右侧 tab 内容；点击切换当前播放）。无标题——tab 头已标明。
+fn related_list(items: &[RelatedItem], on_switch: impl Fn(String) + Clone + 'static) -> Element {
     let cards: Vec<Element> = items
         .iter()
         .map(|item| {
@@ -1958,10 +1977,10 @@ fn related_panel(
                 hstack((
                     Image::new_with_uri(&item.cover)
                         .stretch(Stretch::UniformToFill)
-                        .width(160.0)
-                        .height(90.0),
+                        .width(130.0)
+                        .height(73.0),
                     vstack((
-                        text_block(&item.title).font_size(13.0).bold().wrap().width(140.0),
+                        text_block(&item.title).font_size(13.0).bold().wrap().width(130.0),
                         caption(format!(
                             "{} · {}播放",
                             fmt_duration(item.duration_secs),
@@ -1981,39 +2000,72 @@ fn related_panel(
         })
         .collect();
 
-    vstack((
-        title("相关视频").font_size(16.0),
-        // 高度不固定：related 列 = 外层 grid 行高（随窗口），scroll_viewer
-        // Stretch 填满 vstack 剩余空间，卡片多时内部滚动。
+    border(
+        // 卡片多时内部滚动；Stretch 填满右列剩余高度。
         scroll_viewer(vstack(cards).spacing(8.0))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch),
-    ))
-    .spacing(8.0)
-    .width(300.0)
+    )
+    .corner_radius(8.0)
+    .background(CARD_BG)
+    .padding(12.0)
     .horizontal_alignment(HorizontalAlignment::Stretch)
     .vertical_alignment(VerticalAlignment::Stretch)
     .into()
 }
 
-/// 信息区：UP主、操作栏、简介
+/// 信息区：UP主（真实头像 + 关注按钮）、操作栏、简介
 fn info_section(_cx: &mut RenderCx, detail: &VideoDetailModel) -> Element {
-    vstack((
+    // UP主头像：真实 up_face 圆形。Border 圆角会裁剪 Image 子内容（首页封面
+    // 圆角已验证），radius=18 即完整圆形。face 缺失时回退灰色占位圆。
+    let face: Element = if detail.up_face.is_empty() {
+        border(Element::Empty)
+            .width(36.0)
+            .height(36.0)
+            .background(TEXT_SECONDARY)
+            .corner_radius(18.0)
+            .into()
+    } else {
+        border(Image::new_with_uri(&detail.up_face).stretch(Stretch::UniformToFill))
+            .width(36.0)
+            .height(36.0)
+            .corner_radius(18.0)
+            .into()
+    };
+    // UP主行：头像 + 名字/统计 靠左，关注按钮靠右（grid 两列，中间 Star 弹性）。
+    // 参考 B 站播放页：名字下是简介/统计，右侧是关注。
+    let up_row = grid((
         hstack((
-            border(Element::Empty)
-                .width(36.0)
-                .height(36.0)
-                .background(TEXT_SECONDARY)
-                .corner_radius(18.0),
-            text_block(&detail.up_name).font_size(14.0).bold().foreground(TEXT_PRIMARY),
-            caption(format!(
-                "· {}播放 · {}弹幕",
-                fmt_count(detail.view),
-                fmt_count(detail.danmaku)
+            face,
+            vstack((
+                text_block(&detail.up_name)
+                    .font_size(14.0)
+                    .bold()
+                    .foreground(TEXT_PRIMARY),
+                caption(format!(
+                    "{}播放 · {}弹幕",
+                    fmt_count(detail.view),
+                    fmt_count(detail.danmaku)
+                ))
+                .foreground(TEXT_SECONDARY),
             ))
-            .foreground(TEXT_SECONDARY),
+            .spacing(2.0)
+            .horizontal_alignment(HorizontalAlignment::Left),
         ))
-        .spacing(8.0),
+        .spacing(8.0)
+        .grid_column(0)
+        .horizontal_alignment(HorizontalAlignment::Left),
+        button("＋ 关注")
+            .accent()
+            .grid_column(1)
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Center),
+    ))
+    .columns([GridLength::Auto, GridLength::STAR])
+    .horizontal_alignment(HorizontalAlignment::Stretch);
+
+    vstack((
+        up_row,
         hstack((
             button(format!("👍 {}", fmt_count(detail.like))),
             button(format!("投币 {}", fmt_count(detail.coin))),
@@ -2030,14 +2082,77 @@ fn info_section(_cx: &mut RenderCx, detail: &VideoDetailModel) -> Element {
             .wrap()
             .foreground(TEXT_PRIMARY)
             .font_size(13.0)
-            .width(700.0),
+            .horizontal_alignment(HorizontalAlignment::Stretch),
         )
         .corner_radius(8.0)
         .background(CARD_BG)
-        .padding(12.0),
+        .padding(12.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch),
     ))
     .spacing(12.0)
+    .horizontal_alignment(HorizontalAlignment::Stretch)
     .into()
+}
+
+/// 右侧 tab 面板：相关视频 / 评论 左右切换。tab 头 + 内容容器填满右列高度。
+fn side_panel(
+    active: u32,
+    on_select: impl Fn(u32) + Clone + 'static,
+    related: &[RelatedItem],
+    on_switch: impl Fn(String) + Clone + 'static,
+    comments: &[CommentItem],
+    total: u64,
+    error: bool,
+    page: u32,
+    loading: bool,
+    on_page: impl Fn(u32) + Clone + 'static,
+    expanded: i64,
+    replies_map: &HashMap<i64, Vec<CommentItem>>,
+    on_toggle: impl Fn(i64) + Clone + 'static,
+) -> Element {
+    let content: Element = if active == 0 {
+        related_list(related, on_switch)
+    } else {
+        comment_section(
+            comments,
+            total,
+            error,
+            page,
+            loading,
+            on_page,
+            expanded,
+            replies_map,
+            on_toggle,
+        )
+    };
+    // tab 头 Auto 行 + 内容 Star 行：内容填满右列剩余高度。
+    // 不能用 vstack——StackPanel 主轴不拉伸，tab 内容高度会塌缩/溢出。
+    grid((
+        hstack((
+            tab_button("相关视频", active == 0, 0, on_select.clone()),
+            tab_button("评论", active == 1, 1, on_select.clone()),
+        ))
+        .spacing(8.0)
+        .grid_row(0),
+        content.grid_row(1),
+    ))
+    .rows([GridLength::Auto, GridLength::STAR])
+    .row_spacing(8.0)
+    .into()
+}
+
+/// tab 切换按钮：当前选中项用 accent 高亮。
+fn tab_button(
+    label: &str,
+    selected: bool,
+    idx: u32,
+    on_select: impl Fn(u32) + Clone + 'static,
+) -> Element {
+    let mut b = button(label).subtle();
+    if selected {
+        b = b.accent();
+    }
+    b.on_click(move || on_select(idx)).into()
 }
 
 /// 评论区（M4 楼中楼）：一级评论列表 + 二级回复展开 + 分页。
@@ -2072,7 +2187,9 @@ fn comment_section(
     ))
     .spacing(6.0);
 
-    let list: Element = if comments.is_empty() {
+    // 列表区填满右列剩余高度（tab 内容），内部滚动；加载失败/暂无/有内容
+    // 切换时容器高度不变，不挤压左列播放器区。
+    let inner: Element = if comments.is_empty() {
         text_block(if error { "评论加载失败" } else { "暂无评论" })
             .font_size(13.0)
             .foreground(TEXT_SECONDARY)
@@ -2094,6 +2211,9 @@ fn comment_section(
         .spacing(10.0)
         .into()
     };
+    let list = scroll_viewer(inner)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch);
 
     let pager: Element = if pages > 1 {
         hstack((
@@ -2116,11 +2236,13 @@ fn comment_section(
     };
 
     border(
-        vstack((title_row, scroll_viewer(list).height(220.0), pager)).spacing(8.0),
+        vstack((title_row, list, pager)).spacing(8.0),
     )
     .corner_radius(8.0)
     .background(CARD_BG)
     .padding(12.0)
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .vertical_alignment(VerticalAlignment::Stretch)
     .into()
 }
 

@@ -1,8 +1,11 @@
-//! 首页：多列瀑布流（手动分列 vstack + ScrollViewer 滚动分页）
+//! 首页：规则多列网格（PiliPlus 式）+ "上次看到这里"分隔卡 + 滚动分页
 //!
 //! 数据流在 app.rs（hooks 固定序列），本模块为纯渲染函数。
-//! 列数由 app.rs 按窗口宽度计算传入（小窗口 4 列，拉大逐步增列，最多 6 列）。
+//! 列数由 app.rs 按窗口宽度连续自适应计算传入，封面 16:10 随列宽变化。
+//! 刷新（PiliPlus 式）：新推荐整体置顶、旧内容续尾，交界处插"上次看到这里"
+//! 分隔卡（点击刷新）——新拼旧、首尾拼接成连续流，滚轮上下滚动浏览。
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows_reactor::*;
@@ -16,8 +19,7 @@ const BILI_PINK: Color = Color {
     g: 0x72,
     b: 0x99,
 };
-/// 卡片文字（浮在深色亚克力背景上 → 浅色；原来白底配深色字，
-/// 卡片透明后深字看不清）
+/// 卡片文字（浮在深色亚克力背景上 → 浅色）
 const TEXT_PRIMARY: Color = Color {
     a: 255,
     r: 0xEF,
@@ -30,15 +32,14 @@ const TEXT_SECONDARY: Color = Color {
     g: 0xA7,
     b: 0xB0,
 };
-/// 卡片背景：完全透明。背景是 Mica/Acrylic 模糊材质，卡片不涂色——
-/// 亚克力背景直接透出，"卡片"仅靠浅色文字 + 描边界定（浮层样式）。
+/// 卡片背景：完全透明（亚克力透出，"卡片"靠浅色文字 + 描边界定）
 const CARD_BG: Color = Color {
     a: 0,
     r: 0xF6,
     g: 0xF7,
     b: 0xFB,
 };
-/// 卡片描边（半透明白，透明卡片靠它界定轮廓）
+/// 卡片描边（半透明白）
 const CARD_BORDER: Color = Color {
     a: 0x80,
     r: 0xFF,
@@ -46,19 +47,30 @@ const CARD_BORDER: Color = Color {
     b: 0xFF,
 };
 
-/// 首页渲染：多列瀑布流 + 滚动分页
+/// 首页渲染：规则多列网格 + 时间轴分隔标记 + 滚动分页。
 ///
 /// 纯渲染函数：无任何 hooks（hover 状态由 app.rs 固定 hook 序列持有），
 /// 保证路由切换时组件内部不新增 hook 槽位（reactor 全局 hook 序列约束）。
-/// `cols` 列数由 app.rs 按窗口宽度计算传入。
+/// `cols` 列数、`cover_height` 封面高（16:10 随列宽）均由 app.rs 计算传入；
+/// `break_at` 是"上次看到这里"分隔标记的全局索引（刷新后新内容条数）；
+/// `break_time` 是该次刷新发生的时间（显示在分隔线中间）。
+///
+/// `is_loading` / `at_top` 是 app.rs 持有的共享状态（Arc<Mutex>）：
+/// reactor 的 on_view_changed 事件只在 ScrollViewer 首次 mount 时注册一次，
+/// 闭包须每次读取共享值，否则捕获 bool 快照会导致分页/贴顶判断失效。
 #[allow(clippy::too_many_arguments)]
 pub fn home_ui(
     cols: usize,
+    cover_height: f64,
     items: Vec<FeedItem>,
+    break_at: Option<usize>,
+    break_time: Option<String>,
     error: Option<String>,
     on_open: impl Fn(String) + Clone + 'static,
     load_more: impl Fn() + Clone + 'static,
-    is_loading: bool,
+    on_refresh: impl Fn() + Clone + 'static,
+    is_loading: Arc<Mutex<bool>>,
+    at_top: Arc<Mutex<bool>>,
     hover: Option<usize>,
     set_hover: impl Fn(Option<usize>) + Clone + 'static,
 ) -> Element {
@@ -91,26 +103,98 @@ pub fn home_ui(
         .into();
     }
 
-    // 多列分列（真瀑布流：每列独立高度）
+    // PiliPlus 式布局：新内容置顶网格 + 时间轴分隔标记 + 旧内容续尾网格。
+    // 未刷新（break_at 为 None）时整块一个网格；分隔标记越界则忽略。
+    let content: Element = match break_at.filter(|b| *b < items.len()) {
+        Some(b) => {
+            let (new_part, old_part) = items.split_at(b);
+            vstack((
+                columns_grid(cols, cover_height, new_part, 0, on_open.clone(), hover, set_hover.clone()),
+                break_marker(break_time.clone(), on_refresh.clone()),
+                columns_grid(cols, cover_height, old_part, b, on_open.clone(), hover, set_hover.clone()),
+            ))
+            .spacing(12.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .into()
+        }
+        None => columns_grid(cols, cover_height, &items, 0, on_open.clone(), hover, set_hover.clone()),
+    };
+
+    // 无限滚动：接近底部加载下一页；贴顶时向上滚轮（delta>0）触发刷新。
+    // 加载中（is_loading）两者都忽略防连发。is_loading / at_top 用共享
+    // Arc<Mutex> 动态读取：on_view_changed 事件只在 ScrollViewer 首次 mount
+    // 注册一次，闭包若捕获 bool 快照会永久拦截分页/刷新。
+    let sv = scroll_viewer(content)
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
+        .padding(16.0)
+        .on_view_changed({
+            let at_top = at_top.clone();
+            let load_more = load_more.clone();
+            let loading = is_loading.clone();
+            move |offset, scrollable| {
+                *at_top.lock().unwrap() = offset <= 1.0;
+                if *loading.lock().unwrap() {
+                    return;
+                }
+                if offset > 0.0 && scrollable > 0.0 && offset + 800.0 >= scrollable {
+                    load_more();
+                }
+            }
+        })
+        .on_pointer_wheel({
+            let at_top = at_top.clone();
+            let on_refresh = on_refresh.clone();
+            let loading = is_loading.clone();
+            move |info: PointerEventInfo| {
+                if *loading.lock().unwrap() {
+                    return;
+                }
+                // 已贴顶再向上滚 → 刷新（等价"滚动到最上面再用力一下"）
+                if info.mouse_wheel_delta > 0 && *at_top.lock().unwrap() {
+                    on_refresh();
+                }
+            }
+        })
+        // 填满 NavigationView 内容区（外层 app.rs grid 保证 Stretch 生效，
+        // 否则高度=内容高度，不满一屏时无法滚动/分页）
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch);
+    sv.into()
+}
+
+/// 规则多列网格（PiliPlus 式）：卡片按 `i % cols` 均匀落列，列内顺序排列。
+/// `base` 是这段在全局 items 里的起始索引（用于 hover 反馈定位）。
+fn columns_grid<F1, F2>(
+    cols: usize,
+    cover_height: f64,
+    items: &[FeedItem],
+    base: usize,
+    on_open: F1,
+    hover: Option<usize>,
+    set_hover: F2,
+) -> Element
+where
+    F1: Fn(String) + Clone + 'static,
+    F2: Fn(Option<usize>) + Clone + 'static,
+{
     let mut columns_vec: Vec<Vec<Element>> = vec![Vec::new(); cols];
     for (i, item) in items.iter().enumerate() {
-        let card = feed_card(
+        let gi = base + i;
+        columns_vec[i % cols].push(feed_card(
             item,
+            cover_height,
             on_open.clone(),
-            hover == Some(i),
+            hover == Some(gi),
             {
                 let set = set_hover.clone();
-                move || set(Some(i))
+                move || set(Some(gi))
             },
             {
                 let set = set_hover.clone();
                 move || set(None)
             },
-        );
-        columns_vec[i % cols].push(card);
+        ));
     }
-
-    // 多列：显式 grid_column（reactor 的 grid 无自动流布局）
     let children: Vec<Element> = columns_vec
         .into_iter()
         .enumerate()
@@ -122,33 +206,63 @@ pub fn home_ui(
                 .into()
         })
         .collect();
-    let columns = grid(children)
+    grid(children)
         .columns(std::iter::repeat_n(GridLength::STAR, cols))
-        .column_spacing(12.0);
-
-    // 无限瀑布流：滚动接近底部时加载下一页（加载中不重复触发）
-    // 刷新按钮不在本模块叠加——scroll_viewer 上叠放的浮动控件交互不可靠，
-    // 统一由 app.rs 根 grid 叠加（与 FPS 面板同层，见 app.rs home_refresh）。
-    scroll_viewer(columns)
-        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
-        .padding(16.0)
-        .on_view_changed({
-            let load_more = load_more.clone();
-            move |offset, scrollable| {
-                if is_loading {
-                    return;
-                }
-                if offset > 0.0 && scrollable > 0.0 && offset + 800.0 >= scrollable {
-                    load_more();
-                }
-            }
-        })
+        .column_spacing(16.0)
         .into()
+}
+
+/// "上次看到这里"横向分隔线：左右细线横跨全宽 + 中间文字 + 刷新时间，
+/// 提示"上方是新的、下方是旧的"，点击刷新（回到最新）。
+fn break_marker(break_time: Option<String>, on_refresh: impl Fn() + Clone + 'static) -> Element {
+    // 左右细横线（1px，Stretch 撑满各自列）
+    let line = || {
+        border(Element::Empty)
+            .height(1.0)
+            .background(Color {
+                a: 120,
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            })
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Center)
+    };
+    // 中间：文字 + 刷新时间
+    let mut label_items: Vec<Element> = vec![
+        text_block("上次看到这里")
+            .font_size(13.0)
+            .foreground(TEXT_SECONDARY)
+            .into(),
+    ];
+    if let Some(t) = break_time {
+        label_items.push(
+            text_block(t)
+                .font_size(12.0)
+                .foreground(TEXT_SECONDARY)
+                .into(),
+        );
+    }
+    let label = hstack(label_items)
+        .spacing(8.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center);
+    grid((
+        line().grid_column(0),
+        label.grid_column(1),
+        line().grid_column(2),
+    ))
+    .columns([GridLength::STAR, GridLength::Auto, GridLength::STAR])
+    .vertical_alignment(VerticalAlignment::Center)
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .on_tapped(move || on_refresh())
+    .into()
 }
 
 /// 单张视频卡片（点击打开详情；hover 显示播放浮层 + 变粉反馈）
 fn feed_card(
     item: &FeedItem,
+    cover_height: f64,
     on_open: impl Fn(String) + Clone + 'static,
     hovered: bool,
     on_enter: impl Fn() + Clone + 'static,
@@ -165,10 +279,13 @@ fn feed_card(
     };
 
     // 封面（grid 叠放：图片 + 时长角标 + 播放浮层）
+    // 优先读本地磁盘缓存（首次渲染后由 ensure_cached 落盘），避免重复走网络。
+    let cover_uri = crate::img_cache::local_uri(&item.cover)
+        .unwrap_or_else(|| item.cover.clone());
     let cover: Element = grid((
-        Image::new_with_uri(&item.cover)
+        Image::new_with_uri(cover_uri)
             .stretch(Stretch::UniformToFill)
-            .height(160.0)
+            .height(cover_height)
             .horizontal_alignment(HorizontalAlignment::Stretch),
         // 时长角标（封面右下角，黑色半透明）
         border(
@@ -221,7 +338,7 @@ fn feed_card(
             // 播放量
             caption(format!("{}播放", fmt_count(item.view)))
                 .foreground(TEXT_SECONDARY)
-                .font_size(11.0),
+                .font_size(12.0),
             // 分区/推荐理由标签（灰色圆角，hover 变粉）
             border(
                 text_block(reason)
@@ -239,18 +356,18 @@ fn feed_card(
             .horizontal_alignment(HorizontalAlignment::Left),
             // 标题（hover 变粉提示可点）
             text_block(&item.title)
-                .font_size(14.0)
+                .font_size(15.0)
                 .bold()
                 .wrap()
                 .foreground(if hovered { BILI_PINK } else { TEXT_PRIMARY }),
             // UP主
             text_block(&item.up_name)
-                .font_size(12.0)
+                .font_size(13.0)
                 .foreground(TEXT_SECONDARY)
                 .wrap(),
         ))
-        .spacing(6.0)
-        .padding(8.0),
+        .spacing(10.0)
+        .padding(12.0),
     )
     .corner_radius(8.0)
     .background(CARD_BG)
