@@ -9,7 +9,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use erika::core::{MediaRequest, PlatformSurface, PlayerConfig, WgpuSurfaceHandle, WgpuSurfaceKind};
+use erika::core::{
+    MediaRequest, MediaSourceHint, PlatformSurface, PlayerConfig, WgpuSurfaceHandle,
+    WgpuSurfaceKind,
+};
 use erika::presenter::{PresenterConfig, PresenterRuntime};
 
 /// B站播放地址防盗链所需的请求头。
@@ -140,6 +143,39 @@ impl Player {
     /// 与 `open` 相同的前置条件与超时策略。
     pub fn open_dash(&mut self, video_url: &str, audio_url: &str) -> Result<(), String> {
         self.open_streams(video_url, Some(audio_url))
+    }
+
+    /// 打开直播流（HTTP-FLV over HTTPS）：以流式源打开（不可 seek、无总
+    /// 时长），Erika 侧 flv demuxer 进入 live 模式。与 `open` 相同的前置
+    /// 条件（UI 线程、先 pause_rendering）与超时策略。
+    pub fn open_live(&mut self, url: &str) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let request = MediaRequest::new(url)
+            .with_source_hint(MediaSourceHint::HttpStream)
+            .with_http_headers(
+                BILI_HEADERS
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            );
+        let result = self.runtime.open(request).map_err(|e| e.to_string());
+        let _ = std::fs::write(
+            std::env::temp_dir().join("bili-rs-open.log"),
+            match &result {
+                Ok(_) => format!(
+                    "open LIVE OK in {:.0}ms: {url}\n",
+                    started.elapsed().as_millis()
+                ),
+                Err(e) => format!(
+                    "open LIVE FAILED in {:.0}ms: {e}\nurl={url}\n",
+                    started.elapsed().as_millis()
+                ),
+            },
+        );
+        if result.is_ok() {
+            self.opened = Some(url.to_string());
+        }
+        result
     }
 
     fn open_streams(&mut self, url: &str, audio_url: Option<&str>) -> Result<(), String> {

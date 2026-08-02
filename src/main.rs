@@ -6,6 +6,7 @@
 mod app;
 mod cdn;
 mod img_cache;
+mod live_window;
 mod model;
 mod player;
 mod player_window;

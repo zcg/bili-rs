@@ -210,13 +210,14 @@ fn live_card(
 }
 
 /// 直播间详情：返回 + 封面大图 + 标题 + 主播信息 + 元信息 + 签名/简介 +
-/// 直播流地址（说明暂不能播放）+ 最近历史弹幕。
+/// 进入直播间按钮（播放直播流）+ 最近历史弹幕。
 pub fn live_room_ui(
     detail: Option<LiveRoomDetail>,
     error: Option<String>,
     is_loading: bool,
     on_back: impl Fn() + Clone + 'static,
     on_retry: impl Fn() + Clone + 'static,
+    on_enter_live: impl Fn() + Clone + 'static,
 ) -> Element {
     // 头部：返回按钮 + 标题
     let header = hstack((
@@ -259,7 +260,7 @@ pub fn live_room_ui(
         .vertical_alignment(VerticalAlignment::Center)
         .into()
     } else if let Some(d) = &detail {
-        detail_body(d)
+        detail_body(d, on_enter_live)
     } else {
         Element::Empty
     };
@@ -273,7 +274,10 @@ pub fn live_room_ui(
 }
 
 /// 详情主体（detail 已加载时渲染）
-fn detail_body(d: &LiveRoomDetail) -> Element {
+fn detail_body(
+    d: &LiveRoomDetail,
+    on_enter_live: impl Fn() + Clone + 'static,
+) -> Element {
     let white = Color {
         a: 255,
         r: 0xFF,
@@ -368,26 +372,29 @@ fn detail_body(d: &LiveRoomDetail) -> Element {
             .into()
     };
 
-    // 直播流地址区
-    let stream: Element = if let Some(url) = &d.stream_url {
-        vstack((
-            text_block("直播流地址").font_size(14.0).bold().foreground(TEXT_PRIMARY),
-            text_box(url.clone())
-                .horizontal_alignment(HorizontalAlignment::Stretch),
-            text_block("当前播放内核（Erika ffmpeg 构建无网络 / flv 支持）尚不能播放直播流；此地址可用于第三方播放器（VLC / mpv）打开。")
+    // 进入直播间区：直播中且有流地址 → 醒目按钮打开播放窗口
+    let stream: Element = if live {
+        if d.stream_url.is_some() {
+            vstack((
+                button("▶ 进入直播间")
+                    .background(BILI_PINK)
+                    .foreground(white)
+                    .font_size(15.0)
+                    .on_click(on_enter_live.clone()),
+                text_block("点击在新窗口播放直播流（HTTP-FLV over HTTPS）")
+                    .font_size(12.0)
+                    .foreground(TEXT_SECONDARY),
+            ))
+            .spacing(8.0)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .into()
+        } else {
+            text_block("直播流地址获取失败（可能为加密/付费直播间）")
                 .font_size(12.0)
                 .foreground(TEXT_SECONDARY)
-                .wrap(),
-        ))
-        .spacing(8.0)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .into()
-    } else if live {
-        text_block("直播流地址获取失败（可能为加密/付费直播间）")
-            .font_size(12.0)
-            .foreground(TEXT_SECONDARY)
-            .wrap()
-            .into()
+                .wrap()
+                .into()
+        }
     } else {
         text_block("主播当前未开播")
             .font_size(12.0)

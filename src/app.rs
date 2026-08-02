@@ -646,6 +646,24 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 let set_req = live_detail_req.1.clone();
                 move || set_req.call(live_detail_req.0 + 1)
             },
+            {
+                // 进入直播间：打开独立直播播放窗口（复用 Player::open_live）
+                let detail = live_detail.borrow().lock().unwrap().clone();
+                move || {
+                    let Some(d) = detail.as_ref() else {
+                        return;
+                    };
+                    let Some(url) = d.stream_url.clone() else {
+                        return;
+                    };
+                    crate::live_window::open_live_window(crate::live_window::LiveWindowArgs {
+                        room_id: d.room_id,
+                        title: d.title.clone(),
+                        up_name: d.up_name.clone(),
+                        stream_url: url,
+                    });
+                }
+            },
         )]),))
         .with_key("page:live-room")
         .into(),
