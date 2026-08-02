@@ -174,6 +174,25 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // 右侧 tab：0=相关视频，1=评论
     let active_tab = cx.use_state(0u32);
 
+    // 稍后再看：点击计数触发 effect 拉取（mutation 状态反馈到按钮文字）
+    let toview_req = cx.use_state(0u32);
+    let (toview_mutation, toview_trigger) = cx.use_mutation::<()>();
+    cx.use_effect(toview_req.0, {
+        let bvid = bvid.0.clone();
+        let trig = toview_trigger.clone();
+        move || {
+            if toview_req.0 == 0 {
+                return;
+            }
+            let b = bvid.clone();
+            let t = trig.clone();
+            t.fire(move || {
+                crate::service::fav::add_toview(&b)?;
+                Ok(())
+            });
+        }
+    });
+
     // ===================== 渲染循环（UI 帧驱动） =====================
     let rendering = cx.use_ref::<Option<Rendering>>(None);
     cx.use_effect((), {
@@ -1077,7 +1096,16 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 diag_btn,
             )
             .grid_row(0),
-            info_section(cx, &detail_data).grid_row(1),
+            info_section(
+                cx,
+                &detail_data,
+                &toview_mutation,
+                {
+                    let set_req = toview_req.1.clone();
+                    move || set_req.call(toview_req.0 + 1)
+                },
+            )
+            .grid_row(1),
         ))
         .rows([GridLength::STAR, GridLength::Auto])
         .row_spacing(12.0)
@@ -2015,7 +2043,13 @@ fn related_list(items: &[RelatedItem], on_switch: impl Fn(String) + Clone + 'sta
 }
 
 /// 信息区：UP主（真实头像 + 关注按钮）、操作栏、简介
-fn info_section(_cx: &mut RenderCx, detail: &VideoDetailModel) -> Element {
+#[allow(clippy::too_many_arguments)]
+fn info_section(
+    _cx: &mut RenderCx,
+    detail: &VideoDetailModel,
+    toview_state: &MutationState<()>,
+    on_add_toview: impl Fn() + Clone + 'static,
+) -> Element {
     // UP主头像：真实 up_face 圆形。Border 圆角会裁剪 Image 子内容（首页封面
     // 圆角已验证），radius=18 即完整圆形。face 缺失时回退灰色占位圆。
     let face: Element = if detail.up_face.is_empty() {
@@ -2071,6 +2105,14 @@ fn info_section(_cx: &mut RenderCx, detail: &VideoDetailModel) -> Element {
             button(format!("投币 {}", fmt_count(detail.coin))),
             button(format!("⭐ {}", fmt_count(detail.favorite))),
             button(format!("分享 {}", fmt_count(detail.share))),
+            // 稍后再看：真实接口（historytoview add_toview）；mutation 状态反馈
+            button(match toview_state {
+                MutationState::Loading => "稍后再看…",
+                MutationState::Success(_) => "✓ 已加入",
+                MutationState::Error(_) => "稍后再看（未登录）",
+                _ => "📌 稍后再看",
+            })
+            .on_click(move || on_add_toview()),
         ))
         .spacing(8.0),
         border(

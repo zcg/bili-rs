@@ -221,3 +221,69 @@ pub fn fmt_count(n: u64) -> String {
         n.to_string()
     }
 }
+
+// ---- 我的页数据模型（收藏 / 历史 / 稍后再看）----
+
+/// 收藏夹（来自 fav created_list）
+#[derive(Clone)]
+pub struct FavFolderModel {
+    pub id: u64,
+    pub title: String,
+    pub media_count: u32,
+}
+
+/// 收藏夹内视频（来自 fav list_detail）
+#[derive(Clone)]
+pub struct FavVideoModel {
+    pub bvid: String,
+    pub title: String,
+    pub cover: String,
+    pub up_name: String,
+    pub duration_secs: u32,
+    pub view: u64,
+}
+
+/// 云历史记录项（来自 historytoview history_list）
+#[derive(Clone)]
+pub struct HistoryItemModel {
+    pub bvid: String,
+    pub title: String,
+    pub cover: String,
+    pub up_name: String,
+    /// 观看时间戳（秒）
+    pub view_at: u64,
+    /// 已观看进度（秒）
+    pub progress_secs: u32,
+    pub duration_secs: u32,
+}
+
+/// 稍后再看视频（来自 historytoview toview_list）
+#[derive(Clone)]
+pub struct ToViewItemModel {
+    pub bvid: String,
+    pub title: String,
+    pub cover: String,
+    pub up_name: String,
+    pub duration_secs: u32,
+    pub view: u64,
+    /// 已观看进度（秒；0 = 未开始）
+    pub progress_secs: u32,
+}
+
+/// 时间戳 → 相对时间（"今天" / "x天前" / "x个月前" / "x年前"）
+pub fn fmt_relative(secs: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = now.saturating_sub(secs) / 86_400;
+    if days == 0 {
+        "今天".to_string()
+    } else if days < 30 {
+        format!("{days}天前")
+    } else if days < 365 {
+        format!("{}个月前", days / 30)
+    } else {
+        format!("{}年前", days / 365)
+    }
+}

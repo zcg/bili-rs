@@ -120,6 +120,8 @@ pub fn is_logged_in() -> bool {
 pub struct LoginUser {
     pub uname: String,
     pub face: String,
+    /// B站用户 mid（查询收藏夹等接口需要）
+    pub mid: u64,
 }
 
 /// 拉取当前登录用户信息（nav 接口）
@@ -136,6 +138,7 @@ pub fn nav() -> Result<Option<LoginUser>, String> {
             Some(LoginUser {
                 uname: nav.uname.unwrap_or_default(),
                 face: nav.face.unwrap_or_default(),
+                mid: nav.mid.map(|m| m.get()).unwrap_or(0),
             })
         } else {
             None

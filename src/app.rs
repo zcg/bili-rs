@@ -9,11 +9,14 @@ use std::time::Duration;
 
 use windows_reactor::*;
 
-use crate::model::{FeedItem, SearchResultItem};
+use crate::model::{
+    FavFolderModel, FavVideoModel, FeedItem, HistoryItemModel, SearchResultItem, ToViewItemModel,
+};
 use crate::player_window;
 use crate::service;
 use crate::service::auth::LoginUser;
 use crate::ui;
+use crate::ui::me::MeView;
 
 /// 背景材质名 → 选项（持久化恢复）
 fn backdrop_from_name(name: &str) -> ui::settings::BackdropOption {
@@ -89,6 +92,23 @@ pub fn app(cx: &mut RenderCx) -> Element {
         },
         (logged_in.0,),
     );
+
+    // 我的页多视图（概览 / 历史 / 收藏 / 收藏详情 / 稍后再看）：
+    // 子视图切换时按需拉取各自数据；重试计数递增触发重新拉取。
+    let me_view = cx.use_state(MeView::Overview);
+    let me_folders = cx.use_ref(Arc::new(Mutex::new(Vec::<FavFolderModel>::new())));
+    let me_fav_videos = cx.use_ref(Arc::new(Mutex::new(Vec::<FavVideoModel>::new())));
+    // 当前打开的收藏夹 (media_id, title)
+    let me_fav_cur = cx.use_ref(Arc::new(Mutex::new((0u64, String::new()))));
+    let me_history = cx.use_ref(Arc::new(Mutex::new(Vec::<HistoryItemModel>::new())));
+    let me_toview = cx.use_ref(Arc::new(Mutex::new(Vec::<ToViewItemModel>::new())));
+    let me_error = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
+    // fire 通道读当前视图（effect 闭包每次运行 clone 最新快照）
+    let me_cur_view = cx.use_ref(Arc::new(Mutex::new(MeView::Overview)));
+    // 重试计数：递增触发 effect 重新拉取当前视图数据
+    let me_refresh = cx.use_ref(Arc::new(Mutex::new(0u32)));
+    let (me_mutation, me_trigger) = cx.use_mutation::<()>();
+    let me_hover = cx.use_state(None::<usize>);
 
     // CDN 测速结果 + 请求开关 + 选择版本
     let cdn_speeds = cx.use_ref(Arc::new(Mutex::new(Vec::<(String, f64)>::new())));
@@ -219,6 +239,65 @@ pub fn app(cx: &mut RenderCx) -> Element {
                         }
                         drop(guard);
                         *total2.lock().unwrap() = t;
+                        *err2.lock().unwrap() = None;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        *err2.lock().unwrap() = Some(e.clone());
+                        Err(e)
+                    }
+                }
+            });
+        }
+    });
+
+    // 我的页：子视图切换 / 重试时拉取对应数据（未登录视图由 UI 拦截）
+    cx.use_effect((me_view.0.clone(), *me_refresh.borrow().lock().unwrap()), {
+        let view = me_view.0.clone();
+        let cur_view = me_cur_view.borrow().clone();
+        let folders = me_folders.borrow().clone();
+        let fav_videos = me_fav_videos.borrow().clone();
+        let fav_cur = me_fav_cur.borrow().clone();
+        let history = me_history.borrow().clone();
+        let toview = me_toview.borrow().clone();
+        let err = me_error.borrow().clone();
+        let trig = me_trigger.clone();
+        move || {
+            *cur_view.lock().unwrap() = view.clone();
+            let v = view.clone();
+            let folders2 = folders.clone();
+            let fav_videos2 = fav_videos.clone();
+            let fav_cur2 = fav_cur.clone();
+            let history2 = history.clone();
+            let toview2 = toview.clone();
+            let err2 = err.clone();
+            let trig2 = trig.clone();
+            trig2.fire(move || {
+                let result: std::result::Result<(), String> = match &v {
+                    MeView::Overview => Ok(()),
+                    MeView::History => service::fav::history_list()
+                        .map(|list| *history2.lock().unwrap() = list),
+                    MeView::Favorites => {
+                        let mid = service::auth::nav()?.map(|u| u.mid).unwrap_or(0);
+                        if mid == 0 {
+                            return Err("未获取到登录用户信息".to_string());
+                        }
+                        service::fav::fav_folders(mid)
+                            .map(|list| *folders2.lock().unwrap() = list)
+                    }
+                    MeView::FavDetail => {
+                        let media_id = fav_cur2.lock().unwrap().0;
+                        if media_id == 0 {
+                            return Err("收藏夹无效".to_string());
+                        }
+                        service::fav::fav_folder_videos(media_id)
+                            .map(|list| *fav_videos2.lock().unwrap() = list)
+                    }
+                    MeView::ToView => service::fav::toview_list()
+                        .map(|list| *toview2.lock().unwrap() = list),
+                };
+                match result {
+                    Ok(()) => {
                         *err2.lock().unwrap() = None;
                         Ok(())
                     }
@@ -396,6 +475,19 @@ pub fn app(cx: &mut RenderCx) -> Element {
         Route::Me => vstack((group(vec![ui::me::me_ui(
             logged_in.0,
             me_acct.clone(),
+            me_view.0.clone(),
+            me_folders.borrow().lock().unwrap().clone(),
+            me_fav_videos.borrow().lock().unwrap().clone(),
+            me_fav_cur.borrow().lock().unwrap().1.clone(),
+            me_history.borrow().lock().unwrap().clone(),
+            me_toview.borrow().lock().unwrap().clone(),
+            me_error.borrow().lock().unwrap().clone(),
+            matches!(&me_mutation, MutationState::Loading),
+            me_hover.0,
+            {
+                let set = me_hover.1.clone();
+                move |h: Option<usize>| set.call(h)
+            },
             {
                 let set_open = login_open.1.clone();
                 move || set_open.call(true)
@@ -410,6 +502,38 @@ pub fn app(cx: &mut RenderCx) -> Element {
             {
                 let set_route = set_route.clone();
                 move || set_route.call(Route::Settings)
+            },
+            {
+                // 点击历史/收藏/稍后再看视频 → 打开独立播放窗口
+                move |bvid: String| {
+                    player_window::open_player_window(bvid);
+                }
+            },
+            {
+                // 点击收藏夹 → 记录 (media_id, title) 并进入收藏详情
+                let set_view = me_view.1.clone();
+                let cur = me_fav_cur.borrow().clone();
+                move |id: u64, title: String| {
+                    *cur.lock().unwrap() = (id, title);
+                    set_view.call(MeView::FavDetail);
+                }
+            },
+            {
+                // 子页返回概览
+                let set_view = me_view.1.clone();
+                move || set_view.call(MeView::Overview)
+            },
+            {
+                // 子页加载失败重试：递增计数触发 effect 重新拉取
+                let refresh = me_refresh.borrow().clone();
+                move || {
+                    *refresh.lock().unwrap() += 1;
+                }
+            },
+            {
+                // 概览功能卡导航到子视图
+                let set_view = me_view.1.clone();
+                move |v: MeView| set_view.call(v)
             },
         )]),))
         .with_key("page:me")
@@ -484,7 +608,12 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 let set_route = route.1.clone();
                 move |tag: String| match tag.as_str() {
                     "home" => set_route.call(Route::Home),
-                    "me" => set_route.call(Route::Me),
+                    "me" => {
+                        // 重新进入"我的"回到概览（子视图状态保留，再进时展示）
+                        let set_me_view = me_view.1.clone();
+                        set_me_view.call(MeView::Overview);
+                        set_route.call(Route::Me);
+                    }
                     "settings" => set_route.call(Route::Settings),
                     _ => {}
                 }

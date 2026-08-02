@@ -9,6 +9,7 @@ use bpi_rs::BpiClient;
 
 pub mod auth;
 pub mod comment;
+pub mod fav;
 pub mod video;
 
 pub struct Service {
