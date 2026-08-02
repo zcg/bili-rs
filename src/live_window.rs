@@ -616,10 +616,18 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
     .spacing(14.0)
     .horizontal_alignment(HorizontalAlignment::Stretch);
 
-    vstack((header, video_area, control_bar))
-        .spacing(12.0)
-        .padding(16.0)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .vertical_alignment(VerticalAlignment::Stretch)
-        .into()
+    // grid rows [Auto, Star, Auto]：视频区 Star 行填满剩余高度。不能用 vstack
+    // （StackPanel 主轴不拉伸子元素）——SwapChainPanel desired 高为 0，overlay
+    // 变 Empty 时视频区会塌缩到 0/1px（画面消失），与 player_window 同坑。
+    grid((
+        header.grid_row(0),
+        video_area.grid_row(1),
+        control_bar.grid_row(2),
+    ))
+    .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+    .row_spacing(12.0)
+    .padding(16.0)
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .vertical_alignment(VerticalAlignment::Stretch)
+    .into()
 }
