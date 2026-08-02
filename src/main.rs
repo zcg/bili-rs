@@ -57,6 +57,18 @@ pub fn diag(msg: impl AsRef<str>) {
     }
 }
 
+/// 窗口（任务栏/标题栏）图标：build.rs 已把 resources/bilibili.ico 嵌入 exe 资源
+/// （那是「exe 文件图标」，资源管理器可见）。WinUI 3 窗口的任务栏/标题栏默认用
+/// 自己的默认图标，需运行时 AppWindow.SetIcon(.ico 路径) 显式设置。
+/// 这里把图标字节编译期内嵌，启动时解出到 %TEMP%——exe 自包含，不依赖
+/// resources/ 目录在运行目录存在；每次启动覆盖，重建后新图标立即生效。
+fn extract_window_icon() -> String {
+    const ICON_BYTES: &[u8] = include_bytes!("../resources/bilibili.ico");
+    let path = std::env::temp_dir().join("bili-rs-icon.ico");
+    let _ = std::fs::write(&path, ICON_BYTES);
+    path.to_string_lossy().into_owned()
+}
+
 fn main() -> windows_core::Result<()> {
     // 诊断日志：直接落盘 %TEMP%\bili-rs-diag.log（不依赖 stderr 重定向——GUI
     // 无控制台、SetStdHandle 可能失效导致 eprintln 丢弃）。启动清空，保持文件
@@ -101,6 +113,8 @@ fn main() -> windows_core::Result<()> {
     let saved = crate::cdn::backdrop_name();
     let mut app = App::new()
         .title("Bili-rs")
+        // 窗口图标（任务栏/标题栏）：解出内嵌的官方图标到 %TEMP% 后交给 reactor
+        .icon(extract_window_icon())
         // 初始尺寸 = 显示器工作区 70%（reactor 自动居中，维持屏幕长宽比）
         .inner_size_ratio(0.7, 0.7);
     match saved.as_str() {
