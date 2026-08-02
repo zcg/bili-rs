@@ -1,8 +1,11 @@
 //! 封面图片磁盘缓存：网络封面首次下载后落盘，使用过程中直接读本地文件，
 //! 避免每次刷新/切页都重新走网络加载。启动时清理超过保留期的旧缓存。
+//! 下载走固定并发数工作队列（单线程逐个下载首屏会明显变慢），下载完成
+//! 可挂 `on_done` 回调通知 UI 重渲染（把网络 URI 换成本地 file:// 秒开）。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// 封面缓存保留期（天）：超过此天数未改动的缓存文件在启动时被删除。
 /// 使用过程中缓存全程保留；只在"定时清除/下次启动"两个时机清理。
@@ -67,22 +70,49 @@ pub fn local_uri(url: &str) -> Option<String> {
     }
 }
 
-/// 后台线程逐个下载缺失封面到缓存。主线程调用，收集后立即返回，不阻塞 UI。
+/// 后台线程并发下载缺失封面到缓存（默认 6 并发）。主线程调用，收集后立即返回。
+/// 下载完成（或全部命中缓存）后在后台线程调用 `on_done`——用于通知 UI 重渲染
+/// 换本地 URI，需保证回调里只做 Send 安全的操作（如 fire 一个 mutation）。
 pub fn ensure_cached(urls: Vec<String>) {
+    ensure_cached_with(urls, None);
+}
+
+/// 同 [`ensure_cached`]，但下载全部结束后执行 `on_done`（后台线程）。
+pub fn ensure_cached_with(urls: Vec<String>, on_done: Option<Box<dyn Fn() + Send + 'static>>) {
     let pending: Vec<String> = urls
         .into_iter()
         .filter(|u| !path_for(u).is_file())
         .collect();
     if pending.is_empty() {
+        if let Some(f) = on_done {
+            f();
+        }
         return;
     }
     std::thread::spawn(move || {
         let svc = crate::service::Service::get();
-        for url in pending {
-            download_one(&svc, &url);
+        let queue = Arc::new(Mutex::new(VecDeque::from(pending)));
+        // 固定并发下载：封面 CDN 单个连接慢，串行逐个拖首屏明显更慢
+        std::thread::scope(|scope| {
+            for _ in 0..DOWNLOAD_CONCURRENCY {
+                let queue = queue.clone();
+                scope.spawn(move || loop {
+                    let url = { queue.lock().unwrap().pop_front() };
+                    match url {
+                        Some(url) => download_one(&svc, &url),
+                        None => break,
+                    }
+                });
+            }
+        });
+        if let Some(f) = on_done {
+            f();
         }
     });
 }
+
+/// 封面下载并发数
+const DOWNLOAD_CONCURRENCY: usize = 6;
 
 /// 单个封面下载：走 BpiClient（自动带 B 站默认请求头）
 fn download_one(svc: &crate::service::Service, url: &str) {

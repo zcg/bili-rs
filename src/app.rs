@@ -57,6 +57,9 @@ pub fn app(cx: &mut RenderCx) -> Element {
     // 首屏是否已加载（防切走再切回重复拉首屏）
     let feed_init = cx.use_ref(Arc::new(Mutex::new(false)));
     let (feed_mutation, feed_trigger) = cx.use_mutation::<()>();
+    // 封面缓存完成信号：后台并发下载完本页封面后 fire → UI 重渲染，
+    // home_ui 重新读 local_uri 命中的 file://（避免 WinUI 网络栈加载慢）
+    let (_cover_mutation, cover_trigger) = cx.use_mutation::<()>();
     // 首页滚动交互共享状态（on_view_changed 事件只在 ScrollViewer 首次 mount
     // 注册一次，回调须读共享值而非捕获 bool 快照，否则分页/贴顶判断失效）
     let feed_loading = cx.use_ref(Arc::new(Mutex::new(false)));
@@ -140,6 +143,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
         let refresh_flag = feed_refresh.borrow().clone();
         let break_time = feed_break_time.borrow().clone();
         let trig = feed_trigger.clone();
+        let ctrig = cover_trigger.clone();
         move || {
             // 每次调用克隆局部副本再交给内层闭包：内层 move 捕获局部，外层
             // 环境只被借用（clone 读取），外层因此实现 Fn 而非 FnOnce。
@@ -150,14 +154,20 @@ pub fn app(cx: &mut RenderCx) -> Element {
             let refresh_flag = refresh_flag.clone();
             let break_time = break_time.clone();
             let trig = trig.clone();
+            let ctrig = ctrig.clone();
             trig.fire(move || {
                 let is_refresh = *refresh_flag.lock().unwrap();
                 let (fresh_idx, fetch_row) = *cursor.lock().unwrap();
                 match service::video::feed_page(fresh_idx, fetch_row) {
                     Ok(list) => {
-                        // 后台预下载本页封面到磁盘缓存：下次渲染直接读本地文件
-                        crate::img_cache::ensure_cached(
+                        // 后台并发预下载本页封面到磁盘缓存；完成后 fire 触发首页
+                        // 重渲染，把 Image 从网络 URI 换成本地 file://（秒开）。
+                        crate::img_cache::ensure_cached_with(
                             list.iter().map(|it| it.cover.clone()).collect(),
+                            Some(Box::new(move || {
+                                let t = ctrig.clone();
+                                t.fire(|| Ok(()));
+                            })),
                         );
                         let mut guard = feed.lock().unwrap();
                         if is_refresh {
