@@ -73,6 +73,11 @@ pub fn home_ui(
     // 下拉刷新（RefreshContainer）：共享槽位存 deferral，app 异步刷新完成后 complete()
     pull_deferral: Arc<Mutex<Option<RefreshDeferral>>>,
     is_loading: Arc<Mutex<bool>>,
+    // 当前滚动 offset（on_view_changed 写入、on_pointer_wheel 判断"贴顶"）。
+    // 事件回调只首次 mount 注册，须读共享 Arc 而非捕获快照。
+    offset_shared: Arc<Mutex<f64>>,
+    // 顶部"正在刷新"指示条可见性（app.rs 触发刷新时置 true，异步完成置 false）
+    pull_visible: bool,
     hover: Option<usize>,
     set_hover: impl Fn(Option<usize>) + Clone + 'static,
 ) -> Element {
@@ -122,18 +127,53 @@ pub fn home_ui(
         None => masonry_columns(cols, cover_height, &items, 0, on_open.clone(), hover, set_hover.clone()),
     };
 
+    // 下拉刷新浮窗构造在下方 sv 之后（grid 叠放、悬浮于内容上方）。
     // 无限滚动：接近底部加载下一页。加载中（is_loading）忽略防连发。
     // is_loading 用共享 Arc<Mutex> 动态读取：on_view_changed 事件只在
     // ScrollViewer 首次 mount 注册一次，闭包若捕获 bool 快照会永久拦截分页。
     // 刷新不监听滚轮（滚轮只负责上下平滑浏览）；刷新仅两种方式：
     // 1. RefreshContainer 手势下拉  2. 主窗口右下角浮动刷新按钮。
-    let sv = scroll_viewer(content)
+    // （追加）3. 滚轮贴顶向上滚（on_pointer_wheel，鼠标用户可触发）。
+    //
+    // on_pointer_wheel 挂在内容 vstack 上而非 ScrollViewer：ScrollViewer 处理
+    // 滚轮滚动时会标记路由事件 Handled，普通注册（handledEventsToo=false）在
+    // ScrollViewer 层收不到；内容层在冒泡路径中先于 ScrollViewer，可正常收到。
+    // 透明背景确保整个内容区命中指针测试（否则空白处事件穿透，滚轮收不到）。
+    let inner = vstack((content,))
+        .spacing(0.0)
+        .background(Color {
+            a: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+        })
+        .on_pointer_wheel({
+            let on_refresh = on_refresh.clone();
+            let loading = is_loading.clone();
+            let offset_sh = offset_shared.clone();
+            move |info: PointerEventInfo| {
+                // 贴顶（offset≈0）且滚轮向上滚（下拉方向）→ 触发下拉刷新
+                let loading_now = *loading.lock().unwrap();
+                if loading_now {
+                    return;
+                }
+                let offset = *offset_sh.lock().unwrap();
+                if offset <= 0.5 && info.mouse_wheel_delta > 0 {
+                    on_refresh();
+                }
+            }
+        });
+    let sv = scroll_viewer(inner)
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
         .padding(16.0)
         .on_view_changed({
             let load_more = load_more.clone();
             let loading = is_loading.clone();
+            let offset_sh = offset_shared.clone();
             move |offset, scrollable| {
+                // 写回共享 offset：on_pointer_wheel 需要判断"贴顶"触发下拉刷新，
+                // 而 ViewChanged 是唯一能拿到 offset 的地方
+                *offset_sh.lock().unwrap() = offset;
                 if *loading.lock().unwrap() {
                     return;
                 }
@@ -142,15 +182,52 @@ pub fn home_ui(
                 }
             }
         })
-        // 填满 NavigationView 内容区（外层 app.rs grid 保证 Stretch 生效，
-        // 否则高度=内容高度，不满一屏时无法滚动/分页）
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch);
+
+    // 悬浮刷新浮窗：不占位、悬浮于内容上方（grid 叠放同 cell）。平时
+    // opacity=0 + is_hit_test_visible(false) → 完全隐形且指针穿透（不挡滚轮
+    // 滚动与贴顶刷新）；触发刷新时 opacity 淡入 + ProgressRing 转圈动画；
+    // 刷新完成（app.rs 置 pull_visible=false）淡出收回。只在触发刷新时出现。
+    let pull_floating: Element = border(
+        hstack((
+            ProgressRing::indeterminate()
+                .width(20.0)
+                .height(20.0)
+                .foreground(BILI_PINK),
+            text_block("正在刷新…")
+                .font_size(13.0)
+                .foreground(TEXT_SECONDARY),
+        ))
+        .spacing(10.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center),
+    )
+    .background(Color {
+        a: 200,
+        r: 0x16,
+        g: 0x16,
+        b: 0x1C,
+    })
+    .corner_radius(20.0)
+    .height(40.0)
+    .margin(Thickness {
+        left: 0.0,
+        top: 16.0,
+        right: 0.0,
+        bottom: 0.0,
+    })
+    .opacity(if pull_visible { 1.0 } else { 0.0 })
+    .with_opacity_transition(Duration::from_millis(180))
+    .is_hit_test_visible(false)
+    .horizontal_alignment(HorizontalAlignment::Center)
+    .vertical_alignment(VerticalAlignment::Top)
+    .into();
 
     // 真·下拉刷新（RefreshContainer，Windows App SDK 原生手势）：手势下拉触发
     // 回调——先存 deferral 保持"刷新中"指示器，再触发 on_refresh()；app 异步
     // 拉完数据后 complete() 收回指示器。保留原有滚轮贴顶刷新（鼠标无触摸屏）。
-    RefreshContainer::new(sv)
+    let pull_scroll: Element = RefreshContainer::new(sv)
         .pull_direction(RefreshPullDirection::TopToBottom)
         .on_refresh_requested({
             let on_refresh = on_refresh.clone();
@@ -164,7 +241,18 @@ pub fn home_ui(
         })
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
-        .into()
+        .into();
+
+    // 浮窗叠放在滚动区之上（同 grid cell）：内容照常滚动，浮窗悬浮固定不随动。
+    grid((
+        pull_scroll.grid_column(0).grid_row(0),
+        pull_floating.grid_column(0).grid_row(0),
+    ))
+    .columns([GridLength::STAR])
+    .rows([GridLength::STAR])
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .vertical_alignment(VerticalAlignment::Stretch)
+    .into()
 }
 
 /// 瀑布流（Masonry）网格：每张卡插入当前"最矮"的列，标题行数不同的卡

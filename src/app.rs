@@ -19,6 +19,10 @@ use crate::service::auth::LoginUser;
 use crate::ui;
 use crate::ui::me::MeView;
 
+/// 首页首屏合并拉取页数：瀑布流需要内容远超一屏才可滚动/分页。
+/// 每页约 12 条，5 页 = 60 条（4 列下约 15 行，远超窗口高度）。
+const HOME_FIRST_PAGES: u32 = 5;
+
 /// 背景材质名 → 选项（持久化恢复）
 fn backdrop_from_name(name: &str) -> ui::settings::BackdropOption {
     match name {
@@ -68,6 +72,11 @@ pub fn app(cx: &mut RenderCx) -> Element {
     // 下拉刷新（RefreshContainer）：home_ui 回调存入 deferral，异步刷新完成
     // 后 fire 线程 complete() 收回指示器
     let feed_pull = cx.use_ref(Arc::new(Mutex::new(None::<windows_reactor::RefreshDeferral>)));
+    // 顶部"正在刷新"指示条可见性（滚轮贴顶下拉 / 右下角按钮触发时弹出动画）
+    let feed_pull_visible = cx.use_state(false);
+    // 首页 ScrollViewer 当前滚动 offset（on_view_changed 写入、on_pointer_wheel
+    // 读取判断"贴顶"；事件回调捕获共享 Arc 避免快照过期）
+    let feed_offset = cx.use_ref(Arc::new(Mutex::new(0.0)));
 
     // 搜索数据（keyword 驱动；切走再切回保留上次结果）
     let search_keyword = cx.use_state(String::new());
@@ -169,7 +178,30 @@ pub fn app(cx: &mut RenderCx) -> Element {
             trig.fire(move || {
                 let is_refresh = *refresh_flag.lock().unwrap();
                 let (fresh_idx, fetch_row) = *cursor.lock().unwrap();
-                match service::video::feed_page(fresh_idx, fetch_row) {
+                // 首屏（游标 (1,1)）一次拉多页合并：瀑布流需要内容远超一屏，
+                // 否则 ScrollViewer scrollable=0 → 滚轮无效、分页永不触发。
+                let is_first = !is_refresh && (fresh_idx, fetch_row) == (1, 1);
+                let fetched: std::result::Result<Vec<FeedItem>, String> = if is_first {
+                    let mut acc = Vec::new();
+                    let mut fatal = None;
+                    for page in 0..HOME_FIRST_PAGES {
+                        match service::video::feed_page(1 + page * 12, 1) {
+                            Ok(mut l) => acc.append(&mut l),
+                            Err(e) => {
+                                fatal = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if acc.is_empty() {
+                        Err(fatal.unwrap_or_else(|| "首屏加载失败".to_string()))
+                    } else {
+                        Ok(acc)
+                    }
+                } else {
+                    service::video::feed_page(fresh_idx, fetch_row)
+                };
+                match fetched {
                     Ok(list) => {
                         // 后台并发预下载本页封面到磁盘缓存；完成后 fire 触发首页
                         // 重渲染，把 Image 从网络 URI 换成本地 file://（秒开）。
@@ -292,11 +324,15 @@ pub fn app(cx: &mut RenderCx) -> Element {
     cx.use_effect(feed_mutation.clone(), {
         let pull = feed_pull.borrow().clone();
         let state = feed_mutation.clone();
+        let set_visible = feed_pull_visible.1.clone();
         move || {
             let done = matches!(state, MutationState::Success(_))
                 || matches!(state, MutationState::Error(_));
-            if done && let Some(d) = pull.lock().unwrap().take() {
-                d.complete();
+            if done {
+                set_visible.call(false);
+                if let Some(d) = pull.lock().unwrap().take() {
+                    d.complete();
+                }
             }
         }
     });
@@ -508,20 +544,25 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 {
                     // 下拉刷新（贴顶向上滚轮触发，与右下角刷新按钮同逻辑）：
                     // 设刷新标志 + fire——PiliPlus 式：新推荐整体置顶、旧内容续尾、
-                    // 交界插"上次看到这里"分隔卡，分页游标重置
+                    // 交界插"上次看到这里"分隔卡，分页游标重置。同时弹出顶部
+                    // "正在刷新"指示条（滚轮/分隔卡点击共用），异步完成后收起。
                     let fire = fire_feed.clone();
                     let refresh_flag = feed_refresh.borrow().clone();
                     let loading = matches!(&feed_mutation, MutationState::Loading);
+                    let set_visible = feed_pull_visible.1.clone();
                     move || {
                         if loading {
                             return; // 加载中忽略，防连发
                         }
                         *refresh_flag.lock().unwrap() = true;
+                        set_visible.call(true);
                         fire();
                     }
                 },
                 feed_pull.borrow().clone(),
                 feed_loading.borrow().clone(),
+                feed_offset.borrow().clone(),
+                feed_pull_visible.0,
                 home_hover.0,
                 {
                     let set = home_hover.1.clone();
@@ -726,8 +767,14 @@ pub fn app(cx: &mut RenderCx) -> Element {
     ];
 
     // 自定义标题栏 + NavigationView 主体 + FPS 面板（右下角）
-    let main_content: Element = vstack((
-        TitleBar::new("Bili-rs").back_button_visible(false),
+    // 必须用 grid 双行（Auto/STAR）而非 vstack：vstack 沿垂直方向给子元素无限
+    // 高度约束，NavigationView 高度=内容高度 → Content 区塌陷 → ScrollViewer
+    // 被内容撑开、scrollable=0，首页永远滚不动。STAR 行给有限高约束，NavigationView
+    // 填满窗口剩余高度，Content 区内的 ScrollViewer 才能滚动/分页。
+    let main_content: Element = grid((
+        TitleBar::new("Bili-rs")
+            .back_button_visible(false)
+            .grid_row(0),
         NavigationView::new(menu_items, content)
             .selected_tag(selected_tag)
             .on_selection_changed({
@@ -764,8 +811,13 @@ pub fn app(cx: &mut RenderCx) -> Element {
             .pane_display_mode(NavigationViewPaneDisplayMode::Left)
             .open_pane_length(200.0)
             .settings_visible(false)
-            .back_button_visible(false),
+            .back_button_visible(false)
+            .grid_row(1)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch),
     ))
+    .columns([GridLength::STAR])
+    .rows([GridLength::Auto, GridLength::STAR])
     .into();
     let fps_overlay: Element = border(
         text_block(&fps_text.0)
@@ -843,11 +895,13 @@ pub fn app(cx: &mut RenderCx) -> Element {
             .on_tapped({
                 let fire = fire_feed.clone();
                 let refresh_flag = feed_refresh.borrow().clone();
+                let set_visible = feed_pull_visible.1.clone();
                 move || {
                     if loading {
                         return; // 加载中忽略点击，防止连发刷新
                     }
                     *refresh_flag.lock().unwrap() = true;
+                    set_visible.call(true); // 弹出悬浮刷新浮窗（与滚轮/分隔卡一致）
                     fire();
                 }
             })
