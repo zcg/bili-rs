@@ -7,6 +7,7 @@
 //! 登录成功：cookie 已由 service::auth 持久化并注入运行时 client，
 //! 通过 `on_logged_in` 通知 app 刷新登录态，随后自动关闭弹窗。
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows_reactor::*;
@@ -199,13 +200,163 @@ pub fn login_dialog(
         }
     });
 
+    // ===================== 短信登录（APP 接口 + AppSigner 签名） =====================
+    // 输入非受控（值存 use_ref，渲染读；发送/登录 mutation 触发重渲染时读最新）
+    let sms_tab = cx.use_state(false);
+    let sms_phone = cx.use_ref(Arc::new(Mutex::new(String::new())));
+    let sms_code = cx.use_ref(Arc::new(Mutex::new(String::new())));
+    // 发码返回的 captcha_key（登录接口需要；后台线程写入）
+    let sms_captcha = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
+    let sms_send_req = cx.use_state(0u32);
+    let (sms_send_mutation, sms_send_trigger) = cx.use_mutation::<()>();
+    let sms_login_req = cx.use_state(0u32);
+    let (sms_login_mutation, sms_login_trigger) = cx.use_mutation::<()>();
+
+    // 获取验证码（后台线程）：成功后 captcha_key 写入共享槽
+    cx.use_effect(sms_send_req.0, {
+        let phone = sms_phone.borrow().clone();
+        let captcha = sms_captcha.borrow().clone();
+        let trig = sms_send_trigger.clone();
+        move || {
+            if sms_send_req.0 == 0 {
+                return;
+            }
+            let tel = phone.lock().unwrap().clone();
+            if tel.trim().is_empty() {
+                return;
+            }
+            let c = captcha.clone();
+            let t = trig.clone();
+            t.fire(move || match service::auth::sms_send_code(&tel) {
+                Ok(key) => {
+                    *c.lock().unwrap() = Some(key);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            });
+        }
+    });
+
+    // 短信登录（后台线程）：成功 → mutation Success → UI effect 关弹窗
+    cx.use_effect(sms_login_req.0, {
+        let phone = sms_phone.borrow().clone();
+        let code = sms_code.borrow().clone();
+        let captcha = sms_captcha.borrow().clone();
+        let trig = sms_login_trigger.clone();
+        move || {
+            if sms_login_req.0 == 0 {
+                return;
+            }
+            let tel = phone.lock().unwrap().clone();
+            let cd = code.lock().unwrap().clone();
+            let Some(key) = captcha.lock().unwrap().clone() else {
+                return;
+            };
+            let t = trig.clone();
+            t.fire(move || service::auth::sms_login(&tel, &cd, &key));
+        }
+    });
+
+    // 登录成功 → 通知 app 刷新登录态并关弹窗（UI 线程）
+    cx.use_effect(sms_login_mutation.clone(), {
+        let on_close = on_close.clone();
+        let on_logged_in = on_logged_in.clone();
+        let sm = sms_login_mutation.clone();
+        move || {
+            if matches!(&sm, MutationState::Success(_)) {
+                on_logged_in();
+                on_close();
+            }
+        }
+    });
+
     // 弹窗关闭 → 渲染 Empty（hooks 已全部调用）
     if !open {
         return Element::Empty;
     }
 
     // ===================== 弹窗内容 =====================
-    let body: Element = match &phase.0 {
+    // 短信登录 tab 输入（非受控：值存 use_ref，mutation 触发重渲染时读最新）
+    let sms_phone_val = sms_phone.borrow().lock().unwrap().clone();
+    let sms_code_val = sms_code.borrow().lock().unwrap().clone();
+    let sms_send_btn = match &sms_send_mutation {
+        MutationState::Loading => "发送中…".to_string(),
+        MutationState::Success(_) => "已发送".to_string(),
+        _ => "获取验证码".to_string(),
+    };
+    let sms_login_btn = match &sms_login_mutation {
+        MutationState::Loading => "登录中…".to_string(),
+        MutationState::Success(_) => "✓ 登录成功".to_string(),
+        _ => "登录".to_string(),
+    };
+    // 发送/登录错误（优先显示登录错误）
+    let sms_err = match &sms_login_mutation {
+        MutationState::Error(e) => Some(e.clone()),
+        _ => match &sms_send_mutation {
+            MutationState::Error(e) => Some(e.clone()),
+            _ => None,
+        },
+    };
+    let sms_body: Element = vstack((
+        text_block("中国大陆手机号（短信登录可能触发人机验证，届时请用扫码）")
+            .font_size(11.0)
+            .foreground(TEXT_SECONDARY)
+            .wrap(),
+        text_box(sms_phone_val)
+            .placeholder_text("手机号")
+            .on_text_changed({
+                let input = sms_phone.borrow().clone();
+                move |s: String| *input.lock().unwrap() = s
+            }),
+        hstack((
+            text_box(sms_code_val)
+                .placeholder_text("验证码")
+                .on_text_changed({
+                    let input = sms_code.borrow().clone();
+                    move |s: String| *input.lock().unwrap() = s
+                })
+                .horizontal_alignment(HorizontalAlignment::Stretch),
+            button(sms_send_btn)
+                .enabled(!matches!(sms_send_mutation, MutationState::Loading))
+                .on_click({
+                    let set_req = sms_send_req.1.clone();
+                    let req = sms_send_req.0;
+                    move || set_req.call(req + 1)
+                }),
+        ))
+        .spacing(8.0),
+        button(sms_login_btn)
+            .enabled(!matches!(sms_login_mutation, MutationState::Loading))
+            .on_click({
+                let set_req = sms_login_req.1.clone();
+                let req = sms_login_req.0;
+                move || set_req.call(req + 1)
+            })
+            .horizontal_alignment(HorizontalAlignment::Stretch),
+        // 状态提示（发送成功 / 错误）
+        match sms_err {
+            Some(e) => text_block(e).font_size(12.0).foreground(BILI_PINK).wrap().into(),
+            None => {
+                if matches!(sms_send_mutation, MutationState::Success(_)) {
+                    text_block("验证码已发送，5 分钟内有效")
+                        .font_size(12.0)
+                        .foreground(TEXT_SECONDARY)
+                        .into()
+                } else {
+                    Element::Empty
+                }
+            }
+        },
+    ))
+    .spacing(10.0)
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .into();
+
+    // 二维码 body（扫码 tab）或 短信 body（短信 tab）
+    let body: Element = if sms_tab.0 {
+        sms_body
+    } else {
+        match &phase.0 {
         Phase::Closed => Element::Empty,
         Phase::Generating => vstack((
             ProgressRing::indeterminate().width(48.0).height(48.0),
@@ -261,6 +412,7 @@ pub fn login_dialog(
         .spacing(12.0)
         .horizontal_alignment(HorizontalAlignment::Center)
         .into(),
+        }
     };
 
     // 遮罩 + 居中卡片（grid 叠放，最后者最上层）
@@ -277,7 +429,7 @@ pub fn login_dialog(
     let card: Element = border(
         vstack((
             hstack((
-                text_block("扫码登录")
+                text_block(if sms_tab.0 { "短信登录" } else { "扫码登录" })
                     .font_size(18.0)
                     .bold()
                     .foreground(TEXT_PRIMARY),
@@ -290,6 +442,31 @@ pub fn login_dialog(
             ))
             .spacing(120.0)
             .horizontal_alignment(HorizontalAlignment::Stretch),
+            // 登录方式切换：扫码 / 短信
+            hstack((
+                {
+                    let mut b = button("扫码登录");
+                    if !sms_tab.0 {
+                        b = b.accent();
+                    }
+                    b.on_click({
+                        let set_tab = sms_tab.1.clone();
+                        move || set_tab.call(false)
+                    })
+                },
+                {
+                    let mut b = button("短信登录");
+                    if sms_tab.0 {
+                        b = b.accent();
+                    }
+                    b.on_click({
+                        let set_tab = sms_tab.1.clone();
+                        move || set_tab.call(true)
+                    })
+                },
+            ))
+            .spacing(8.0)
+            .horizontal_alignment(HorizontalAlignment::Center),
             body,
             caption("登录后可观看 1080P 高清视频")
                 .foreground(TEXT_SECONDARY)

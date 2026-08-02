@@ -6,7 +6,10 @@
 
 use std::path::PathBuf;
 
-use bpi_rs::login::LoginQrPollParams;
+use bpi_rs::login::{
+    LoginAppSmsCodeParams, LoginAppSmsLoginParams, LoginQrPollParams, login_session_id,
+};
+use bpi_rs::AppSigner;
 
 use super::Service;
 
@@ -88,9 +91,117 @@ pub fn qr_poll(qrcode_key: &str) -> Result<QrPollState, String> {
     })
 }
 
+// ===================== 短信验证码登录（APP 端接口 + AppSigner 签名） =====================
+// 需登录的 B 站 APP 接口走 appkey/ts/sign 签名（PiliPlus 同款 Android 密钥）。
+// 流程：misc 取 buvid → app_sms_code 发验证码（返回 captcha_key）→
+// login_with_app_sms 用验证码换取 cookie。B 站对短信登录常强制人机验证，
+// 触发时（recaptcha_url 非空）直接提示改用扫码登录。
+
+/// 中国大陆手机区号代码（B 站 app_sms 的 cid 参数）
+const SMS_CID: &str = "86";
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 获取设备 buvid（app 短信接口的 buvid/buvid3 参数）
+async fn fetch_buvid(service: &Service) -> Result<String, String> {
+    service
+        .client()
+        .misc()
+        .buvid()
+        .await
+        .map_err(|e| e.to_string())
+        .map(|d| d.buvid3)
+}
+
+/// 发送短信验证码。成功返回 `captcha_key`（登录接口需要）；触发人机验证
+/// 返回 Err 提示改用扫码登录。
+pub fn sms_send_code(tel: &str) -> Result<String, String> {
+    let service = Service::get();
+    service.block_on(async {
+        let buvid = fetch_buvid(service).await?;
+        let signer = AppSigner::android();
+        let ts = AppSigner::now();
+        let lsi = login_session_id(&buvid, now_millis());
+        let params = LoginAppSmsCodeParams::new_signed(
+            tel,
+            SMS_CID,
+            &buvid,
+            lsi,
+            &signer,
+            ts,
+        )
+        .map_err(|e| e.to_string())?;
+        let data = service
+            .client()
+            .login()
+            .app_sms_code(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !data.recaptcha_url.is_empty() {
+            return Err("该手机号触发人机验证（需滑动验证），请改用扫码登录".to_string());
+        }
+        Ok(data.captcha_key)
+    })
+}
+
+/// 用短信验证码登录。成功保存并应用 cookie（与扫码登录一致）。
+pub fn sms_login(tel: &str, code: &str, captcha_key: &str) -> Result<(), String> {
+    let service = Service::get();
+    service.block_on(async {
+        let buvid = fetch_buvid(service).await?;
+        let signer = AppSigner::android();
+        let ts = AppSigner::now();
+        let params = LoginAppSmsLoginParams::new_signed(
+            tel,
+            SMS_CID,
+            code,
+            captcha_key,
+            &buvid,
+            "vivo",
+            &signer,
+            ts,
+        )
+        .map_err(|e| e.to_string())?;
+        let data = service
+            .client()
+            .login()
+            .login_with_app_sms(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        let cookie_str = extract_cookie_str(&data.raw)?;
+        if !cookie_str.is_empty() {
+            save_cookie(&cookie_str)?;
+            apply_cookie(&cookie_str)?;
+        }
+        Ok(())
+    })
+}
+
+/// 从短信登录响应（raw = data 对象）提取 `cookie_info.cookies` 为 cookie 串。
+fn extract_cookie_str(raw: &serde_json::Map<String, serde_json::Value>) -> Result<String, String> {
+    let cookies = raw
+        .get("cookie_info")
+        .and_then(|c| c.get("cookies"))
+        .and_then(|c| c.as_array())
+        .ok_or_else(|| "登录响应缺少 cookie_info".to_string())?;
+    let pairs: Vec<String> = cookies
+        .iter()
+        .filter_map(|c| {
+            let name = c.get("name").and_then(|n| n.as_str())?;
+            let value = c.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            Some(format!("{name}={value}"))
+        })
+        .collect();
+    Ok(pairs.join("; "))
+}
+
 /// 持久化 cookie 到本地
-pub fn save_cookie(cookie: &str) -> Result<(), String> {
-    let path = cookie_path();
+pub fn save_cookie(cookie: &str) -> Result<(), String> {    let path = cookie_path();
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&path, cookie).map_err(|e| e.to_string())
 }
