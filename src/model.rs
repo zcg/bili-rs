@@ -287,3 +287,53 @@ pub fn fmt_relative(secs: u64) -> String {
         format!("{}年前", days / 365)
     }
 }
+
+// ---- 直播页数据模型 ----
+
+/// 直播推荐列表项（UI 层模型）
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveRoomItem {
+    pub room_id: u64,
+    pub title: String,
+    pub cover: String,
+    pub up_name: String,
+    pub face: String,
+    pub online: u64,
+    pub area: String,
+}
+
+/// 直播间详情（UI 层模型）
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveRoomDetail {
+    pub room_id: u64,
+    pub title: String,
+    pub cover: String,
+    pub up_name: String,
+    pub face: String,
+    pub uid: u64,
+    pub online: i64,
+    pub area: String,
+    /// 直播状态：1 = 直播中
+    pub live_status: i32,
+    /// 关注数
+    pub attention: i64,
+    /// 粉丝数
+    pub follower_num: i64,
+    /// 主播签名
+    pub sign: String,
+    /// 房间简介
+    pub description: String,
+    /// 直播流地址（Erika 当前 ffmpeg 构建无网络/flv demuxer，暂不能播放）
+    pub stream_url: Option<String>,
+    /// 最近历史弹幕
+    pub danmaku: Vec<LiveDanmakuLine>,
+}
+
+/// 直播间历史弹幕
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveDanmakuLine {
+    pub uname: String,
+    pub message: String,
+    /// 发送时间文本（"HH:MM:SS"）
+    pub time: String,
+}

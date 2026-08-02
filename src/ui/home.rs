@@ -56,9 +56,9 @@ const CARD_BORDER: Color = Color {
 /// `break_at` 是"上次看到这里"分隔标记的全局索引（刷新后新内容条数）；
 /// `break_time` 是该次刷新发生的时间（显示在分隔线中间）。
 ///
-/// `is_loading` / `at_top` 是 app.rs 持有的共享状态（Arc<Mutex>）：
-/// reactor 的 on_view_changed 事件只在 ScrollViewer 首次 mount 时注册一次，
-/// 闭包须每次读取共享值，否则捕获 bool 快照会导致分页/贴顶判断失效。
+/// `is_loading` 是 app.rs 持有的共享状态（Arc<Mutex>）：reactor 的
+/// on_view_changed 事件只在 ScrollViewer 首次 mount 时注册一次，闭包须每次
+/// 读取共享值，否则捕获 bool 快照会导致分页判断失效。
 #[allow(clippy::too_many_arguments)]
 pub fn home_ui(
     cols: usize,
@@ -73,7 +73,6 @@ pub fn home_ui(
     // 下拉刷新（RefreshContainer）：共享槽位存 deferral，app 异步刷新完成后 complete()
     pull_deferral: Arc<Mutex<Option<RefreshDeferral>>>,
     is_loading: Arc<Mutex<bool>>,
-    at_top: Arc<Mutex<bool>>,
     hover: Option<usize>,
     set_hover: impl Fn(Option<usize>) + Clone + 'static,
 ) -> Element {
@@ -123,38 +122,23 @@ pub fn home_ui(
         None => masonry_columns(cols, cover_height, &items, 0, on_open.clone(), hover, set_hover.clone()),
     };
 
-    // 无限滚动：接近底部加载下一页；贴顶时向上滚轮（delta>0）触发刷新。
-    // 加载中（is_loading）两者都忽略防连发。is_loading / at_top 用共享
-    // Arc<Mutex> 动态读取：on_view_changed 事件只在 ScrollViewer 首次 mount
-    // 注册一次，闭包若捕获 bool 快照会永久拦截分页/刷新。
+    // 无限滚动：接近底部加载下一页。加载中（is_loading）忽略防连发。
+    // is_loading 用共享 Arc<Mutex> 动态读取：on_view_changed 事件只在
+    // ScrollViewer 首次 mount 注册一次，闭包若捕获 bool 快照会永久拦截分页。
+    // 刷新不监听滚轮（滚轮只负责上下平滑浏览）；刷新仅两种方式：
+    // 1. RefreshContainer 手势下拉  2. 主窗口右下角浮动刷新按钮。
     let sv = scroll_viewer(content)
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
         .padding(16.0)
         .on_view_changed({
-            let at_top = at_top.clone();
             let load_more = load_more.clone();
             let loading = is_loading.clone();
             move |offset, scrollable| {
-                *at_top.lock().unwrap() = offset <= 1.0;
                 if *loading.lock().unwrap() {
                     return;
                 }
                 if offset > 0.0 && scrollable > 0.0 && offset + 800.0 >= scrollable {
                     load_more();
-                }
-            }
-        })
-        .on_pointer_wheel({
-            let at_top = at_top.clone();
-            let on_refresh = on_refresh.clone();
-            let loading = is_loading.clone();
-            move |info: PointerEventInfo| {
-                if *loading.lock().unwrap() {
-                    return;
-                }
-                // 已贴顶再向上滚 → 刷新（等价"滚动到最上面再用力一下"）
-                if info.mouse_wheel_delta > 0 && *at_top.lock().unwrap() {
-                    on_refresh();
                 }
             }
         })

@@ -73,11 +73,6 @@ pub fn local_uri(url: &str) -> Option<String> {
 /// 后台线程并发下载缺失封面到缓存（默认 6 并发）。主线程调用，收集后立即返回。
 /// 下载完成（或全部命中缓存）后在后台线程调用 `on_done`——用于通知 UI 重渲染
 /// 换本地 URI，需保证回调里只做 Send 安全的操作（如 fire 一个 mutation）。
-pub fn ensure_cached(urls: Vec<String>) {
-    ensure_cached_with(urls, None);
-}
-
-/// 同 [`ensure_cached`]，但下载全部结束后执行 `on_done`（后台线程）。
 pub fn ensure_cached_with(urls: Vec<String>, on_done: Option<Box<dyn Fn() + Send + 'static>>) {
     let pending: Vec<String> = urls
         .into_iter()
