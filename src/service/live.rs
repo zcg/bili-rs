@@ -13,33 +13,45 @@ use crate::model::{LiveDanmakuLine, LiveRoomDetail, LiveRoomItem};
 
 use super::Service;
 
-/// 直播推荐列表（Web 首页推荐，未登录可用）
+/// 直播推荐列表（Web 首页推荐，未登录可用）。
+///
+/// `getMoreRecList` 每页固定约 12 条，滚动分页从 page=0 起。这里循环拉
+/// `LIVE_RECOMMEND_PAGES` 页合并去重，让直播页展示足量卡片（而非一页）。
+const LIVE_RECOMMEND_PAGES: i32 = 5;
+
 pub fn live_recommend() -> Result<Vec<LiveRoomItem>, String> {
     let service = Service::get();
     service.block_on(async {
-        let data = service
-            .client()
-            .live()
-            .recommend()
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(data
-            .recommend_room_list
-            .into_iter()
-            .map(|r| LiveRoomItem {
-                room_id: r.roomid.max(0) as u64,
-                title: r.title,
-                cover: r.cover,
-                up_name: r.uname,
-                face: r.face,
-                online: r.online.max(0) as u64,
-                area: if r.area_v2_name.is_empty() {
-                    r.area_v2_parent_name
-                } else {
-                    r.area_v2_name
-                },
-            })
-            .collect())
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<LiveRoomItem> = Vec::new();
+        for page in 0..LIVE_RECOMMEND_PAGES {
+            let data = service
+                .client()
+                .live()
+                .recommend(Some(page))
+                .await
+                .map_err(|e| e.to_string())?;
+            for r in data.recommend_room_list {
+                let room_id = r.roomid.max(0) as u64;
+                if !seen.insert(room_id) {
+                    continue; // 跨页去重
+                }
+                out.push(LiveRoomItem {
+                    room_id,
+                    title: r.title,
+                    cover: r.cover,
+                    up_name: r.uname,
+                    face: r.face,
+                    online: r.online.max(0) as u64,
+                    area: if r.area_v2_name.is_empty() {
+                        r.area_v2_parent_name
+                    } else {
+                        r.area_v2_name
+                    },
+                });
+            }
+        }
+        Ok(out)
     })
 }
 

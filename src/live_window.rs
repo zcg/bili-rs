@@ -112,6 +112,8 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
     // 用户暂停状态（轮询闭包读最新值；use_state 快照会停在 effect 创建时）
     let paused_ref = cx.use_ref(false);
     let poll_timer = cx.use_ref::<Option<DispatcherTimer>>(None);
+    // 渲染循环句柄（on_rendering 返回，use_ref 持有防 drop）
+    let rendering = cx.use_ref::<Option<Rendering>>(None);
     // 断流标记（!is_playing && 非用户暂停 && 已成功 open）
     let disconnected = cx.use_state(false);
     let open_error = cx.use_state(None::<String>);
@@ -237,6 +239,25 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
                     crate::diag(format!("[live_window] open 失败: {e}"));
                     set_err.call(Some(e));
                 }
+            }
+        }
+    });
+
+    // 渲染循环（UI 帧驱动）：每帧调 p.tick() → render_tick → 消费视频/音频帧
+    // 并 Present。必须与播放窗口一致——直播窗口缺此循环时音频帧不消费，
+    // 堆积 30/30 满 10 秒触发 Erika audio_output_backpressure fatal → 播放器
+    // 停止 → UI 误报"直播已断开"。
+    cx.use_effect((), {
+        let rendering = rendering.clone();
+        let player = player.clone();
+        move || {
+            if let Ok(r) = on_rendering(move || {
+                let mut guard = player.borrow_mut();
+                if let Some(p) = guard.as_mut() {
+                    let _ = p.tick();
+                }
+            }) {
+                rendering.set(Some(r));
             }
         }
     });
