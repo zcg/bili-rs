@@ -1,6 +1,7 @@
-//! 首页：双列瀑布流（手动分列 vstack + ScrollViewer 滚动分页）
+//! 首页：多列瀑布流（手动分列 vstack + ScrollViewer 滚动分页）
 //!
 //! 数据流在 app.rs（hooks 固定序列），本模块为纯渲染函数。
+//! 列数由 app.rs 按窗口宽度计算传入（小窗口 4 列，拉大逐步增列，最多 6 列）。
 
 use std::time::Duration;
 
@@ -45,12 +46,14 @@ const CARD_BORDER: Color = Color {
     b: 0xFF,
 };
 
-/// 首页渲染：双列瀑布流 + 滚动分页
+/// 首页渲染：多列瀑布流 + 滚动分页
 ///
 /// 纯渲染函数：无任何 hooks（hover 状态由 app.rs 固定 hook 序列持有），
 /// 保证路由切换时组件内部不新增 hook 槽位（reactor 全局 hook 序列约束）。
+/// `cols` 列数由 app.rs 按窗口宽度计算传入。
 #[allow(clippy::too_many_arguments)]
 pub fn home_ui(
+    cols: usize,
     items: Vec<FeedItem>,
     error: Option<String>,
     on_open: impl Fn(String) + Clone + 'static,
@@ -88,9 +91,8 @@ pub fn home_ui(
         .into();
     }
 
-    // 四列分列（真瀑布流：每列独立高度）
-    const COLS: usize = 4;
-    let mut columns_vec: Vec<Vec<Element>> = vec![Vec::new(); COLS];
+    // 多列分列（真瀑布流：每列独立高度）
+    let mut columns_vec: Vec<Vec<Element>> = vec![Vec::new(); cols];
     for (i, item) in items.iter().enumerate() {
         let card = feed_card(
             item,
@@ -105,7 +107,7 @@ pub fn home_ui(
                 move || set(None)
             },
         );
-        columns_vec[i % COLS].push(card);
+        columns_vec[i % cols].push(card);
     }
 
     // 多列：显式 grid_column（reactor 的 grid 无自动流布局）
@@ -121,7 +123,7 @@ pub fn home_ui(
         })
         .collect();
     let columns = grid(children)
-        .columns(std::iter::repeat_n(GridLength::STAR, COLS))
+        .columns(std::iter::repeat_n(GridLength::STAR, cols))
         .column_spacing(12.0);
 
     // 无限瀑布流：滚动接近底部时加载下一页（加载中不重复触发）

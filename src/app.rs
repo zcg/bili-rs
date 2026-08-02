@@ -37,6 +37,8 @@ enum Route {
 pub fn app(cx: &mut RenderCx) -> Element {
     // ===================== 固定 hooks 序列 =====================
     let route = cx.use_state(Route::Home);
+    // 窗口客户区尺寸（DIP；resize 时自动重渲染——首页瀑布流列数随宽度调整）
+    let inner_size = cx.use_inner_size();
 
     // 首页数据
     let feed = cx.use_ref(Arc::new(Mutex::new(Vec::<FeedItem>::new())));
@@ -241,31 +243,41 @@ pub fn app(cx: &mut RenderCx) -> Element {
 
     let set_route = route.1.clone();
     let content: Element = match &route.0 {
-        Route::Home => vstack((group(vec![ui::home::home_ui(
-            feed.borrow().lock().unwrap().clone(),
-            feed_error.borrow().lock().unwrap().clone(),
-            {
-                // 点击卡片 → 打开独立播放窗口
-                move |bvid: String| {
-                    player_window::open_player_window(bvid);
-                }
-            },
-            {
-                let set_page = feed_page.1.clone();
-                move || {
-                    let (fresh_idx, fetch_row) = feed_page.0;
-                    set_page.call((fresh_idx + 12, fetch_row + 1));
-                }
-            },
-            matches!(&feed_mutation, MutationState::Loading),
-            home_hover.0,
-            {
-                let set = home_hover.1.clone();
-                move |h: Option<usize>| set.call(h)
-            },
-        )]),))
-        .with_key("page:home")
-        .into(),
+        Route::Home => {
+            // 瀑布流列数随窗口宽度动态调整：默认窗口（工作区 70%≈900DIP）4 列，
+            // 拉大逐步增列，最大化（≥1180DIP）6 列。分档避免 resize 时列数抖动。
+            let cols = match inner_size.width {
+                w if w < 980.0 => 4,
+                w if w < 1180.0 => 5,
+                _ => 6,
+            };
+            vstack((group(vec![ui::home::home_ui(
+                cols,
+                feed.borrow().lock().unwrap().clone(),
+                feed_error.borrow().lock().unwrap().clone(),
+                {
+                    // 点击卡片 → 打开独立播放窗口
+                    move |bvid: String| {
+                        player_window::open_player_window(bvid);
+                    }
+                },
+                {
+                    let set_page = feed_page.1.clone();
+                    move || {
+                        let (fresh_idx, fetch_row) = feed_page.0;
+                        set_page.call((fresh_idx + 12, fetch_row + 1));
+                    }
+                },
+                matches!(&feed_mutation, MutationState::Loading),
+                home_hover.0,
+                {
+                    let set = home_hover.1.clone();
+                    move |h: Option<usize>| set.call(h)
+                },
+            )]),))
+            .with_key("page:home")
+            .into()
+        }
         Route::Search(keyword) => vstack((group(vec![ui::search::search_ui(
             keyword.clone(),
             search_items.borrow().lock().unwrap().clone(),

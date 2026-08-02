@@ -425,6 +425,16 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let resume = resume_pos.clone();
             let probe_mutation = probe_mutation.clone();
             move || {
+                // 诊断：effect 调用次数 + 关键状态（定位"进入即自动播放/反复重开"；定位后移除）
+                static OPEN_EFFECT_RUN: AtomicU64 = AtomicU64::new(0);
+                let run = OPEN_EFFECT_RUN.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "[play-diag] effect #{run} play_requested={} detail_ok={} probe_ok={} opened_ref={}",
+                    play_requested.0,
+                    matches!(detail_mutation, MutationState::Success(_)),
+                    matches!(probe_mutation, MutationState::Success(_)),
+                    *opened_ref.borrow(),
+                );
                 if !matches!(detail_mutation, MutationState::Success(_)) {
                     return;
                 }
@@ -466,6 +476,11 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     primary.clone()
                 };
                 if opened_url.as_deref() == Some(open_key.as_str()) {
+                    // 已 open 同一地址。**只在用户点过播放时才 play**——effect 可能
+                    // 因无关重渲染/循环而重跑，进入窗口的 preload 不该被误触发成播放。
+                    if play_requested.0 == 0 {
+                        return;
+                    }
                     eprintln!("[play] URL 相同 → 直接 play");
                     let mut guard = player.borrow_mut();
                     if let Some(p) = guard.as_mut() {
@@ -480,9 +495,18 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     return;
                 }
                 let opened = *opened_ref.borrow();
-                eprintln!("[play] 重新 open（opened={opened} opened_url={:?} url={}", opened_url.as_deref().map(|u| &u[..40.min(u.len())]), open_key);
-                // 已打开过（暂停后再播放）：直接 play，从暂停时刻继续
+                let opened_len = opened_url.as_deref().map(|s| s.len()).unwrap_or(0);
+                let same = opened_url.as_deref() == Some(open_key.as_str());
+                eprintln!(
+                    "[play] 重新 open（opened={opened} same={same} opened_len={opened_len} url60={}",
+                    &open_key[..60.min(open_key.len())],
+                );
+                // 已打开过（暂停后再播放）：直接 play，从暂停时刻继续。
+                // 同样只在用户点过播放时 play（见上方"URL 相同"注释）。
                 if opened {
+                    if play_requested.0 == 0 {
+                        return;
+                    }
                     eprintln!("[play] opened_once=true → 直接 play（从暂停处继续）");
                     let mut guard = player.borrow_mut();
                     if let Some(p) = guard.as_mut() {
@@ -608,18 +632,24 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                 if play_requested.0 > 0 {
                                     eprintln!("[play] timer → play()");
                                     pp.play();
+                                    set2.call(PlayState {
+                                        is_playing: true,
+                                        buffering: false, // open 完成 → 清除"缓冲中"
+                                        ..Default::default()
+                                    });
                                 } else {
                                     // 进入窗口未点播放 → 预载第一段缓存（不播放），
-                                    // 用户点播放时命中缓存秒开。
+                                    // 用户点播放时命中缓存秒开。is_playing 保持 false：
+                                    // 未播放状态（否则按钮误显示"暂停"，观感像自动播放）。
                                     eprintln!("[play] timer → preload()");
                                     pp.preload(Duration::from_secs(60));
+                                    set2.call(PlayState {
+                                        is_playing: false,
+                                        buffering: false, // open 完成 → 清除"缓冲中"
+                                        ..Default::default()
+                                    });
                                 }
                             }
-                            set2.call(PlayState {
-                                is_playing: true,
-                                buffering: false, // open 完成 → 清除"缓冲中"
-                                ..Default::default()
-                            });
                         },
                     ) {
                         one_shot_timers.borrow_mut().push(timer);
