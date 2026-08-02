@@ -23,6 +23,10 @@ const BILI_HEADERS: &[(&str, &str)] = &[
     ),
 ];
 
+/// GPU 设备丢失自愈已由 Erika 内部完成（GetDeviceRemovedReason 精确检测 →
+/// 重建渲染器 → 重新 open → 等 player Ready 后延迟恢复状态）。宿主不再
+/// 做 import_failures 启发式重建。
+
 pub struct Player {
     runtime: PresenterRuntime,
     /// 当前已打开的媒体地址
@@ -35,6 +39,8 @@ pub struct Player {
     /// 计算实时下载速度（download_speed_bps）。
     diag_last_bytes: AtomicU64,
     diag_last_at_ms: AtomicU64,
+    /// 渲染失败提示节流（ms）：Erika 自愈失败时 render_tick 持续报错，5s 一条
+    last_render_error_at: AtomicU64,
 }
 
 /// 流诊断浮窗数据：播放器网络/缓冲实时状态（由 `erika::source` 全局诊断槽
@@ -64,12 +70,26 @@ impl Drop for Player {
 
 impl Player {
     pub fn new() -> Result<Self, String> {
-        // 增强缓冲：B站网络直链下载波动时避免画面冻结。
-        // audio_lead_time 300ms 太小：B站直连抖动常达数百 ms，音频队列一空
-        // 就周期性饥饿（"播一小段卡一下"）。1.5s 缓冲吸收波动。
-        // 解码模式：设置页选择（默认硬件 D3D11VA；软解仅主动选择）。
-        // Erika 的 D3D11VA 帧池已由宿主增大（ffmpeg.rs d3d11va_pool_size），
-        // 吸收快 CDN 源的解码突发，避免帧池耗尽。
+        let runtime = PresenterRuntime::new(Self::make_config()).map_err(|e| e.to_string())?;
+        Ok(Self {
+            runtime,
+            opened: None,
+            render_paused: AtomicBool::new(false),
+            paused_since: AtomicU64::new(0),
+            diag_last_bytes: AtomicU64::new(0),
+            diag_last_at_ms: AtomicU64::new(0),
+            last_render_error_at: AtomicU64::new(0),
+        })
+    }
+
+    /// Presenter 配置：增强缓冲 + 解码模式（设置页选择）。
+    /// 增强缓冲：B站网络直链下载波动时避免画面冻结。
+    /// audio_lead_time 300ms 太小：B站直连抖动常达数百 ms，音频队列一空
+    /// 就周期性饥饿（"播一小段卡一下"）。1.5s 缓冲吸收波动。
+    /// 解码模式：设置页选择（默认硬件 D3D11VA；软解仅主动选择）。
+    /// Erika 的 D3D11VA 帧池已由宿主增大（ffmpeg.rs d3d11va_pool_size），
+    /// 吸收快 CDN 源的解码突发，避免帧池耗尽。
+    fn make_config() -> PresenterConfig {
         let player_config = PlayerConfig {
             video_frame_queue_capacity: 30,
             audio_frame_queue_capacity: 30,
@@ -87,20 +107,10 @@ impl Player {
             },
             ..Default::default()
         };
-        let config = PresenterConfig {
+        PresenterConfig {
             player: player_config,
             ..Default::default()
-        };
-        PresenterRuntime::new(config)
-            .map(|runtime| Self {
-                runtime,
-                opened: None,
-                render_paused: AtomicBool::new(false),
-                paused_since: AtomicU64::new(0),
-                diag_last_bytes: AtomicU64::new(0),
-                diag_last_at_ms: AtomicU64::new(0),
-            })
-            .map_err(|e| e.to_string())
+        }
     }
 
     /// attach SwapChainPanel surface（raw = ISwapChainPanelNative*，UI 线程）
@@ -223,7 +233,7 @@ impl Player {
         self.opened.as_deref()
     }
 
-    /// 设置弹幕时间线（分P/视频切换时重新设置）
+    /// 设置弹幕时间线（分P/视频切换时重新设置；Erika 自愈重建后会自动重设）
     pub fn set_danmaku_timeline(&mut self, timeline: erika::danmaku::DanmakuTimeline) {
         self.runtime.set_danmaku_timeline(timeline);
     }
@@ -258,7 +268,19 @@ impl Player {
         let started = std::time::Instant::now();
         // 传真实 host 时间（对齐官方 demo：`render_tick(start.elapsed().as_secs_f64())`）
         let host_secs = now as f64 / 1000.0;
-        let _ = self.runtime.render_tick(host_secs);
+        // render_tick 返回 Err = 渲染失败。Erika 内部含 GPU 设备丢失自愈
+        // （GetDeviceRemovedReason 检测 → 重建渲染器 → 重新 open → player
+        // Ready 后延迟恢复状态），走到这里说明自愈也失败（如网络 open 失败），
+        // 节流提示宿主，避免每帧刷屏。
+        if let Err(error) = self.runtime.render_tick(host_secs) {
+            let last = self.last_render_error_at.load(Ordering::Relaxed);
+            if now.saturating_sub(last) > 5_000 {
+                self.last_render_error_at.store(now, Ordering::Relaxed);
+                eprintln!("[player] 渲染失败（GPU 自愈未成功，请重开播放窗口）：{error}");
+            }
+        } else {
+            self.last_render_error_at.store(0, Ordering::Relaxed);
+        }
         Some(started.elapsed())
     }
 
