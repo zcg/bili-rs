@@ -332,6 +332,58 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         }
     });
 
+    // ===================== 收藏到收藏夹（账号联动） =====================
+    // 点击"⭐ 收藏"→ 面板展开（首次自动加载收藏夹）→ 点收藏夹加入。
+    let fav_open = cx.use_state(false);
+    let fav_folders = cx.use_ref(Arc::new(Mutex::new(Vec::<crate::model::FavFolderModel>::new())));
+    let fav_load_req = cx.use_state(0u32);
+    let (fav_mutation, fav_trigger) = cx.use_mutation::<()>();
+    // 待加入收藏夹：(aid, media_id)
+    let fav_add_req = cx.use_state(None::<(u64, u64)>);
+    let (fav_add_mutation, fav_add_trigger) = cx.use_mutation::<()>();
+    // 打开面板/手动刷新 → 拉取当前用户收藏夹
+    cx.use_effect(fav_load_req.0, {
+        let folders = fav_folders.borrow().clone();
+        let trig = fav_trigger.clone();
+        move || {
+            if fav_load_req.0 == 0 {
+                return;
+            }
+            let folders2 = folders.clone();
+            let t = trig.clone();
+            t.fire(move || {
+                // nav() 需要登录 cookie；未登录直接提示，不阻塞 UI 线程
+                let Ok(Some(user)) = crate::service::auth::nav() else {
+                    return Err("未登录".to_string());
+                };
+                match crate::service::fav::fav_folders(user.mid) {
+                    Ok(list) => {
+                        *folders2.lock().unwrap() = list;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("[fav] 收藏夹加载失败: {e}");
+                        Err(e)
+                    }
+                }
+            });
+        }
+    });
+    // 加入收藏夹（真实接口）
+    cx.use_effect(fav_add_req.0.clone(), {
+        let trig = fav_add_trigger.clone();
+        move || {
+            let Some((aid, media_id)) = fav_add_req.0 else {
+                return;
+            };
+            let t = trig.clone();
+            t.fire(move || {
+                crate::service::video::favorite_video(aid, media_id)?;
+                Ok(())
+            });
+        }
+    });
+
     // ===================== 渲染循环（UI 帧驱动） =====================
     let rendering = cx.use_ref::<Option<Rendering>>(None);
     cx.use_effect((), {
@@ -1270,6 +1322,30 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     move |act: PlayAction| {
                         set_req.call(Some((act, action_req.0.map(|(_, n)| n + 1).unwrap_or(0))));
                     }
+                },
+                // 收藏到收藏夹（账号联动）
+                fav_open.0,
+                &fav_folders.borrow().lock().unwrap(),
+                &fav_mutation,
+                &fav_add_mutation,
+                {
+                    let set_open = fav_open.1.clone();
+                    let set_req = fav_load_req.1.clone();
+                    let req = fav_load_req.0;
+                    move || {
+                        set_open.call(!fav_open.0);
+                        set_req.call(req + 1);
+                    }
+                },
+                {
+                    let set_req = fav_add_req.1.clone();
+                    let aid = detail_data.aid;
+                    move |media_id: u64| set_req.call(Some((aid, media_id)))
+                },
+                {
+                    let set_req = fav_load_req.1.clone();
+                    let req = fav_load_req.0;
+                    move || set_req.call(req + 1)
                 },
             )
             .grid_row(1),
@@ -2295,6 +2371,14 @@ fn info_section(
     action_req: &Option<(PlayAction, u32)>,
     action_state: &MutationState<PlayAction>,
     on_action: impl Fn(PlayAction) + Clone + 'static,
+    // 收藏到收藏夹（账号联动）：面板开关 + 收藏夹列表 + 状态
+    fav_open: bool,
+    fav_folders: &[crate::model::FavFolderModel],
+    fav_load_state: &MutationState<()>,
+    fav_add_state: &MutationState<()>,
+    on_toggle_fav: impl Fn() + Clone + 'static,
+    on_add_fav: impl Fn(u64) + Clone + 'static,
+    on_refresh_fav: impl Fn() + Clone + 'static,
 ) -> Element {
     // UP主头像：真实 up_face 圆形。Border 圆角会裁剪 Image 子内容（首页封面
     // 圆角已验证），radius=18 即完整圆形。face 缺失时回退灰色占位圆。
@@ -2344,6 +2428,80 @@ fn info_section(
     .columns([GridLength::Auto, GridLength::STAR])
     .horizontal_alignment(HorizontalAlignment::Stretch);
 
+    // 收藏到收藏夹面板（fav_open 时展开在操作栏下方）
+    let fav_btn_label = match fav_add_state {
+        MutationState::Loading => "收藏中…".to_string(),
+        MutationState::Success(_) => "✓ 已收藏".to_string(),
+        MutationState::Error(_) => "收藏失败（未登录）".to_string(),
+        _ => format!("⭐ {}", fmt_count(detail.favorite)),
+    };
+    let fav_panel: Element = if !fav_open {
+        Element::Empty
+    } else {
+        let mut rows: Vec<Element> = Vec::new();
+        match fav_load_state {
+            MutationState::Loading => {
+                rows.push(
+                    text_block("加载收藏夹中…")
+                        .foreground(TEXT_SECONDARY)
+                        .font_size(13.0)
+                        .into(),
+                );
+            }
+            MutationState::Error(_) => {
+                rows.push(
+                    text_block("加载失败（未登录或接口异常）")
+                        .foreground(TEXT_SECONDARY)
+                        .font_size(13.0)
+                        .into(),
+                );
+            }
+            _ => {
+                if fav_folders.is_empty() {
+                    rows.push(
+                        text_block("暂无收藏夹")
+                            .foreground(TEXT_SECONDARY)
+                            .font_size(13.0)
+                            .into(),
+                    );
+                } else {
+                    for f in fav_folders {
+                        rows.push(
+                            button(format!("📂 {}", f.title))
+                                .on_click({
+                                    let on = on_add_fav.clone();
+                                    let mid = f.id;
+                                    move || on(mid)
+                                })
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        rows.push(
+            button("↻ 刷新收藏夹")
+                .font_size(12.0)
+                .on_click({
+                    let on = on_refresh_fav.clone();
+                    move || on()
+                })
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .into(),
+        );
+        border(
+            vstack(rows)
+                .spacing(8.0)
+                .padding(12.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch),
+        )
+        .corner_radius(8.0)
+        .background(CARD_BG)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .into()
+    };
+
     vstack((
         up_row,
         hstack((
@@ -2368,7 +2526,11 @@ fn info_section(
                 let on = on_action.clone();
                 move || on(PlayAction::Coin)
             }),
-            button(format!("⭐ {}", fmt_count(detail.favorite))),
+            // 收藏到收藏夹：点击展开面板选收藏夹（真实接口 VideoFavoriteParams）
+            button(fav_btn_label).on_click({
+                let on = on_toggle_fav.clone();
+                move || on()
+            }),
             button(action_btn_label(
                 PlayAction::Share,
                 action_req,
@@ -2389,6 +2551,7 @@ fn info_section(
             .on_click(move || on_add_toview()),
         ))
         .spacing(8.0),
+        fav_panel,
         border(
             text_block(if detail.desc.is_empty() {
                 "该视频暂无简介"

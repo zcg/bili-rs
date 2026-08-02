@@ -8,7 +8,7 @@ use bpi_rs::video::params::{
     VideoDescParams, VideoHomepageRecommendationsParams, VideoPlayUrlParams,
     VideoRelatedParams, VideoViewParams, VideoId,
 };
-use bpi_rs::video::{VideoCoinParams, VideoLikeParams, VideoShareParams};
+use bpi_rs::video::{VideoCoinParams, VideoFavoriteParams, VideoLikeParams, VideoShareParams};
 use bpi_rs::ids::{Bvid, Cid};
 use erika::danmaku::{DanmakuColor, DanmakuItem, DanmakuMode, DanmakuTimeline};
 
@@ -537,6 +537,23 @@ pub fn share_video(bvid: &str) -> Result<(), String> {
             .client()
             .video()
             .share(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+/// 收藏视频到指定收藏夹（账号联动；需登录）。
+/// `aid` 为视频 aid，`media_id` 为目标收藏夹 id。
+pub fn favorite_video(aid: u64, media_id: u64) -> Result<(), String> {
+    let service = Service::get();
+    service.block_on(async {
+        let params = VideoFavoriteParams::new(aid, [media_id.to_string()], Vec::<String>::new())
+            .map_err(|e| e.to_string())?;
+        service
+            .client()
+            .video()
+            .favorite(params)
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
