@@ -10,8 +10,8 @@ use std::time::Duration;
 use windows_reactor::*;
 
 use crate::model::{
-    FavFolderModel, FavVideoModel, FeedItem, HistoryItemModel, LiveRoomDetail, LiveRoomItem,
-    SearchResultItem, ToViewItemModel,
+    FavFolderModel, FavVideoModel, FeedItem, HistoryItemModel, LiveRoomItem, SearchResultItem,
+    ToViewItemModel,
 };
 use crate::player_window;
 use crate::service;
@@ -35,8 +35,6 @@ enum Route {
     Home,
     Search(String),
     Live,
-    /// 直播间详情（room_id）
-    LiveRoom(u64),
     Me,
     Settings,
 }
@@ -92,11 +90,6 @@ pub fn app(cx: &mut RenderCx) -> Element {
     // 封面缓存完成信号（下载完 → fire → 重渲染切本地 file:// URI）
     let (_live_cover_mutation, live_cover_trigger) = cx.use_mutation::<()>();
     let live_hover = cx.use_state(None::<usize>);
-    let live_detail = cx.use_ref(Arc::new(Mutex::new(None::<LiveRoomDetail>)));
-    let live_detail_error = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
-    // 详情重试计数：递增触发 effect 重新拉取
-    let live_detail_req = cx.use_state(0u32);
-    let (live_detail_mutation, live_detail_trigger) = cx.use_mutation::<()>();
 
     // ===== 页面组件 hooks（固定序列）=====
     // 路由切换时 app() 的 match 只改变"渲染哪个页面"，不改变 hook 槽位。
@@ -273,36 +266,6 @@ pub fn app(cx: &mut RenderCx) -> Element {
             }
             *init.lock().unwrap() = true;
             fire();
-        }
-    });
-
-    // 直播间详情：进入 LiveRoom 路由时拉取；重试计数（live_detail_req）递增
-    // 触发重新拉取。fire 闭包只捕获 room_id（Copy），其余共享槽 clone 进后台。
-    cx.use_effect((route.0.clone(), live_detail_req.0), {
-        let route = route.0.clone();
-        let detail = live_detail.borrow().clone();
-        let derr = live_detail_error.borrow().clone();
-        let trig = live_detail_trigger.clone();
-        move || {
-            let Route::LiveRoom(room_id) = &route else {
-                return;
-            };
-            let room_id = *room_id;
-            let detail = detail.clone();
-            let derr = derr.clone();
-            let trig = trig.clone();
-            trig.fire(move || match service::live::live_room_detail(room_id) {
-                Ok(d) => {
-                    *detail.lock().unwrap() = Some(d);
-                    *derr.lock().unwrap() = None;
-                    Ok(())
-                }
-                Err(e) => {
-                    *detail.lock().unwrap() = None;
-                    *derr.lock().unwrap() = Some(e.clone());
-                    Err(e)
-                }
-            });
         }
     });
 
@@ -504,7 +467,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let selected_tag = match &route.0 {
         Route::Home => "home",
         Route::Search(_) => "search",
-        Route::Live | Route::LiveRoom(_) => "live",
+        Route::Live => "live",
         Route::Me => "me",
         Route::Settings => "settings",
     }
@@ -618,9 +581,11 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     move |h: Option<usize>| set.call(h)
                 },
                 {
-                    // 点击直播间卡片 → 进入详情
-                    let set_route = set_route.clone();
-                    move |room_id: u64| set_route.call(Route::LiveRoom(room_id))
+                    // 点击直播间卡片 → 直接弹窗播放（不在主窗口渲染直播详情页）
+                    move |room_id: u64| {
+                        crate::diag(format!("[live] 点击直播卡片 room_id={room_id}，直接弹窗"));
+                        crate::live_window::open_live_window(room_id);
+                    }
                 },
                 {
                     let fire = fire_live.clone();
@@ -632,42 +597,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
             .with_key("page:live")
             .into()
         }
-        Route::LiveRoom(_) => vstack((group(vec![ui::live::live_room_ui(
-            live_detail.borrow().lock().unwrap().clone(),
-            live_detail_error.borrow().lock().unwrap().clone(),
-            matches!(&live_detail_mutation, MutationState::Loading),
-            {
-                // 返回直播列表
-                let set_route = set_route.clone();
-                move || set_route.call(Route::Live)
-            },
-            {
-                // 详情加载失败重试
-                let set_req = live_detail_req.1.clone();
-                move || set_req.call(live_detail_req.0 + 1)
-            },
-            {
-                // 进入直播间：打开独立直播播放窗口（复用 Player::open_live）
-                let detail = live_detail.borrow().lock().unwrap().clone();
-                move || {
-                    let Some(d) = detail.as_ref() else {
-                        return;
-                    };
-                    let Some(url) = d.stream_url.clone() else {
-                        return;
-                    };
-                    crate::live_window::open_live_window(crate::live_window::LiveWindowArgs {
-                        room_id: d.room_id,
-                        title: d.title.clone(),
-                        up_name: d.up_name.clone(),
-                        stream_url: url,
-                    });
-                }
-            },
-        )]),))
-        .with_key("page:live-room")
-        .into(),
-        Route::Me => vstack((group(vec![ui::me::me_ui(
+    Route::Me => vstack((group(vec![ui::me::me_ui(
             logged_in.0,
             me_acct.clone(),
             me_view.0.clone(),

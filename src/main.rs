@@ -38,13 +38,38 @@ fn redirect_stderr_to_file() {
     }
 }
 
+/// 诊断日志：追加写 `%TEMP%\bili-rs-diag.log`（毫秒时间戳）。
+/// 直接写文件、不依赖 stderr 重定向——GUI 程序 eprintln 可能因句柄问题丢弃，
+/// 卡死/闪退排查时必须保证日志一定落盘。
+pub fn diag(msg: impl AsRef<str>) {
+    use std::io::Write;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join("bili-rs-diag.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[{ms}] {}", msg.as_ref());
+    }
+}
+
 fn main() -> windows_core::Result<()> {
+    // 诊断日志：直接落盘 %TEMP%\bili-rs-diag.log（不依赖 stderr 重定向——GUI
+    // 无控制台、SetStdHandle 可能失效导致 eprintln 丢弃）。启动清空，保持文件
+    // 只含当前会话；卡死/崩溃排查用，关键路径逐步打点。
+    let _ = std::fs::remove_file(std::env::temp_dir().join("bili-rs-diag.log"));
+    diag("main: startup");
     redirect_stderr_to_file();
     // panic 捕获（GUI 程序 stderr 不可见，写文件诊断）
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture());
         let _ = std::fs::write(std::env::temp_dir().join("bili-rs-panic.log"), &msg);
         eprintln!("{msg}");
+        diag(&msg);
     }));
     // 前瞻缓冲：Erika 默认 read-ahead 2MB（约 1-2 秒播放量）——网络抖动时
     // 预取跟不上消费，周期性饥饿（一顿一顿）。官方/PiliPlus 策略是持续

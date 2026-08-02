@@ -1,18 +1,19 @@
 //! 直播播放窗口（独立 WinUI 窗口，专用 UI 线程）
 //!
-//! 与视频播放窗口（player_window.rs）共用 `Player` 封装，但按直播语义简化：
-//! - 进入窗口即 open + play（不 probe、不预载、不分P/弹幕/评论/相关推荐）；
-//! - 无进度条 / 总时长 / 倍速 / seek（直播流不可 seek、无 duration）；
-//! - 断流（Erika 结束态且非用户暂停）→ 显示"直播已断开"，点播放重连。
+//! 点击直播列表卡片直接弹窗播放（不在主窗口内渲染直播详情页——主窗口内渲染
+//! 直播页曾出现 UI 挂起/卡死）。窗口内后台拉取直播间详情（标题/主播/流地址），
+//! 成功且有流则自动 open_live 播放；失败/未开播/断流/重连失败显示 overlay。
 //!
 //! 单直播窗口约束与播放窗口一致（thread_local 句柄，开新窗先关旧窗）。
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows_reactor::*;
 
+use crate::model::LiveRoomDetail;
 use crate::player::Player;
 
 /// B站品牌粉
@@ -67,18 +68,10 @@ thread_local! {
     static LIVE_WINDOW: RefCell<Option<WindowHandle>> = const { RefCell::new(None) };
 }
 
-/// 打开直播窗口所需的静态信息（room_id 仅用于日志，播放走 stream_url）
-#[derive(Debug, Clone)]
-pub struct LiveWindowArgs {
-    pub room_id: u64,
-    pub title: String,
-    pub up_name: String,
-    pub stream_url: String,
-}
-
-/// 打开直播窗口（WinUI 3 窗口创建于当前 UI 线程）。
-/// 若已有直播窗口，先关闭（异步：旧窗口 Closed 事件随后卸载组件树、stop）。
-pub fn open_live_window(args: LiveWindowArgs) {
+/// 打开直播窗口（点击直播卡片直接弹窗；room_id 用于后台拉取详情/流地址）
+pub fn open_live_window(room_id: u64) {
+    eprintln!("[live_window] open_live_window: room_id={room_id}");
+    crate::diag(format!("[live_window] open_live_window room_id={room_id}"));
     LIVE_WINDOW.with(|slot| {
         if let Some(h) = slot.borrow().as_ref() {
             eprintln!("[live_window] 单窗口约束：关闭已有直播窗口");
@@ -101,8 +94,9 @@ pub fn open_live_window(args: LiveWindowArgs) {
             window = window.backdrop(Backdrop::Mica);
         }
     }
-    match window.render(move |cx| live_window(cx, args.clone())) {
+    match window.render(move |cx| live_window(cx, room_id)) {
         Ok(h) => {
+            crate::diag("[live_window] render 成功，窗口句柄已保存");
             LIVE_WINDOW.with(|slot| *slot.borrow_mut() = Some(h));
         }
         Err(e) => eprintln!("[live_window] 打开直播窗口失败: {e}"),
@@ -110,7 +104,8 @@ pub fn open_live_window(args: LiveWindowArgs) {
 }
 
 /// 直播窗口根组件（专用 UI 线程的 reactor 树）
-fn live_window(cx: &mut RenderCx, args: LiveWindowArgs) -> Element {
+fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
+    crate::diag(format!("[live_window] 组件渲染 room_id={room_id}"));
     // ===================== hooks（固定序列） =====================
     let player = cx.use_ref::<Option<Player>>(None);
     let play_state = cx.use_state(LivePlayState::default());
@@ -120,26 +115,110 @@ fn live_window(cx: &mut RenderCx, args: LiveWindowArgs) -> Element {
     // 断流标记（!is_playing && 非用户暂停 && 已成功 open）
     let disconnected = cx.use_state(false);
     let open_error = cx.use_state(None::<String>);
-    // open 请求计数：SwapChainPanel 挂载后置 1 → open effect 执行；断流重连/重试再 +1
+    // open 请求计数：SwapChainPanel 挂载置 1 / 详情拉到流地址置 1 / 重连再 +1
     let open_req = cx.use_state(0u32);
+    // 直播间详情（后台拉取）：标题/主播/流地址
+    let detail = cx.use_ref(Arc::new(Mutex::new(None::<LiveRoomDetail>)));
+    let detail_err = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
+    let (detail_mutation, detail_trigger) = cx.use_mutation::<()>();
+    let detail_req = cx.use_state(1u32);
+    // 标题/主播名（详情拉取成功后更新显示）
+    let title = cx.use_state(String::new());
+    let up_name = cx.use_state(String::new());
 
-    // open effect：进入窗口 / 断流重连 / 失败重试（open_req 变化触发）。
-    // Player 尚未创建（on_mounted 前）时跳过，on_mounted 置 1 后重跑。
+    // 拉取直播间详情（进入窗口 / 重试；detail_req 递增触发）
+    cx.use_effect(detail_req.0, {
+        let req = detail_req.0;
+        // UI 线程 borrow+clone 出 Arc，move 进后台闭包（HookRef 内部 RefCell 非线程安全）
+        let detail = detail.borrow().clone();
+        let derr = detail_err.borrow().clone();
+        let trig = detail_trigger.clone();
+        move || {
+            crate::diag(format!("[live_window] 拉取详情 detail_req={req}"));
+            trig.fire(move || {
+                crate::diag(format!("[live_window] live_room_detail 后台开始 room_id={room_id}"));
+                match crate::service::live::live_room_detail(room_id) {
+                    Ok(d) => {
+                        crate::diag(format!(
+                            "[live_window] live_room_detail 完成 live_status={}",
+                            d.live_status
+                        ));
+                        *detail.lock().unwrap() = Some(d);
+                        *derr.lock().unwrap() = None;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        crate::diag(format!("[live_window] live_room_detail 失败: {e}"));
+                        *detail.lock().unwrap() = None;
+                        *derr.lock().unwrap() = Some(e.clone());
+                        Err(e)
+                    }
+                }
+            });
+        }
+    });
+
+    // 详情拉取完成 → 更新标题/主播名 + 触发 open_live（有流时）
+    cx.use_effect(detail_mutation.clone(), {
+        // move 闭包按值捕获 detail_mutation 会把它移走，297 行还要借用 →
+        // 这里克隆一个快照进闭包，本体保留
+        let dm = detail_mutation.clone();
+        let detail = detail.clone();
+        let set_title = title.1.clone();
+        let set_up = up_name.1.clone();
+        let set_err = open_error.1.clone();
+        let set_open_req = open_req.1.clone();
+        move || {
+            if !matches!(dm, MutationState::Success(_)) {
+                return;
+            }
+            let d = detail.borrow().lock().unwrap().clone();
+            let Some(d) = d else {
+                return;
+            };
+            set_title.call(d.title.clone());
+            set_up.call(d.up_name.clone());
+            if d.live_status == 1 && d.stream_url.is_some() {
+                crate::diag("[live_window] 详情成功且有流，触发 open_live");
+                set_open_req.call(1);
+            } else {
+                crate::diag("[live_window] 未开播或无流地址");
+                set_err.call(Some("主播当前未开播，或直播流地址获取失败".to_string()));
+            }
+        }
+    });
+
+    // open effect：详情拉到流地址 / 断流重连 / 失败重试（open_req 变化触发）。
+    // Player 尚未创建（on_mounted 前）或流地址未就绪时跳过。
     cx.use_effect(open_req.0, {
+        let req = open_req.0;
         let player = player.clone();
-        let args = args.clone();
+        let detail = detail.clone();
         let set_state = play_state.1.clone();
         let set_err = open_error.1.clone();
         let set_disc = disconnected.1.clone();
         let paused_ref = paused_ref.clone();
         move || {
+            if req == 0 {
+                return; // 初始 0：不 open（等详情/挂载触发）
+            }
+            let url = detail
+                .borrow()
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|d| d.stream_url.clone());
+            let Some(url) = url else {
+                return;
+            };
             let mut guard = player.borrow_mut();
             let Some(p) = guard.as_mut() else {
-                eprintln!("[live] Player 未创建（SwapChainPanel 未挂载）");
+                crate::diag("[live_window] Player 未创建（SwapChainPanel 未挂载）");
                 return;
             };
             p.pause_rendering();
-            match p.open_live(&args.stream_url) {
+            crate::diag("[live_window] open_live 开始（UI 线程同步）");
+            match p.open_live(&url) {
                 Ok(_) => {
                     p.resume_rendering();
                     p.play();
@@ -151,11 +230,11 @@ fn live_window(cx: &mut RenderCx, args: LiveWindowArgs) -> Element {
                         volume: p.volume(),
                         paused_by_user: false,
                     });
-                    eprintln!("[live] 直播已连接：room={} title={}", args.room_id, args.title);
+                    crate::diag("[live_window] 直播已连接");
                 }
                 Err(e) => {
                     p.resume_rendering();
-                    eprintln!("[live] open 失败: {e}");
+                    crate::diag(format!("[live_window] open 失败: {e}"));
                     set_err.call(Some(e));
                 }
             }
@@ -206,7 +285,7 @@ fn live_window(cx: &mut RenderCx, args: LiveWindowArgs) -> Element {
         let player = player.clone();
         move || {
             Some(move || {
-                eprintln!("[live_window] cleanup 执行：stop 播放器");
+                crate::diag("[live_window] cleanup 执行：stop 播放器");
                 let mut guard = player.borrow_mut();
                 if let Some(p) = guard.as_mut() {
                     p.stop();
@@ -218,6 +297,8 @@ fn live_window(cx: &mut RenderCx, args: LiveWindowArgs) -> Element {
     // ===================== 渲染 =====================
     let is_playing = play_state.0.is_playing;
     let volume = play_state.0.volume;
+    let detail_loading = matches!(&detail_mutation, MutationState::Loading);
+    let detail_err_text = detail_err.borrow().lock().unwrap().clone();
 
     // 播放/暂停（断流时 → 重连）
     let on_toggle_play = {
@@ -234,7 +315,7 @@ fn live_window(cx: &mut RenderCx, args: LiveWindowArgs) -> Element {
             };
             if disc {
                 // 断流 → 重新 open（重连）
-                eprintln!("[live] 断流重连");
+                crate::diag("[live_window] 断流重连");
                 set_open_req.call(req + 1);
             } else if p.is_playing() {
                 p.pause();
@@ -273,8 +354,20 @@ fn live_window(cx: &mut RenderCx, args: LiveWindowArgs) -> Element {
             }
         });
     };
-    // 失败/断流 overlay 的重试/重连按钮
+    // 重试（重新拉详情 + 重新 open）
     let on_retry = {
+        let set_err = open_error.1.clone();
+        let set_disc = disconnected.1.clone();
+        let set_detail_req = detail_req.1.clone();
+        let dreq = detail_req.0;
+        move || {
+            set_err.call(None);
+            set_disc.call(false);
+            set_detail_req.call(dreq + 1);
+        }
+    };
+    // 断流重连（仅重新 open，不重新拉详情）
+    let on_reconnect = {
         let set_open_req = open_req.1.clone();
         let req = open_req.0;
         move || set_open_req.call(req + 1)
@@ -297,14 +390,22 @@ fn live_window(cx: &mut RenderCx, args: LiveWindowArgs) -> Element {
         .height(32.0)
         .on_tapped(on_exit.clone()),
         vstack((
-            text_block(&args.title)
-                .font_size(17.0)
-                .bold()
-                .foreground(TEXT_PRIMARY)
-                .wrap(),
-            text_block(format!("UP：{}", args.up_name))
-                .font_size(12.0)
-                .foreground(TEXT_SECONDARY),
+            text_block(if title.0.is_empty() {
+                "直播间"
+            } else {
+                &title.0
+            })
+            .font_size(17.0)
+            .bold()
+            .foreground(TEXT_PRIMARY)
+            .wrap(),
+            text_block(if up_name.0.is_empty() {
+                String::new()
+            } else {
+                format!("UP：{}", up_name.0)
+            })
+            .font_size(12.0)
+            .foreground(TEXT_SECONDARY),
         ))
         .spacing(2.0)
         .horizontal_alignment(HorizontalAlignment::Stretch),
@@ -322,6 +423,7 @@ fn live_window(cx: &mut RenderCx, args: LiveWindowArgs) -> Element {
             let player = player.clone();
             let set_open_req = open_req.1.clone();
             move |panel| {
+                crate::diag("[live_window] on_mounted：开始创建 Player");
                 let mut guard = player.borrow_mut();
                 if guard.is_some() {
                     return; // 幂等
@@ -340,12 +442,14 @@ fn live_window(cx: &mut RenderCx, args: LiveWindowArgs) -> Element {
                         return;
                     }
                 };
+                crate::diag("[live_window] on_mounted：Player::new 完成，attach_panel");
                 if let Err(e) = p.attach_panel(raw, 960, 540) {
                     eprintln!("[live] attach_panel failed: {e}");
                     return;
                 }
+                crate::diag("[live_window] on_mounted：attach_panel 完成，触发 open");
                 *guard = Some(p);
-                // Player 就绪 → 触发 open effect（进入直播即播放）
+                // Player 就绪 → 触发 open effect（详情拉到流地址后实际 open）
                 set_open_req.call(1);
             }
         })
@@ -377,9 +481,28 @@ fn live_window(cx: &mut RenderCx, args: LiveWindowArgs) -> Element {
             text_block("主播可能已下播，或网络连接中断")
                 .font_size(13.0)
                 .foreground(TEXT_SECONDARY),
-            button("重新连接").on_click(on_retry.clone()),
+            button("重新连接").on_click(on_reconnect.clone()),
         ))
         .spacing(12.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .into()
+    } else if let Some(err) = &detail_err_text {
+        vstack((
+            text_block("直播间加载失败").font_size(18.0).bold().foreground(WHITE),
+            text_block(err).foreground(TEXT_SECONDARY).wrap(),
+            button("重试").on_click(on_retry.clone()),
+        ))
+        .spacing(12.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .into()
+    } else if detail_loading {
+        vstack((
+            text_block("正在加载直播…").font_size(16.0).foreground(WHITE),
+            ProgressRing::indeterminate().width(36.0).height(36.0),
+        ))
+        .spacing(16.0)
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center)
         .into()

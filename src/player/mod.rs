@@ -150,6 +150,7 @@ impl Player {
     /// 条件（UI 线程、先 pause_rendering）与超时策略。
     pub fn open_live(&mut self, url: &str) -> Result<(), String> {
         let started = std::time::Instant::now();
+        eprintln!("[player] open_live 入口：构造 MediaRequest（HttpStream）");
         let request = MediaRequest::new(url)
             .with_source_hint(MediaSourceHint::HttpStream)
             .with_http_headers(
@@ -158,7 +159,12 @@ impl Player {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
             );
+        eprintln!("[player] open_live：调用 runtime.open（阻塞直到完成/超时）");
         let result = self.runtime.open(request).map_err(|e| e.to_string());
+        eprintln!(
+            "[player] open_live：runtime.open 返回 in {:.0}ms",
+            started.elapsed().as_millis()
+        );
         let _ = std::fs::write(
             std::env::temp_dir().join("bili-rs-open.log"),
             match &result {
