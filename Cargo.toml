@@ -40,6 +40,8 @@ erika = { path = "D:/Projects/Erika/crates/erika", default-features = false }
 
 [build-dependencies]
 windows-reactor-setup = { path = "D:/Projects/windows-rs/crates/libs/reactor-setup" }
+# 编译期把 resources/bilibili.ico 嵌入 exe（RT_GROUP_ICON），使 exe 文件带图标
+embed-resource = "2"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "allow"

@@ -1,0 +1,11 @@
+# 统一 libclang 为 Scoop 的 MSVC 版 LLVM：erika_ffmpeg_sys 的 bindgen 需要能
+# 解析 FFmpeg 头的 libclang。PATH 上的 llvm-mingw（clang 22）自带 mmintrin.h
+# 有 bug 导致 bindgen 失败；MSVC 版 llvm 的 libclang 解析正常。
+# force=true：即便系统中已有同名变量也覆盖，确保 build script 拿到本值
+# （Cargo [env] 默认 force=false 不会覆盖已有环境变量）。
+[env]
+LIBCLANG_PATH = { value = "D:/Applications/Scoop/apps/llvm/current/bin", force = true }
+# bindgen 的 detect_include_paths 会运行 clang.exe（按 PATH 找）来探测系统
+# include 路径并注入 -isystem。PATH 上 llvm-mingw 排在前面会探测到 MinGW 头，
+# 注入后 MSVC target 解析出错。用 CLANG_PATH 强制它用 MSVC 版 clang 探测。
+CLANG_PATH = { value = "D:/Applications/Scoop/apps/llvm/current/bin/clang.exe", force = true }
