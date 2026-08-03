@@ -480,17 +480,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let player = player.clone();
         move || {
             if let Ok(r) = on_rendering(move || {
-                // UI 帧计数（FPS 面板）+ 帧间隔统计（诊断一顿一顿）
+                // UI 帧计数（FPS 面板微分用）
                 UI_FRAMES.fetch_add(1, Ordering::Relaxed);
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let last = LAST_FRAME_AT.swap(now_ms, Ordering::Relaxed);
-                if last != 0 {
-                    FRAME_INTERVAL_SUM.fetch_add(now_ms.saturating_sub(last), Ordering::Relaxed);
-                    FRAME_INTERVAL_COUNT.fetch_add(1, Ordering::Relaxed);
-                }
                 let mut guard = player.borrow_mut();
                 if let Some(p) = guard.as_mut()
                     && let Some(d) = p.tick()
@@ -537,18 +528,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 }
                 set_stats.call(stats);
                 set_fps.call(format!("UI {ui_fps} fps · tick {tick_ms:.1}ms · 视频 {video_fps:.0} fps"));
-                // 诊断：UI 帧间隔（Rendering 事件实际频率）
-                let count = FRAME_INTERVAL_COUNT.swap(0, Ordering::Relaxed);
-                if count > 0 {
-                    let sum = FRAME_INTERVAL_SUM.swap(0, Ordering::Relaxed);
-                    let avg = sum as f64 / count as f64;
-                    if avg > 1.0 {
-                        eprintln!(
-                            "[perf] UI 帧间隔均值 {avg:.1}ms（≈{:.0}fps，样本 {count}）",
-                            1000.0 / avg
-                        );
-                    }
-                }
             }) {
                 *fps_timer.borrow_mut() = Some(t);
             }
@@ -827,16 +806,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let resume = resume_pos.clone();
             let probe_mutation = probe_mutation.clone();
             move || {
-                // 诊断：effect 调用次数 + 关键状态（定位"进入即自动播放/反复重开"；定位后移除）
-                static OPEN_EFFECT_RUN: AtomicU64 = AtomicU64::new(0);
-                let run = OPEN_EFFECT_RUN.fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                    "[play-diag] effect #{run} play_requested={} detail_ok={} probe_ok={} opened_ref={}",
-                    play_requested.0,
-                    matches!(detail_mutation, MutationState::Success(_)),
-                    matches!(probe_mutation, MutationState::Success(_)),
-                    *opened_ref.borrow(),
-                );
                 if !matches!(detail_mutation, MutationState::Success(_)) {
                     return;
                 }
@@ -883,7 +852,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     if play_requested.0 == 0 {
                         return;
                     }
-                    eprintln!("[play] URL 相同 → 直接 play");
                     let mut guard = player.borrow_mut();
                     if let Some(p) = guard.as_mut() {
                         // 恢复上次进度（preload 阶段不 seek，改在真正播放时恢复）
@@ -897,19 +865,12 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     return;
                 }
                 let opened = *opened_ref.borrow();
-                let opened_len = opened_url.as_deref().map(|s| s.len()).unwrap_or(0);
-                let same = opened_url.as_deref() == Some(open_key.as_str());
-                eprintln!(
-                    "[play] 重新 open（opened={opened} same={same} opened_len={opened_len} url60={}",
-                    &open_key[..60.min(open_key.len())],
-                );
                 // 已打开过（暂停后再播放）：直接 play，从暂停时刻继续。
                 // 同样只在用户点过播放时 play（见上方"URL 相同"注释）。
                 if opened {
                     if play_requested.0 == 0 {
                         return;
                     }
-                    eprintln!("[play] opened_once=true → 直接 play（从暂停处继续）");
                     let mut guard = player.borrow_mut();
                     if let Some(p) = guard.as_mut() {
                         // 恢复上次进度（preload 阶段不 seek，改在真正播放时恢复）
@@ -932,7 +893,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 }
                 let probe_data = probe.lock().unwrap().clone();
                 if !probe_data.as_ref().is_some_and(|(u, _)| u == &primary) {
-                    eprintln!("[play] 等待探测完成");
                     return;
                 }
                 // 目标地址选择：DASH 探测通过 → 双流播放；探测失败 → 回退 MP4。
@@ -961,17 +921,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 let mut guard = player.borrow_mut();
                 if let Some(p) = guard.as_mut() {
                     p.pause_rendering();
-                    // 诊断日志：host 类型（mirror 域名 vs 官方 mcdn/upos）
-                    let host_kind = if video_target.contains("mirror") {
-                        "mirror"
-                    } else if video_target.contains("mcdn") || video_target.contains("mountaintoys")
-                    {
-                        "mcdn"
-                    } else {
-                        "upos"
-                    };
-                    let mode = if audio_target.is_some() { "DASH" } else { "MP4" };
-                    eprintln!("[play] open target host={host_kind} mode={mode}");
                     let open_result = match &audio_target {
                         Some(audio) => p.open_dash(&video_target, audio),
                         None => p.open(&video_target),
@@ -1017,10 +966,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     if let Ok(timer) = DispatcherTimer::new_one_shot(
                         Duration::from_millis(100),
                         move || {
-                            eprintln!(
-                                "[play] timer 触发（play_requested={} 捕获值）",
-                                play_requested.0
-                            );
                             *opened2.borrow_mut() = true;
                             let mut g = p2.borrow_mut();
                             if let Some(pp) = g.as_mut() {
@@ -1032,7 +977,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                     pp.seek(saved);
                                 }
                                 if play_requested.0 > 0 {
-                                    eprintln!("[play] timer → play()");
                                     pp.play();
                                     set2.call(PlayState {
                                         is_playing: true,
@@ -1043,7 +987,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                     // 进入窗口未点播放 → 预载第一段缓存（不播放），
                                     // 用户点播放时命中缓存秒开。is_playing 保持 false：
                                     // 未播放状态（否则按钮误显示"暂停"，观感像自动播放）。
-                                    eprintln!("[play] timer → preload()");
                                     pp.preload(Duration::from_secs(60));
                                     set2.call(PlayState {
                                         is_playing: false,
@@ -1227,7 +1170,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         let pos_ms = (pos * 1000.0) as u64;
                         if target_ms.abs_diff(pos_ms) > 800 {
                             let target = target_ms as f64 / 1000.0;
-                            eprintln!("[seek] 拖拽停止 → seek {target:.1}s (pos={pos:.1})");
                             // 记录 seek 目标供 shown_pos 进度条锁定（seek 期间
                             // position 仍是旧值，覆盖会导致进度条跳回）
                             LAST_SEEK_AT.store(now_ms, Ordering::Relaxed);
@@ -2285,7 +2227,6 @@ fn control_bar(
                         return;
                     }
                     LAST_SHOWN_POS.store((v * 1000.0) as u64, Ordering::Relaxed);
-                    eprintln!("[slider] 用户拖拽 v={v:.2}s");
                     LAST_VALUE_AT.store(now_ms, Ordering::Relaxed);
                     DRAG_ACTIVE.store(true, Ordering::Relaxed);
                 }
@@ -3258,10 +3199,6 @@ static UI_FRAMES: AtomicU64 = AtomicU64::new(0);
 static TICK_US: AtomicU64 = AtomicU64::new(0);
 /// 全屏状态镜像（按钮与 F 快捷键共用；快捷键闭包无法读渲染 state 快照）
 static FULLSCREEN_ON: AtomicBool = AtomicBool::new(false);
-// ---- UI 帧间隔统计（诊断一顿一顿）----
-static LAST_FRAME_AT: AtomicU64 = AtomicU64::new(0);
-static FRAME_INTERVAL_SUM: AtomicU64 = AtomicU64::new(0);
-static FRAME_INTERVAL_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // ---- 进度条拖拽状态 ----
 /// 轮询显示的位置（ms；拖拽期间保持用户拖拽值）

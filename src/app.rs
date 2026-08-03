@@ -85,6 +85,8 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let search_error = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
     let search_page = cx.use_state(1u32);
     let (search_mutation, search_trigger) = cx.use_mutation::<()>();
+    // 搜索加载中共享状态（on_view_changed 动态读，防滚动触底连发分页）
+    let search_loading = cx.use_ref(Arc::new(Mutex::new(false)));
 
     // 登录：弹窗开关 + 登录态（从持久化 cookie 恢复）
     let login_open = cx.use_state(false);
@@ -235,6 +237,14 @@ pub fn app(cx: &mut RenderCx) -> Element {
                                 *break_ref.lock().unwrap() = None;
                             } else {
                                 guard.extend(list); // 分页：末尾追加
+                                // 内存 cap：用户可无限下滑分页，全留着徒增内存。
+                                // 超过 240 条丢弃最旧（首屏已滚过，回顶触发刷新）。
+                                // 与刷新路径的 200 上限同量级，防止 FeedItem 无限堆积。
+                                const FEED_PAGE_CAP: usize = 240;
+                                if guard.len() > FEED_PAGE_CAP {
+                                    let excess = guard.len() - FEED_PAGE_CAP;
+                                    guard.drain(..excess);
+                                }
                             }
                             drop(guard);
                             *cursor.lock().unwrap() = (fresh_idx + 12, fetch_row + 1);
@@ -353,9 +363,19 @@ pub fn app(cx: &mut RenderCx) -> Element {
             let total2 = total.clone();
             let err2 = err.clone();
             let trig = trigger.clone();
+            // 封面下载完成触发重渲染用的独立 trigger 副本（与主流程 trig 分离，
+            // 内层闭包 move 捕获 cover_trig，避免借用 trig 逃逸）
+            let cover_trig = trigger.clone();
             trig.fire(move || {
                 match service::video::search_videos(&kw2, search_page.0) {
                     Ok((list, t)) => {
+                        // 后台预下载本页封面到磁盘缓存（复用 img_cache：下次渲染
+                        // local_uri 命中直接读本地文件，避免重复网络下载 + 每次渲染 stat）
+                        let covers: Vec<String> = list.iter().map(|it| it.cover.clone()).collect();
+                        crate::img_cache::ensure_cached_with(covers, Some(Box::new(move || {
+                            let t = cover_trig.clone();
+                            t.fire(|| Ok(()));
+                        })));
                         let mut guard = items2.lock().unwrap();
                         if search_page.0 == 1 {
                             *guard = list;
@@ -512,6 +532,11 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let set_route = route.1.clone();
     let content: Element = match &route.0 {
         Route::Home => {
+            // 渲染路径持锁传引用（不 clone 全列表）：hover/每秒 FPS/窗口 resize
+            // 都触发 app() 重渲染，每帧 clone 60-200 条 FeedItem（每个含 6-8 个
+            // 堆分配 String）是无谓的分配 + 拷贝。hold 引用直到 home_ui 构建完。
+            let feed_ref = feed.borrow();
+            let feed_items = feed_ref.lock().unwrap();
             // 列数随窗口宽度连续自适应（PiliPlus 式）：内容区宽 = 窗口客户区宽
             // - 导航栏 200 - scroll_viewer 内边距 32 - 滚动条 ~12；卡片最大宽 240
             // （列间距 16），列数 = ceil((内容宽+16)/256)。封面 16:10 随列宽变化。
@@ -527,7 +552,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
             grid((ui::home::home_ui(
                 cols,
                 cover_height,
-                feed.borrow().lock().unwrap().clone(),
+                &feed_items,
                 *feed_break.borrow().lock().unwrap(),
                 feed_break_time.borrow().lock().unwrap().clone(),
                 feed_error.borrow().lock().unwrap().clone(),
@@ -576,13 +601,21 @@ pub fn app(cx: &mut RenderCx) -> Element {
             .with_key("page:home")
             .into()
         }
-        Route::Search(keyword) => vstack((group(vec![ui::search::search_ui(
-            keyword.clone(),
-            search_items.borrow().lock().unwrap().clone(),
-            *search_total.borrow().lock().unwrap(),
-            search_page.0,
-            search_error.borrow().lock().unwrap().clone(),
-            matches!(&search_mutation, MutationState::Loading),
+        Route::Search(keyword) => {
+            // 同步当前加载态到共享 Arc（search_ui 滚动回调动态读取，防分页连发）
+            *search_loading.borrow().lock().unwrap() =
+                matches!(&search_mutation, MutationState::Loading);
+            // 渲染路径持锁传引用（hover/加载重渲染不 clone 结果列表）
+            let search_items_ref = search_items.borrow();
+            let search_items_guard = search_items_ref.lock().unwrap();
+            vstack((group(vec![ui::search::search_ui(
+                keyword.clone(),
+                &search_items_guard,
+                *search_total.borrow().lock().unwrap(),
+                search_page.0,
+                search_error.borrow().lock().unwrap().clone(),
+                matches!(&search_mutation, MutationState::Loading),
+                search_loading.borrow().clone(),
             {
                 // 点击结果 → 打开独立播放窗口
                 move |bvid: String| {
@@ -602,7 +635,8 @@ pub fn app(cx: &mut RenderCx) -> Element {
             },
         )]),))
         .with_key("page:search")
-        .into(),
+        .into()
+    },
         Route::Live => {
             // 列数随窗口宽度连续自适应（同首页）：内容区宽 = 窗口客户区宽
             // - 导航栏 200 - scroll_viewer 内边距 32 - 滚动条 ~12；卡片最大宽

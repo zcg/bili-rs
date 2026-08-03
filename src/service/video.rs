@@ -1,5 +1,6 @@
 //! 视频服务：首页推荐流分页 + 视频详情
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use bpi_rs::danmaku::danmaku_xml::DanmakuXmlListParams;
@@ -391,17 +392,24 @@ pub fn play_stream_for_qn(bvid: &str, cid: u64, qn: u64) -> Result<PlayStream, S
     })
 }
 
+/// 探测客户端全局复用：open 视频时对 dash 双流/MP4/镜像/原始地址连续 HEAD 探测，
+/// 每次新建 Client = 每次重建连接池（丢 TCP 复用 + 重复 TLS 握手），连续探测同一
+/// CDN 多个地址时明显更慢。全局单例 + 请求级 3s 超时。
+static URL_PROBE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
 /// 播放 URL 预探测（HEAD，后台执行）：可连接性快速验证，
 /// 避免 Erika open 时网络卡死 UI 线程。3s 超时快速判定，
 /// 缩短"点击播放 → 开始播放"的等待
 pub fn probe_url(url: &str) -> Result<(), String> {
     let service = Service::get();
     service.block_on(async {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(3))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = URL_PROBE_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(3))
+                .build()
+                .expect("build probe client")
+        });
         let resp = client
             .head(url)
             .header("Referer", "https://www.bilibili.com")

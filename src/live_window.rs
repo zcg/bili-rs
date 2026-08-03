@@ -75,13 +75,18 @@ struct LivePlayState {
 enum DanmakuItem {
     /// 普通弹幕：用户名 + 文本 + 弹幕颜色
     Danmaku {
+        /// 全局递增唯一 id（reconciler key：insert(0) 后旧行按 key 复用，不全量重建）
+        id: u64,
         uname: String,
         text: String,
         color: u32,
     },
     /// 系统消息（礼物/SC/进场/上舰，已格式化文本）
-    System { text: String },
+    System { id: u64, text: String },
 }
+
+/// 弹幕行唯一 id 分配器（新增/历史弹幕各分配一个，保证 key 全局唯一）
+static NEXT_DANMAKU_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 弹幕面板保留的最大条数（超出丢弃最早弹幕）
 const MAX_DANMAKU_LINES: usize = 120;
@@ -149,7 +154,6 @@ pub fn open_live_window(room_id: u64) {
 
 /// 直播窗口根组件（专用 UI 线程的 reactor 树）
 fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
-    crate::diag(format!("[live_window] 组件渲染 room_id={room_id}"));
     // ===================== hooks（固定序列） =====================
     let player = cx.use_ref::<Option<Player>>(None);
     let play_state = cx.use_state(LivePlayState::default());
@@ -219,10 +223,18 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
                     for ev in s.drain() {
                         match ev {
                             LiveDanmakuEvent::Danmaku { uname, text, color } => {
-                                list.insert(0, DanmakuItem::Danmaku { uname, text, color });
+                                list.insert(0, DanmakuItem::Danmaku {
+                                    id: NEXT_DANMAKU_ID.fetch_add(1, Ordering::Relaxed),
+                                    uname,
+                                    text,
+                                    color,
+                                });
                             }
                             LiveDanmakuEvent::System { text } => {
-                                list.insert(0, DanmakuItem::System { text });
+                                list.insert(0, DanmakuItem::System {
+                                    id: NEXT_DANMAKU_ID.fetch_add(1, Ordering::Relaxed),
+                                    text,
+                                });
                             }
                         }
                         if list.len() > MAX_DANMAKU_LINES {
@@ -301,6 +313,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
                 if list.is_empty() && !d.danmaku.is_empty() {
                     for h in &d.danmaku {
                         list.push(DanmakuItem::Danmaku {
+                            id: NEXT_DANMAKU_ID.fetch_add(1, Ordering::Relaxed),
                             uname: h.uname.clone(),
                             text: h.message.clone(),
                             color: 0xFFFFFF,
@@ -719,7 +732,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         .unwrap()
         .iter()
         .map(|it| match it {
-            DanmakuItem::Danmaku { uname, text, color } => hstack((
+            DanmakuItem::Danmaku { id, uname, text, color } => hstack((
                 text_block(format!("{uname}："))
                     .font_size(13.0)
                     .bold()
@@ -731,11 +744,13 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
             ))
             .spacing(6.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
+            .with_key(format!("d{id}"))
             .into(),
-            DanmakuItem::System { text } => text_block(text)
+            DanmakuItem::System { id, text } => text_block(text)
                 .font_size(13.0)
                 .foreground(GOLD)
                 .wrap()
+                .with_key(format!("s{id}"))
                 .into(),
         })
         .collect();

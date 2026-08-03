@@ -4,6 +4,8 @@
 //! 关键字高亮：reactor TextBlock 无富文本 Run，B站返回的
 //! `<em class="keyword">` 标签已在 model 层剥离，标题整段显示。
 
+use std::sync::{Arc, Mutex};
+
 use windows_reactor::*;
 
 use crate::model::{SearchResultItem, fmt_count, fmt_duration};
@@ -49,11 +51,13 @@ const CARD_BORDER: Color = Color {
 #[allow(clippy::too_many_arguments)]
 pub fn search_ui(
     keyword: String,
-    items: Vec<SearchResultItem>,
+    items: &[SearchResultItem],
     total: u64,
     page: u32,
     error: Option<String>,
     is_loading: bool,
+    // 加载中共享状态：on_view_changed 只首次 mount 注册，须动态读 Arc 防分页连发
+    is_loading_shared: Arc<Mutex<bool>>,
     on_open: impl Fn(String) + Clone + 'static,
     load_more: impl Fn() + Clone + 'static,
     hover: Option<usize>,
@@ -158,7 +162,11 @@ pub fn search_ui(
         .padding(20.0)
         .on_view_changed({
             let load_more = load_more.clone();
+            let loading = is_loading_shared.clone();
             move |offset, scrollable| {
+                if *loading.lock().unwrap() {
+                    return;
+                }
                 if offset > 0.0 && scrollable > 0.0 && offset + 800.0 >= scrollable {
                     load_more();
                 }
@@ -185,8 +193,11 @@ fn result_row(
     };
 
     // 封面 + 时长角标（右下角黑色半透明）
+    // 优先读本地磁盘缓存（搜索时已 ensure_cached 预下载），避免重复走网络。
+    let cover_uri = crate::img_cache::local_uri(&item.cover)
+        .unwrap_or_else(|| item.cover.clone());
     let cover: Element = grid((
-        Image::new_with_uri(&item.cover)
+        Image::new_with_uri(cover_uri)
             .stretch(Stretch::UniformToFill)
             .width(168.0)
             .height(96.0)

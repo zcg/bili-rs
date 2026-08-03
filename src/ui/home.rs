@@ -63,7 +63,7 @@ const CARD_BORDER: Color = Color {
 pub fn home_ui(
     cols: usize,
     cover_height: f64,
-    items: Vec<FeedItem>,
+    items: &[FeedItem],
     break_at: Option<usize>,
     break_time: Option<String>,
     error: Option<String>,
@@ -124,7 +124,7 @@ pub fn home_ui(
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .into()
         }
-        None => masonry_columns(cols, cover_height, &items, 0, on_open.clone(), hover, set_hover.clone()),
+        None => masonry_columns(cols, cover_height, items, 0, on_open.clone(), hover, set_hover.clone()),
     };
 
     // 下拉刷新浮窗构造在下方 sv 之后（grid 叠放、悬浮于内容上方）。
@@ -189,7 +189,9 @@ pub fn home_ui(
     // opacity=0 + is_hit_test_visible(false) → 完全隐形且指针穿透（不挡滚轮
     // 滚动与贴顶刷新）；触发刷新时 opacity 淡入 + ProgressRing 转圈动画；
     // 刷新完成（app.rs 置 pull_visible=false）淡出收回。只在触发刷新时出现。
-    let pull_floating: Element = border(
+    // ProgressRing::indeterminate 是常驻动画（每帧合成），常态 pull_visible=false
+    // 也空转——改为仅刷新时挂载（否则 Empty），杜绝背景动画消耗 GPU。
+    let pull_content: Element = if pull_visible {
         hstack((
             ProgressRing::indeterminate()
                 .width(20.0)
@@ -201,8 +203,12 @@ pub fn home_ui(
         ))
         .spacing(10.0)
         .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center),
-    )
+        .vertical_alignment(VerticalAlignment::Center)
+        .into()
+    } else {
+        Element::Empty
+    };
+    let pull_floating: Element = border(pull_content)
     .background(Color {
         a: 200,
         r: 0x16,

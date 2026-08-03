@@ -3,7 +3,7 @@
 //! 下载走固定并发数工作队列（单线程逐个下载首屏会明显变慢），下载完成
 //! 可挂 `on_done` 回调通知 UI 重渲染（把网络 URI 换成本地 file:// 秒开）。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -12,6 +12,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 const MAX_AGE_DAYS: u64 = 7;
 
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// URL → 本地 `file://` URI 解析缓存。首页/直播/我的每次重渲染都对每张卡片
+/// 调 `local_uri`（做文件系统 `is_file`），鼠标 hover 高频触发重渲染时就是
+/// 每帧几十次 syscall。结果缓存后（运行中缓存文件只会增多不删除）直接查表。
+static URI_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+/// 在途下载去重：`ensure_cached_with` 可能并发触发（首页分页 + 直播列表同时
+/// 拉），先查后下载有竞态——同一 URL 重复下载、重复写盘。用全局在途集合
+/// 过滤，下载完成移除。
+static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 /// 缓存目录（%LOCALAPPDATA%\bili-rs\img_cache），惰性创建
 fn cache_dir() -> &'static Path {
@@ -26,10 +36,12 @@ fn cache_dir() -> &'static Path {
     })
 }
 
-/// 应用启动时调用一次：建目录 + 清理过期缓存
+/// 应用启动时调用一次：建目录 + 后台清理过期缓存。
+/// 清理放后台线程——冷启动同步 read_dir + 逐文件 stat 数千个缓存文件
+/// 会阻塞首帧渲染数百 ms，没必要挡在主线程上。
 pub fn init() {
     let _ = cache_dir();
-    cleanup();
+    std::thread::spawn(cleanup);
 }
 
 /// URL → 缓存文件名：FNV-1a 64 hash（跨进程稳定，可用作 key）+ 从 URL 推断扩展名
@@ -61,23 +73,44 @@ fn path_for(url: &str) -> PathBuf {
 }
 
 /// 封面 URL 的本地 `file://` URI（缓存已存在时）；否则 None，回落网络 URL。
+/// 解析结果缓存（见 [`URI_CACHE`]）：运行期缓存文件只增不减，结果不会失效。
 pub fn local_uri(url: &str) -> Option<String> {
+    let cache = URI_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(url) {
+        return hit.clone();
+    }
     let path = path_for(url);
-    if path.is_file() {
+    let result = if path.is_file() {
         url::Url::from_file_path(&path).ok().map(|u| u.to_string())
     } else {
         None
-    }
+    };
+    cache
+        .lock()
+        .unwrap()
+        .insert(url.to_string(), result.clone());
+    result
 }
 
 /// 后台线程并发下载缺失封面到缓存（默认 6 并发）。主线程调用，收集后立即返回。
 /// 下载完成（或全部命中缓存）后在后台线程调用 `on_done`——用于通知 UI 重渲染
 /// 换本地 URI，需保证回调里只做 Send 安全的操作（如 fire 一个 mutation）。
 pub fn ensure_cached_with(urls: Vec<String>, on_done: Option<Box<dyn Fn() + Send + 'static>>) {
-    let pending: Vec<String> = urls
-        .into_iter()
-        .filter(|u| !path_for(u).is_file())
-        .collect();
+    // 先查后下竞态去重：过滤已缓存/在途的 URL，其余登记进 IN_FLIGHT。
+    let pending: Vec<String> = {
+        let inflight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = inflight.lock().unwrap();
+        urls.into_iter()
+            .filter(|u| {
+                if path_for(u).is_file() || guard.contains(u) {
+                    false
+                } else {
+                    guard.insert(u.clone());
+                    true
+                }
+            })
+            .collect()
+    };
     if pending.is_empty() {
         if let Some(f) = on_done {
             f();
@@ -109,7 +142,7 @@ pub fn ensure_cached_with(urls: Vec<String>, on_done: Option<Box<dyn Fn() + Send
 /// 封面下载并发数
 const DOWNLOAD_CONCURRENCY: usize = 6;
 
-/// 单个封面下载：走 BpiClient（自动带 B 站默认请求头）
+/// 单个封面下载：走 BpiClient（自动带 B 站默认请求头）。完成后从在途集合移除。
 fn download_one(svc: &crate::service::Service, url: &str) {
     let bytes = match svc.block_on(async {
         let resp = svc.client().get(url).send().await?;
@@ -117,9 +150,18 @@ fn download_one(svc: &crate::service::Service, url: &str) {
         Ok::<_, reqwest::Error>(bytes)
     }) {
         Ok(bytes) if !bytes.is_empty() => bytes,
-        _ => return, // 下载失败静默跳过，下次 ensure_cached 会重试
+        _ => {
+            // 下载失败：从在途集合移除，下次 ensure_cached 会重试
+            if let Some(s) = IN_FLIGHT.get() {
+                s.lock().unwrap().remove(url);
+            }
+            return;
+        }
     };
     let _ = std::fs::write(path_for(url), bytes);
+    if let Some(s) = IN_FLIGHT.get() {
+        s.lock().unwrap().remove(url);
+    }
 }
 
 /// 删除超过保留期未改动的缓存文件（启动清理）
