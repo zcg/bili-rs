@@ -34,8 +34,24 @@ impl Service {
                 if let Some(cookie) = auth::load_cookie() {
                     builder = builder.cookie(cookie);
                 }
-                builder.build()
-            }).expect("bpi client");
+                let client = builder.build().expect("bpi client");
+                // 补齐游客 buvid3/buvid4：登录 cookie 不含 buvid，写接口（点赞/投币/收藏）
+                // 缺它会被 B 站风控 -352 拒绝（见 memory: bili-buvid-352-fix）。
+                if let Err(e) = client.ensure_buvid_cookies().await {
+                    eprintln!("[service] buvid cookie 补齐失败: {e}");
+                }
+                // APP 写接口（点赞/投币）的 access_key：TV 扫码/短信登录持久化。
+                match auth::load_access_token() {
+                    Some(token) => {
+                        eprintln!("[service] access_token 已注入 ({} 字符)", token.len());
+                        client.set_access_token(token);
+                    }
+                    None => eprintln!(
+                        "[service] 无 access_token：点赞/投币需重新扫码登录获取"
+                    ),
+                }
+                client
+            });
             Service { runtime, client }
         });
     }

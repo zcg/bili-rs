@@ -37,6 +37,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # --- Player kernel (Erika, native deps built via xtask) ---
 # libass 字幕栈未构建（--all），默认 feature 关闭；字幕后续需要时再开。
 erika = { path = "D:/Projects/Erika/crates/erika", default-features = false }
+jiff = "0.2.35"
 
 [build-dependencies]
 windows-reactor-setup = { path = "D:/Projects/windows-rs/crates/libs/reactor-setup" }

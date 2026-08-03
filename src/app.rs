@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_reactor::*;
 
@@ -30,6 +30,62 @@ const HOME_FIRST_PAGES: u32 = 5;
 /// 同量级。
 const FEED_PAGE_CAP: usize = 90;
 
+// ===================== 性能测量（resize 卡顿定位）=====================
+// app() 每次 render 累计构建耗时，每秒输出一行 [perf]：render 平均耗时 +
+// 每秒 render 次数。resize 拖拽时 SizeChanged 每帧触发 render → 次数暴涨、
+// 平均耗时反映 Element 树构建成本；若构建快但窗口仍卡，则卡在 reconciler/
+// WinUI 布局（数据会给出方向）。
+static RENDER_ELAPSED_NS: AtomicU64 = AtomicU64::new(0);
+static RENDER_COUNT: AtomicU64 = AtomicU64::new(0);
+static RENDER_LOG_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// 首页负载测量节流（每秒一行：卡片数 + 列布局）
+static HOME_LOG_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// 真实 UI 帧率统计（MAIN_UI_FRAMES 差分）
+static UI_FRAMES_LAST: AtomicU64 = AtomicU64::new(0);
+/// 帧间隔测量：每次 Rendering 回调记录两帧间隔，取每秒最大值
+static FRAME_GAP_MAX_MS: AtomicU64 = AtomicU64::new(0);
+static FRAME_GAP_SUM_MS: AtomicU64 = AtomicU64::new(0);
+static FRAME_GAP_COUNT: AtomicU64 = AtomicU64::new(0);
+static FRAME_GAP_PREV_MS: AtomicU64 = AtomicU64::new(0);
+
+/// RAII：app() 开头创建，返回时（含提前 return）累计 render 构建耗时。
+struct RenderPerfGuard(Instant);
+impl RenderPerfGuard {
+    fn new() -> Self {
+        Self(Instant::now())
+    }
+}
+impl Drop for RenderPerfGuard {
+    fn drop(&mut self) {
+        RENDER_ELAPSED_NS.fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        RENDER_COUNT.fetch_add(1, Ordering::Relaxed);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let last = RENDER_LOG_AT_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) >= 1000 {
+            RENDER_LOG_AT_MS.store(now_ms, Ordering::Relaxed);
+            let total_ns = RENDER_ELAPSED_NS.swap(0, Ordering::Relaxed);
+            let n = RENDER_COUNT.swap(0, Ordering::Relaxed);
+            if n > 0 {
+                // 真实 UI 帧率 + 帧间隔（Rendering 回调测量）
+                let ui_frames = MAIN_UI_FRAMES.load(Ordering::Relaxed);
+                let ui_fps = ui_frames.saturating_sub(UI_FRAMES_LAST.swap(ui_frames, Ordering::Relaxed));
+                let gap_max = FRAME_GAP_MAX_MS.swap(0, Ordering::Relaxed);
+                let gap_sum = FRAME_GAP_SUM_MS.swap(0, Ordering::Relaxed);
+                let gap_n = FRAME_GAP_COUNT.swap(0, Ordering::Relaxed);
+                crate::diag(format!(
+                    "[perf] render {:.2}ms/帧 × {n}帧/s | UI {ui_fps} fps | 帧间隔 max {gap_max}ms avg {:.0}ms",
+                    total_ns as f64 / n as f64 / 1e6,
+                    if gap_n > 0 { gap_sum as f64 / gap_n as f64 } else { 0.0 },
+                ));
+            }
+        }
+    }
+}
+
+
 /// 背景材质名 → 选项（持久化恢复）
 fn backdrop_from_name(name: &str) -> ui::settings::BackdropOption {
     match name {
@@ -51,10 +107,54 @@ enum Route {
 }
 
 pub fn app(cx: &mut RenderCx) -> Element {
+    // 渲染耗时测量（resize 卡顿定位）：Drop 时累计，每秒输出 [perf] 行
+    let _render_perf = RenderPerfGuard::new();
     // ===================== 固定 hooks 序列 =====================
     let route = cx.use_state(Route::Home);
     // 窗口客户区尺寸（DIP；resize 时自动重渲染——首页瀑布流列数随宽度调整）
     let inner_size = cx.use_inner_size();
+
+    // 瀑布流列数 resize 去抖：直接读 inner_size 会在拖拽/最大化还原时每帧
+    // 重算 content_w → cols/col_w/cover_height 全变 → 240 卡在列间全量重排 +
+    // 封面高度重设 + 布局 → 掉帧到十几帧。改为 debounce：resize 持续中保持
+    // 提交的 content_w（卡片 Element 稳定 → can_skip_update 命中、reconciler
+    // 不触碰 WinUI 树，STAR 列被窗口拉伸而非重排），停顿 250ms 后一次性提交
+    // 新尺寸重排。live_content_w 每帧变化触发 use_effect 重启 timer，稳定 250ms 才提交。
+    let live_content_w = (inner_size.width - 244.0).max(220.0);
+    // 提交的是 content_w（而非 cols）：col_w/cover_height 都依赖它，一起稳定。
+    let content_w_committed = cx.use_state(None::<f64>);
+    // DispatcherTimer 非 Clone：包 Arc<Mutex> 共享（get_cloned 得 owned Arc）。
+    let resize_timer = cx.use_ref(Arc::new(Mutex::new(None::<DispatcherTimer>)));
+    let content_w = content_w_committed.0.unwrap_or(live_content_w);
+    // 列数随窗口宽度连续自适应：列数 = ceil((内容宽+16)/256)，列宽 = 均分。
+    // 卡片随列宽等比缩放（封面 16:10），窗口缩放时卡片实时跟随（用户否决过
+    // 固定列宽——缩放中卡片应随窗口拉伸，而非固定 226 只增减列）。
+    let cols = (((content_w + 16.0) / 256.0).ceil() as usize).max(2);
+    let col_w = (content_w - 16.0 * (cols as f64 - 1.0)) / cols as f64;
+    cx.use_effect(live_content_w, {
+        let set_cw = content_w_committed.1.clone();
+        // get_cloned 返回 owned Arc（borrow().clone() 对 Ref<T:Clone> 只会再包一层 Ref）
+        let timer_cell = resize_timer.get_cloned();
+        let committed = content_w_committed.0;
+        move || {
+            if committed.is_some_and(|c| (c - live_content_w).abs() < 0.5) {
+                return;
+            }
+            // 重启 debounce timer（旧 timer drop 自动 Stop）
+            if let Some(t) = timer_cell.lock().unwrap().take() {
+                let _ = t.stop();
+            }
+            let set = set_cw.clone();
+            // 内层闭包用 clone 的 Arc（move 捕获会移走 timer_cell，外层无法再 lock）
+            let tc = timer_cell.clone();
+            if let Ok(t) = DispatcherTimer::new_one_shot(Duration::from_millis(250), move || {
+                *tc.lock().unwrap() = None;
+                set.call(Some(live_content_w));
+            }) {
+                *timer_cell.lock().unwrap() = Some(t);
+            }
+        }
+    });
 
     // 首页数据（PiliPlus 式：统一 fire 通道处理 首屏/分页/刷新）
     let feed = cx.use_ref(Arc::new(Mutex::new(Vec::<FeedItem>::new())));
@@ -84,6 +184,9 @@ pub fn app(cx: &mut RenderCx) -> Element {
     // 首页 ScrollViewer 当前滚动 offset（on_view_changed 写入、on_pointer_wheel
     // 读取判断"贴顶"；事件回调捕获共享 Arc 避免快照过期）
     let feed_offset = cx.use_ref(Arc::new(Mutex::new(0.0)));
+    // 首页滚动 offset（虚拟化窗口驱动）：on_view_changed 更新 → 触发重渲染，
+    // home_ui 只挂载可见窗口内的卡片。setter 跨渲染稳定，事件回调捕获安全。
+    let feed_scroll = cx.use_state(0.0);
 
     // 搜索数据（keyword 驱动；切走再切回保留上次结果）
     let search_keyword = cx.use_state(String::new());
@@ -163,6 +266,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let (cdn_mutation, cdn_trigger) = cx.use_mutation::<()>();
     // 背景材质（从持久化恢复）
     let backdrop = cx.use_state(backdrop_from_name(&crate::cdn::backdrop_name()));
+    // FPS 面板（诊断主窗口流畅度）
     // FPS 面板（诊断主窗口流畅度）
     let fps_text = cx.use_state("UI -- fps".to_string());
     // Rendering revoker 持有（丢弃即注销事件）
@@ -404,6 +508,15 @@ pub fn app(cx: &mut RenderCx) -> Element {
                             *guard = list;
                         } else {
                             guard.extend(list);
+                            // 内存上限：搜索结果分页追加无上限，封面位图常驻
+                            // （decode_width 480 → 0.55MB/张）会拖垮内存。与首页
+                            // 瀑布流一致截断到 90 条（保留最新，drain 最旧——滚回
+                            // 顶部时重新分页拉取，不会空白）。
+                            const SEARCH_CAP: usize = 90;
+                            if guard.len() > SEARCH_CAP {
+                                let overflow = guard.len() - SEARCH_CAP;
+                                guard.drain(0..overflow);
+                            }
                         }
                         drop(guard);
                         *total2.lock().unwrap() = t;
@@ -519,6 +632,23 @@ pub fn app(cx: &mut RenderCx) -> Element {
         move || {
             if let Ok(r) = on_rendering(move || {
                 MAIN_UI_FRAMES.fetch_add(1, Ordering::Relaxed);
+                // 帧间隔测量（resize 卡顿定位）：每次合成帧间隔反映布局/渲染
+                // 管线耗时。render 构建快（~2ms）但帧间隔大 → 卡在 reconciler/
+                // WinUI 布局/合成（render 之外的部分）。
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let prev = FRAME_GAP_PREV_MS.load(Ordering::Relaxed);
+                if prev != 0 {
+                    let gap = now_ms.saturating_sub(prev);
+                    if gap > FRAME_GAP_MAX_MS.load(Ordering::Relaxed) {
+                        FRAME_GAP_MAX_MS.store(gap, Ordering::Relaxed);
+                    }
+                    FRAME_GAP_SUM_MS.fetch_add(gap, Ordering::Relaxed);
+                    FRAME_GAP_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+                FRAME_GAP_PREV_MS.store(now_ms, Ordering::Relaxed);
             }) {
                 rendering.set(Some(r));
             }
@@ -562,11 +692,24 @@ pub fn app(cx: &mut RenderCx) -> Element {
             let feed_items = feed_ref.lock().unwrap();
             // 列数随窗口宽度连续自适应（PiliPlus 式）：内容区宽 = 窗口客户区宽
             // - 导航栏 200 - scroll_viewer 内边距 32 - 滚动条 ~12；卡片最大宽 240
-            // （列间距 16），列数 = ceil((内容宽+16)/256)。封面 16:10 随列宽变化。
-            let content_w = (inner_size.width - 244.0).max(220.0);
-            let cols = (((content_w + 16.0) / 256.0).ceil() as usize).max(2);
-            let col_w = (content_w - 16.0 * (cols as f64 - 1.0)) / cols as f64;
+            // （列间距 16），列数 = ceil((内容宽+16)/256)。封面 16:10 随列宽变化
+            // （content_w/cols/col_w 由 resize 去抖提供，缩放中稳定；卡片随窗口等比缩放）。
             let cover_height = col_w / 1.6;
+            // 首页负载测量（每秒）：卡片数 + 列布局，定位"卡片太多/布局庞大"
+            {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if now_ms.saturating_sub(HOME_LOG_AT_MS.load(Ordering::Relaxed)) >= 1000 {
+                    HOME_LOG_AT_MS.store(now_ms, Ordering::Relaxed);
+                    crate::diag(format!(
+                        "[perf] 首页 {} 卡片 × {cols} 列 col_w={col_w:.0} cover_h={cover_height:.0} 可见 {}",
+                        feed_items.len(),
+                        ui::home::VIRTUAL_VISIBLE.swap(0, Ordering::Relaxed),
+                    ));
+                }
+            }
             // 同步当前加载态到共享 Arc（home_ui 滚动回调动态读取，非快照）
             *feed_loading.borrow().lock().unwrap() =
                 matches!(&feed_mutation, MutationState::Loading);
@@ -642,6 +785,14 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 feed_pull.borrow().clone(),
                 feed_loading.borrow().clone(),
                 feed_offset.borrow().clone(),
+                // 虚拟化：当前滚动 offset + 更新回调（滚动时驱动重渲染，
+                // 只挂载可见窗口卡片）+ 视口高估算（窗口上下各扩展一屏）
+                feed_scroll.0,
+                {
+                    let set_scroll = feed_scroll.1.clone();
+                    move |offset: f64| set_scroll.call(offset)
+                },
+                inner_size.height.max(240.0),
                 feed_pull_visible.0,
                 home_hover.0,
                 home_card_handlers,
@@ -692,10 +843,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
         Route::Live => {
             // 列数随窗口宽度连续自适应（同首页）：内容区宽 = 窗口客户区宽
             // - 导航栏 200 - scroll_viewer 内边距 32 - 滚动条 ~12；卡片最大宽
-            // 240（列间距 16）。直播封面 16:9，随列宽变化。
-            let content_w = (inner_size.width - 244.0).max(220.0);
-            let cols = (((content_w + 16.0) / 256.0).ceil() as usize).max(2);
-            let col_w = (content_w - 16.0 * (cols as f64 - 1.0)) / cols as f64;
+            // 240（列间距 16）。直播封面 16:9，随列宽变化。col_w 由上方去抖提供。
             let cover_height = col_w / 16.0 * 9.0;
             grid((ui::live::live_list_ui(
                 cols,

@@ -6,13 +6,13 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows_reactor::*;
 
-use crate::model::{CommentItem, RelatedItem, VideoDetailModel, fmt_count, fmt_duration};
+use crate::model::{CommentItem, PageModel, RelatedItem, VideoDetailModel, fmt_count, fmt_duration, fmt_duration_ms};
 use crate::player::{NetworkDiag, Player};
 use crate::service;
 
@@ -42,6 +42,10 @@ const CARD_BG: Color = Color {
     g: 0xF7,
     b: 0xFB,
 };
+
+/// 简介区固定高度（DIP）：长简介内部滚动，不撑爆左列 Auto 行 → 播放器 Star
+/// 行稳定不被挤压。13px 字约 5 行可见，更多内容滚轮查看。
+const DESC_AREA_HEIGHT: f64 = 96.0;
 
 /// 播放器 UI 状态（轮询 Erika 刷新）
 #[derive(Clone, PartialEq)]
@@ -120,7 +124,15 @@ pub fn open_player_window(bvid: String) {
 enum PlayAction {
     Like,
     Coin,
-    Share,
+}
+
+/// 分享面板操作项（本地操作，无需登录；参考 PiliPlus actionShareVideo）
+#[derive(Clone, Copy)]
+enum ShareAction {
+    CopyLink,
+    CopyPrecise,
+    CopyText,
+    OpenBrowser,
 }
 
 /// 播放窗口根组件（专用线程的 reactor 树）
@@ -133,6 +145,14 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let detail_error = cx.use_state(false);
     let (detail_mutation, detail_trigger) = cx.use_mutation::<()>();
     let play_state = cx.use_state(PlayState::default());
+    // 弹幕开关真实源（use_ref）：播放轮询 effect 每 500ms 用快照重建
+    // play_state，若硬编码 danmaku_on: true 会覆盖用户 toggle（"弹幕消失
+    // 一下又重新出现"）。toggle 写这里，轮询/喂入 effect 从这里读。
+    let danmaku_enabled = cx.use_ref(true);
+    // 倍速真实源（use_ref）：与弹幕开关同理——轮询每 500ms 用
+    // PlayState::default() 重建会覆盖 rate（回 1.0，按钮跳回"1.00x"）。
+    // 倍速选择写这里，轮询重建/同步从这里读。
+    let rate_ref = cx.use_ref(1.0f64);
     let play_timer = cx.use_ref::<Option<DispatcherTimer>>(None);
     let one_shot_timers = cx.use_ref::<Vec<DispatcherTimer>>(Vec::new());
     // 画质切换请求（非 0 执行）
@@ -150,6 +170,25 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // 否则旧 timer 读到构建时的 0，把用户刚点的播放误判成 preload（不播放）。
     let play_requested = cx.use_reducer(0u32);
     let play_req_atomic = cx.use_ref(Arc::new(AtomicU32::new(0)));
+    // open effect 已处理的播放请求数：effect 会因探测完成等无关原因重跑（同一
+    // play_requested.0）——据此区分"用户新点播放"（清结束态）与无关重跑
+    // （不清，防止结束横幅未点播就被弹掉）。
+    let last_handled_play_req = cx.use_ref(Arc::new(AtomicU32::new(0)));
+    // self-heal 换源后待补发 preload 的标记：未点播放时 open 失败换源成功
+    // （重新 open 会清 Erika 的 pending_preload，core.rs bg_open_ok 置 None），
+    // 由 poll 检测到 Ready 后主动补发 preload，保证预载不因换源中断。
+    let preload_pending = cx.use_ref(Arc::new(AtomicBool::new(false)));
+    // self-heal 换源续播：播放中 fatal（state=Error）换源重开后，poll 检测到
+    // Ready 时补发 play + seek 回换源前位置（避免"进度归零 + 需重新点播放"）。
+    // 不能在换源时立即 play()：此刻 Erika state 还是 Error，play() 被拒
+    // （Error→Playing 非法转换，不排队），等 Ready 后由 poll 补发。
+    let resume_after_heal = cx.use_ref(Arc::new(AtomicBool::new(false)));
+    let heal_resume_pos_ms = cx.use_ref(Arc::new(AtomicU64::new(0)));
+    // open 失败自愈：候选源队列（DASH 双流 / MP4 / raw MP4）+ 重试游标。
+    // open 是异步的，失败后 Erika state=Error；播放轮询检测到 → 按序换源重开，
+    // 而不是永远黑屏/显示"播放中"。open effect 每次 open 前重建候选列表并清零游标。
+    let retry_sources = cx.use_ref(Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new())));
+    let retry_index = cx.use_ref(Arc::new(AtomicUsize::new(0)));
     // 弹幕时间线（后台拉取，加载完成后喂给 Erika）
     let danmaku = cx.use_ref(Arc::new(Mutex::new(None::<erika::danmaku::DanmakuTimeline>)));
     let (danmaku_mutation, danmaku_trigger) = cx.use_mutation::<()>();
@@ -157,6 +196,11 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let fullscreen = cx.use_state(false);
     // 播放结束（显示相关推荐横幅）
     let ended = cx.use_state(false);
+    // 视频是否已开始播放过（任一时刻 playing=true）：暂停时 overlay 需保留
+    // 视频最后一帧（Empty 覆盖层）而不是显示封面——封面只在**从未播放**时显示。
+    // ever_played_ref（AtomicBool）供轮询闭包判定"首次进入播放态"只触发一次。
+    let ever_played = cx.use_state(false);
+    let ever_played_ref = cx.use_ref(Arc::new(AtomicBool::new(false)));
     // FPS 面板文本（每秒刷新）
     let fps_text = cx.use_state("UI -- fps".to_string());
     // 流诊断浮窗：开关 + 网络/解码快照（随 fps_timer 1s 采集，浮窗实时刷新）
@@ -169,9 +213,17 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // 用 use_ref：播放状态轮询（500ms）需读最新值——use_state 捕获快照会导致
     // 轮询闭包里的值永远停在 effect 创建时（buffering 判定失灵）。
     let opened_once = cx.use_ref(false);
-    // 控制栏自动隐藏（播放中鼠标静止 2.5s 渐隐；移动/进入控制栏恢复）
-    let controls_visible = cx.use_state(true);
+    // 控制栏显隐（PiliPlus 桌面端逻辑）：
+    // - 初始隐藏；鼠标进入/在视频区或控制条上移动 → 显示 + 刷新交互时间戳；
+    // - 静止 3s 无交互（且不在拖进度条）→ 自动隐藏（鼠标停下控制条就消失，
+    //   不遮挡画面；鼠标再动又出现）；
+    // - 鼠标移出视频区/控制条 → 短暂延迟确认后立即隐藏；
+    // - 拖进度条中不自动隐藏（对应 PiliPlus isSeeking 保护）。
+    // 实现：CONTROLS_LAST_ACTIVE_AT 时间戳由 pointer_moved 刷新，3s 周期 timer
+    // 据此判定"静止"；退出用 200ms one-shot 延迟确认（跨界视频区↔控制条不闪）。
+    let controls_visible = cx.use_state(false);
     let controls_hide_timer = cx.use_ref::<Option<DispatcherTimer>>(None);
+    let controls_exit_delay = cx.use_ref::<Option<DispatcherTimer>>(None);
 
     // ===================== 评论区（M4 楼中楼） =====================
     // 主评论：列表 + 当前页 + 总条数 + 错误标记；二级回复：展开的根 rpid
@@ -207,7 +259,21 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         }
     });
 
-    // 操作栏账号动作（点赞/投币/分享）：请求计数触发 effect 调真实接口。
+    // ===================== 互动状态（点赞/投币/收藏） =====================
+    // 参考 PiliPlus：`videoRelation` 一次查 like/coin/favorite → 驱动按钮灰/亮
+    // 显示与取消点赞。进页面/换视频（detail_mutation Success）后台查询，
+    // 结果经 rel_sync 槽 + rel_mutation 信号同步到 UI 线程（与 follow 同模式）。
+    let has_like = cx.use_state(false);
+    let has_coin = cx.use_state(false);
+    let has_fav = cx.use_state(false);
+    let rel_sync =
+        cx.use_ref(Arc::new(Mutex::new(None::<bpi_rs::video::VideoRelationStatus>)));
+    let (rel_mutation, rel_trigger) = cx.use_mutation::<()>();
+    // 分享面板开关 + 操作结果反馈文字（本地操作成功/失败提示）
+    let share_open = cx.use_state(false);
+    let share_feedback = cx.use_state(None::<String>);
+
+    // 操作栏账号动作（点赞/投币）：请求计数触发 effect 调真实接口。
     // mutation 携带动作类型（Success(act)/Loading 按动作区分按钮反馈）。
     let action_req = cx.use_state(None::<(PlayAction, u32)>);
     let (action_mutation, action_trigger) = cx.use_mutation::<PlayAction>();
@@ -222,15 +288,97 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 return;
             };
             let bvid = d.bvid;
+            let like_val = has_like.0;
             let t = trig.clone();
             t.fire(move || {
-                match act {
-                    PlayAction::Like => crate::service::video::like_video(&bvid, true)?,
-                    PlayAction::Coin => crate::service::video::coin_video(&bvid)?,
-                    PlayAction::Share => crate::service::video::share_video(&bvid)?,
+                let result = match act {
+                    PlayAction::Like => {
+                        // 点赞 toggle：已赞 → 取消赞，未赞 → 点赞（参考 PiliPlus actionLikeVideo）
+                        crate::service::video::like_video(&bvid, !like_val)
+                    }
+                    PlayAction::Coin => crate::service::video::coin_video(&bvid),
                 };
+                result.map_err(|e| {
+                    crate::diag(format!("[action] {:?} 失败: {e}", act));
+                    e
+                })?;
                 Ok(act)
             });
+        }
+    });
+
+    // ===================== 互动状态查询（点赞/投币/收藏） =====================
+    // 进页面/换视频（detail_mutation Success）→ 后台查 relation 状态，
+    // 结果经 rel_sync 槽 + rel_mutation 信号回 UI 线程（与 follow 同模式）。
+    let dm = detail_mutation.clone();
+    cx.use_effect(dm.clone(), {
+        let detail = detail.borrow().clone();
+        let sync = rel_sync.borrow().clone();
+        let trig = rel_trigger.clone();
+        move || {
+            if !matches!(&dm, MutationState::Success(_)) {
+                return;
+            }
+            let Some(d) = detail.lock().unwrap().clone() else {
+                return;
+            };
+            let bvid = d.bvid;
+            if bvid.is_empty() {
+                return;
+            }
+            let s = sync.clone();
+            let t = trig.clone();
+            t.fire(move || match crate::service::video::video_relation(&bvid) {
+                Ok(v) => {
+                    *s.lock().unwrap() = Some(v);
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("[relation] 互动状态查询失败: {e}");
+                    Err(e)
+                }
+            });
+        }
+    });
+    // UI 线程：查询成功 → 同步 like/coin/fav 到按钮状态
+    cx.use_effect(rel_mutation.clone(), {
+        let sync = rel_sync.borrow().clone();
+        let lk = has_like.1.clone();
+        let ck = has_coin.1.clone();
+        let fk = has_fav.1.clone();
+        let rm = rel_mutation.clone();
+        move || {
+            if matches!(&rm, MutationState::Success(_)) {
+                if let Some(v) = sync.lock().unwrap().take() {
+                    lk.call(v.like);
+                    ck.call(v.coin > 0);
+                    fk.call(v.favorite);
+                }
+            }
+        }
+    });
+    // UI 线程：点赞/投币成功 → 本地更新状态与计数（服务器已生效，参考 PiliPlus）
+    cx.use_effect(action_mutation.clone(), {
+        let detail = detail.borrow().clone();
+        let lk = has_like.1.clone();
+        let like_val = has_like.0;
+        let ck = has_coin.1.clone();
+        let am = action_mutation.clone();
+        move || match &am {
+            MutationState::Success(PlayAction::Like) => {
+                let new_like = !like_val;
+                lk.call(new_like);
+                if let Some(d) = detail.lock().unwrap().as_mut() {
+                    d.like = (d.like as i64 + if new_like { 1 } else { -1 }).max(0) as u64;
+                }
+            }
+            MutationState::Success(PlayAction::Coin) => {
+                ck.call(true);
+                if let Some(d) = detail.lock().unwrap().as_mut() {
+                    d.coin = d.coin.saturating_add(1);
+                }
+            }
+            _ => {}
         }
     });
 
@@ -478,6 +626,21 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             });
         }
     });
+    // 加入收藏夹成功 → 本地更新 has_fav + 计数（PiliPlus：收藏成功后星标实心、
+    // 计数+1，由 has_fav 驱动按钮高亮，而非把按钮换成"已收藏"文字）
+    cx.use_effect(fav_add_mutation.clone(), {
+        let detail = detail.borrow().clone();
+        let fk = has_fav.1.clone();
+        let fam = fav_add_mutation.clone();
+        move || {
+            if matches!(&fam, MutationState::Success(_)) {
+                fk.call(true);
+                if let Some(d) = detail.lock().unwrap().as_mut() {
+                    d.favorite = d.favorite.saturating_add(1);
+                }
+            }
+        }
+    });
 
     // ===================== 渲染循环（UI 帧驱动） =====================
     let rendering = cx.use_ref::<Option<Rendering>>(None);
@@ -566,10 +729,16 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     cx.use_effect(bvid.0.clone(), {
         let set_play = play_requested.1.clone();
         let req_atomic = play_req_atomic.borrow().clone();
+        let preload_pending = preload_pending.borrow().clone();
+        let resume_after_heal = resume_after_heal.borrow().clone();
+        let heal_resume_pos_ms = heal_resume_pos_ms.borrow().clone();
         let set_page = switch_page.1.clone();
         let set_ended = ended.1.clone();
         let set_error = detail_error.1.clone();
         let opened_ref = opened_once.clone();
+        let set_ever = ever_played.1.clone();
+        let ever_ref = ever_played_ref.borrow().clone();
+        let last_req = last_handled_play_req.borrow().clone();
         let probe = url_probe.borrow().clone();
         let player = player.clone();
         let comments = comments.borrow().clone();
@@ -580,9 +749,15 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let replies_map = replies_map.borrow().clone();
         move || {
             req_atomic.store(0, Ordering::Relaxed);
+            preload_pending.store(false, Ordering::Relaxed);
+            resume_after_heal.store(false, Ordering::Relaxed);
+            heal_resume_pos_ms.store(0, Ordering::Relaxed);
             set_play.call(|_| 0);
             set_page.call(0);
             set_ended.call(false);
+            set_ever.call(false);
+            ever_ref.store(false, Ordering::Relaxed);
+            last_req.store(0, Ordering::Relaxed);
             set_error.call(false);
             *opened_ref.borrow_mut() = false;
             *probe.lock().unwrap() = None;
@@ -627,6 +802,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let danmaku = danmaku.borrow().clone();
         let player = player.clone();
         let set_state = play_state.1.clone();
+        let danmaku_enabled = danmaku_enabled.clone();
         move || {
             if !matches!(danmaku_mutation, MutationState::Success(_)) {
                 return;
@@ -636,9 +812,14 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let mut guard = player.borrow_mut();
             if let Some(p) = guard.as_mut() {
                 p.set_danmaku_timeline(timeline);
+                // 喂入 timeline 可能重置 Player 的 enabled 标志——重新同步用户偏好
+                p.set_danmaku_enabled(*danmaku_enabled.borrow());
             }
+            // 直接传值（SetState 不支持函数式更新）；弹幕加载通常在播放
+            // 开始前完成，进度本就为 0，Default 重建无实际影响。
+            // danmaku_on 尊重 toggle（从 use_ref 读）
             set_state.call(PlayState {
-                danmaku_on: true,
+                danmaku_on: *danmaku_enabled.borrow(),
                 ..Default::default()
             });
         }
@@ -816,23 +997,48 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             // open 完成的 100ms timer 需读"用户是否点过播放"的实时值（不能用 state
             // 快照：用户点播放发生在 timer 建立后时，快照仍为 0 → 误走 preload）。
             let req_atomic = play_req_atomic.borrow().clone();
+            let last_req = last_handled_play_req.borrow().clone();
+            let retry_sources = retry_sources.borrow().clone();
+            let retry_index = retry_index.borrow().clone();
             move || {
+                crate::diag(format!(
+                    "[open-effect] 触发 probe={} play_req={} detail={}",
+                    if matches!(probe_mutation, MutationState::Success(_)) {
+                        "Success"
+                    } else if matches!(probe_mutation, MutationState::Loading) {
+                        "Loading"
+                    } else if matches!(probe_mutation, MutationState::Error(_)) {
+                        "Error"
+                    } else {
+                        "Idle"
+                    },
+                    play_requested.0,
+                    if matches!(detail_mutation, MutationState::Success(_)) {
+                        "Success"
+                    } else {
+                        "not-ready"
+                    }
+                ));
                 if !matches!(detail_mutation, MutationState::Success(_)) {
                     return;
                 }
-                // 进入窗口即 open（不等点播放）：detail + probe 就绪就拉流缓存。
-                // probe 仍在探测（Idle/Loading）时：未点播放则等它完成（probe 只为
-                // 选 mirror 优化）；**用户已点播放 → 放行**，直接用 detail 地址 open
-                // ——地址来自接口、可播，probe 只是 mirror 探测（失败走原始地址兜底）。
-                // 否则点播放被 probe 卡住（网络探测慢/超时）→ 界面显示"暂停"但永不
-                // 起播（用户反馈的核心 bug）。
-                if matches!(
-                    probe_mutation,
-                    MutationState::Idle | MutationState::Loading
-                ) && play_requested.0 == 0
+                // 用户**新点击**播放（请求计数递增）→ 退出结束态：结束横幅/推荐
+                // 网格消失，恢复常规播放界面。effect 也会因探测完成等无关原因重跑
+                //（play_requested.0 未变）——只在计数确实递增时清，防止结束横幅
+                // 未点播就被弹掉。修 bug：播放结束后点播放，之前走 resume 分支
+                // 不清 is_ended → 推荐网格一直盖着（点不掉、视频在底下重播）。
                 {
-                    return;
+                    let req_now = play_requested.0;
+                    if req_now > last_req.load(Ordering::Relaxed) {
+                        last_req.store(req_now, Ordering::Relaxed);
+                        set_ended.call(false);
+                    }
                 }
+                // 进入窗口即 open（**不等 probe 完成**）：detail 就绪就拉流缓存。
+                // probe 是后台 HEAD（无 cookie，B 站 CDN 常拒 404/405），只作 mirror
+                // 参考，不值得用它卡住预载窗口（detail→probe 完成常耗 0.3-0.7s）。
+                // 源不可播时由 poll 自愈按序换源兜底（含未点播放的预载阶段）。
+                crate::diag("[open-effect] 放行 → open");
                 let d = detail.lock().unwrap().clone();
                 let Some(d) = d else { return };
                 // 目标流：DASH 双流优先，MP4 直链兜底
@@ -907,31 +1113,44 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     });
                 }
                 let probe_data = probe.lock().unwrap().clone();
-                if !probe_data.as_ref().is_some_and(|(u, _)| u == &primary) {
-                    return;
-                }
-                // 目标地址选择：DASH 探测通过 → 双流播放；探测失败 → 回退 MP4。
-                // MP4 探测失败 → 回退原始地址（mirror 域名 HEAD 不通大概率 GET 也不通）。
-                let probe_ok = probe_data.as_ref().is_some_and(|(_, ok)| *ok);
+                // probe 结果：探测完成且 URL 匹配才用其判定（未完成/不匹配按 detail
+                // 地址直开——进入窗口预载优先，不等探测）。DASH 分支**不用** probe_ok：
+                // probe HEAD 无 cookie 被拒 ≠ GET 拒（B 站 CDN 行为），DASH 真失败由
+                // poll 自愈换源兜底；probe_ok 只用于 MP4 分支的 mirror 地址选择。
+                let probe_ok = probe_data.as_ref().is_some_and(|(u, ok)| u == &primary && *ok);
                 let (video_target, audio_target): (String, Option<String>) = if use_dash {
-                    if probe_ok {
-                        (primary, Some(dash_audio.expect("dash audio")))
-                    } else {
-                        eprintln!("[play] DASH 探测失败 → 回退 MP4");
-                        match mp4.clone() {
-                            Some(m) => (m, None),
-                            None => {
-                                eprintln!("[play] 无 MP4 兜底");
-                                return;
-                            }
-                        }
-                    }
+                    // probe 失败不弃 DASH：probe 是 HEAD 探测（**无 cookie**），B 站
+                    // CDN 常拒无 buvid 的 HEAD（404/405）但 Erika 的 GET（带完整防盗链
+                    // 头）可播——探测失败就弃 DASH 会误把可播视频打成"MP4 直链 404"。
+                    // 有 DASH 双流就优先试；mirror 真不通时 DASH open 失败走下方回退。
+                    (primary, Some(dash_audio.clone().expect("dash audio")))
                 } else if probe_ok {
                     (primary, None)
                 } else {
                     eprintln!("[play] 探测失败 → 回退原始地址");
                     (raw_mp4.clone().unwrap_or_else(|| primary.clone()), None)
                 };
+                // 构建自愈候选源：poll 检测 open 失败（state=Error）时按序换源重开。
+                // open 是异步的，同步回退链（下方 Err 分支）只覆盖提交期错误；
+                // bg_open 失败（如 URL 404）只能靠 poll 感知 state=Error 后重试这里。
+                {
+                    let mut sources = retry_sources.lock().unwrap();
+                    sources.clear();
+                    // 第一候选：当前选择的源（DASH 双流或 MP4 直链）；后续 MP4/raw 兜底
+                    sources.push((video_target.clone(), audio_target.clone()));
+                    if let Some(m) = mp4.clone() {
+                        if m != video_target {
+                            sources.push((m, None));
+                        }
+                    }
+                    if let Some(r) = raw_mp4.clone() {
+                        let m4 = mp4.as_deref().unwrap_or("");
+                        if r != m4 && r != video_target {
+                            sources.push((r, None));
+                        }
+                    }
+                    retry_index.store(0, Ordering::Relaxed);
+                }
                 set_ended.call(false);
                 let mut guard = player.borrow_mut();
                 if let Some(p) = guard.as_mut() {
@@ -941,8 +1160,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         None => p.open(&video_target),
                     };
                     match open_result {
-                        Ok(_) => {}
+                        Ok(_) => crate::diag("[open] open OK"),
                         Err(e) => {
+                            crate::diag(format!("[open] open 失败: {e}"));
                             eprintln!("open failed: {e}");
                             // DASH open 失败（双流任一不通）→ 回退 MP4
                             if audio_target.is_some() {
@@ -993,7 +1213,19 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                 }
                                 // 用户点过播放（实时计数 >0）才真正 play；否则 preload。
                                 // 读 AtomicU32 而非 state 快照——见 effect 捕获处注释。
-                                if req_atomic.load(Ordering::Relaxed) > 0 {
+                                let req_now = req_atomic.load(Ordering::Relaxed);
+                                crate::diag(format!("[timer100] open 完成，req_atomic={req_now}，走 {} 分支", if req_now > 0 { "play" } else { "preload" }));
+                                // open 是异步的（后台拉流）：立即返回 Ok 不代表成功。
+                                // 若 bg_open 已失败（状态回填 Error）→ 不能盲目显示"播放中"，
+                                // 交播放轮询自愈换源重试（open from Error 合法）。
+                                if pp.state() == erika::core::PlayerState::Error {
+                                    crate::diag("[timer100] open 已失败（state=Error），等自愈换源重试");
+                                    set2.call(PlayState {
+                                        is_playing: false,
+                                        buffering: false,
+                                        ..Default::default()
+                                    });
+                                } else if req_now > 0 {
                                     pp.play();
                                     set2.call(PlayState {
                                         is_playing: true,
@@ -1127,6 +1359,16 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let set_ended = ended.1.clone();
         let get_ended = ended.0;
         let opened_ref = opened_once.clone();
+        let retry_sources = retry_sources.borrow().clone();
+        let retry_index = retry_index.borrow().clone();
+        let req_atomic = play_req_atomic.borrow().clone();
+        let set_ever = ever_played.1.clone();
+        let ever_ref = ever_played_ref.borrow().clone();
+        let preload_pending = preload_pending.borrow().clone();
+        let resume_after_heal = resume_after_heal.borrow().clone();
+        let heal_resume_pos_ms = heal_resume_pos_ms.borrow().clone();
+        let danmaku_enabled = danmaku_enabled.clone();
+        let rate_ref = rate_ref.clone();
         move || {
             let p2 = player.clone();
             let set2 = set_state.clone();
@@ -1134,14 +1376,138 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let set_end = set_ended.clone();
             let was_ended = get_ended;
             let opened_ref = opened_ref.clone();
+            let retry_sources = retry_sources.clone();
+            let retry_index = retry_index.clone();
+            let req_atomic = req_atomic.clone();
+            let preload_pending = preload_pending.clone();
+            let resume_after_heal = resume_after_heal.clone();
+            let heal_resume_pos_ms = heal_resume_pos_ms.clone();
+            let danmaku_enabled = danmaku_enabled.clone();
+            let rate_ref = rate_ref.clone();
             static LAST_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
             static ENDED_ONCE: AtomicBool = AtomicBool::new(false);
             if let Ok(t) = DispatcherTimer::new(Duration::from_millis(500), move || {
                 let mut guard = p2.borrow_mut();
                 if let Some(p) = guard.as_mut() {
+                    // 倍速双保险：播放器端若被换源/重建意外重置回 1.0，
+                    // 仅在偏差时重设（set_playback_rate 幂等，重锚时钟数学等价）。
+                    let want_rate = *rate_ref.borrow();
+                    if (p.rate() - want_rate).abs() > 0.01 {
+                        p.set_rate(want_rate);
+                    }
+                    // 自愈：用户点过播放 + open 失败（state=Error）→ 按序换源重开。
+                    // open 是异步的（后台拉流），bg_open 失败（URL 404/网络）后 Erika
+                    // state=Error、play() 被拒（Error→Playing 非法转换）。重新 open
+                    // （Error→Opening 合法）→ play 在 Opening 排队 → open 完成自动播放。
+                    // 不盲目显示"播放中"：换源中反馈"缓冲中"，全部失败显示"未播放"。
+                    let wants_play = req_atomic.load(Ordering::Relaxed) > 0;
+                    let p_state = p.state();
+                    if p_state == erika::core::PlayerState::Error {
+                        // 自愈：open 失败（state=Error）→ 按序换源重开。**未点播放也换**
+                        // ——进入窗口的预载同样依赖可用源：若 DASH 首选失败而不换源，
+                        // 预载永远无效（缓存空），用户点播放只能现下现播（黑屏缓冲）。
+                        let idx = retry_index.fetch_add(1, Ordering::Relaxed);
+                        let sources = retry_sources.lock().unwrap();
+                        if let Some((v, a)) = sources.get(idx).cloned() {
+                            crate::diag(format!(
+                                "[self-heal] open 失败（state=Error），换源重试 #{idx}（{}）",
+                                if wants_play { "点播" } else { "预载" }
+                            ));
+                            p.resume_rendering();
+                            let r = match &a {
+                                Some(audio) => p.open_dash(&v, audio),
+                                None => p.open(&v),
+                            };
+                            if r.is_err() {
+                                crate::diag(format!("[self-heal] 重试 open 提交失败: {r:?}"));
+                            }
+                            if wants_play {
+                                // 记录换源前位置 → 换源 Ready 后由 poll seek 回续播
+                                // （避免"进度归零 + 重新点播放"）。**不能立即 play()**：
+                                // 此刻 Erika state 还是 Error，play() 被拒（Error→Playing
+                                // 非法转换，不排队 pending_play）；等 Ready 后 poll 补发。
+                                let cur = p.position();
+                                if cur > 1.0 {
+                                    heal_resume_pos_ms.store((cur * 1000.0) as u64, Ordering::Relaxed);
+                                } else {
+                                    heal_resume_pos_ms.store(0, Ordering::Relaxed);
+                                }
+                                resume_after_heal.store(true, Ordering::Relaxed);
+                                set2.call(PlayState {
+                                    is_playing: false,
+                                    buffering: true, // 换源重试中，反馈"缓冲中"而非黑屏
+                                    ..Default::default()
+                                });
+                            } else {
+                                // 预载：换源后等 Ready 补发 preload。重新 open 会清
+                                // Erika 的 pending_preload（bg_open_ok 置 None），
+                                // 不能依赖排队自动执行 → 置标记由下方分支补发。
+                                preload_pending.store(true, Ordering::Relaxed);
+                                set2.call(PlayState {
+                                    is_playing: false,
+                                    buffering: false,
+                                    ..Default::default()
+                                });
+                            }
+                        } else {
+                            crate::diag("[self-heal] 所有候选源均已失败，停止重试");
+                            preload_pending.store(false, Ordering::Relaxed);
+                            resume_after_heal.store(false, Ordering::Relaxed);
+                            heal_resume_pos_ms.store(0, Ordering::Relaxed);
+                            set2.call(PlayState {
+                                is_playing: false,
+                                buffering: false,
+                                ..Default::default()
+                            });
+                        }
+                    } else if preload_pending.load(Ordering::Relaxed)
+                        && !wants_play
+                        && p_state == erika::core::PlayerState::Ready
+                        && !p.is_playing()
+                    {
+                        // self-heal 换源后 Ready → 补发 preload（下载第一段缓存，
+                        // 点播放命中缓存秒开；若 preload 中被用户 play 取消则由
+                        // Erika 处理，源缓存保留、demux 复位到 0 继续秒开）。
+                        preload_pending.store(false, Ordering::Relaxed);
+                        p.preload(Duration::from_secs(60));
+                        crate::diag("[self-heal] 换源后 Ready → 补发 preload");
+                    } else if resume_after_heal.load(Ordering::Relaxed)
+                        && wants_play
+                        && p_state == erika::core::PlayerState::Ready
+                        && !p.is_playing()
+                    {
+                        // 换源续播：新源 Ready → play + seek 回换源前位置。
+                        // 不加此分支用户只能看到 Ready 停住（"需重新点播放"），
+                        // 且从 0 重播（进度归零）。**先 play 再 seek**：seek 在 Ready
+                        // 态发命令（resume_after_seek=false），play 后 state→Playing，
+                        // seek 的 resume_after_seek=true 自动恢复播放。seek 只对 >1s
+                        // 位置生效（首帧附近不 seek，避免无谓重新拉流）。
+                        resume_after_heal.store(false, Ordering::Relaxed);
+                        let pos_ms = heal_resume_pos_ms.load(Ordering::Relaxed);
+                        p.play();
+                        if pos_ms > 1000 {
+                            p.seek(pos_ms as f64 / 1000.0);
+                        }
+                        crate::diag(format!(
+                            "[self-heal] 换源 Ready → 续播 @{:.1}s",
+                            pos_ms as f64 / 1000.0
+                        ));
+                        set2.call(PlayState {
+                            is_playing: true,
+                            buffering: false,
+                            ..Default::default()
+                        });
+                    }
                     let pos = p.position();
                     let playing = p.is_playing();
                     let dur = p.duration().unwrap_or(0.0);
+                    crate::diag(format!("[poll] pos={pos:.2} dur={dur:.2} playing={playing}"));
+                    // 首次进入播放态 → 标记"已播放过"（暂停时 overlay 保留最后一帧、
+                    // 不再回封面）。ever_ref 防重复 SetState（只触发一次重渲染）。
+                    if playing && !ever_ref.load(Ordering::Relaxed) {
+                        ever_ref.store(true, Ordering::Relaxed);
+                        set_ever.call(true);
+                    }
                     // 播放结束：进度到末尾且停止
                     if !playing && dur > 0.0 && pos >= dur - 0.8 && pos > 1.0 {
                         if !ENDED_ONCE.swap(true, Ordering::Relaxed) {
@@ -1204,17 +1570,24 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         position: shown_pos,
                         duration: dur,
                         volume: p.volume(),
-                        danmaku_on: true,
+                        // 倍速从 use_ref 读（默认 PlayState::default() 会把
+                        // rate 重置回 1.0，按钮跳回"1.00x"）
+                        rate: *rate_ref.borrow(),
+                        // 弹幕开关尊重用户 toggle（从 use_ref 读，而非硬编码 true）
+                        danmaku_on: *danmaku_enabled.borrow(),
                         // 缓冲中：open/拉流未就绪（时长未知且未播放）。
                         // 读最新 opened 值（use_ref）——若用 use_state 快照会永远停在
                         // effect 创建时的 false，导致"缓冲中"从不显示
                         buffering: !playing && dur <= 0.0 && *opened_ref.borrow(),
                         ..Default::default()
                     };
-                    // 程序更新 Slider：记录时间戳。reconciler 在下一 UI 帧异步应用
-                    // Slider.Value，on_value_changed 那时才触发——布尔标志会提前复位，
-                    // 必须用时间戳让回调识别程序刷新（循环播放根因）。
+                    // 程序更新 Slider：记录时间戳与目标值。reconciler 在下一 UI 帧
+                    // 异步应用 Slider.Value，on_value_changed 那时才触发——布尔标志会
+                    // 提前复位，必须用时间戳让回调识别程序刷新（循环播放根因）。
+                    // 同时存目标值：全屏渲染卡顿导致应用延迟 >250ms 时时间戳判定
+                    // 失效，on_value_changed 用值匹配兜底识别程序刷新。
                     LAST_PROG_UPDATE_AT.store(now_ms, Ordering::Relaxed);
+                    LAST_PROG_VALUE.store((shown_pos * 1000.0) as u64, Ordering::Relaxed);
                     set2.call(cur);
                 }
                 let _ = was_ended;
@@ -1297,6 +1670,21 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     //   不能用 vstack——StackPanel 主轴不拉伸子元素，播放后 surface 的 desired
     //   高度塌缩为 0（SwapChainPanel 无内容），视频区会消失、控制栏上移。
     // 右列 320 宽固定，tab 内容（相关视频/评论）填满右列剩余高度。
+    // 全屏：保持元素树结构不变（SwapChainPanel 不能重建——on_mounted 幂等，
+    // 新面板无画面会黑屏），只把标题/简介/侧栏的行列尺寸缩到 0，视频占满。
+    let (outer_cols, outer_rows, inner_rows) = if fullscreen.0 {
+        (
+            [GridLength::STAR, GridLength::Pixel(0.0)],
+            [GridLength::Pixel(0.0), GridLength::STAR],
+            [GridLength::STAR, GridLength::Pixel(0.0)],
+        )
+    } else {
+        (
+            [GridLength::STAR, GridLength::Pixel(320.0)],
+            [GridLength::Auto, GridLength::STAR],
+            [GridLength::STAR, GridLength::Auto],
+        )
+    };
     let body = grid((
         text_block(&detail_data.title)
             .font_size(20.0)
@@ -1309,6 +1697,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 cx,
                 player.clone(),
                 (play_state.0.clone(), set_play.clone()),
+                danmaku_enabled.clone(),
+                rate_ref.clone(),
                 &detail_data,
                 danmaku.clone(),
                 {
@@ -1333,12 +1723,13 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 },
                 (fullscreen.0, fullscreen.1.clone()),
                 (ended.0, ended.1.clone()),
+                (ever_played.0, ever_played.1.clone()),
                 {
                     // 切换视频（结束横幅 / 相关视频）：重置详情重新加载
                     let set_bvid = set_bvid.clone();
                     move |new_bvid: String| set_bvid.call(new_bvid)
                 },
-                (controls_visible.0, controls_visible.1.clone(), controls_hide_timer.clone()),
+                (controls_visible.0, controls_visible.1.clone(), controls_hide_timer.clone(), controls_exit_delay.clone()),
                 diag_btn,
                 // 弹幕发送：请求计数触发 effect → 读取 pending 调真实接口
                 &danmaku_send_mutation,
@@ -1364,6 +1755,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             .grid_row(0),
             info_section(
                 cx,
+                // 渲染时实时读登录态（内存缓存，零 IO）：登录/退出后播放窗口
+                // 在下一次重渲染（500ms 播放轮询等）自动刷新按钮可用性。
+                crate::service::auth::is_logged_in(),
                 &detail_data,
                 &toview_mutation,
                 {
@@ -1378,6 +1772,53 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         set_req.call(Some((act, action_req.0.map(|(_, n)| n + 1).unwrap_or(0))));
                     }
                 },
+                // 互动状态（点赞/投币/收藏按钮灰亮 + 取消点赞）
+                has_like.0,
+                has_coin.0,
+                has_fav.0,
+                // 分享面板（本地操作：复制链接/精确分享/浏览器打开）
+                share_open.0,
+                share_feedback.0.clone(),
+                {
+                    let set_open = share_open.1.clone();
+                    let set_fav = fav_open.1.clone();
+                    move || {
+                        set_open.call(!share_open.0);
+                        set_fav.call(false);
+                    }
+                },
+                {
+                    let set_fb = share_feedback.1.clone();
+                    let detail = detail.borrow().clone();
+                    let pos = play_state.0.position;
+                    move |act: ShareAction| {
+                        let fb = (|| -> std::result::Result<(), String> {
+                            let Some(d) = detail.lock().unwrap().clone() else {
+                                return Err("视频信息未就绪".to_string());
+                            };
+                            let link = format!("https://www.bilibili.com/video/{}", d.bvid);
+                            match act {
+                                ShareAction::CopyLink => copy_to_clipboard(&link),
+                                // 精确分享：带当前播放时间（PiliPlus 同款 ?t= 秒）
+                                ShareAction::CopyPrecise => {
+                                    copy_to_clipboard(&format!("{}?t={}", link, pos.max(0.0) as u64))
+                                }
+                                ShareAction::CopyText => copy_to_clipboard(&format!(
+                                    "{} UP主: {} - {}",
+                                    d.title, d.up_name, link
+                                )),
+                                ShareAction::OpenBrowser => open_browser(&link),
+                            }
+                        })();
+                        set_fb.call(Some(match fb {
+                            Ok(()) => match act {
+                                ShareAction::OpenBrowser => "已在默认浏览器打开".to_string(),
+                                _ => "已复制到剪贴板".to_string(),
+                            },
+                            Err(e) => format!("操作失败: {e}"),
+                        }));
+                    }
+                },
                 // 收藏到收藏夹（账号联动）
                 fav_open.0,
                 &fav_folders.borrow().lock().unwrap(),
@@ -1386,9 +1827,11 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 {
                     let set_open = fav_open.1.clone();
                     let set_req = fav_load_req.1.clone();
+                    let set_share = share_open.1.clone();
                     let req = fav_load_req.0;
                     move || {
                         set_open.call(!fav_open.0);
+                        set_share.call(false);
                         set_req.call(req + 1);
                     }
                 },
@@ -1402,6 +1845,15 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     let req = fav_load_req.0;
                     move || set_req.call(req + 1)
                 },
+                // 浮窗遮罩点击关闭（同时关收藏与分享）
+                {
+                    let set_share = share_open.1.clone();
+                    let set_fav = fav_open.1.clone();
+                    move || {
+                        set_share.call(false);
+                        set_fav.call(false);
+                    }
+                },
                 // 关注 UP 主（账号联动）
                 followed.0,
                 &follow_mutation,
@@ -1413,7 +1865,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             )
             .grid_row(1),
         ))
-        .rows([GridLength::STAR, GridLength::Auto])
+        .rows(inner_rows)
         .row_spacing(12.0)
         .grid_row(1)
         .grid_column(0),
@@ -1508,15 +1960,24 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 let set_target = reply_target.1.clone();
                 move || set_target.call(None)
             },
+            // 播放列表 Tab：分P 列表 + 当前播放 + 切换
+            &detail_data.pages,
+            detail_data.current_cid,
+            {
+                // 分P 切换走 switch_page state（effect 拉新 cid 重开）
+                let set_page = switch_page.1.clone();
+                move |cid: u64| set_page.call(cid)
+            },
         )
         .grid_row(1)
         .grid_column(1),
     ))
-    .columns([GridLength::STAR, GridLength::Pixel(320.0)])
+    .columns(outer_cols)
     .column_spacing(16.0)
-    .rows([GridLength::Auto, GridLength::STAR])
+    .rows(outer_rows)
     .row_spacing(12.0)
-    .padding(16.0);
+    // 全屏去边距，视频铺满整个窗口
+    .padding(if fullscreen.0 { 0.0 } else { 16.0 });
 
     // FPS 面板（右上角叠加，与诊断小浮窗一起挂在窗口右上角）
     let body_element: Element = body.into();
@@ -1666,21 +2127,22 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 }
             },
         ))
-        // F：全屏切换（FULLSCREEN_ON 镜像与按钮同步）
+        // F：全屏切换 / ESC：退出全屏（镜像与按钮同步）
         .keyboard_accelerator(KeyboardAccelerator::new(
             VirtualKey::F,
             VirtualKeyModifiers::None,
             {
                 let set_fs = fullscreen.1.clone();
-                move || {
-                    let next = !FULLSCREEN_ON.swap(true, Ordering::Relaxed);
-                    set_presenter(if next {
-                        PresenterKind::FullScreen
-                    } else {
-                        PresenterKind::Default
-                    });
-                    set_fs.call(next);
-                }
+                move || toggle_fullscreen(set_fs.clone())
+            },
+        ))
+        // ESC：退出全屏（PiliPlus 式：全屏时按 Esc 返回窗口模式）
+        .keyboard_accelerator(KeyboardAccelerator::new(
+            VirtualKey::Escape,
+            VirtualKeyModifiers::None,
+            {
+                let set_fs = fullscreen.1.clone();
+                move || exit_fullscreen(set_fs.clone())
             },
         ))
         .into()
@@ -1850,32 +2312,54 @@ fn player_area(
     cx: &mut RenderCx,
     player: HookRef<Option<Player>>,
     play: (PlayState, SetState<PlayState>),
+    danmaku_enabled: HookRef<bool>,
+    rate_ref: HookRef<f64>,
     detail: &VideoDetailModel,
     danmaku: HookRef<Arc<Mutex<Option<erika::danmaku::DanmakuTimeline>>>>,
     on_play_requested: impl Fn() + Clone + 'static,
     on_qn_change: impl Fn(u64) + Clone + 'static,
-    on_page_change: impl Fn(u64) + Clone + 'static,
+    // 分P 切换改走侧栏播放列表 Tab（playlist_panel → switch_page），此参数弃用
+    _on_page_change: impl Fn(u64) + Clone + 'static,
     fullscreen: (bool, SetState<bool>),
     ended: (bool, SetState<bool>),
+    ever_played: (bool, SetState<bool>),
     on_switch_video: impl Fn(String) + Clone + 'static,
-    controls: (bool, SetState<bool>, HookRef<Option<DispatcherTimer>>),
+    controls: (bool, SetState<bool>, HookRef<Option<DispatcherTimer>>, HookRef<Option<DispatcherTimer>>),
     diag_float: Element,
     // 弹幕发送（控制栏输入条）：状态 / 发送回调 / 输入回调
     danmaku_send_state: &MutationState<()>,
     on_send_danmaku: impl Fn() + Clone + 'static,
     on_danmaku_typed: impl Fn(String) + Clone + 'static,
 ) -> Element {
-    let _ = cx;
     let (play_state, set_play) = play;
     let (is_fullscreen, set_fullscreen) = fullscreen;
     let (is_ended, set_ended) = ended;
-    let (controls_visible, set_controls_visible, controls_hide_timer) = controls;
+    let (ever_played, _set_ever_played) = ever_played;
+    let (controls_visible, set_controls_visible, controls_hide_timer, controls_exit_delay) = controls;
+    // 面板合成缩放（DPI）。SwapChainPanel SizeChanged 给 DIP；Erika 的
+    // physical_extent 是 swapchain 物理像素尺寸，须乘上缩放才匹配面板实际
+    // 像素，否则 backbuffer 小于面板被拉伸（全屏下更明显）。
+    let surface_scale = cx.use_ref(1.0f32);
+    // 拖拽进度条时的 tooltip 显示位置（ms）。Slider on_value_changed 用户拖拽
+    // 时更新 → 重渲染 tooltip；WinUI Slider 自带 tooltip 显示裸秒数（"1234"），
+    // 不符合需求，自绘时间点 tooltip 替代。
+    let drag_tip_ms = cx.use_state(0u32);
+    // 鼠标悬停在进度条上（PointerEntered/Exited）→ 也显示 thumb 时刻 tooltip。
+    // hover 时 tooltip 时刻 = LAST_SHOWN_POS（poll 每 500ms 更新的当前播放位置，
+    // 随 set2 重渲染刷新）；此 use_state 只负责 hover 显隐切换。
+    let slider_hover = cx.use_state(false);
+    // 进度条实际宽度（DIP）：Slider on_size_changed 回调。自绘 tooltip 要
+    // 跟随 thumb 定位（canvas_left = value/max × 宽度），必须知道宽度。
+    let slider_width = cx.use_state(0.0f64);
     let is_playing = play_state.is_playing;
 
     let surface = swap_chain_panel()
         .on_mounted({
             let player = player.clone();
             let danmaku = danmaku.clone();
+            let scale_ref = surface_scale.clone();
+            let hide_timer = controls_hide_timer.clone();
+            let set_controls_visible = set_controls_visible.clone();
             move |panel| {
                 let mut guard = player.borrow_mut();
                 if guard.is_some() {
@@ -1888,6 +2372,12 @@ fn player_area(
                         return;
                     }
                 };
+                // 记录面板合成缩放：resize 时把 DIP 换算成物理像素传给 Erika
+                //（Erika physical_extent 是 swapchain 物理尺寸）。
+                if let Ok((sx, sy)) = panel.composition_scale() {
+                    *scale_ref.borrow_mut() = sx;
+                    diag_log(&format!("[surface] composition_scale {sx}x{sy}"));
+                }
                 let mut p = match Player::new() {
                     Ok(p) => p,
                     Err(e) => {
@@ -1904,29 +2394,26 @@ fn player_area(
                 if let Some(timeline) = danmaku.borrow().lock().unwrap().as_ref().cloned() {
                     p.set_danmaku_timeline(timeline);
                 }
+                // 常驻控制条自动隐藏检查：挂载即启动，不依赖鼠标移动事件
+                //（全屏下鼠标可能不触发 moved，仅靠 moved ensure 会漏）。
+                ensure_controls_hide_timer(&hide_timer, set_controls_visible.clone());
                 *guard = Some(p);
             }
         })
         .on_resize({
             let player = player.clone();
+            let scale_ref = surface_scale.clone();
             move |w, h| {
                 let mut guard = player.borrow_mut();
                 if let Some(p) = guard.as_mut() {
-                    p.resize(w as u32, h as u32);
-                }
-            }
-        })
-        // 鼠标在画面上移动 → 显示控制栏 + 重置 2.5s 隐藏计时
-        .on_pointer_moved({
-            let set_visible = set_controls_visible.clone();
-            let timer_ref = controls_hide_timer.clone();
-            move |_info| {
-                set_visible.call(true);
-                if let Ok(t) = DispatcherTimer::new_one_shot(Duration::from_millis(2500), {
-                    let set_visible = set_visible.clone();
-                    move || set_visible.call(false)
-                }) {
-                    *timer_ref.borrow_mut() = Some(t);
+                    // DIP→物理像素（SizeChanged 给 DIP；Erika 要面板实际物理像素）
+                    let sc = *scale_ref.borrow() as f64;
+                    let pw = (w * sc).round() as u32;
+                    let ph = (h * sc).round() as u32;
+                    diag_log(&format!(
+                        "[surface] resize DIP {w:.0}x{h:.0} scale {sc:.3} -> {pw}x{ph}"
+                    ));
+                    p.resize(pw, ph);
                 }
             }
         })
@@ -1965,7 +2452,10 @@ fn player_area(
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center)
         .into()
-    } else if !is_playing {
+    } else if !is_playing && !ever_played {
+        // 从未播放（尚未开始）→ 显示封面。**已播放过则暂停时保留最后一帧**：
+        // Empty 覆盖层透出 SwapChainPanel 的当前帧（用户要求：暂停停在当前帧，
+        // 不恢复成封面）。
         Image::new_with_uri(&detail.cover)
             .decode_width(480)
             .stretch(Stretch::UniformToFill)
@@ -1984,36 +2474,53 @@ fn player_area(
         })
         .corner_radius(8.0)
         .padding(if is_ended || play_state.buffering { 20.0 } else { 0.0 })
+        // 鼠标交互：overlay 盖在 surface 上（透明背景 Border 也参与 hit test），
+        // surface 收不到指针事件——这里才是视频区指针事件的接收者。
+        // PiliPlus 桌面端逻辑：移动 → 显示 + 刷新交互时间戳（3s 静止自动隐藏）；
+        // 离开视频区 → 延迟确认后隐藏（跨界到控制条不闪）。
+        .on_pointer_moved({
+            let set_visible = set_controls_visible.clone();
+            let hide_timer = controls_hide_timer.clone();
+            move |info: PointerEventInfo| {
+                CONTROLS_LAST_ACTIVE_AT.store(now_ms(), Ordering::Relaxed);
+                diag_log_controls_show(info.x, info.y, "overlay");
+                set_visible.call(true);
+                ensure_controls_hide_timer(&hide_timer, set_visible.clone());
+            }
+        })
+        .on_pointer_exited({
+            let set_visible = set_controls_visible.clone();
+            let exit_delay = controls_exit_delay.clone();
+            move || schedule_controls_exit_delay(&exit_delay, set_visible.clone())
+        })
         // 不固定 960x540：播放器区是 Star 列自适应，固定尺寸会溢出被裁。
         // 改为填充播放器区，内容（结束横幅/缓冲提示/封面）在区内居中。
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
         .into();
     // 视频区左上角叠加诊断小浮窗（用户要求：统计浮窗放视频区左上角）。
-    // 固定结构（surface/overlay/diag_float 三层始终存在），不触发 mirror bug。
-    let surface_element: Element = grid((
-        surface,
-        overlay,
-        diag_float
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .vertical_alignment(VerticalAlignment::Top)
-            .margin(8.0),
-    ))
-    .into();
-
-    let page_select = page_selector(cx, detail, on_page_change);
-    // 控制栏 + 弹幕输入条（自动隐藏：鼠标静止 2.5s 渐隐，进入控制栏/移动恢复）
+    // 固定结构（surface/overlay/control_bar/diag_float 四层始终存在），
+    // 不触发 mirror bug。
+    // 控制条 + 弹幕输入条：PiliPlus 式浮层，悬浮在视频底部。
+    // 显隐与视频区统一（PiliPlus 桌面端逻辑）：移动显示 + 3s 静止自动隐藏 +
+    // 离开立即隐藏。is_ended 时始终显示。
+    // 半透明黑底贴满视频区宽度（视频窄它也窄）。
     let control_bar_element: Element = border(
         vstack((
             control_bar(
                 &play_state,
                 set_play.clone(),
                 player.clone(),
+                danmaku_enabled.clone(),
+                rate_ref.clone(),
                 detail,
                 on_play_requested,
                 on_qn_change,
                 is_fullscreen,
                 set_fullscreen,
+                (drag_tip_ms.0, drag_tip_ms.1.clone()),
+                (slider_width.0, slider_width.1.clone()),
+                (slider_hover.0, slider_hover.1.clone()),
             ),
             danmaku_input_bar(
                 danmaku_send_state,
@@ -2023,75 +2530,128 @@ fn player_area(
         ))
         .spacing(8.0),
     )
+    .background(Color {
+        a: 190,
+        r: 0x10,
+        g: 0x10,
+        b: 0x14,
+    })
+    .padding(10.0)
     .opacity(if controls_visible || is_ended { 1.0 } else { 0.0 })
     .with_opacity_transition(Duration::from_millis(200))
+    // 控制条自身也是热点：移动 → 显示 + 刷新交互时间戳（与视频区共用
+    // CONTROLS_LAST_ACTIVE_AT，跨界不闪烁）；离开 → 延迟确认后隐藏。
+    // opacity 0 时 WinUI 不参与 hit test，鼠标点会穿透到 overlay 由视频区接管。
     .on_pointer_moved({
         let set_visible = set_controls_visible.clone();
-        let timer_ref = controls_hide_timer.clone();
-        move |_info| {
+        let hide_timer = controls_hide_timer.clone();
+        move |info: PointerEventInfo| {
+            CONTROLS_LAST_ACTIVE_AT.store(now_ms(), Ordering::Relaxed);
+            diag_log_controls_show(info.x, info.y, "bar");
             set_visible.call(true);
-            if let Ok(t) = DispatcherTimer::new_one_shot(Duration::from_millis(2500), {
-                let set_visible = set_visible.clone();
-                move || set_visible.call(false)
-            }) {
-                *timer_ref.borrow_mut() = Some(t);
-            }
+            ensure_controls_hide_timer(&hide_timer, set_visible.clone());
         }
+    })
+    .on_pointer_exited({
+        let set_visible = set_controls_visible.clone();
+        let exit_delay = controls_exit_delay.clone();
+        move || schedule_controls_exit_delay(&exit_delay, set_visible.clone())
     })
     .into();
 
-    // grid rows [Star, Auto, Auto]：视频区 Star 行填满剩余高度。
-    // 不能用 vstack（StackPanel 主轴不拉伸子元素）——surface 的 desired
-    // 高度为 0（SwapChainPanel 无内容），播放后 overlay 变 Empty 时视频区
-    // 会塌缩到 0（控制栏上移、画面消失）。
-    grid((
-        surface_element.grid_row(0),
-        page_select.grid_row(1),
-        control_bar_element.grid_row(2),
+    // surface 固定结构（surface/overlay/control_bar/diag_float 四层始终存在，
+    // 不触发 mirror bug）。control_bar 用 Bottom 对齐悬浮在视频底部，
+    // 宽度 Stretch 贴满视频区。显式 Stretch 对齐防止 grid 默认 Auto 列把
+    // 宽度收缩到内容宽。
+    let surface_element: Element = grid((
+        surface,
+        overlay,
+        control_bar_element
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Bottom),
+        diag_float
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .vertical_alignment(VerticalAlignment::Top)
+            .margin(8.0),
     ))
-    .rows([GridLength::STAR, GridLength::Auto, GridLength::Auto])
-    .row_spacing(8.0)
-    .into()
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .vertical_alignment(VerticalAlignment::Stretch)
+    .into();
+
+    // 单行 grid rows/columns [Star]：视频区填满。外层也须 Star 列，否则
+    // 内层 grid 按内容宽收缩，控制条不会占满视频宽度。
+    // 分P 播放列表已移到侧栏"播放列表" Tab（playlist_panel）。
+    grid((surface_element,))
+        .rows([GridLength::STAR])
+        .columns([GridLength::STAR])
+        .into()
 }
 
 /// 播放结束推荐横幅（叠加在播放器区）
+/// 播放结束推荐（四格卡片网格，叠加在播放器区）。
+///
+/// 竖版卡片（封面+标题+播放量，参考首页 feed_card），2×2 网格——比横条能
+/// 展示更多信息、可逐个看；相关视频不足 4 个时自动少列。
 fn ended_overlay(
     detail: &VideoDetailModel,
     _set_ended: SetState<bool>,
     on_switch: impl Fn(String) + Clone + 'static,
 ) -> Element {
+    let white = Color {
+        a: 255,
+        r: 0xFF,
+        g: 0xFF,
+        b: 0xFF,
+    };
     let cards: Vec<Element> = detail
         .related
         .iter()
-        .take(5)
+        .take(4)
         .map({
             let on_switch = on_switch.clone();
             move |item: &RelatedItem| {
                 let bvid = item.bvid.clone();
                 let on_switch = on_switch.clone();
+                let duration = fmt_duration(item.duration_secs);
+                // 封面（grid 叠放：图片 + 右下角时长角标）
+                let cover: Element = grid((
+                    Image::new_with_uri(&item.cover)
+                        .decode_width(360)
+                        .stretch(Stretch::UniformToFill)
+                        .height(96.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch),
+                    border(text_block(&duration).font_size(10.0).foreground(white))
+                        .background(Color {
+                            a: 150,
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                        })
+                        .corner_radius(4.0)
+                        .padding(3.0)
+                        .margin(6.0)
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .vertical_alignment(VerticalAlignment::Bottom),
+                ))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .into();
                 border(
-                    hstack((
-                        Image::new_with_uri(&item.cover)
-                            .decode_width(480)
-                            .stretch(Stretch::UniformToFill)
-                            .width(120.0)
-                            .height(67.0),
-                        vstack((
-                            text_block(&item.title).font_size(12.0).wrap().width(180.0),
-                            caption(format!(
-                                "{} · {}播放",
-                                fmt_duration(item.duration_secs),
-                                fmt_count(item.view)
-                            ))
+                    vstack((
+                        cover,
+                        text_block(&item.title)
+                            .font_size(12.0)
+                            .wrap()
+                            .foreground(white)
+                            .horizontal_alignment(HorizontalAlignment::Stretch),
+                        caption(format!("{}播放", fmt_count(item.view)))
                             .foreground(TEXT_SECONDARY)
                             .font_size(10.0),
-                        ))
-                        .spacing(2.0),
                     ))
-                    .spacing(6.0),
+                    .spacing(4.0)
+                    .padding(8.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch),
                 )
-                .corner_radius(6.0)
-                .padding(6.0)
+                .corner_radius(8.0)
                 .background(Color {
                     a: 230,
                     r: 0x14,
@@ -2099,77 +2659,126 @@ fn ended_overlay(
                     b: 0x18,
                 })
                 .on_tapped(move || on_switch(bvid.clone()))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
                 .into()
             }
         })
         .collect();
+    // 每列最多 2 个 → 2×2 四格；不足时少列
+    let cols: Vec<Element> = cards
+        .chunks(2)
+        .enumerate()
+        .map(|(i, chunk)| {
+            vstack(chunk.to_vec())
+                .spacing(8.0)
+                .grid_column(i as i32)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .into()
+        })
+        .collect();
+    let cols_len = cols.len();
+    let cards_grid: Element = if cols_len == 0 {
+        Element::Empty
+    } else {
+        grid(cols)
+            .columns(std::iter::repeat_n(GridLength::STAR, cols_len))
+            .column_spacing(8.0)
+            .into()
+    };
 
     border(
         vstack((
-            text_block("播放结束，看看这些").font_size(14.0).bold().foreground(Color {
-                a: 255,
-                r: 0xFF,
-                g: 0xFF,
-                b: 0xFF,
-            }),
-            scroll_viewer(hstack(cards).spacing(8.0)).height(90.0),
+            text_block("播放结束，看看这些")
+                .font_size(14.0)
+                .bold()
+                .foreground(white),
+            scroll_viewer(cards_grid),
         ))
-        .spacing(8.0)
+        .spacing(10.0)
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center),
     )
     .corner_radius(8.0)
-    .padding(12.0)
+    .padding(16.0)
     .background(Color {
         a: 200,
         r: 0x10,
         g: 0x10,
         b: 0x14,
     })
-    // 不固定 960x540：播放器区是 Star 列自适应宽度，固定尺寸会溢出
-    // 到区域外（横幅偏左上 + 文字被裁剪）。改为填充播放器区 + 内容居中。
     .horizontal_alignment(HorizontalAlignment::Stretch)
     .vertical_alignment(VerticalAlignment::Stretch)
     .into()
 }
 
-/// 分P 选集（横向按钮列表；单 P 时显示空条——结构恒定）
-fn page_selector(
-    _cx: &mut RenderCx,
-    detail: &VideoDetailModel,
+/// 播放列表（分P 纵向列表，抄 PiliPlus 播放列表样式）。
+///
+/// 每行：P号 + 标题 + 时长，当前播放行高亮，点击切换分P。整个列表在
+/// scroll_viewer 里滚动，放在侧栏"播放列表" Tab（一级一级分批查看）。
+fn playlist_panel(
+    pages: &[PageModel],
+    current_cid: u64,
     on_page_change: impl Fn(u64) + Clone + 'static,
 ) -> Element {
-    if detail.pages.len() <= 1 {
-        return scroll_viewer(hstack(Vec::<Element>::new())).height(36.0).into();
+    if pages.is_empty() {
+        return Element::Empty;
     }
-    let buttons: Vec<Element> = detail
-        .pages
+    let white = Color {
+        a: 255,
+        r: 0xEE,
+        g: 0xEE,
+        b: 0xEE,
+    };
+    let rows: Vec<Element> = pages
         .iter()
         .map(|p| {
             let cid = p.cid;
+            let selected = current_cid == cid;
             let label = if p.title.is_empty() {
                 format!("P{}", p.index)
             } else {
                 format!("P{} {}", p.index, p.title)
             };
-            let selected = detail.current_cid == cid;
-            let mut b = button(label);
+            let mut row = border(
+                hstack((
+                    text_block(format!("P{}", p.index))
+                        .font_size(12.0)
+                        .width(34.0)
+                        .foreground(if selected {
+                            BILI_PINK
+                        } else {
+                            TEXT_SECONDARY
+                        })
+                        .vertical_alignment(VerticalAlignment::Center),
+                    text_block(&label)
+                        .font_size(12.0)
+                        .wrap()
+                        .foreground(white)
+                        .horizontal_alignment(HorizontalAlignment::Stretch),
+                    text_block(fmt_duration(p.duration_secs))
+                        .font_size(10.0)
+                        .foreground(TEXT_SECONDARY),
+                ))
+                .spacing(6.0)
+                .padding(8.0),
+            )
+            .corner_radius(6.0);
             if selected {
-                b = b.background(BILI_PINK).foreground(Color {
+                row = row.background(Color {
                     a: 255,
-                    r: 0xFF,
-                    g: 0xFF,
-                    b: 0xFF,
+                    r: 0x33,
+                    g: 0x33,
+                    b: 0x3D,
                 });
             }
-            b.on_click({
+            row.on_tapped({
                 let on_page_change = on_page_change.clone();
                 move || on_page_change(cid)
             })
             .into()
         })
         .collect();
-    scroll_viewer(hstack(buttons).spacing(6.0)).height(36.0).into()
+    scroll_viewer(vstack(rows).spacing(4.0)).into()
 }
 
 /// 控制栏：播放/暂停、进度、音量、倍速、弹幕开关、画质、全屏
@@ -2178,11 +2787,16 @@ fn control_bar(
     play: &PlayState,
     set_play: SetState<PlayState>,
     player: HookRef<Option<Player>>,
+    danmaku_enabled: HookRef<bool>,
+    rate_ref: HookRef<f64>,
     detail: &VideoDetailModel,
     on_play_requested: impl Fn() + Clone + 'static,
     on_qn_change: impl Fn(u64) + Clone + 'static,
     is_fullscreen: bool,
     set_fullscreen: SetState<bool>,
+    drag_tip: (u32, SetState<u32>),
+    slider_width: (f64, SetState<f64>),
+    slider_hover: (bool, SetState<bool>),
 ) -> Element {
     let is_playing = play.is_playing;
     let rate = play.rate;
@@ -2190,6 +2804,9 @@ fn control_bar(
     let danmaku_on = play.danmaku_on;
     let position = play.position;
     let duration = play.duration;
+    let (drag_tip_ms, set_drag_tip) = drag_tip;
+    let (slider_w, set_slider_w) = slider_width;
+    let (hovering, set_hovering) = slider_hover;
     // 按钮 set_play 基于此快照改字段，保留 position/duration——
     // 否则用 PlayState::default() 重建会把进度条/时间归零（整页刷新观感）。
     let play_snapshot = play.clone();
@@ -2200,7 +2817,9 @@ fn control_bar(
         fmt_duration(duration as u64)
     );
 
-    hstack((
+    // PiliPlus 式控制条布局：grid 三列让整行占满——
+    // col0 播放/暂停 | col1 进度条（STAR 弹性占满）| col2 其余控制（靠右）。
+    grid((
         // 播放/暂停
         button(if is_playing { "⏸ 暂停" } else { "▶ 播放" })
             .background(BILI_PINK)
@@ -2228,37 +2847,156 @@ fn control_bar(
                     cur.is_playing = !is_playing;
                     set.call(cur);
                 }
-            }),
-        // 进度条（拖拽 seek）：
-        // - 值变化（on_value_changed）→ 只记录显示位置与变化时间戳，**不在此 seek**。
-        //   注意 WinUI 程序设置 Slider.Value 也触发 ValueChanged（轮询 set position
-        //   会走到这里）。on_value_changed 按"距最近程序更新时间 <250ms"识别程序刷新
-        //   并忽略（用户拖拽才记录）——否则程序刷新持续刷新 LAST_VALUE_AT，拖拽判定
-        //   恒为真，松手后自动 seek 回卡住的显示值 → 画面反复拉回同一位置（"循环播放"）。
-        // - 松手检测在播放轮询里：值变化停顿 600ms 且目标偏离播放位置 > 0.8s → seek。
-        //   （on_pointer_released 会被 WinUI Slider 内部标记为已处理而不触发，不可依赖）
-        Slider::new(position)
-            .range(0.0, duration.max(1.0))
-            .step(1.0)
-            .width(360.0)
-            .on_value_changed({
-                move |v| {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    // 程序刷新（轮询 set position）→ reconciler 在下一 UI 帧应用属性，
-                    // on_value_changed 异步触发。用时间戳判定：距最近程序更新 250ms
-                    // 内的值变化视为程序刷新（忽略），之外才是用户真实拖拽。
-                    if now_ms.saturating_sub(LAST_PROG_UPDATE_AT.load(Ordering::Relaxed)) < 250 {
-                        return;
-                    }
-                    LAST_SHOWN_POS.store((v * 1000.0) as u64, Ordering::Relaxed);
-                    LAST_VALUE_AT.store(now_ms, Ordering::Relaxed);
-                    DRAG_ACTIVE.store(true, Ordering::Relaxed);
-                }
-            }),
-        text_block(pos_text).font_size(12.0).foreground(TEXT_SECONDARY),
+            })
+            .grid_column(0),
+        // 进度条 cell：Slider + 拖拽时间 tooltip 叠加。WinUI Slider 自带
+        // tooltip 显示裸秒数（"1234"），不符合需求——自绘 tooltip 显示时间点
+        // （fmt_duration）。tooltip 元素始终存在（opacity 切换，避免 mirror bug），
+        // 显示条件 = 距最近一次**用户拖拽** <600ms（LAST_VALUE_AT 只在用户拖拽
+        // 时刷新，轮询程序刷新已过滤）。
+        {
+            let dragging_tip =
+                now_ms().saturating_sub(LAST_VALUE_AT.load(Ordering::Relaxed)) < 600;
+            // tooltip 时刻：拖拽中 = 用户正在拖的位置（on_value_changed 更新）；
+            // 仅 hover（未拖拽）= 当前播放位置（LAST_SHOWN_POS，poll 每 500ms
+            // 更新，随 set2 重渲染刷新）→ tooltip 跟随 thumb 显示所在时刻。
+            let tip_ms = if dragging_tip {
+                drag_tip_ms as u64
+            } else {
+                LAST_SHOWN_POS.load(Ordering::Relaxed)
+            };
+            let show_drag_tip = dragging_tip || hovering;
+            // thumb 中心 x（DIP）= value/max × 进度条宽度。Slider 轨道自带
+            // 左右内边距，thumb 起点略偏，近似定位已够用。TIP_W 是 tooltip
+            // 估算宽度（文本+padding），clamp 防 tooltip 越出进度条边界。
+            let ratio = if duration > 1.0 {
+                ((tip_ms as f64) / (duration * 1000.0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            const TIP_W: f64 = 52.0;
+            let thumb_x = ratio * slider_w;
+            let tip_left = (thumb_x - TIP_W / 2.0).clamp(0.0, slider_w.max(TIP_W) - TIP_W);
+            // 诊断：tooltip 时刻与定位
+            if show_drag_tip {
+                crate::diag(format!(
+                    "[dragtip] tip_ms={tip_ms} dur_ms={} ratio={ratio:.3} slider_w={slider_w:.1} tip_left={tip_left:.1}",
+                    (duration * 1000.0) as u64
+                ));
+            }
+            let drag_tip: Element = border(
+                // tip_ms 是毫秒，jiff 版 fmt_duration_ms 直接吃毫秒——
+                // 单位错误从源头消除（手写 /1000 转秒曾把 188000ms 显示成 52 小时）
+                text_block(fmt_duration_ms(tip_ms))
+                    .font_size(11.0)
+                    .foreground(Color {
+                        a: 255,
+                        r: 0xFF,
+                        g: 0xFF,
+                        b: 0xFF,
+                    }),
+            )
+            .background(Color {
+                a: 210,
+                r: 0x10,
+                g: 0x10,
+                b: 0x14,
+            })
+            .corner_radius(4.0)
+            .padding(6.0)
+            .opacity(if show_drag_tip { 1.0 } else { 0.0 })
+            .with_opacity_transition(Duration::from_millis(120))
+            // 定位：margin 相对 grid cell（Slider 同 cell 叠加）。**不能放
+            // Canvas**——WinUI Canvas 的 Arrange 用 child.DesiredSize 定位、
+            // 忽略子元素 Stretch，Slider 宽度会塌缩成窄条（进度条拖拽失效、
+            // 固定在开始位置）。Grid 保留 Stretch，drag_tip 用 margin 偏移
+            // 叠在 Slider 上方（负 top 溢出显示，Grid 默认不裁剪）。
+            .margin(Thickness {
+                left: tip_left,
+                top: -40.0,
+                right: 0.0,
+                bottom: 0.0,
+            })
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .vertical_alignment(VerticalAlignment::Top)
+            .into();
+            let slider_elem: Element = Slider::new(position)
+                .range(0.0, duration.max(1.0))
+                    .step(1.0)
+                    // 禁用原生 thumb tooltip（"1234" 数字），由自绘 drag_tip
+                    // 显示时间点并跟随 thumb
+                    .thumb_tooltip_enabled(false)
+                    // 布局宽度回调：自绘 tooltip 定位依赖实际宽度
+                    .on_size_changed({
+                        let set_w = set_slider_w.clone();
+                        move |w| set_w.call(w)
+                    })
+                    // hover 进度条 → 也显示 thumb 时刻 tooltip（与拖拽 tooltip
+                    // 同款元素）。时刻由渲染段读 LAST_SHOWN_POS（当前播放位置），
+                    // 回调只切换 hovering 触发显隐重渲染。
+                    .on_pointer_entered({
+                        let set_hovering = set_hovering.clone();
+                        move |_ev| set_hovering.call(true)
+                    })
+                    .on_pointer_exited({
+                        let set_hovering = set_hovering.clone();
+                        move || set_hovering.call(false)
+                    })
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch)
+                    .on_value_changed({
+                        let set_drag_tip = set_drag_tip.clone();
+                        move |v| {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            let v_ms = (v * 1000.0) as u64;
+                            // 程序刷新识别：时间近 或 值与轮询目标一致。
+                            // 全屏渲染卡顿致 reconciler 应用 Slider.Value 延迟
+                            // >250ms 时，时间戳判定失效、轮询刷新被误判为用户
+                            // 拖拽 → 刷新 LAST_VALUE_AT → auto-hide 的 dragging
+                            // 恒真 → 控制条播放中永不隐藏。值匹配免疫延迟。
+                            let recent_prog = now_ms
+                                .saturating_sub(LAST_PROG_UPDATE_AT.load(Ordering::Relaxed))
+                                < 250;
+                            let matches_prog =
+                                v_ms.abs_diff(LAST_PROG_VALUE.load(Ordering::Relaxed)) < 500;
+                            if recent_prog || matches_prog {
+                                return;
+                            }
+                            crate::diag(format!(
+                                "[drag] v={v:.2}s v_ms={v_ms} recent_prog={recent_prog} matches_prog={matches_prog}"
+                            ));
+                            LAST_SHOWN_POS.store(v_ms, Ordering::Relaxed);
+                            LAST_VALUE_AT.store(now_ms, Ordering::Relaxed);
+                            DRAG_ACTIVE.store(true, Ordering::Relaxed);
+                            // 更新拖拽 tooltip 显示位置（时间点）
+                            set_drag_tip.call(v_ms as u32);
+                        }
+                    })
+                    .into();
+            grid((
+                slider_elem
+                    .grid_row(0)
+                    .grid_column(0),
+                drag_tip
+                    .grid_row(0)
+                    .grid_column(0),
+            ))
+            // 固定高度防 drag_tip（负 top 叠在 Slider 上方）撑高 Grid
+            // DesiredSize → 控制条变高。Slider Stretch 填满，drag_tip 溢出
+            // 显示（Grid 默认不裁剪），不影响布局。columns=[STAR] 让 Slider
+            // 占满 cell 宽度（否则 Auto 列把宽度收缩到内容宽）。
+            .columns([GridLength::STAR])
+            .height(34.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .grid_column(1)
+        },
+        // col2 右侧控制组（时间/倍速/弹幕/音量/画质/全屏，靠右排）
+        hstack((
+            text_block(pos_text).font_size(12.0).foreground(TEXT_SECONDARY),
         // 倍速（B站风格：下拉选档位，显示当前倍速）
         {
             const RATES: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
@@ -2275,8 +3013,12 @@ fn control_bar(
                     let player = player.clone();
                     let set = set_play.clone();
                     let base = play_snapshot.clone();
+                    let rate_ref = rate_ref.clone();
                     move |idx: i32| {
                         if idx >= 0 && let Some(r) = RATES.get(idx as usize) {
+                            // 真实源：先写 use_ref（轮询/按钮都从这里读，防止
+                            // 500ms 轮询重建把倍速打回 1.0）
+                            *rate_ref.borrow_mut() = *r;
                             let mut guard = player.borrow_mut();
                             if let Some(p) = guard.as_mut() {
                                 p.set_rate(*r);
@@ -2288,12 +3030,15 @@ fn control_bar(
                     }
                 })
         },
-        // 弹幕开关（接 Erika set_danmaku_enabled）
+        // 弹幕开关（接 Erika set_danmaku_enabled；真实源写 use_ref，
+        // 供轮询/喂入 effect 读取——否则 500ms 轮询重建会把开关覆盖回开）
         toggle_button("弹幕", danmaku_on).on_checked({
             let player = player.clone();
             let set = set_play.clone();
             let base = play_snapshot.clone();
+            let danmaku_enabled = danmaku_enabled.clone();
             move |on| {
+                *danmaku_enabled.borrow_mut() = on;
                 let mut guard = player.borrow_mut();
                 if let Some(p) = guard.as_mut() {
                     p.set_danmaku_enabled(on);
@@ -2324,22 +3069,22 @@ fn control_bar(
             }),
         // 画质
         quality_combo(detail, on_qn_change),
-        // 全屏
-        button(if is_fullscreen { "⤢ 退出全屏" } else { "⛶ 全屏" }).on_click({
+        // 全屏（F 切换 / Esc 退出，按钮文案带快捷键提示）
+        button(if is_fullscreen {
+            "⤢ 退出全屏 (F / Esc)"
+        } else {
+            "⛶ 全屏 (F)"
+        })
+        .on_click({
             let set_fs = set_fullscreen.clone();
-            move || {
-                let next = !is_fullscreen;
-                FULLSCREEN_ON.store(next, Ordering::Relaxed);
-                set_presenter(if next {
-                    PresenterKind::FullScreen
-                } else {
-                    PresenterKind::Default
-                });
-                set_fs.call(next);
-            }
+            move || toggle_fullscreen(set_fs.clone())
         }),
+        ))
+        .spacing(10.0)
+        .grid_column(2),
     ))
-    .spacing(10.0)
+    .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+    .column_spacing(10.0)
     .into()
 }
 
@@ -2431,12 +3176,24 @@ fn related_list(items: &[RelatedItem], on_switch: impl Fn(String) + Clone + 'sta
 #[allow(clippy::too_many_arguments)]
 fn info_section(
     _cx: &mut RenderCx,
+    // 是否已登录：未登录时禁用所有账户操作按钮（点赞/投币/收藏/分享/稍后再看/关注），
+    // 避免点了才报"未登录"。登录后按钮立即可用。
+    logged_in: bool,
     detail: &VideoDetailModel,
     toview_state: &MutationState<()>,
     on_add_toview: impl Fn() + Clone + 'static,
     action_req: &Option<(PlayAction, u32)>,
     action_state: &MutationState<PlayAction>,
     on_action: impl Fn(PlayAction) + Clone + 'static,
+    // 互动状态（点赞/投币/收藏按钮灰亮 + 取消点赞）
+    has_like: bool,
+    has_coin: bool,
+    has_fav: bool,
+    // 分享面板（本地操作，无需登录）：开关 + 反馈文字 + 回调
+    share_open: bool,
+    share_feedback: Option<String>,
+    on_toggle_share: impl Fn() + Clone + 'static,
+    on_share: impl Fn(ShareAction) + Clone + 'static,
     // 收藏到收藏夹（账号联动）：面板开关 + 收藏夹列表 + 状态
     fav_open: bool,
     fav_folders: &[crate::model::FavFolderModel],
@@ -2445,6 +3202,8 @@ fn info_section(
     on_toggle_fav: impl Fn() + Clone + 'static,
     on_add_fav: impl Fn(u64) + Clone + 'static,
     on_refresh_fav: impl Fn() + Clone + 'static,
+    // 关闭所有浮窗（点击浮窗遮罩时调用；同时关闭收藏/分享）
+    on_close_popup: impl Fn() + Clone + 'static,
     // 关注 UP 主（账号联动）
     followed: bool,
     follow_state: &MutationState<()>,
@@ -2460,7 +3219,11 @@ fn info_section(
             .corner_radius(18.0)
             .into()
     } else {
-        border(Image::new_with_uri(&detail.up_face).stretch(Stretch::UniformToFill))
+        border(
+            Image::new_with_uri(&detail.up_face)
+                .decode_width(96) // 显示 36px，全尺寸解码浪费
+                .stretch(Stretch::UniformToFill),
+        )
             .width(36.0)
             .height(36.0)
             .corner_radius(18.0)
@@ -2492,15 +3255,10 @@ fn info_section(
         // 关注/已关注（真实账号接口；操作中/失败反馈到文字）
         {
             let mut btn_el = button(match follow_state {
-                MutationState::Loading => "操作中…",
-                MutationState::Error(_) => "失败（未登录）",
-                _ => {
-                    if followed {
-                        "已关注"
-                    } else {
-                        "＋ 关注"
-                    }
-                }
+                MutationState::Loading => "操作中…".to_string(),
+                MutationState::Error(e) => err_summary(e),
+                _ if followed => "已关注".to_string(),
+                _ => "＋ 关注".to_string(),
             });
             if !followed {
                 btn_el = btn_el.accent();
@@ -2509,6 +3267,7 @@ fn info_section(
                 .grid_column(1)
                 .horizontal_alignment(HorizontalAlignment::Right)
                 .vertical_alignment(VerticalAlignment::Center)
+                .enabled(logged_in)
                 .on_click({
                     let on = on_toggle_follow.clone();
                     move || on()
@@ -2519,16 +3278,24 @@ fn info_section(
     .horizontal_alignment(HorizontalAlignment::Stretch);
 
     // 收藏到收藏夹面板（fav_open 时展开在操作栏下方）
+    // has_fav（relation 查询已收藏）时按钮文案带"已收藏"，配合下方 accent 高亮
     let fav_btn_label = match fav_add_state {
         MutationState::Loading => "收藏中…".to_string(),
-        MutationState::Success(_) => "✓ 已收藏".to_string(),
-        MutationState::Error(_) => "收藏失败（未登录）".to_string(),
+        MutationState::Error(e) => err_summary(e),
+        _ if has_fav => format!("★ 已收藏 {}", fmt_count(detail.favorite)),
         _ => format!("⭐ {}", fmt_count(detail.favorite)),
     };
-    let fav_panel: Element = if !fav_open {
-        Element::Empty
-    } else {
+    // 收藏浮窗内容（居中模态显示；参考 PiliPlus showFavBottomSheet + FavPanel）。
+    // 打开时由下方 popup_overlay 承载，不再在操作栏下方展开占位区域。
+    let fav_popup_content: Element = {
         let mut rows: Vec<Element> = Vec::new();
+        rows.push(
+            text_block("收藏到收藏夹")
+                .font_size(14.0)
+                .bold()
+                .foreground(TEXT_PRIMARY)
+                .into(),
+        );
         match fav_load_state {
             MutationState::Loading => {
                 rows.push(
@@ -2538,9 +3305,9 @@ fn info_section(
                         .into(),
                 );
             }
-            MutationState::Error(_) => {
+            MutationState::Error(e) => {
                 rows.push(
-                    text_block("加载失败（未登录或接口异常）")
+                    text_block(format!("加载失败: {}", e.trim()))
                         .foreground(TEXT_SECONDARY)
                         .font_size(13.0)
                         .into(),
@@ -2588,83 +3355,201 @@ fn info_section(
         )
         .corner_radius(8.0)
         .background(CARD_BG)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .width(240.0) // 固定宽度，浮窗尺寸稳定
         .into()
     };
 
-    vstack((
-        up_row,
+    // 分享浮窗内容（居中模态显示；参考 PiliPlus actionShareVideo showDialog +
+    // SimpleDialog 列表项）。本地操作反馈到浮窗内文字。
+    let share_popup_content: Element = {
+        let mut rows: Vec<Element> = Vec::new();
+        rows.push(
+            text_block("分享")
+                .font_size(14.0)
+                .bold()
+                .foreground(TEXT_PRIMARY)
+                .into(),
+        );
+        for (label, act) in [
+            ("📋 复制链接", ShareAction::CopyLink),
+            ("🕐 精确分享（当前时间）", ShareAction::CopyPrecise),
+            ("📄 复制标题+链接", ShareAction::CopyText),
+            ("🌐 浏览器打开", ShareAction::OpenBrowser),
+        ] {
+            rows.push(
+                button(label)
+                    .font_size(13.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .on_click({
+                        let on = on_share.clone();
+                        move || on(act)
+                    })
+                    .into(),
+            );
+        }
+        if let Some(fb) = share_feedback {
+            rows.push(
+                text_block(&fb)
+                    .foreground(TEXT_SECONDARY)
+                    .font_size(12.0)
+                    .into(),
+            );
+        }
+        border(
+            vstack(rows)
+                .spacing(8.0)
+                .padding(12.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch),
+        )
+        .corner_radius(8.0)
+        .background(CARD_BG)
+        .width(240.0) // 固定宽度，浮窗尺寸稳定
+        .into()
+    };
+
+    // 浮窗层：分享/收藏打开时居中显示（参考 PiliPlus showDialog 模态浮窗）——
+    // 全区域半透明遮罩点击关闭，浮窗内容居中；不在操作栏下方展开占位区域。
+    let popup_overlay: Element = if !share_open && !fav_open {
+        Element::Empty
+    } else {
+        let content: Element = if share_open {
+            share_popup_content
+        } else {
+            fav_popup_content
+        };
+        grid((
+            // 半透明遮罩：点击 → 关闭浮窗（Button 透明背景也参与 hit test）
+            button("")
+                .background(Color {
+                    a: 60,
+                    r: 0x00,
+                    g: 0x00,
+                    b: 0x00,
+                })
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .on_click({
+                    let on_close = on_close_popup.clone();
+                    move || on_close()
+                }),
+            content
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center),
+        ))
+        .rows([GridLength::STAR])
+        .columns([GridLength::STAR])
+        .into()
+    };
+
+    grid((
+        vstack((
+            up_row,
         hstack((
-            // 点赞/投币/分享：真实账号接口（未登录时报错提示到按钮文字）
-            button(action_btn_label(
-                PlayAction::Like,
-                action_req,
-                action_state,
-                format!("👍 {}", fmt_count(detail.like)),
-            ))
-            .on_click({
-                let on = on_action.clone();
-                move || on(PlayAction::Like)
-            }),
-            button(action_btn_label(
-                PlayAction::Coin,
-                action_req,
-                action_state,
-                format!("投币 {}", fmt_count(detail.coin)),
-            ))
-            .on_click({
-                let on = on_action.clone();
-                move || on(PlayAction::Coin)
-            }),
+            // 点赞：has_like（relation 查询）→ accent 高亮；点击 toggle（取消赞）
+            {
+                let mut like_btn = button(action_btn_label(
+                    PlayAction::Like,
+                    action_req,
+                    action_state,
+                    format!("👍 {}", fmt_count(detail.like)),
+                ));
+                if has_like {
+                    like_btn = like_btn.accent();
+                }
+                like_btn
+                    .enabled(logged_in)
+                    .on_click({
+                        let on = on_action.clone();
+                        move || on(PlayAction::Like)
+                    })
+            },
+            // 投币：has_coin → accent 高亮（已投过币）
+            {
+                let mut coin_btn = button(action_btn_label(
+                    PlayAction::Coin,
+                    action_req,
+                    action_state,
+                    format!("投币 {}", fmt_count(detail.coin)),
+                ));
+                if has_coin {
+                    coin_btn = coin_btn.accent();
+                }
+                coin_btn
+                    .enabled(logged_in)
+                    .on_click({
+                        let on = on_action.clone();
+                        move || on(PlayAction::Coin)
+                    })
+            },
             // 收藏到收藏夹：点击展开面板选收藏夹（真实接口 VideoFavoriteParams）
-            button(fav_btn_label).on_click({
-                let on = on_toggle_fav.clone();
-                move || on()
-            }),
-            button(action_btn_label(
-                PlayAction::Share,
-                action_req,
-                action_state,
-                format!("分享 {}", fmt_count(detail.share)),
-            ))
+            {
+                let mut fav_btn = button(fav_btn_label);
+                if has_fav {
+                    fav_btn = fav_btn.accent();
+                }
+                fav_btn
+                    .enabled(logged_in)
+                    .on_click({
+                        let on = on_toggle_fav.clone();
+                        move || on()
+                    })
+            },
+            // 分享：本地弹窗（复制链接/精确分享/浏览器打开），无需登录
+            button(if share_open {
+                "分享 ▾".to_string()
+            } else {
+                format!("🔗 {}", fmt_count(detail.share))
+            })
             .on_click({
-                let on = on_action.clone();
-                move || on(PlayAction::Share)
+                let on = on_toggle_share.clone();
+                move || on()
             }),
             // 稍后再看：真实接口（historytoview add_toview）；mutation 状态反馈
             button(match toview_state {
-                MutationState::Loading => "稍后再看…",
-                MutationState::Success(_) => "✓ 已加入",
-                MutationState::Error(_) => "稍后再看（未登录）",
-                _ => "📌 稍后再看",
+                MutationState::Loading => "稍后再看…".to_string(),
+                MutationState::Success(_) => "✓ 已加入".to_string(),
+                MutationState::Error(e) => err_summary(e),
+                _ => "📌 稍后再看".to_string(),
             })
+            .enabled(logged_in)
             .on_click(move || on_add_toview()),
         ))
         .spacing(8.0),
-        fav_panel,
+        // 简介：固定高度 + 内部滚动。简介特别长时不撑爆左列 → 视频区域始终固定
+        // （PlayArea 在 grid Star 行，简介在 Auto 行；Auto 行高度锁死就不会挤压播放器）。
         border(
-            text_block(if detail.desc.is_empty() {
-                "该视频暂无简介"
-            } else {
-                &detail.desc
-            })
-            .wrap()
-            .foreground(TEXT_PRIMARY)
-            .font_size(13.0)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
+            scroll_viewer(
+                text_block(if detail.desc.is_empty() {
+                    "该视频暂无简介"
+                } else {
+                    &detail.desc
+                })
+                .wrap()
+                .foreground(TEXT_PRIMARY)
+                .font_size(13.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch),
+            )
+            .height(DESC_AREA_HEIGHT)
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto),
         )
         .corner_radius(8.0)
         .background(CARD_BG)
         .padding(12.0)
         .horizontal_alignment(HorizontalAlignment::Stretch),
+        ))
+        .spacing(12.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch),
+        popup_overlay,
     ))
-    .spacing(12.0)
-    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .rows([GridLength::STAR])
+    .columns([GridLength::STAR])
     .into()
 }
 
 /// 账号操作按钮文字：按 mutation 状态 + 当前请求动作给出反馈。
 /// 三个操作共享一个 mutation，用 req 里的动作类型区分当前在操作哪个。
+/// 参考 PiliPlus ActionItem：成功**不**把按钮换成"完成"文字——保持图标+计数，
+/// 高亮（accent）由 has_like/has_coin 状态驱动；只短暂显示"操作中…"。
 fn action_btn_label(
     action: PlayAction,
     req: &Option<(PlayAction, u32)>,
@@ -2674,10 +3559,56 @@ fn action_btn_label(
     let current = req.as_ref().map(|(a, _)| *a) == Some(action);
     match state {
         MutationState::Loading if current => "操作中…".to_string(),
-        MutationState::Success(a) if *a == action => "✓ 完成".to_string(),
-        MutationState::Error(_) if current => "失败（未登录）".to_string(),
+        MutationState::Error(e) if current => err_summary(e),
         _ => idle,
     }
+}
+
+/// 操作失败摘要（按钮宽度有限，取错误前缀 + 省略号）。
+/// 不再用"失败（未登录）"这种固定误导文案——未登录时按钮已禁用，
+/// 走到 Error 的都是"已登录但请求被拒"（如 B 站 -403 风控），如实显示原因。
+fn err_summary(e: &str) -> String {
+    let trimmed = e.trim();
+    if trimmed.is_empty() {
+        "失败".to_string()
+    } else {
+        let head: String = trimmed.chars().take(6).collect();
+        format!("失败({head}…)")
+    }
+}
+
+/// 复制文本到剪贴板（分享"复制链接/精确分享"用）。
+///
+/// 走 PowerShell `Set-Clipboard`：先写 UTF-8 临时文件再读入，规避命令行
+/// 引号/中文/换行转义问题。同步等待完成（PowerShell 冷启动约 200ms，可接受）。
+/// 返回类型用 `std::result::Result`：`windows_reactor::*` 会遮蔽 `Result` 为
+/// 单泛型别名（windows_core::Result），写裸 `Result<(), String>` 会解析失败。
+fn copy_to_clipboard(text: &str) -> std::result::Result<(), String> {
+    let path = std::env::temp_dir().join("bili-rs").join("clipboard.txt");
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    let cmd = format!(
+        "Get-Content -Raw -Encoding UTF8 '{}' | Set-Clipboard",
+        path.to_string_lossy()
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// 用默认浏览器打开 URL（explorer.exe 转发给系统默认浏览器，不阻塞）
+fn open_browser(url: &str) -> std::result::Result<(), String> {
+    std::process::Command::new("explorer")
+        .arg(url)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// 右侧 tab 面板：相关视频 / 评论 左右切换。tab 头 + 内容容器填满右列高度。
@@ -2706,10 +3637,14 @@ fn side_panel(
     on_open_reply: impl Fn((i64, i64, String)) + Clone + 'static,
     on_send_reply: impl Fn() + Clone + 'static,
     on_cancel_reply: impl Fn() + Clone + 'static,
+    // 播放列表（分P）：见 playlist_panel
+    pages: &[PageModel],
+    current_cid: u64,
+    on_page_change: impl Fn(u64) + Clone + 'static,
 ) -> Element {
     let content: Element = if active == 0 {
         related_list(related, on_switch)
-    } else {
+    } else if active == 1 {
         comment_section(
             comments,
             total,
@@ -2731,6 +3666,8 @@ fn side_panel(
             on_send_reply,
             on_cancel_reply,
         )
+    } else {
+        playlist_panel(pages, current_cid, on_page_change)
     };
     // tab 头 Auto 行 + 内容 Star 行：内容填满右列剩余高度。
     // 不能用 vstack——StackPanel 主轴不拉伸，tab 内容高度会塌缩/溢出。
@@ -2738,6 +3675,7 @@ fn side_panel(
         hstack((
             tab_button("相关视频", active == 0, 0, on_select.clone()),
             tab_button("评论", active == 1, 1, on_select.clone()),
+            tab_button("播放列表", active == 2, 2, on_select.clone()),
         ))
         .spacing(8.0)
         .grid_row(0),
@@ -2966,6 +3904,7 @@ fn comment_item(
     vstack((
         hstack((
             Image::new_with_uri(&c.avatar)
+                .decode_width(96) // 显示 28px，全尺寸解码浪费 100 倍
                 .stretch(Stretch::UniformToFill)
                 .width(28.0)
                 .height(28.0),
@@ -3044,6 +3983,7 @@ fn comment_reply_item(
     vstack((
         hstack((
             Image::new_with_uri(&r.avatar)
+                .decode_width(96) // 显示 24px，全尺寸解码浪费 100 倍
                 .stretch(Stretch::UniformToFill)
                 .width(24.0)
                 .height(24.0),
@@ -3228,6 +4168,144 @@ static TICK_US: AtomicU64 = AtomicU64::new(0);
 /// 全屏状态镜像（按钮与 F 快捷键共用；快捷键闭包无法读渲染 state 快照）
 static FULLSCREEN_ON: AtomicBool = AtomicBool::new(false);
 
+/// 当前时间戳（ms）
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 全屏/控制条/渲染尺寸诊断日志（追加写临时文件；每次测试前清空，
+/// 用于定位"全屏播放闪一下后视频只占左上角（L 型空白）"与"控制条
+/// 全屏下常态显示"两个问题的根因）。
+fn diag_log(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("bili-rs-fullscreen.log"))
+    {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
+/// 控制条"最后交互"时间戳（ms）：视频区/控制条的 pointer_moved 刷新。
+static CONTROLS_LAST_ACTIVE_AT: AtomicU64 = AtomicU64::new(0);
+/// 控制条"显示"日志节流（moved 高频触发，1s 内只记一条）
+static DIAG_LAST_SHOW_LOG: AtomicU64 = AtomicU64::new(0);
+
+/// 记录一次控制条显示事件（节流 1s）。日志带指针坐标与触发来源（overlay/
+/// bar），用于确认"静止后自动隐藏"链路：moved 是否在鼠标静止时也持续触发、
+/// 坐标是否原地跳动（→ reconciler 重建重投递而非真实移动）。
+fn diag_log_controls_show(x: f64, y: f64, src: &str) {
+    let now = now_ms();
+    let last = DIAG_LAST_SHOW_LOG.swap(now, Ordering::Relaxed);
+    if now.saturating_sub(last) > 1_000 {
+        diag_log(&format!(
+            "[controls] show (idle_since {}ms) at {x:.0},{y:.0} from {src}",
+            now.saturating_sub(CONTROLS_LAST_ACTIVE_AT.load(Ordering::Relaxed))
+        ));
+    }
+}
+
+/// 启动控制条自动隐藏检查（若未在跑）。每 1s 判定一次"静止超 3s"：
+/// 距最后一次交互 <3s（鼠标在动）或正在拖进度条 → 保持显示，下个周期再查；
+/// 否则（静止无交互）→ 隐藏。对应 PiliPlus showControlDuration=3s 行为——
+/// 鼠标停下控制条就消失（不挡画面），再动又出现。1s 周期比 3s 周期响应更
+/// 及时（静止后最多滞后 1s 隐藏）。timer 常驻：surface 挂载即启动，不依赖
+/// 鼠标移动事件（全屏下鼠标可能不触发 moved，仅靠 moved ensure 会漏）。
+fn ensure_controls_hide_timer(
+    timer_ref: &HookRef<Option<DispatcherTimer>>,
+    set_visible: SetState<bool>,
+) {
+    if timer_ref.borrow().is_some() {
+        return;
+    }
+    if let Ok(t) = DispatcherTimer::new(Duration::from_millis(1000), move || {
+        let now = now_ms();
+        let last = CONTROLS_LAST_ACTIVE_AT.load(Ordering::Relaxed);
+        // 拖进度条中不自动隐藏（PiliPlus isSeeking 保护）。LAST_VALUE_AT 仅
+        // 用户真实拖拽刷新（轮询程序刷新的 ValueChanged 被时间戳过滤掉）
+        let dragging = now.saturating_sub(LAST_VALUE_AT.load(Ordering::Relaxed)) < 1200;
+        // 诊断：每次 tick 记录判定输入，确认全屏下 auto-hide 为何不触发
+        //（idle 一直 <3000 = moved 持续；dragging=true = 轮询刷新误判为拖拽）。
+        diag_log(&format!(
+            "[controls] tick idle={}ms dragging={dragging} value_age={}ms",
+            now.saturating_sub(last),
+            now.saturating_sub(LAST_VALUE_AT.load(Ordering::Relaxed))
+        ));
+        if now.saturating_sub(last) < 3000 || dragging {
+            return; // 期间有交互或在拖 → 下个周期再查
+        }
+        diag_log(&format!(
+            "[controls] auto-hide idle={}ms",
+            now.saturating_sub(last)
+        ));
+        set_visible.call(false);
+    }) {
+        *timer_ref.borrow_mut() = Some(t);
+    }
+}
+
+/// 鼠标离开视频区/控制条：200ms 延迟确认——若期间无新交互（鼠标没落到
+/// 另一热点，CONTROLS_LAST_ACTIVE_AT 未刷新），才真正隐藏。跨界
+/// （视频区↔控制条）几 ms 内不算离开，避免闪烁。
+fn schedule_controls_exit_delay(
+    delay_ref: &HookRef<Option<DispatcherTimer>>,
+    set_visible: SetState<bool>,
+) {
+    if let Ok(t) = DispatcherTimer::new_one_shot(Duration::from_millis(200), move || {
+        let now = now_ms();
+        let idle = now.saturating_sub(CONTROLS_LAST_ACTIVE_AT.load(Ordering::Relaxed));
+        if idle >= 200 {
+            diag_log(&format!("[controls] exit-hide idle={idle}ms"));
+            set_visible.call(false);
+        }
+    }) {
+        *delay_ref.borrow_mut() = Some(t);
+    }
+}
+
+/// 把全屏 presenter 应用到**播放窗口自身**（PLAYER_WINDOW 槽里的 host），
+/// 而非全局 set_presenter——后者作用于 with_active_host（可能是主窗口），
+/// 点全屏会让主窗口变全屏弹到最前、覆盖在播放窗口上面（"主窗口突然
+/// 覆盖视频窗口"）。
+fn apply_player_presenter(kind: PresenterKind) {
+    PLAYER_WINDOW.with(|slot| {
+        if let Some(h) = slot.borrow().as_ref() {
+            h.apply_presenter(kind);
+        }
+    });
+}
+
+/// 全屏切换（全屏按钮 / F 键共用）：翻转镜像并同步 presenter。
+/// 用 load/store 翻转而非 swap(true)——旧实现 swap(true) 会把镜像锁死为
+/// true，第二次按 F 后 next 恒为 false，无法再进入全屏。
+fn toggle_fullscreen(set_fs: SetState<bool>) {
+    let next = !FULLSCREEN_ON.load(Ordering::Relaxed);
+    FULLSCREEN_ON.store(next, Ordering::Relaxed);
+    diag_log(&format!(
+        "[fullscreen] toggle -> {next} ({}ms)",
+        now_ms()
+    ));
+    apply_player_presenter(if next {
+        PresenterKind::FullScreen
+    } else {
+        PresenterKind::Default
+    });
+    set_fs.call(next);
+}
+
+/// 退出全屏（ESC 键）：仅在全屏时生效，其余情况忽略
+fn exit_fullscreen(set_fs: SetState<bool>) {
+    if FULLSCREEN_ON.swap(false, Ordering::Relaxed) {
+        diag_log(&format!("[fullscreen] exit -> false ({}ms)", now_ms()));
+        apply_player_presenter(PresenterKind::Default);
+        set_fs.call(false);
+    }
+}
+
 // ---- 进度条拖拽状态 ----
 /// 轮询显示的位置（ms；拖拽期间保持用户拖拽值）
 static LAST_SHOWN_POS: AtomicU64 = AtomicU64::new(0);
@@ -3244,6 +4322,12 @@ static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 才是用户真实拖拽。若误判，拖拽判定恒为真，松手后自动 seek 回卡住的显示值 →
 /// 画面反复拉回同一位置（"循环播放"根因）。
 static LAST_PROG_UPDATE_AT: AtomicU64 = AtomicU64::new(0);
+/// 轮询 set position 的目标值（ms）。时间戳判定在 UI 线程繁忙（全屏渲染卡顿）
+/// 时可能失效——reconciler 应用 Slider.Value 延迟 >250ms，on_value_changed 触发
+/// 时距 LAST_PROG_UPDATE_AT 已超 250ms → 轮询刷新被误判为用户拖拽 → 刷新
+/// LAST_VALUE_AT → auto-hide 的 dragging 判定恒真 → 控制条播放中永不自动隐藏。
+/// 值匹配免疫延迟：on_value_changed 收到的值与轮询目标一致 → 必为程序刷新。
+static LAST_PROG_VALUE: AtomicU64 = AtomicU64::new(0);
 /// seek 后进度条位置锁定时长（ms）。seek 命令异步执行、播放器从目标前关键帧
 /// 追赶，期间 position 仍是旧值——锁定显示 seek 目标避免"拖拽跳回"；播放器
 /// 追上目标或超时后解除（超时兜底：seek 失败/慢网络时不会卡死在目标显示）。

@@ -1,6 +1,7 @@
 //! UI 领域模型（从 bpi-rs 类型映射，服务层与 UI 层之间传递）
 
 use bpi_rs::video::recommend::RcmdItem;
+use jiff::{Span, SpanRound, Unit};
 
 /// 首页推荐流卡片（UI 层模型）
 #[derive(Debug, Clone, PartialEq)]
@@ -199,16 +200,31 @@ fn parse_duration_clock(s: &str) -> u64 {
     }
 }
 
-/// 秒数 → "12:34" / "1:02:03"
-pub fn fmt_duration(secs: u64) -> String {
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
+/// 把时长归一化为 时分/时:分:秒 三段（jiff 处理进位，避免手写单位换算出错）
+fn fmt_duration_parts(ms: u64) -> String {
+    // jiff 归一化到「最大单位=小时」：>0 小时 → "1:02:03"，否则 "02:03"
+    let span = Span::new()
+        .milliseconds(ms as i64)
+        .round(SpanRound::new().largest(Unit::Hour))
+        .unwrap_or_default();
+    let h = span.get_hours();
+    let m = span.get_minutes();
+    let s = span.get_seconds();
     if h > 0 {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m}:{s:02}")
     }
+}
+
+/// 秒数 → "12:34" / "1:02:03"
+pub fn fmt_duration(secs: u64) -> String {
+    fmt_duration_parts(secs.saturating_mul(1000))
+}
+
+/// 毫秒数 → "12:34" / "1:02:03"（进度条 tooltip 等毫秒级时刻）
+pub fn fmt_duration_ms(ms: u64) -> String {
+    fmt_duration_parts(ms)
 }
 
 /// 数量 → "12.3万"

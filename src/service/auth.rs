@@ -5,13 +5,25 @@
 //! 应用到运行时 client（set_account_from_cookie_str）。
 
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
+use bpi_rs::BpiError;
 use bpi_rs::login::{
-    LoginAppSmsCodeParams, LoginAppSmsLoginParams, LoginQrPollParams, login_session_id,
+    LoginAppSmsCodeParams, LoginAppSmsLoginParams, LoginTvQrParams, login_session_id,
 };
 use bpi_rs::AppSigner;
 
 use super::Service;
+
+/// 登录态内存缓存：`is_logged_in()` 被播放/主窗口渲染时高频调用，不能每次读
+/// cookie 文件（播放中 500ms 轮询重渲染）。`save_cookie` 成功 / `logout` 置位，
+/// 首次访问懒加载文件。跨线程安全（Mutex）。
+static LOGGED_IN: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
+
+/// 设置登录态缓存（幂等；未初始化时先初始化）
+fn set_logged_in(v: bool) {
+    *LOGGED_IN.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(v);
+}
 
 /// 登录二维码（UI 层）
 pub struct QrLogin {
@@ -35,14 +47,20 @@ pub enum QrPollState {
     Failed(String),
 }
 
-/// 生成二维码：拉取 B站二维码 URL → 渲染 PNG 到临时文件
+/// 生成二维码（TV 端扫码登录，返回 access_token + cookie，与 PiliPlus 一致）。
+///
+/// 走 `passport-tv-login` 而非 web 扫码：TV 登录返回的 `access_token` 是
+/// APP 端写接口（点赞/投币）必需的凭据，web 扫码登录只有 cookie、拿不到它。
 pub fn qr_generate() -> Result<QrLogin, String> {
     let service = Service::get();
     service.block_on(async {
+        let signer = AppSigner::android();
+        let params =
+            LoginTvQrParams::new_signed(&signer, AppSigner::now()).map_err(|e| e.to_string())?;
         let data = service
             .client()
             .login()
-            .qr_generate()
+            .tv_qr_generate(params)
             .await
             .map_err(|e| e.to_string())?;
         let png_path = std::env::temp_dir()
@@ -51,44 +69,75 @@ pub fn qr_generate() -> Result<QrLogin, String> {
         std::fs::create_dir_all(png_path.parent().unwrap()).map_err(|e| e.to_string())?;
         crate::qr::render_to_file(&data.url, &png_path)?;
         Ok(QrLogin {
-            qrcode_key: data.qrcode_key,
+            qrcode_key: data.auth_code,
             qr_png_path: png_path,
         })
     })
 }
 
-/// 轮询二维码状态。成功时保存并应用 cookie。
+/// 轮询 TV 扫码状态。成功时保存并应用 cookie + access_token。
 pub fn qr_poll(qrcode_key: &str) -> Result<QrPollState, String> {
     let service = Service::get();
     service.block_on(async {
-        let params = LoginQrPollParams::new(qrcode_key).map_err(|e| e.to_string())?;
-        let data = service
+        let signer = AppSigner::android();
+        let params = LoginTvQrParams::new_signed(&signer, AppSigner::now())
+            .map_err(|e| e.to_string())?
+            .signed_for_poll(qrcode_key, &signer, AppSigner::now())
+            .map_err(|e| e.to_string())?;
+        match service
             .client()
             .login()
-            .qr_poll(params)
+            .tv_qr_poll(params, qrcode_key)
             .await
-            .map_err(|e| e.to_string())?;
-        match data.code {
-            // 0 = 扫码确认成功，cookies 为 (name, value) 对
-            0 => {
-                let cookie_str = data
-                    .cookies
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join("; ");
+        {
+            Ok(data) => {
+                let cookie_str = extract_tv_cookie_info(data.cookie_info.as_ref())?;
                 if !cookie_str.is_empty() {
                     save_cookie(&cookie_str)?;
                     apply_cookie(&cookie_str)?;
                 }
+                if !data.access_token.is_empty() {
+                    save_access_token(&data.access_token)?;
+                    apply_access_token(&data.access_token)?;
+                }
                 Ok(QrPollState::Success)
             }
-            86101 => Ok(QrPollState::Pending), // 未扫码
-            86090 => Ok(QrPollState::Scanned), // 已扫码，待确认
-            86038 => Ok(QrPollState::Expired), // 过期
-            code => Ok(QrPollState::Failed(format!("{code}: {}", data.message))),
+            Err(e) => Ok(classify_tv_poll_error(&e)),
         }
     })
+}
+
+/// 把 TV 轮询的 API 错误分类为轮询状态（未扫码/已扫/过期/失败）。
+fn classify_tv_poll_error(e: &BpiError) -> QrPollState {
+    match e {
+        BpiError::Api { code, message, .. } => match *code {
+            86038 => QrPollState::Expired,       // 二维码过期
+            86039 | 86101 => QrPollState::Pending, // 未扫码
+            86090 => QrPollState::Scanned,       // 已扫码，待确认
+            other => QrPollState::Failed(format!("{other}: {message}")),
+        },
+        other => QrPollState::Failed(other.to_string()),
+    }
+}
+
+/// 从 TV 登录响应 `cookie_info` 提取 cookie 串（`cookie_info.cookies` 数组）。
+fn extract_tv_cookie_info(cookie_info: Option<&serde_json::Value>) -> Result<String, String> {
+    let Some(cookie_info) = cookie_info else {
+        return Ok(String::new());
+    };
+    let cookies = cookie_info
+        .get("cookies")
+        .and_then(|c| c.as_array())
+        .ok_or_else(|| "登录响应缺少 cookie_info.cookies".to_string())?;
+    let pairs: Vec<String> = cookies
+        .iter()
+        .filter_map(|c| {
+            let name = c.get("name").and_then(|n| n.as_str())?;
+            let value = c.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            Some(format!("{name}={value}"))
+        })
+        .collect();
+    Ok(pairs.join("; "))
 }
 
 // ===================== 短信验证码登录（APP 端接口 + AppSigner 签名） =====================
@@ -178,6 +227,16 @@ pub fn sms_login(tel: &str, code: &str, captcha_key: &str) -> Result<(), String>
             save_cookie(&cookie_str)?;
             apply_cookie(&cookie_str)?;
         }
+        // APP 写接口（点赞/投币）的 access_key：短信登录响应 `token_info` 里有。
+        let access_token = data
+            .raw
+            .get("token_info")
+            .and_then(|t| t.get("access_token"))
+            .and_then(|v| v.as_str());
+        if let Some(token) = access_token.filter(|s| !s.trim().is_empty()) {
+            save_access_token(token)?;
+            apply_access_token(token)?;
+        }
         Ok(())
     })
 }
@@ -201,9 +260,12 @@ fn extract_cookie_str(raw: &serde_json::Map<String, serde_json::Value>) -> Resul
 }
 
 /// 持久化 cookie 到本地
-pub fn save_cookie(cookie: &str) -> Result<(), String> {    let path = cookie_path();
+pub fn save_cookie(cookie: &str) -> Result<(), String> {
+    let path = cookie_path();
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&path, cookie).map_err(|e| e.to_string())
+    std::fs::write(&path, cookie).map_err(|e| e.to_string())?;
+    set_logged_in(true);
+    Ok(())
 }
 
 /// 读取已保存 cookie（无则 None）
@@ -221,9 +283,16 @@ pub fn apply_cookie(cookie: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// 是否已登录（基于持久化 cookie 文件存在）
+/// 是否已登录（内存缓存；未初始化时从 cookie 文件懒加载一次）
 pub fn is_logged_in() -> bool {
-    load_cookie().is_some()
+    let cache = LOGGED_IN.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap();
+    if let Some(v) = *guard {
+        return v;
+    }
+    let v = load_cookie().is_some();
+    *guard = Some(v);
+    v
 }
 
 /// 当前登录用户信息（未登录返回 None）
@@ -257,9 +326,9 @@ pub fn nav() -> Result<Option<LoginUser>, String> {
     })
 }
 
-/// 退出登录：删除持久化 cookie。
+/// 退出登录：删除持久化 cookie 与 access_token。
 ///
-/// 注意：当前运行实例的 BpiClient 仍持有已注入的 cookie（bpi-rs
+/// 注意：当前运行实例的 BpiClient 仍持有已注入的 cookie/access_token（bpi-rs
 /// 无运行时清理接口），但推荐流/搜索/播放均不需登录；需要登录的
 /// 接口（收藏/历史/评论）在下次启动时会按新 cookie 状态执行。
 pub fn logout() -> Result<(), String> {
@@ -267,9 +336,43 @@ pub fn logout() -> Result<(), String> {
     if path.exists() {
         std::fs::remove_file(&path).map_err(|e| e.to_string())?;
     }
+    let at = access_token_path();
+    if at.exists() {
+        std::fs::remove_file(&at).map_err(|e| e.to_string())?;
+    }
+    set_logged_in(false);
     Ok(())
 }
 
 fn cookie_path() -> PathBuf {
     std::env::temp_dir().join("bili-rs").join("cookie.txt")
+}
+
+// ===================== access_token（APP 写接口凭据） =====================
+// 点赞/投币走 `app.bilibili.com/x/v2/view/*`，鉴权需 `access_key`（APP 登录
+// 令牌）。TV 扫码登录与短信登录返回它，web 扫码登录没有。持久化到临时目录，
+// 应用启动时注入 BpiClient。
+
+fn access_token_path() -> PathBuf {
+    std::env::temp_dir().join("bili-rs").join("access_token.txt")
+}
+
+/// 持久化 access_token
+fn save_access_token(token: &str) -> Result<(), String> {
+    let path = access_token_path();
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&path, token).map_err(|e| e.to_string())
+}
+
+/// 读取已保存 access_token（无则 None）
+pub fn load_access_token() -> Option<String> {
+    std::fs::read_to_string(access_token_path())
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// 把 access_token 应用到运行时 client
+pub fn apply_access_token(token: &str) -> Result<(), String> {
+    Service::get().client().set_access_token(token);
+    Ok(())
 }

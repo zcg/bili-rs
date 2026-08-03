@@ -287,6 +287,7 @@ fn overview(
     let avatar: Element = match &user {
         Some(u) if !u.face.is_empty() => border(
             Image::new_with_uri(&u.face)
+                .decode_width(96) // 显示 64px，全尺寸解码浪费 100 倍以上
                 .stretch(Stretch::UniformToFill)
                 .width(64.0)
                 .height(64.0),

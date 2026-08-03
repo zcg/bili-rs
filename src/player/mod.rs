@@ -34,6 +34,8 @@ pub struct Player {
     runtime: PresenterRuntime,
     /// 当前已打开的媒体地址
     opened: Option<String>,
+    /// 当前播放倍速（UI 选择的真实源，轮询据此检测播放器端是否被重置）
+    rate: f64,
     /// 渲染循环暂停（open 期间置 true，避免解码线程启动期与 present 并发竞态）
     pub render_paused: AtomicBool,
     /// 暂停开始时间（ms，防呆：超时自动恢复）
@@ -77,6 +79,7 @@ impl Player {
         Ok(Self {
             runtime,
             opened: None,
+            rate: 1.0,
             render_paused: AtomicBool::new(false),
             paused_since: AtomicU64::new(0),
             diag_last_bytes: AtomicU64::new(0),
@@ -93,15 +96,18 @@ impl Player {
     /// Erika 的 D3D11VA 帧池已由宿主增大（ffmpeg.rs d3d11va_pool_size），
     /// 吸收快 CDN 源的解码突发，避免帧池耗尽。
     fn make_config() -> PresenterConfig {
+        let sw = crate::cdn::decode_mode() == "sw";
         let player_config = PlayerConfig {
-            video_frame_queue_capacity: 30,
+            // 帧队列容量：硬解下 30 只是 GPU 纹理引用（无害）；软解下每帧
+            // 是 CPU NV12（1080p≈3MB），30 帧≈90MB 太大，降到 8 帧（≈24MB）。
+            video_frame_queue_capacity: if sw { 8 } else { 30 },
             audio_frame_queue_capacity: 30,
             playback: erika::playback::PlaybackSessionConfig {
                 timing: erika::playback::PlaybackTimingConfig {
                     audio_lead_time: Duration::from_millis(1500),
                     ..Default::default()
                 },
-                video_decode: if crate::cdn::decode_mode() == "sw" {
+                video_decode: if sw {
                     erika::playback::VideoDecodePreference::Software
                 } else {
                     erika::playback::VideoDecodePreference::default()
@@ -222,7 +228,13 @@ impl Player {
     }
 
     pub fn play(&mut self) {
-        let _ = self.runtime.play();
+        let started = std::time::Instant::now();
+        let result = self.runtime.play();
+        crate::diag(format!(
+            "[player] play() {:.1}ms -> {:?}",
+            started.elapsed().as_secs_f64() * 1000.0,
+            result.as_ref().map(|_| "ok").map_err(|e| e.to_string())
+        ));
     }
 
     /// 预载：提前缓存媒体前 `target` 时长的源数据（**不播放、不渲染、不发声**）。
@@ -246,6 +258,12 @@ impl Player {
         self.runtime.is_playing()
     }
 
+    /// Erika 播放器状态机快照。open 是异步的（后台拉流），失败后状态回填
+    /// `Error`；宿主据此感知 open 失败并换源重试，避免误显示"播放中"。
+    pub fn state(&self) -> erika::core::PlayerState {
+        self.runtime.state()
+    }
+
     pub fn position(&self) -> f64 {
         self.runtime.media_time().as_secs_f64()
     }
@@ -259,7 +277,14 @@ impl Player {
     }
 
     pub fn set_rate(&mut self, rate: f64) {
+        self.rate = rate;
         let _ = self.runtime.set_playback_rate(rate);
+    }
+
+    /// 当前播放倍速（最近一次 set_rate 的值）。轮询据此做变化检测：
+    /// 播放器端若被换源/重建意外重置回 1.0，仅在偏差时重设（避免无谓重锚时钟）。
+    pub fn rate(&self) -> f64 {
+        self.rate
     }
 
     pub fn set_volume(&mut self, volume: f64) {

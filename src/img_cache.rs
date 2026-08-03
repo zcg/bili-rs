@@ -3,6 +3,7 @@
 //! 下载走固定并发数工作队列（单线程逐个下载首屏会明显变慢），下载完成
 //! 可挂 `on_done` 回调通知 UI 重渲染（把网络 URI 换成本地 file:// 秒开）。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -72,23 +73,40 @@ fn path_for(url: &str) -> PathBuf {
     cache_dir().join(file_name(url))
 }
 
+/// 追加 B 站图片 CDN 缩略图参数，让服务端按目标尺寸降采样（PiliPlus 借鉴）。
+/// 仅对 hdslb.com 域名位图 URL 生效（官方支持 `@w_h_1c.webp` 参数）；
+/// 其余 URL（动态图、非 CDN 图）原样返回，安全回落。
+/// 剥离已有 `@...` 参数后追加 `@480w_270h_1c.webp`：480 宽与 Image.decode_width(480)
+/// 一致（显示 ~240-256 DIP，2 倍清晰度足够），下载体积比全尺寸原图小约 6 倍。
+/// 注意：转换后 URL 作为缓存 key，播放窗口等不走 local_uri 的路径不受影响。
+fn thumbnail_url(url: &str) -> Cow<'_, str> {
+    let is_hdslb = url.contains("hdslb.com");
+    let lower = url.to_ascii_lowercase();
+    let is_bitmap = [".jpg", ".jpeg", ".png", ".webp", ".gif"]
+        .iter()
+        .any(|e| lower.contains(e));
+    if !is_hdslb || !is_bitmap {
+        return Cow::Borrowed(url);
+    }
+    let base = url.split_once('@').map_or(url, |(b, _)| b);
+    Cow::Owned(format!("{base}@480w_270h_1c.webp"))
+}
+
 /// 封面 URL 的本地 `file://` URI（缓存已存在时）；否则 None，回落网络 URL。
 /// 解析结果缓存（见 [`URI_CACHE`]）：运行期缓存文件只增不减，结果不会失效。
 pub fn local_uri(url: &str) -> Option<String> {
+    let key = thumbnail_url(url).into_owned();
     let cache = URI_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(url) {
+    if let Some(hit) = cache.lock().unwrap().get(&key) {
         return hit.clone();
     }
-    let path = path_for(url);
+    let path = path_for(&key);
     let result = if path.is_file() {
         url::Url::from_file_path(&path).ok().map(|u| u.to_string())
     } else {
         None
     };
-    cache
-        .lock()
-        .unwrap()
-        .insert(url.to_string(), result.clone());
+    cache.lock().unwrap().insert(key, result.clone());
     result
 }
 
@@ -97,10 +115,12 @@ pub fn local_uri(url: &str) -> Option<String> {
 /// 换本地 URI，需保证回调里只做 Send 安全的操作（如 fire 一个 mutation）。
 pub fn ensure_cached_with(urls: Vec<String>, on_done: Option<Box<dyn Fn() + Send + 'static>>) {
     // 先查后下竞态去重：过滤已缓存/在途的 URL，其余登记进 IN_FLIGHT。
+    // 统一先转缩略图 URL（CDN 降采样），下载与缓存 key 均用转换后值。
     let pending: Vec<String> = {
         let inflight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let mut guard = inflight.lock().unwrap();
         urls.into_iter()
+            .map(|u| thumbnail_url(&u).into_owned())
             .filter(|u| {
                 if path_for(u).is_file() || guard.contains(u) {
                     false

@@ -174,6 +174,7 @@ fn live_card(
             hstack((
                 border(
                     Image::new_with_uri(face_uri)
+                        .decode_width(96) // 显示 20px，全尺寸解码浪费
                         .stretch(Stretch::UniformToFill)
                         .width(20.0)
                         .height(20.0),

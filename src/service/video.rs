@@ -9,7 +9,7 @@ use bpi_rs::video::params::{
     VideoDescParams, VideoHomepageRecommendationsParams, VideoPlayUrlParams,
     VideoRelatedParams, VideoViewParams, VideoId,
 };
-use bpi_rs::video::{VideoCoinParams, VideoFavoriteParams, VideoLikeParams, VideoShareParams};
+use bpi_rs::video::{VideoCoinParams, VideoFavoriteParams, VideoLikeParams, VideoRelationParams};
 use bpi_rs::ids::{Bvid, Cid, Mid};
 use erika::danmaku::{DanmakuColor, DanmakuItem, DanmakuMode, DanmakuTimeline};
 
@@ -483,6 +483,24 @@ fn strip_bw(url: &str) -> String {
     }
 }
 
+/// 查询当前账号对视频的互动状态（点赞/投币/收藏；账号联动，未登录报错）。
+///
+/// 对应 PiliPlus `VideoHttp.videoRelation`：一次请求返回 like/coin/favorite，
+/// 播放页进入/换视频时查询，用于点赞/收藏按钮的状态显示（灰→亮）与取消点赞。
+pub fn video_relation(bvid: &str) -> Result<bpi_rs::video::VideoRelationStatus, String> {
+    let service = Service::get();
+    service.block_on(async {
+        let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
+        let params = VideoRelationParams::new(VideoId::Bvid(bvid));
+        service
+            .client()
+            .video()
+            .relation(params)
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
 /// 点赞 / 取消点赞（账号联动；未登录返回错误）
 pub fn like_video(bvid: &str, like: bool) -> Result<(), String> {
     let service = Service::get();
@@ -529,22 +547,6 @@ pub fn send_danmaku(bvid: &str, cid: u64, msg: &str, progress_ms: u32) -> Result
             .client()
             .danmaku()
             .send(params)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    })
-}
-
-/// 分享（记录分享；账号联动）
-pub fn share_video(bvid: &str) -> Result<(), String> {
-    let service = Service::get();
-    service.block_on(async {
-        let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
-        let params = VideoShareParams::new(VideoId::Bvid(bvid));
-        service
-            .client()
-            .video()
-            .share(params)
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
