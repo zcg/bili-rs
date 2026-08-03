@@ -23,6 +23,13 @@ use crate::ui::me::MeView;
 /// 每页约 12 条，5 页 = 60 条（4 列下约 15 行，远超窗口高度）。
 const HOME_FIRST_PAGES: u32 = 5;
 
+/// 首页列表保留上限（滑动窗口）：滚动分页超过该数丢弃最旧，防止 FeedItem
+/// 无限堆积 + 瀑布流卡片全量常驻内存（用户反馈 240 条看不完、内存大）。
+/// 90 ≈ 3-4 屏（4 列约 24 行），"最新的一屏多"量级；想继续看新内容 → 回顶
+/// 下拉刷新（PiliPlus 式刷新会把新推荐整体置顶）。与刷新路径的旧内容 50 上限
+/// 同量级。
+const FEED_PAGE_CAP: usize = 90;
+
 /// 背景材质名 → 选项（持久化恢复）
 fn backdrop_from_name(name: &str) -> ui::settings::BackdropOption {
     match name {
@@ -107,8 +114,19 @@ pub fn app(cx: &mut RenderCx) -> Element {
     // 任何页面组件内部都不得再调用 cx.use_* —— hooks 必须全部在此声明，
     // 否则切路由时槽位类型错配 → reactor panic（"hook called in different order"）。
     // 首页/搜索页 hover 索引
-    let home_hover = cx.use_state(None::<usize>);
+    // 首页 hover 用 bvid（Option<String>）而非全局索引：索引随列表刷新/滑窗
+    // 变化会失效，bvid 稳定 → 卡片事件回调可安全地按 bvid 缓存复用。
+    let home_hover = cx.use_state(None::<String>);
     let search_hover = cx.use_state(None::<usize>);
+    // 首页卡片事件回调缓存（key = bvid）：每个 bvid 的三个 Callback 只构建一次，
+    // 跨渲染复用同一 Arc（Callback PartialEq 是 Arc::ptr_eq）→ 重渲染时
+    // can_skip_update 命中、未变化卡片跳过 diff 与事件重挂（拖拽/滚动 FPS
+    // 卡顿根因）。回调捕获的 set_hover（memo_handle 缓存，跨渲染稳定）与
+    // open_player_window（无状态），不依赖列表位置。列表刷新/滑窗后死键
+    // 在渲染分支惰性清理。
+    let home_handlers = cx.use_ref(Arc::new(Mutex::new(
+        std::collections::HashMap::<String, ui::home::CardHandlers>::new(),
+    )));
     // 我的页用户信息（后台 nav 接口；登录态变化时自动重拉）
     let me_acct = cx.use_resource(
         |(logged_in,): (bool,)| -> std::result::Result<Option<LoginUser>, String> {
@@ -200,6 +218,12 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     } else {
                         Ok(acc)
                     }
+                } else if !is_refresh && feed.lock().unwrap().len() >= FEED_PAGE_CAP {
+                    // 分页已达保留上限（FEED_PAGE_CAP）：跳过本次请求。不追加也
+                    // 不丢弃 → 列表长度不变、ScrollViewer 内容高度不变，无滚动
+                    // 跳动。用户反馈瀑布流保留"几十条"即可，过多看不过来；
+                    // 想继续看新内容 → 回顶下拉刷新（新推荐整体置顶）。
+                    Ok(Vec::new())
                 } else {
                     service::video::feed_page(fresh_idx, fetch_row)
                 };
@@ -237,10 +261,9 @@ pub fn app(cx: &mut RenderCx) -> Element {
                                 *break_ref.lock().unwrap() = None;
                             } else {
                                 guard.extend(list); // 分页：末尾追加
-                                // 内存 cap：用户可无限下滑分页，全留着徒增内存。
-                                // 超过 240 条丢弃最旧（首屏已滚过，回顶触发刷新）。
-                                // 与刷新路径的 200 上限同量级，防止 FeedItem 无限堆积。
-                                const FEED_PAGE_CAP: usize = 240;
+                                // 内存 cap（FEED_PAGE_CAP 已拦截空请求，这里是兜底）：
+                                // 超过上限丢弃最旧，防止 FeedItem 无限堆积 + 瀑布流
+                                // 卡片全量常驻内存。
                                 if guard.len() > FEED_PAGE_CAP {
                                     let excess = guard.len() - FEED_PAGE_CAP;
                                     guard.drain(..excess);
@@ -549,6 +572,44 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 matches!(&feed_mutation, MutationState::Loading);
             // grid 单 cell：子元素默认 Stretch 填满 NavigationView 内容区，
             // 否则首页 scroll_viewer 高度=内容高度，不满一屏时无法滚动/分页。
+            // 卡片事件回调：按 bvid 缓存复用稳定 Callback（Callback PartialEq 是
+            // Arc::ptr_eq）→ 重渲染时 can_skip_update 命中、未变化卡片跳过 diff
+            // 与事件重挂（拖拽/滚动 FPS 卡顿根因）。回调捕获 set_hover（hook 的
+            // setter 跨渲染稳定）+ bvid（稳定标识），不依赖全局索引。列表刷新/
+            // 滑窗后残留死键（旧 bvid）惰性清理——比当前列表多则清。
+            {
+                let cache = home_handlers.borrow().clone();
+                let mut map = cache.lock().unwrap();
+                if map.len() > feed_items.len() {
+                    let alive: std::collections::HashSet<&str> =
+                        feed_items.iter().map(|i| i.bvid.as_str()).collect();
+                    map.retain(|k, _| alive.contains(k.as_str()));
+                }
+            }
+            let home_card_handlers = {
+                let cache = home_handlers.borrow().clone();
+                let set_hover = home_hover.1.clone();
+                move |bvid: &str| -> ui::home::CardHandlers {
+                    let mut map = cache.lock().unwrap();
+                    if let Some(h) = map.get(bvid) {
+                        return h.clone();
+                    }
+                    // 每个 bvid 的三个回调只构建一次：tapped 打开播放窗口；
+                    // enter/exit 更新 hover（捕获稳定 setter + bvid）。
+                    let id = bvid.to_string();
+                    let tapped = Callback::<()>::new(move |()| {
+                        player_window::open_player_window(id.clone())
+                    });
+                    let set = set_hover.clone();
+                    let id = bvid.to_string();
+                    let entered = Callback::<PointerEventInfo>::new(move |_| set.call(Some(id.clone())));
+                    let set = set_hover.clone();
+                    let exited = Callback::<()>::new(move |()| set.call(None));
+                    let h = (tapped, entered, exited);
+                    map.insert(bvid.to_string(), h.clone());
+                    h
+                }
+            };
             grid((ui::home::home_ui(
                 cols,
                 cover_height,
@@ -556,12 +617,6 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 *feed_break.borrow().lock().unwrap(),
                 feed_break_time.borrow().lock().unwrap().clone(),
                 feed_error.borrow().lock().unwrap().clone(),
-                {
-                    // 点击卡片 → 打开独立播放窗口
-                    move |bvid: String| {
-                        player_window::open_player_window(bvid);
-                    }
-                },
                 {
                     let fire = fire_feed.clone();
                     move || fire()
@@ -589,10 +644,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 feed_offset.borrow().clone(),
                 feed_pull_visible.0,
                 home_hover.0,
-                {
-                    let set = home_hover.1.clone();
-                    move |h: Option<usize>| set.call(h)
-                },
+                home_card_handlers,
             ),))
             // Star 行显式撑满 NavigationView 内容区：scroll_viewer 高度=
             // 视口高度，内容超出才可滚动分页（不依赖 grid 默认 Auto 行）

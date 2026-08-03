@@ -48,6 +48,12 @@ const CARD_BORDER: Color = Color {
     b: 0xFF,
 };
 
+/// 单张卡片的三类事件回调：点击打开、指针进入（hover 变粉）、指针退出。
+/// 由 app.rs 按 bvid 缓存为稳定 `Callback`（Arc 指针相等）：卡片渲染重用时
+/// 三个闭包跨渲染保持同一 Arc → reconciler `can_skip_update` 命中，未变化
+/// 的卡片跳过 diff 与事件重挂（拖拽/滚动时 FPS 卡顿的根因消除）。
+pub type CardHandlers = (Callback<()>, Callback<PointerEventInfo>, Callback<()>);
+
 /// 首页渲染：规则多列网格 + 时间轴分隔标记 + 滚动分页。
 ///
 /// 纯渲染函数：无任何 hooks（hover 状态由 app.rs 固定 hook 序列持有），
@@ -59,6 +65,10 @@ const CARD_BORDER: Color = Color {
 /// `is_loading` 是 app.rs 持有的共享状态（Arc<Mutex>）：reactor 的
 /// on_view_changed 事件只在 ScrollViewer 首次 mount 时注册一次，闭包须每次
 /// 读取共享值，否则捕获 bool 快照会导致分页判断失效。
+///
+/// `hover` 是当前 hover 的卡片 bvid（Option<String>，非全局索引——索引随列表
+/// 刷新/滑窗变化会失效，bvid 稳定）。`handlers` 按 bvid 返回稳定的卡片事件
+/// 回调（app.rs 缓存构建，首次构建后续复用）。
 #[allow(clippy::too_many_arguments)]
 pub fn home_ui(
     cols: usize,
@@ -67,7 +77,6 @@ pub fn home_ui(
     break_at: Option<usize>,
     break_time: Option<String>,
     error: Option<String>,
-    on_open: impl Fn(String) + Clone + 'static,
     load_more: impl Fn() + Clone + 'static,
     on_refresh: impl Fn() + Clone + 'static,
     // 下拉刷新（RefreshContainer）：共享槽位存 deferral，app 异步刷新完成后 complete()
@@ -78,8 +87,8 @@ pub fn home_ui(
     offset_shared: Arc<Mutex<f64>>,
     // 顶部"正在刷新"指示条可见性（app.rs 触发刷新时置 true，异步完成置 false）
     pull_visible: bool,
-    hover: Option<usize>,
-    set_hover: impl Fn(Option<usize>) + Clone + 'static,
+    hover: Option<String>,
+    handlers: impl Fn(&str) -> CardHandlers + Clone + 'static,
 ) -> Element {
 
     // 首屏加载
@@ -116,15 +125,15 @@ pub fn home_ui(
         Some(b) => {
             let (new_part, old_part) = items.split_at(b);
             vstack((
-                masonry_columns(cols, cover_height, new_part, 0, on_open.clone(), hover, set_hover.clone()),
+                masonry_columns(cols, cover_height, new_part, handlers.clone(), hover.clone()),
                 break_marker(break_time.clone(), on_refresh.clone()),
-                masonry_columns(cols, cover_height, old_part, b, on_open.clone(), hover, set_hover.clone()),
+                masonry_columns(cols, cover_height, old_part, handlers.clone(), hover.clone()),
             ))
             .spacing(12.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .into()
         }
-        None => masonry_columns(cols, cover_height, items, 0, on_open.clone(), hover, set_hover.clone()),
+        None => masonry_columns(cols, cover_height, items, handlers.clone(), hover.clone()),
     };
 
     // 下拉刷新浮窗构造在下方 sv 之后（grid 叠放、悬浮于内容上方）。
@@ -263,45 +272,32 @@ pub fn home_ui(
 
 /// 瀑布流（Masonry）网格：每张卡插入当前"最矮"的列，标题行数不同的卡
 /// 使各列底部参差错落，形成上下瀑布效果（PiliPlus 规则网格 → 错落瀑布）。
-/// `base` 是这段在全局 items 里的起始索引（用于 hover 反馈定位）。
-fn masonry_columns<F1, F2>(
+/// `handlers` 按 bvid 取稳定卡片回调（app.rs 缓存）；`hover` 是当前 hover 的
+/// bvid——比较用 bvid 而非全局索引（索引随刷新/滑窗变化会失效）。
+fn masonry_columns<F>(
     cols: usize,
     cover_height: f64,
     items: &[FeedItem],
-    base: usize,
-    on_open: F1,
-    hover: Option<usize>,
-    set_hover: F2,
+    handlers: F,
+    hover: Option<String>,
 ) -> Element
 where
-    F1: Fn(String) + Clone + 'static,
-    F2: Fn(Option<usize>) + Clone + 'static,
+    F: Fn(&str) -> CardHandlers + Clone + 'static,
 {
     let mut col_elems: Vec<Vec<Element>> = vec![Vec::new(); cols];
     // 各列已用高度（估算卡片高度，找最矮列插入）
     let mut col_heights: Vec<f64> = vec![0.0; cols];
-    for (i, item) in items.iter().enumerate() {
-        let gi = base + i;
+    for item in items.iter() {
         let col = col_heights
             .iter()
             .enumerate()
             .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(c, _)| c)
             .unwrap_or(0);
-        col_elems[col].push(feed_card(
-            item,
-            cover_height,
-            on_open.clone(),
-            hover == Some(gi),
-            {
-                let set = set_hover.clone();
-                move || set(Some(gi))
-            },
-            {
-                let set = set_hover.clone();
-                move || set(None)
-            },
-        ));
+        let hovered = hover.as_deref() == Some(item.bvid.as_str());
+        // 稳定的卡片事件回调（同 bvid 跨渲染复用同一 Arc，can_skip_update 命中）
+        let (tapped, entered, exited) = handlers(&item.bvid);
+        col_elems[col].push(feed_card(item, cover_height, hovered, tapped, entered, exited));
         col_heights[col] += estimate_card_height(item, cover_height);
     }
     let children: Vec<Element> = col_elems
@@ -381,17 +377,18 @@ fn break_marker(break_time: Option<String>, on_refresh: impl Fn() + Clone + 'sta
     .into()
 }
 
-/// 单张视频卡片（点击打开详情；hover 显示播放浮层 + 变粉反馈）
+/// 单张视频卡片（点击打开详情；hover 显示播放浮层 + 变粉反馈）。
+/// `tapped`/`entered`/`exited` 是 app.rs 按 bvid 缓存的稳定回调（直接透传给
+/// builder，不改包闭包——包一层就会新建 Arc，破坏 can_skip_update）。
 fn feed_card(
     item: &FeedItem,
     cover_height: f64,
-    on_open: impl Fn(String) + Clone + 'static,
     hovered: bool,
-    on_enter: impl Fn() + Clone + 'static,
-    on_exit: impl Fn() + Clone + 'static,
+    tapped: Callback<()>,
+    entered: Callback<PointerEventInfo>,
+    exited: Callback<()>,
 ) -> Element {
     let reason = item.reason.as_deref().unwrap_or("推荐");
-    let bvid = item.bvid.clone();
     let duration = fmt_duration(item.duration_secs);
     let white = Color {
         a: 255,
@@ -496,8 +493,8 @@ fn feed_card(
     .background(CARD_BG)
     .border_brush(if hovered { BILI_PINK } else { CARD_BORDER })
     .border_thickness(Thickness::uniform(1.0))
-    .on_tapped(move || on_open(bvid.clone()))
-    .on_pointer_entered(move |_info| on_enter())
-    .on_pointer_exited(on_exit)
+    .on_tapped(tapped)
+    .on_pointer_entered(entered)
+    .on_pointer_exited(exited)
     .into()
 }
