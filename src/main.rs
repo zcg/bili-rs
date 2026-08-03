@@ -90,22 +90,6 @@ fn main() -> windows_core::Result<()> {
     unsafe {
         std::env::set_var("ERIKA_HTTP_READAHEAD_BYTES", "33554432");
     }
-    // 诊断：Erika 播放内核逐事件 trace（worker_start / video_frame / Play 命令）。
-    // 黑屏排查用；问题解决后移除。
-    unsafe {
-        std::env::set_var("ERIKA_PLAYBACK_TRACE", "1");
-    }
-    // 诊断：HttpRangeSource 每次 range 请求/缓存命中/预取落盘。seek 后卡死
-    // 排查用（需要确认 seek 到缓存窗口外时是否发起了新 range 请求、挂在哪）。
-    // 启动即清空，保证 trace 文件只含当前会话。
-    {
-        let http_trace = std::env::temp_dir().join("erika_http_trace.jsonl");
-        let _ = std::fs::remove_file(&http_trace);
-        unsafe {
-            std::env::set_var("ERIKA_HTTP_TRACE", "1");
-            std::env::set_var("ERIKA_HTTP_TRACE_FILE", &http_trace);
-        }
-    }
     service::Service::init();
     // 封面图片磁盘缓存：建目录 + 启动清理过期文件（使用过程中保留）
     img_cache::init();

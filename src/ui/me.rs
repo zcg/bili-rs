@@ -475,6 +475,7 @@ fn video_row(
 
     let cover: Element = grid((
         Image::new_with_uri(cover_uri)
+            .decode_width(480)
             .stretch(Stretch::UniformToFill)
             .width(168.0)
             .height(96.0)

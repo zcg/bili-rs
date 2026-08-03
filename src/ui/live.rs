@@ -145,6 +145,7 @@ fn live_card(
     // 封面（grid 叠放：图片 + 在线角标，右上角红底白字）
     let cover: Element = grid((
         Image::new_with_uri(cover_uri)
+            .decode_width(480)
             .stretch(Stretch::UniformToFill)
             .height(cover_height)
             .horizontal_alignment(HorizontalAlignment::Stretch),

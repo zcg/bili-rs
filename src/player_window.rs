@@ -1942,6 +1942,7 @@ fn player_area(
         .into()
     } else if !is_playing {
         Image::new_with_uri(&detail.cover)
+            .decode_width(480)
             .stretch(Stretch::UniformToFill)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
@@ -2046,6 +2047,7 @@ fn ended_overlay(
                 border(
                     hstack((
                         Image::new_with_uri(&item.cover)
+                            .decode_width(480)
                             .stretch(Stretch::UniformToFill)
                             .width(120.0)
                             .height(67.0),
@@ -2361,6 +2363,7 @@ fn related_list(items: &[RelatedItem], on_switch: impl Fn(String) + Clone + 'sta
             border(
                 hstack((
                     Image::new_with_uri(&item.cover)
+                        .decode_width(480)
                         .stretch(Stretch::UniformToFill)
                         .width(130.0)
                         .height(73.0),
