@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -143,7 +143,13 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // 的 Success 状态触发 open effect 重跑——后台线程不能碰 SetState）
     let url_probe = cx.use_ref(Arc::new(Mutex::new(None::<(String, bool)>)));
     let (probe_mutation, probe_trigger) = cx.use_mutation::<()>();
-    let play_requested = cx.use_state(0u32);
+    // 播放请求计数（渲染信号）：use_reducer 函数式递增——effect 依赖其值变化
+    // 重跑 open/play。**不能**用 use_state 存"当前值 + 1"的闭包：闭包捕获的是
+    // 构建时的快照，多次点击会重复设成同一值 → effect 不重跑 → 点播放无响应。
+    // 实时值另存 AtomicU32：open 完成的 100ms timer 读它判断"用户点过播放才 play"，
+    // 否则旧 timer 读到构建时的 0，把用户刚点的播放误判成 preload（不播放）。
+    let play_requested = cx.use_reducer(0u32);
+    let play_req_atomic = cx.use_ref(Arc::new(AtomicU32::new(0)));
     // 弹幕时间线（后台拉取，加载完成后喂给 Erika）
     let danmaku = cx.use_ref(Arc::new(Mutex::new(None::<erika::danmaku::DanmakuTimeline>)));
     let (danmaku_mutation, danmaku_trigger) = cx.use_mutation::<()>();
@@ -559,6 +565,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // bvid 变化 → 重置播放相关 UI 状态（UI 线程；先于 detail_mutation 完成）
     cx.use_effect(bvid.0.clone(), {
         let set_play = play_requested.1.clone();
+        let req_atomic = play_req_atomic.borrow().clone();
         let set_page = switch_page.1.clone();
         let set_ended = ended.1.clone();
         let set_error = detail_error.1.clone();
@@ -572,7 +579,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let set_expanded = expanded_root.1.clone();
         let replies_map = replies_map.borrow().clone();
         move || {
-            set_play.call(0);
+            req_atomic.store(0, Ordering::Relaxed);
+            set_play.call(|_| 0);
             set_page.call(0);
             set_ended.call(false);
             set_error.call(false);
@@ -805,17 +813,24 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let opened_ref = opened_once.clone();
             let resume = resume_pos.clone();
             let probe_mutation = probe_mutation.clone();
+            // open 完成的 100ms timer 需读"用户是否点过播放"的实时值（不能用 state
+            // 快照：用户点播放发生在 timer 建立后时，快照仍为 0 → 误走 preload）。
+            let req_atomic = play_req_atomic.borrow().clone();
             move || {
                 if !matches!(detail_mutation, MutationState::Success(_)) {
                     return;
                 }
                 // 进入窗口即 open（不等点播放）：detail + probe 就绪就拉流缓存。
-                // probe 仍在探测（Idle/Loading）时等待其完成——成功或失败都放行
-                // （失败走原始地址兜底）。play_requested 仅作为额外重跑信号。
+                // probe 仍在探测（Idle/Loading）时：未点播放则等它完成（probe 只为
+                // 选 mirror 优化）；**用户已点播放 → 放行**，直接用 detail 地址 open
+                // ——地址来自接口、可播，probe 只是 mirror 探测（失败走原始地址兜底）。
+                // 否则点播放被 probe 卡住（网络探测慢/超时）→ 界面显示"暂停"但永不
+                // 起播（用户反馈的核心 bug）。
                 if matches!(
                     probe_mutation,
                     MutationState::Idle | MutationState::Loading
-                ) {
+                ) && play_requested.0 == 0
+                {
                     return;
                 }
                 let d = detail.lock().unwrap().clone();
@@ -976,7 +991,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                     *resume.borrow_mut() = 0.0;
                                     pp.seek(saved);
                                 }
-                                if play_requested.0 > 0 {
+                                // 用户点过播放（实时计数 >0）才真正 play；否则 preload。
+                                // 读 AtomicU32 而非 state 快照——见 effect 捕获处注释。
+                                if req_atomic.load(Ordering::Relaxed) > 0 {
                                     pp.play();
                                     set2.call(PlayState {
                                         is_playing: true,
@@ -1295,9 +1312,16 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 &detail_data,
                 danmaku.clone(),
                 {
-                    // 播放请求计数 +1 → open effect 触发（不能只更新按钮状态）
+                    // 播放请求计数 +1 → open effect 触发（不能只更新按钮状态）。
+                    // Updater 函数式递增：不捕获快照，多次点击必递增（旧写法捕获
+                    // play_requested.0 快照，重复点击会设成同一值 → effect 不重跑 →
+                    // 点播放无响应）。AtomicU32 实时计数供 open 完成 timer 判断。
                     let set_req = play_requested.1.clone();
-                    move || set_req.call(play_requested.0 + 1)
+                    let req_atomic = play_req_atomic.borrow().clone();
+                    move || {
+                        req_atomic.fetch_add(1, Ordering::Relaxed);
+                        set_req.call(|n| n + 1);
+                    }
                 },
                 {
                     let set_qn = switch_qn.1.clone();
@@ -1558,7 +1582,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 let player = player.clone();
                 let opened_ref = opened_once.clone();
                 let set_req = play_requested.1.clone();
-                let req_val = play_requested.0;
+                let req_atomic = play_req_atomic.borrow().clone();
                 move || {
                     let mut guard = player.borrow_mut();
                     if let Some(p) = guard.as_mut() {
@@ -1567,7 +1591,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         } else if *opened_ref.borrow() {
                             p.play();
                         } else {
-                            set_req.call(req_val + 1);
+                            req_atomic.fetch_add(1, Ordering::Relaxed);
+                            set_req.call(|n| n + 1);
                         }
                     }
                 }
