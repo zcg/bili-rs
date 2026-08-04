@@ -432,7 +432,7 @@ where
         // 顶部占位：该列可见区之前的累积估算高度
         let top_h = if start > 0 { cum[start - 1] } else { 0.0 };
         if top_h > 0.5 {
-            children.push(spacer(top_h));
+            children.push(spacer(top_h).with_key(format!("col{c}_top")));
         }
         // 可见卡片（真实布局堆叠，卡间 spacing 精确、无错位）
         for &i in &idxs[start..end] {
@@ -451,7 +451,7 @@ where
             0.0 // 已到列底
         };
         if bottom_h > 0.5 {
-            children.push(spacer(bottom_h));
+            children.push(spacer(bottom_h).with_key(format!("col{c}_bottom")));
         }
         col_elems.push(
             vstack(children)
@@ -668,5 +668,10 @@ fn feed_card(
     .on_tapped(tapped)
     .on_pointer_entered(entered)
     .on_pointer_exited(exited)
+    // 稳定 key（bvid）：滚动时虚拟窗口平移、顶部 spacer 出现/消失会让每列
+    // children 整体平移一位，positional 匹配错位 → 所有卡片 cover 被
+    // unmount/mount 重新解码 → 封面统一闪烁。bvid key 让 reconciler 走
+    // keyed 匹配，卡片 native 控件按 key 复用，只有进出窗口边缘的卡才挂载。
+    .with_key(item.bvid.clone())
     .into()
 }

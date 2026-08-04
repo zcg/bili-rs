@@ -47,6 +47,20 @@ const CARD_BG: Color = Color {
 /// 行稳定不被挤压。13px 字约 5 行可见，更多内容滚轮查看。
 const DESC_AREA_HEIGHT: f64 = 96.0;
 
+/// 信息区（UP主行 + 操作栏 + 简介 + 浮窗）所在左列行的固定高度（DIP）。
+/// 左列行由 Auto 改 Pixel 固定：收藏/分享浮窗（高可变）作为溢出层显示在
+/// 上方视频区，不参与布局 → 打开浮窗时播放器 Star 行不会被挤压。
+const INFO_AREA_H: f64 = 240.0;
+
+/// 浮窗底板：不透明深色（收藏/分享浮窗承载面板）。旧实现用 CARD_BG（a=0
+/// 全透明）导致"寂寞"空窗，改为实底后浮窗才有实体感。
+const POPUP_BG: Color = Color {
+    a: 255,
+    r: 0x22,
+    g: 0x23,
+    b: 0x28,
+};
+
 /// 播放器 UI 状态（轮询 Erika 刷新）
 #[derive(Clone, PartialEq)]
 pub struct PlayState {
@@ -1682,9 +1696,123 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         (
             [GridLength::STAR, GridLength::Pixel(320.0)],
             [GridLength::Auto, GridLength::STAR],
-            [GridLength::STAR, GridLength::Auto],
+            // 信息区固定高度（INFO_AREA_H）：收藏/分享浮窗作为溢出层显示在
+            // 上方视频区，不撑大此行 → 打开浮窗时播放器 STAR 行稳定。
+            [GridLength::STAR, GridLength::Pixel(INFO_AREA_H)],
         )
     };
+    // info_section 返回 (操作栏, 浮窗层)。浮窗层放左列 grid 顶层（grid_row_span 2），
+    // 覆盖视频+操作栏：遮罩点击关闭、浮窗锚定按钮上方（可用空间是整个左列）。
+    let (action_bar, popup_layer) = info_section(
+        cx,
+        // 渲染时实时读登录态（内存缓存，零 IO）：登录/退出后播放窗口
+        // 在下一次重渲染（500ms 播放轮询等）自动刷新按钮可用性。
+        crate::service::auth::is_logged_in(),
+        &detail_data,
+        &toview_mutation,
+        {
+            let set_req = toview_req.1.clone();
+            move || set_req.call(toview_req.0 + 1)
+        },
+        &action_req.0,
+        &action_mutation,
+        {
+            let set_req = action_req.1.clone();
+            move |act: PlayAction| {
+                set_req.call(Some((act, action_req.0.map(|(_, n)| n + 1).unwrap_or(0))));
+            }
+        },
+        // 互动状态（点赞/投币/收藏按钮灰亮 + 取消点赞）
+        has_like.0,
+        has_coin.0,
+        has_fav.0,
+        // 分享面板（本地操作：复制链接/精确分享/浏览器打开）
+        share_open.0,
+        share_feedback.0.clone(),
+        {
+            let set_open = share_open.1.clone();
+            let set_fav = fav_open.1.clone();
+            move || {
+                set_open.call(!share_open.0);
+                set_fav.call(false);
+            }
+        },
+        {
+            let set_fb = share_feedback.1.clone();
+            let detail = detail.borrow().clone();
+            let pos = play_state.0.position;
+            move |act: ShareAction| {
+                let fb = (|| -> std::result::Result<(), String> {
+                    let Some(d) = detail.lock().unwrap().clone() else {
+                        return Err("视频信息未就绪".to_string());
+                    };
+                    let link = format!("https://www.bilibili.com/video/{}", d.bvid);
+                    match act {
+                        ShareAction::CopyLink => copy_to_clipboard(&link),
+                        // 精确分享：带当前播放时间（PiliPlus 同款 ?t= 秒）
+                        ShareAction::CopyPrecise => {
+                            copy_to_clipboard(&format!("{}?t={}", link, pos.max(0.0) as u64))
+                        }
+                        ShareAction::CopyText => copy_to_clipboard(&format!(
+                            "{} UP主: {} - {}",
+                            d.title, d.up_name, link
+                        )),
+                        ShareAction::OpenBrowser => open_browser(&link),
+                    }
+                })();
+                set_fb.call(Some(match fb {
+                    Ok(()) => match act {
+                        ShareAction::OpenBrowser => "已在默认浏览器打开".to_string(),
+                        _ => "已复制到剪贴板".to_string(),
+                    },
+                    Err(e) => format!("操作失败: {e}"),
+                }));
+            }
+        },
+        // 收藏到收藏夹（账号联动）
+        fav_open.0,
+        &fav_folders.borrow().lock().unwrap(),
+        &fav_mutation,
+        &fav_add_mutation,
+        {
+            let set_open = fav_open.1.clone();
+            let set_req = fav_load_req.1.clone();
+            let set_share = share_open.1.clone();
+            let req = fav_load_req.0;
+            move || {
+                set_open.call(!fav_open.0);
+                set_share.call(false);
+                set_req.call(req + 1);
+            }
+        },
+        {
+            let set_req = fav_add_req.1.clone();
+            let aid = detail_data.aid;
+            move |media_id: u64| set_req.call(Some((aid, media_id)))
+        },
+        {
+            let set_req = fav_load_req.1.clone();
+            let req = fav_load_req.0;
+            move || set_req.call(req + 1)
+        },
+        // 浮窗遮罩点击关闭（同时关收藏与分享）
+        {
+            let set_share = share_open.1.clone();
+            let set_fav = fav_open.1.clone();
+            move || {
+                set_share.call(false);
+                set_fav.call(false);
+            }
+        },
+        // 关注 UP 主（账号联动）
+        followed.0,
+        &follow_mutation,
+        {
+            let set_req = follow_action_req.1.clone();
+            let req = follow_action_req.0;
+            move || set_req.call(req + 1)
+        },
+    );
     let body = grid((
         text_block(&detail_data.title)
             .font_size(20.0)
@@ -1753,117 +1881,11 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 },
             )
             .grid_row(0),
-            info_section(
-                cx,
-                // 渲染时实时读登录态（内存缓存，零 IO）：登录/退出后播放窗口
-                // 在下一次重渲染（500ms 播放轮询等）自动刷新按钮可用性。
-                crate::service::auth::is_logged_in(),
-                &detail_data,
-                &toview_mutation,
-                {
-                    let set_req = toview_req.1.clone();
-                    move || set_req.call(toview_req.0 + 1)
-                },
-                &action_req.0,
-                &action_mutation,
-                {
-                    let set_req = action_req.1.clone();
-                    move |act: PlayAction| {
-                        set_req.call(Some((act, action_req.0.map(|(_, n)| n + 1).unwrap_or(0))));
-                    }
-                },
-                // 互动状态（点赞/投币/收藏按钮灰亮 + 取消点赞）
-                has_like.0,
-                has_coin.0,
-                has_fav.0,
-                // 分享面板（本地操作：复制链接/精确分享/浏览器打开）
-                share_open.0,
-                share_feedback.0.clone(),
-                {
-                    let set_open = share_open.1.clone();
-                    let set_fav = fav_open.1.clone();
-                    move || {
-                        set_open.call(!share_open.0);
-                        set_fav.call(false);
-                    }
-                },
-                {
-                    let set_fb = share_feedback.1.clone();
-                    let detail = detail.borrow().clone();
-                    let pos = play_state.0.position;
-                    move |act: ShareAction| {
-                        let fb = (|| -> std::result::Result<(), String> {
-                            let Some(d) = detail.lock().unwrap().clone() else {
-                                return Err("视频信息未就绪".to_string());
-                            };
-                            let link = format!("https://www.bilibili.com/video/{}", d.bvid);
-                            match act {
-                                ShareAction::CopyLink => copy_to_clipboard(&link),
-                                // 精确分享：带当前播放时间（PiliPlus 同款 ?t= 秒）
-                                ShareAction::CopyPrecise => {
-                                    copy_to_clipboard(&format!("{}?t={}", link, pos.max(0.0) as u64))
-                                }
-                                ShareAction::CopyText => copy_to_clipboard(&format!(
-                                    "{} UP主: {} - {}",
-                                    d.title, d.up_name, link
-                                )),
-                                ShareAction::OpenBrowser => open_browser(&link),
-                            }
-                        })();
-                        set_fb.call(Some(match fb {
-                            Ok(()) => match act {
-                                ShareAction::OpenBrowser => "已在默认浏览器打开".to_string(),
-                                _ => "已复制到剪贴板".to_string(),
-                            },
-                            Err(e) => format!("操作失败: {e}"),
-                        }));
-                    }
-                },
-                // 收藏到收藏夹（账号联动）
-                fav_open.0,
-                &fav_folders.borrow().lock().unwrap(),
-                &fav_mutation,
-                &fav_add_mutation,
-                {
-                    let set_open = fav_open.1.clone();
-                    let set_req = fav_load_req.1.clone();
-                    let set_share = share_open.1.clone();
-                    let req = fav_load_req.0;
-                    move || {
-                        set_open.call(!fav_open.0);
-                        set_share.call(false);
-                        set_req.call(req + 1);
-                    }
-                },
-                {
-                    let set_req = fav_add_req.1.clone();
-                    let aid = detail_data.aid;
-                    move |media_id: u64| set_req.call(Some((aid, media_id)))
-                },
-                {
-                    let set_req = fav_load_req.1.clone();
-                    let req = fav_load_req.0;
-                    move || set_req.call(req + 1)
-                },
-                // 浮窗遮罩点击关闭（同时关收藏与分享）
-                {
-                    let set_share = share_open.1.clone();
-                    let set_fav = fav_open.1.clone();
-                    move || {
-                        set_share.call(false);
-                        set_fav.call(false);
-                    }
-                },
-                // 关注 UP 主（账号联动）
-                followed.0,
-                &follow_mutation,
-                {
-                    let set_req = follow_action_req.1.clone();
-                    let req = follow_action_req.0;
-                    move || set_req.call(req + 1)
-                },
-            )
-            .grid_row(1),
+            action_bar.grid_row(1),
+            popup_layer
+                .grid_row(0)
+                .grid_column(0)
+                .grid_row_span(2),
         ))
         .rows(inner_rows)
         .row_spacing(12.0)
@@ -3175,7 +3197,7 @@ fn related_list(items: &[RelatedItem], on_switch: impl Fn(String) + Clone + 'sta
 /// 信息区：UP主（真实头像 + 关注按钮）、操作栏、简介
 #[allow(clippy::too_many_arguments)]
 fn info_section(
-    _cx: &mut RenderCx,
+    cx: &mut RenderCx,
     // 是否已登录：未登录时禁用所有账户操作按钮（点赞/投币/收藏/分享/稍后再看/关注），
     // 避免点了才报"未登录"。登录后按钮立即可用。
     logged_in: bool,
@@ -3208,7 +3230,11 @@ fn info_section(
     followed: bool,
     follow_state: &MutationState<()>,
     on_toggle_follow: impl Fn() + Clone + 'static,
-) -> Element {
+) -> (Element, Element) {
+    // 浮窗打开瞬间的按钮水平位置（估算 x）：use_ref 缓存，浮窗打开期间按钮
+    // 文案变化（如"收藏中…"→"★ 已收藏"）不影响浮窗水平定位（避免跳动）。
+    // 浮窗关闭时不清（下次打开会重新记录）。
+    let popup_anchor_x = cx.use_ref((0.0f64, 0.0f64)); // (fav_x, share_x)
     // UP主头像：真实 up_face 圆形。Border 圆角会裁剪 Image 子内容（首页封面
     // 圆角已验证），radius=18 即完整圆形。face 缺失时回退灰色占位圆。
     let face: Element = if detail.up_face.is_empty() {
@@ -3354,7 +3380,7 @@ fn info_section(
                 .horizontal_alignment(HorizontalAlignment::Stretch),
         )
         .corner_radius(8.0)
-        .background(CARD_BG)
+        .background(POPUP_BG)
         .width(240.0) // 固定宽度，浮窗尺寸稳定
         .into()
     };
@@ -3402,46 +3428,84 @@ fn info_section(
                 .horizontal_alignment(HorizontalAlignment::Stretch),
         )
         .corner_radius(8.0)
-        .background(CARD_BG)
+        .background(POPUP_BG)
         .width(240.0) // 固定宽度，浮窗尺寸稳定
         .into()
     };
 
-    // 浮窗层：分享/收藏打开时居中显示（参考 PiliPlus showDialog 模态浮窗）——
-    // 全区域半透明遮罩点击关闭，浮窗内容居中；不在操作栏下方展开占位区域。
-    let popup_overlay: Element = if !share_open && !fav_open {
-        Element::Empty
+    // ---- 浮窗层：锚定在收藏/分享按钮上方的浮窗 + 点击关闭遮罩 ----
+    // 旧实现是全屏居中模态（透明 CARD_BG → "寂寞"空窗）。改为：浮窗内容
+    // 不透明底板（POPUP_BG），Bottom 对齐到 info_section 底部 + margin_bottom
+    // 使浮窗底贴在按钮上方（高度自适应向上展开，溢出到视频区由 Grid 不裁剪
+    // 承载）；遮罩负 margin 扩大覆盖到上方视频区，点击关闭。浮窗与遮罩都在
+    // 同一 grid：遮罩(z 中) 高于操作栏、浮窗(z 高) 高于遮罩可交互。
+    let popup_mask: Element = if share_open || fav_open {
+        // 遮罩用 Border + on_tapped，不用 Button：WinUI Button 有 PointerOver
+        // 视觉状态，鼠标移到遮罩（浮窗外视频区）会整体变亮；Border 无 hover
+        // 效果，点击关闭由 Tapped 事件承担。
+        border(Element::Empty)
+            .background(Color {
+                a: 60,
+                r: 0x00,
+                g: 0x00,
+                b: 0x00,
+            })
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .on_tapped({
+                let on_close = on_close_popup.clone();
+                move || on_close()
+            })
+            .into()
     } else {
-        let content: Element = if share_open {
-            share_popup_content
-        } else {
-            fav_popup_content
-        };
-        grid((
-            // 半透明遮罩：点击 → 关闭浮窗（Button 透明背景也参与 hit test）
-            button("")
-                .background(Color {
-                    a: 60,
-                    r: 0x00,
-                    g: 0x00,
-                    b: 0x00,
-                })
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .vertical_alignment(VerticalAlignment::Stretch)
-                .on_click({
-                    let on_close = on_close_popup.clone();
-                    move || on_close()
-                }),
-            content
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center),
-        ))
-        .rows([GridLength::STAR])
-        .columns([GridLength::STAR])
-        .into()
+        Element::Empty
     };
 
-    grid((
+    // 按钮水平位置（估算 x）：like/coin/fav 宽 + 累计 spacing（操作栏无 padding）。
+    let like_w = est_btn_w(&format!("👍 {}", fmt_count(detail.like)));
+    let coin_w = est_btn_w(&format!("投币 {}", fmt_count(detail.coin)));
+    let fav_w = est_btn_w(&fav_btn_label);
+    let cur_fav_x = like_w + coin_w + 16.0; // +2×spacing(8)
+    let cur_share_x = like_w + coin_w + fav_w + 24.0; // +3×spacing(8)
+
+    // 浮窗垂直锚点：浮窗层 grid_row_span(2) 覆盖整个左列，浮窗 Bottom 对齐
+    // 左列底部 + margin_bottom = INFO_AREA_H - 40。按钮距左列底 = player_area
+    // 高 + 12(spacing) + INFO_AREA_H - (player_area 高 + 60) = INFO_AREA_H - 48，
+    // player_area 高恰好抵消 → margin_bottom 与 player_area 高无关。
+    // 浮窗底 = 按钮顶 - 8，高度自适应向上展开（完全在左列内，不被裁剪）。
+    let popup_anchor_bottom = INFO_AREA_H - 40.0;
+    let fav_floating: Element = if fav_open {
+        fav_popup_content
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .margin(Thickness {
+                // 打开瞬间缓存的按钮 x（见按钮 on_click），避免收藏状态文案
+                // 变化（"收藏中…"→"★ 已收藏"）导致浮窗水平跳动
+                left: popup_anchor_x.borrow().0,
+                top: 0.0,
+                right: 0.0,
+                bottom: popup_anchor_bottom,
+            })
+            .into()
+    } else {
+        Element::Empty
+    };
+    let share_floating: Element = if share_open {
+        share_popup_content
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .margin(Thickness {
+                left: popup_anchor_x.borrow().1,
+                top: 0.0,
+                right: 0.0,
+                bottom: popup_anchor_bottom,
+            })
+            .into()
+    } else {
+        Element::Empty
+    };
+
+    let action_bar: Element = grid((
         vstack((
             up_row,
         hstack((
@@ -3490,8 +3554,13 @@ fn info_section(
                 fav_btn
                     .enabled(logged_in)
                     .on_click({
+                        let anchor = popup_anchor_x.clone();
                         let on = on_toggle_fav.clone();
-                        move || on()
+                        let fx = cur_fav_x;
+                        move || {
+                            anchor.borrow_mut().0 = fx;
+                            on()
+                        }
                     })
             },
             // 分享：本地弹窗（复制链接/精确分享/浏览器打开），无需登录
@@ -3501,8 +3570,13 @@ fn info_section(
                 format!("🔗 {}", fmt_count(detail.share))
             })
             .on_click({
+                let anchor = popup_anchor_x.clone();
                 let on = on_toggle_share.clone();
-                move || on()
+                let sx = cur_share_x;
+                move || {
+                    anchor.borrow_mut().1 = sx;
+                    on()
+                }
             }),
             // 稍后再看：真实接口（historytoview add_toview）；mutation 状态反馈
             button(match toview_state {
@@ -3539,11 +3613,54 @@ fn info_section(
         ))
         .spacing(12.0)
         .horizontal_alignment(HorizontalAlignment::Stretch),
-        popup_overlay,
     ))
     .rows([GridLength::STAR])
     .columns([GridLength::STAR])
-    .into()
+    .into();
+
+    // 浮窗层：grid_row_span(2) 覆盖整个左列（视频 + 操作栏）。遮罩填满点击
+    // 关闭；浮窗 Bottom 对齐左列底部锚定按钮上方。z：浮窗 > 遮罩 > 视频/操作栏。
+    // 必须放左列顶层：在 info_section（INFO_AREA_H 高）内 Bottom 对齐 + 大
+    // margin_bottom 时，Arrange 可用高度只剩 INFO_AREA_H - margin_bottom = 40px，
+    // 浮窗被压到只剩标题（用户反馈的现象）；左列顶层可用空间是整个左列。
+    let popup_layer: Element = if share_open || fav_open {
+        let content: Element = if fav_open {
+            fav_floating
+        } else {
+            share_floating
+        };
+        grid((
+            popup_mask,
+            content,
+        ))
+        .rows([GridLength::STAR])
+        .columns([GridLength::STAR])
+        .into()
+    } else {
+        Element::Empty
+    };
+
+    (action_bar, popup_layer)
+}
+
+/// 估算按钮渲染宽度（DIP）：13px 字体 + Button 默认 padding。
+/// 浮窗要锚定在收藏/分享按钮上方，但按钮文案随计数/状态变化（如
+/// "⭐ 789" ↔ "★ 已收藏 123"），无法拿到精确坐标，用字符宽度估算水平
+/// 位置（误差 ~10px，浮窗 240 宽足以覆盖按钮区域）。
+fn est_btn_w(s: &str) -> f64 {
+    const PAD: f64 = 26.0; // 默认 Button 水平 padding 合计
+    let mut w = PAD;
+    for c in s.chars() {
+        let cw = if (c as u32) >= 0x1F000 {
+            20.0 // emoji（👍⭐★📌🔗 等）
+        } else if (c as u32) >= 0x2E80 {
+            14.0 // CJK
+        } else {
+            8.0 // 数字 / 空格 / ASCII
+        };
+        w += cw;
+    }
+    w
 }
 
 /// 账号操作按钮文字：按 mutation 状态 + 当前请求动作给出反馈。
