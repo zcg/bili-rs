@@ -549,8 +549,7 @@ fn feed_card(
 
     // 封面（grid 叠放：灰底占位 + 图片 + 时长角标 + 播放浮层）
     // 优先读本地磁盘缓存（首次渲染后由 ensure_cached 落盘），避免重复走网络。
-    let cover_uri = crate::img_cache::local_uri(&item.cover)
-        .unwrap_or_else(|| item.cover.clone());
+    let cover_uri = crate::img_cache::display_uri(&item.cover);
     let cover: Element = grid((
         // 灰底占位（PiliPlus placeholder 借鉴）：图片异步解码完成前显示灰底，
         // 避免封面空白闪烁；Image 解码后 UniformToFill 盖满。

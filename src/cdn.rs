@@ -94,7 +94,7 @@ fn backdrop_inner() -> &'static std::sync::Mutex<String> {
         let saved = std::fs::read_to_string(backdrop_path())
             .ok()
             .and_then(|s| s.trim().parse::<String>().ok())
-            .unwrap_or_else(|| "mica".to_string());
+            .unwrap_or_else(|| "acrylic".to_string());
         std::sync::Mutex::new(saved)
     })
 }

@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use windows_reactor::*;
 
-use crate::model::{CommentItem, PageModel, RelatedItem, VideoDetailModel, fmt_count, fmt_duration, fmt_duration_ms};
+use crate::model::{
+    CommentItem, PageModel, RelatedItem, SubtitleTrackModel, VideoDetailModel, fmt_count,
+    fmt_duration, fmt_duration_ms,
+};
 use crate::player::{NetworkDiag, Player};
 use crate::service;
 
@@ -51,6 +54,27 @@ const DESC_AREA_HEIGHT: f64 = 96.0;
 /// 左列行由 Auto 改 Pixel 固定：收藏/分享浮窗（高可变）作为溢出层显示在
 /// 上方视频区，不参与布局 → 打开浮窗时播放器 Star 行不会被挤压。
 const INFO_AREA_H: f64 = 240.0;
+
+/// WinUI 标题栏标准高度（DIP）：与 WinUI TitleBar Standard 高度一致。
+/// 标题栏作为**独立叠加层**放在 root 顶部（不占布局行）——实测 TitleBar
+/// 控件参与 grid 行布局会让所在 grid 的 measure 拿到 Infinity 约束，STAR 行
+/// 退化为按内容高度（封面 Image 撑出 3965px、播放后塌缩为 0，视频高度抖动）。
+/// 内容区（body）用 padding-top 留出此高度，避免被标题栏盖住。
+const TITLEBAR_H: f64 = 32.0;
+
+/// WinUI 标题栏文本：标题超长时截取前 N-1 个字符并以 "!" 收尾（感叹号省略），
+/// 避免长标题把自绘标题栏挤爆。按字符数截断（中文/emoji 均为一个 char），
+/// 不看像素——够用即可。WinUI 自带省略号截断，用户要的是感叹号风格。
+fn title_bar_text(title: &str) -> String {
+    const MAX_TITLE_CHARS: usize = 48;
+    if title.chars().count() > MAX_TITLE_CHARS {
+        let mut s: String = title.chars().take(MAX_TITLE_CHARS - 1).collect();
+        s.push('!');
+        s
+    } else {
+        title.to_string()
+    }
+}
 
 /// 浮窗底板：不透明深色（收藏/分享浮窗承载面板）。旧实现用 CARD_BG（a=0
 /// 全透明）导致"寂寞"空窗，改为实底后浮窗才有实体感。
@@ -98,15 +122,17 @@ thread_local! {
 /// 打开播放窗口（WinUI 3 窗口创建于当前 UI 线程）。
 /// 若已有播放窗口，先关闭（异步：旧窗口 Closed 事件随后卸载其组件树、stop 播放器）。
 pub fn open_player_window(bvid: String) {
+    crate::diag(format!("[pw] open begin bvid={bvid}"));
     PLAYER_WINDOW.with(|slot| {
         if let Some(h) = slot.borrow().as_ref() {
             eprintln!("[player_window] 单窗口约束：关闭已有播放窗口");
             h.close();
         }
     });
+    crate::diag("[pw] window build");
     // 跟随主窗口背景材质：播放窗口是独立 ReactorWindow，默认无 backdrop
     // （纯黑背景）。读取设置页持久化的选择（Mica/Acrylic 等），与主窗口一致。
-    // 与 main.rs 的映射保持一致：none 不设置，其余未知值兜底 Mica。
+    // 与 main.rs 的映射保持一致：none 不设置，其余未知值兜底 Acrylic。
     let saved = crate::cdn::backdrop_name();
     let mut window = ReactorWindow::new()
         .title("Bili-rs 播放")
@@ -122,15 +148,21 @@ pub fn open_player_window(bvid: String) {
             // 无背景材质
         }
         _ => {
-            window = window.backdrop(Backdrop::Mica);
+            window = window.backdrop(Backdrop::Acrylic);
         }
     }
+    crate::diag("[pw] before render");
     match window.render(move |cx| player_window(cx, bvid.clone())) {
         Ok(h) => {
+            crate::diag("[pw] render Ok");
             PLAYER_WINDOW.with(|slot| *slot.borrow_mut() = Some(h));
         }
-        Err(e) => eprintln!("[player_window] 打开播放窗口失败: {e}"),
+        Err(e) => {
+            crate::diag(format!("[pw] render Err: {e}"));
+            eprintln!("[player_window] 打开播放窗口失败: {e}")
+        }
     }
+    crate::diag("[pw] open end");
 }
 
 /// 操作栏账号动作（点赞/投币/分享）：真实接口，mutation 反馈到按钮
@@ -227,6 +259,11 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // 用 use_ref：播放状态轮询（500ms）需读最新值——use_state 捕获快照会导致
     // 轮询闭包里的值永远停在 effect 创建时（buffering 判定失灵）。
     let opened_once = cx.use_ref(false);
+    // 画质/分P 切换前的播放状态（Some(是否在播放)）：重开完成时按它决定
+    // play/保持暂停，配合 resume_pos seek 回原位置（PiliPlus updatePlayer
+    // 同款：记住 playedTime → playerInit(seek)）。None=非切换（常规路径）。
+    // 用一次即清——进入窗口首次 open 与自愈换源重开都不该被它干扰。
+    let switch_playing = cx.use_ref(None::<bool>);
     // 控制栏显隐（PiliPlus 桌面端逻辑）：
     // - 初始隐藏；鼠标进入/在视频区或控制条上移动 → 显示 + 刷新交互时间戳；
     // - 静止 3s 无交互（且不在拖进度条）→ 自动隐藏（鼠标停下控制条就消失，
@@ -239,6 +276,30 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let controls_hide_timer = cx.use_ref::<Option<DispatcherTimer>>(None);
     let controls_exit_delay = cx.use_ref::<Option<DispatcherTimer>>(None);
 
+    // ===================== 字幕（PiliPlus 式：轨道列表 + AI 标记） =====================
+    // 轨道列表（后台拉取写入；渲染读）。视频无字幕时为空 Vec。
+    let subtitle_tracks = cx.use_ref(Arc::new(Mutex::new(Vec::<SubtitleTrackModel>::new())));
+    // 当前选中索引（0=关闭字幕，1..= 轨道列表第 idx-1 项）
+    let subtitle_idx = cx.use_ref(0usize);
+    // 后台下载完成待应用（track_id, vtt_path）：UI 轮询检测后调 add_external_subtitle。
+    // HookRef 是 Rc<RefCell> 非 Send，后台线程只能写 Arc<Mutex>，UI 线程消费。
+    let pending_subtitle = cx.use_ref(Arc::new(Mutex::new(None::<(u64, String)>)));
+
+    // ===================== 字幕样式（字号/颜色/描边/粗体/阴影/位置） =====================
+    // 持久化到 %TEMP%\bili-rs\subtitle_style.json；调节实时应用 + 保存。
+    let subtitle_style = cx.use_state(crate::subtitle_settings::load());
+    let style_open = cx.use_state(false);
+    // 字幕面板内"自定义颜色"子视图开关（点开 WinUI ColorPicker 任意选色）
+    let color_picker_open = cx.use_state(false);
+
+    // ===================== 弹幕样式（字号/透明度/描边/阴影） =====================
+    // 持久化到 %TEMP%\bili-rs\danmaku_style.json；调节实时应用 + 保存。
+    // use_state 供面板渲染；use_ref 实时值供 500ms 轮询重设兜底（自愈重建后
+    // presenter 用默认 config，轮询读最新用户样式重设）。
+    let danmaku_style = cx.use_state(crate::danmaku_settings::load());
+    let danmaku_style_ref = cx.use_ref(crate::danmaku_settings::load());
+    let danmaku_style_open = cx.use_state(false);
+
     // ===================== 评论区（M4 楼中楼） =====================
     // 主评论：列表 + 当前页 + 总条数 + 错误标记；二级回复：展开的根 rpid
     // + 各根已加载回复缓存（点展开懒加载，重复点击不重复拉）。
@@ -246,7 +307,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let comment_page = cx.use_state(1u32);
     let comment_total = cx.use_ref(Arc::new(Mutex::new(0u64)));
     // 加载失败标记（后台线程写入，须 Arc<Mutex> 而非 SetState）
-    let comment_error = cx.use_ref(Arc::new(Mutex::new(false)));
+    let comment_error = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
     let (comment_mutation, comment_trigger) = cx.use_mutation::<()>();
     let expanded_root = cx.use_state(0i64);
     let replies_map =
@@ -494,11 +555,17 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let pending_danmaku = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
     let danmaku_send_req = cx.use_state(0u32);
     let (danmaku_send_mutation, danmaku_send_trigger) = cx.use_mutation::<()>();
+    // 发弹幕弹窗开关（点击"发弹幕"按钮弹出输入框）
+    let danmaku_input_open = cx.use_state(false);
+    // 最近一次发起发送的 (内容, 进度ms)：UI 线程记录，发送成功 effect 据此
+    // 注入播放器回显自发言弹幕（mutate 闭包跑后台线程不能碰 Player/HookRef）。
+    let last_self_sent = cx.use_ref(Arc::new(Mutex::new(None::<(String, u32)>)));
     cx.use_effect(danmaku_send_req.0, {
         let detail = detail.borrow().clone();
         let pending = pending_danmaku.borrow().clone();
         let input = danmaku_input.borrow().clone();
         let trig = danmaku_send_trigger.clone();
+        let last = last_self_sent.borrow().clone();
         move || {
             if danmaku_send_req.0 == 0 {
                 return;
@@ -513,6 +580,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let cid = d.cid;
             // 弹幕时间点 = 当前播放位置（req 变化时 effect 重建捕获最新快照）
             let progress_ms = (play_state.0.position.max(0.0) * 1000.0) as u32;
+            // 记录本次发送内容（供成功后 effect 注入播放器回显）
+            *last.lock().unwrap() = Some((msg.clone(), progress_ms));
             let t = trig.clone();
             let input2 = input.clone();
             t.fire(move || {
@@ -521,6 +590,26 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 *input2.lock().unwrap() = String::new();
                 Ok(())
             });
+        }
+    });
+    // 发送成功 → 注入播放器回显自发言弹幕（带背景框）+ 收起弹幕输入弹窗。
+    // mutate 闭包在后台线程跑（不能碰 Player/HookRef），成功结果经 mutation
+    // 状态回到 UI 线程此 effect 处理。
+    cx.use_effect(danmaku_send_mutation.clone(), {
+        let state = danmaku_send_mutation.clone();
+        let player = player.clone();
+        let last = last_self_sent.borrow().clone();
+        let set_open = danmaku_input_open.1.clone();
+        move || {
+            if let MutationState::Success(_) = state {
+                if let Some((msg, progress_ms)) = last.lock().unwrap().take() {
+                    let mut guard = player.borrow_mut();
+                    if let Some(p) = guard.as_mut() {
+                        p.inject_self_danmaku(&msg, 0xFFFFFF, progress_ms as f64 / 1000.0);
+                    }
+                    set_open.call(false);
+                }
+            }
         }
     });
 
@@ -779,7 +868,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             *comments.lock().unwrap() = Vec::new();
             *comment_total.lock().unwrap() = 0;
             set_comment_page.call(1);
-            *comment_error.lock().unwrap() = false;
+            *comment_error.lock().unwrap() = None;
             set_expanded.call(0);
             *replies_map.lock().unwrap() = HashMap::new();
             // 停止旧媒体
@@ -864,15 +953,26 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 let total2 = total.clone();
                 let trig = trigger.clone();
                 let err2 = set_error.clone();
+                // 请求所属视频的 bvid：fire 后台执行，返回时若已切到别的视频则
+                // 丢弃结果——否则旧视频请求失败会把新视频误报"评论加载失败"。
+                let bvid_owner = d.bvid.clone();
                 trig.fire(move || match service::comment::list(aid, page) {
                     Ok((items, t)) => {
+                        let cur = detail.lock().unwrap().clone();
+                        if cur.as_ref().map(|c| &c.bvid) != Some(&bvid_owner) {
+                            return Ok(()); // 已切走，丢弃旧视频结果
+                        }
                         *comments2.lock().unwrap() = items;
                         *total2.lock().unwrap() = t;
+                        // 成功必须清 error：否则上次失败（如翻页失败/切视频时旧
+                        // 请求报错）会把这次的正常评论误显示成"评论加载失败"。
+                        *err2.lock().unwrap() = None;
                         Ok(())
                     }
                     Err(e) => {
                         eprintln!("[comment] list aid={aid} page={page} 失败: {e}");
-                        *err2.lock().unwrap() = true;
+                        // 存具体错误（UI 显示原因；并让重渲染用错误覆盖"暂无"）
+                        *err2.lock().unwrap() = Some(e.clone());
                         Err(e)
                     }
                 });
@@ -989,6 +1089,33 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         }
     });
 
+    // 详情/分P 加载完成 → 后台拉取字幕轨道列表（PiliPlus 式：登录播放信息
+    // 接口 / 未登录 dmView）。列表写 use_ref；控制栏 500ms 轮询重建时自动读到
+    // （无需额外 mutation 信号）。
+    cx.use_effect((detail_mutation.clone(), bvid.0.clone(), switch_page.0), {
+        let detail = detail.borrow().clone();
+        // idx 保留 HookRef（borrow_mut 写选中态）；tracks 解出 Arc（后台线程 move）
+        let tracks = subtitle_tracks.borrow().clone();
+        let idx = subtitle_idx.clone();
+        move || {
+            let d = detail.lock().unwrap().clone();
+            let Some(d) = d else { return };
+            // 新视频/分P：清空上次轨道与选中态（避免残留旧视频字幕项）
+            *idx.borrow_mut() = 0;
+            *tracks.lock().unwrap() = Vec::new();
+            let bvid = d.bvid.clone();
+            let cid = d.current_cid;
+            let t2 = tracks.clone();
+            std::thread::spawn(move || match service::video::subtitle_tracks(&bvid, cid) {
+                Ok(list) => {
+                    crate::diag(format!("[subtitle] 轨道 {} 条", list.len()));
+                    *t2.lock().unwrap() = list;
+                }
+                Err(e) => crate::diag(format!("[subtitle] 拉取失败: {e}")),
+            });
+        }
+    });
+
     // 点击播放 → open（probe 门禁 + 延迟 play）
     // deps 含 probe_mutation：探测完成（fire 结束）→ 此 effect 重跑，放行 open
     cx.use_effect(
@@ -1007,6 +1134,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let probe = url_probe.borrow().clone();
             let opened_ref = opened_once.clone();
             let resume = resume_pos.clone();
+            // shadow 原始变量：外层 move || 闭包捕获这份 clone，内层 timer 再克隆它，
+            // 避免把 `resume_pos`/`switch_playing` 原始绑定 move 走（画质/分P effect 还要用）。
+            let switch_playing = switch_playing.clone();
             let probe_mutation = probe_mutation.clone();
             // open 完成的 100ms timer 需读"用户是否点过播放"的实时值（不能用 state
             // 快照：用户点播放发生在 timer 建立后时，快照仍为 0 → 误走 preload）。
@@ -1067,7 +1197,11 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     match mp4.clone() {
                         Some(url) => url,
                         None => {
-                            eprintln!("[play] 无播放地址");
+                            crate::diag(format!(
+                                "[play] 无播放地址 bvid={} detail.play_error={:?}",
+                                d.bvid,
+                                d.play_error
+                            ));
                             return;
                         }
                     }
@@ -1210,8 +1344,10 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     }
                     let p2 = player.clone();
                     let set2 = set_state.clone();
-                    let resume = resume_pos.clone();
+                    // 引用外层闭包已捕获的 resume / switch_playing（clone 共享底层值）
+                    let resume = resume.clone();
                     let opened2 = opened_ref.clone();
+                    let switch_ref = switch_playing.clone();
                     if let Ok(timer) = DispatcherTimer::new_one_shot(
                         Duration::from_millis(100),
                         move || {
@@ -1225,15 +1361,34 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                     *resume.borrow_mut() = 0.0;
                                     pp.seek(saved);
                                 }
+                                // 画质/分P 切换场景：切前播放状态记录在 switch_ref。
+                                // 重开完成后按它 play / 保持暂停——切换不递增 req，
+                                // 走 req_atomic 会误判成 preload，导致"切完不播"。用一次即清。
+                                let switch_now = std::mem::take(&mut *switch_ref.borrow_mut());
                                 // 用户点过播放（实时计数 >0）才真正 play；否则 preload。
                                 // 读 AtomicU32 而非 state 快照——见 effect 捕获处注释。
                                 let req_now = req_atomic.load(Ordering::Relaxed);
-                                crate::diag(format!("[timer100] open 完成，req_atomic={req_now}，走 {} 分支", if req_now > 0 { "play" } else { "preload" }));
+                                crate::diag(format!("[timer100] open 完成，req_atomic={req_now} switch={switch_now:?}，走 {} 分支", if switch_now.is_some() { if switch_now == Some(true) { "switch-play" } else { "switch-pause" } } else if req_now > 0 { "play" } else { "preload" }));
                                 // open 是异步的（后台拉流）：立即返回 Ok 不代表成功。
                                 // 若 bg_open 已失败（状态回填 Error）→ 不能盲目显示"播放中"，
                                 // 交播放轮询自愈换源重试（open from Error 合法）。
                                 if pp.state() == erika::core::PlayerState::Error {
                                     crate::diag("[timer100] open 已失败（state=Error），等自愈换源重试");
+                                    set2.call(PlayState {
+                                        is_playing: false,
+                                        buffering: false,
+                                        ..Default::default()
+                                    });
+                                } else if switch_now == Some(true) {
+                                    // 切画质/分P 前在播放 → 恢复播放（seek 已在上方恢复）
+                                    pp.play();
+                                    set2.call(PlayState {
+                                        is_playing: true,
+                                        buffering: false, // open 完成 → 清除"缓冲中"
+                                        ..Default::default()
+                                    });
+                                } else if switch_now == Some(false) {
+                                    // 切画质/分P 前暂停 → 保持暂停（不 preload，避免顶掉暂停态）
                                     set2.call(PlayState {
                                         is_playing: false,
                                         buffering: false,
@@ -1276,17 +1431,30 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let bvid = bvid.0.clone();
         let switch_page = switch_page.0;
         let opened_ref = opened_once.clone();
+        let resume = resume_pos.clone();
+        let switch_ref = switch_playing.clone();
+        // 播放位置/状态快照（effect 因 switch_qn 变化重建，捕获的是最近一次
+        // 500ms 轮询的 PlayState——seek 误差 ≤ 半秒，可接受）
+        let play_now = play_state.0.clone();
         move || {
             let qn = switch_qn.0;
             if qn == 0 {
                 return;
             }
-            *opened_ref.borrow_mut() = false; // 新地址 → 重新 open
             let d = detail.lock().unwrap().clone();
             let Some(d) = d else { return };
             if d.current_qn == qn {
                 return;
             }
+            // 记录切换前播放位置 + 播放状态：重开后 seek 回原位置、保持播放/暂停
+            //（否则重开从头播 + 画面跳回开头，就是用户看到的"切画质鬼畜"）。
+            *resume.borrow_mut() = if play_now.position > 1.0 {
+                play_now.position
+            } else {
+                0.0
+            };
+            *switch_ref.borrow_mut() = Some(play_now.is_playing);
+            *opened_ref.borrow_mut() = false; // 新地址 → 重新 open
             let detail2 = detail.clone();
             let trig = trigger.clone();
             let bvid2 = bvid.clone();
@@ -1320,17 +1488,27 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let bvid = bvid.0.clone();
         let switch_page = switch_page.0;
         let opened_ref = opened_once.clone();
+        let resume = resume_pos.clone();
+        let switch_ref = switch_playing.clone();
+        let play_now = play_state.0.clone();
         move || {
             let cid = switch_page;
             if cid == 0 {
                 return;
             }
-            *opened_ref.borrow_mut() = false; // 新媒体 → 重新 open
             let d = detail.lock().unwrap().clone();
             let Some(d) = d else { return };
             if d.current_cid == cid {
                 return; // 已切换
             }
+            // 记录切换前播放位置 + 播放状态（同画质切换）
+            *resume.borrow_mut() = if play_now.position > 1.0 {
+                play_now.position
+            } else {
+                0.0
+            };
+            *switch_ref.borrow_mut() = Some(play_now.is_playing);
+            *opened_ref.borrow_mut() = false; // 新媒体 → 重新 open
             let detail2 = detail.clone();
             let trig = trigger.clone();
             let probe2 = probe.clone();
@@ -1383,6 +1561,14 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let heal_resume_pos_ms = heal_resume_pos_ms.borrow().clone();
         let danmaku_enabled = danmaku_enabled.clone();
         let rate_ref = rate_ref.clone();
+        let pending_subtitle = pending_subtitle.borrow().clone();
+        // 已保存字幕样式（effect 快照；bvid 变化重建时取最新持久化值）：
+        // 应用到字幕轨后重设——Erika 新 presenter 用的是其默认样式，不含
+        // 用户保存的字号/颜色等。
+        let saved_style = subtitle_style.0.clone();
+        // 弹幕样式实时 ref（HookRef 非 Send，effect 闭包 move 捕获——timer 在
+        // UI 线程跑，与 rate_ref 同机制）：轮询每次重设，自愈重建后恢复。
+        let danmaku_style_ref = danmaku_style_ref.clone();
         move || {
             let p2 = player.clone();
             let set2 = set_state.clone();
@@ -1398,17 +1584,41 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let heal_resume_pos_ms = heal_resume_pos_ms.clone();
             let danmaku_enabled = danmaku_enabled.clone();
             let rate_ref = rate_ref.clone();
+            let pending_subtitle = pending_subtitle.clone();
+            let saved_style = saved_style.clone();
+            let danmaku_style_ref = danmaku_style_ref.clone();
             static LAST_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
             static ENDED_ONCE: AtomicBool = AtomicBool::new(false);
             if let Ok(t) = DispatcherTimer::new(Duration::from_millis(500), move || {
                 let mut guard = p2.borrow_mut();
                 if let Some(p) = guard.as_mut() {
+                    // 字幕待应用（后台下载完成 → UI 线程加载外部字幕轨。HookRef
+                    // 非 Send 不能跨线程，下载线程只写 pending，这里消费）
+                    if let Some((track_id, vtt_path)) =
+                        pending_subtitle.lock().unwrap().take()
+                    {
+                        crate::diag(format!("[subtitle] 应用轨 #{track_id}"));
+                        match p.set_subtitle_vtt(&vtt_path) {
+                            Ok(id) => {
+                                crate::diag(format!("[subtitle] Erika 轨道 id={id}"));
+                                // 应用已保存字幕样式（新 presenter/新轨走默认样式，
+                                // 重设用户保存的字号/颜色/描边/位置等）。
+                                p.apply_subtitle_style(&saved_style);
+                            }
+                            Err(e) => crate::diag(format!("[subtitle] 添加失败: {e}")),
+                        }
+                    }
                     // 倍速双保险：播放器端若被换源/重建意外重置回 1.0，
                     // 仅在偏差时重设（set_playback_rate 幂等，重锚时钟数学等价）。
                     let want_rate = *rate_ref.borrow();
                     if (p.rate() - want_rate).abs() > 0.01 {
                         p.set_rate(want_rate);
                     }
+                    // 弹幕样式兜底：Erika presenter 重建（自愈）/新 open 会用默认
+                    // config。set_danmaku_config 增量应用——相同配置 Unchanged
+                    // 零开销（不重建），仅用户样式与实际不一致时才触发 PaintOnly/
+                    // Layout 生效。每次轮询重设读 ref 实时值，不被调节覆盖。
+                    p.apply_danmaku_style(&danmaku_style_ref.borrow());
                     // 自愈：用户点过播放 + open 失败（state=Error）→ 按序换源重开。
                     // open 是异步的（后台拉流），bg_open 失败（URL 404/网络）后 Erika
                     // state=Error、play() 被拒（Error→Playing 非法转换）。重新 open
@@ -1515,7 +1725,13 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     let pos = p.position();
                     let playing = p.is_playing();
                     let dur = p.duration().unwrap_or(0.0);
-                    crate::diag(format!("[poll] pos={pos:.2} dur={dur:.2} playing={playing}"));
+                    // 卡住诊断：playing 只反映 is_playing（state==Playing）。卡住时
+                    // pos 冻结但 state 可能仍是 Playing（worker 阻塞）或已变
+                    // Paused/Seeking——打完整 state 区分两种"卡住"。
+                    crate::diag(format!(
+                        "[poll] pos={pos:.2} dur={dur:.2} playing={playing} state={:?}",
+                        p.state()
+                    ));
                     // 首次进入播放态 → 标记"已播放过"（暂停时 overlay 保留最后一帧、
                     // 不再回封面）。ever_ref 防重复 SetState（只触发一次重渲染）。
                     if playing && !ever_ref.load(Ordering::Relaxed) {
@@ -1539,6 +1755,22 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
+                    // 网络诊断节流 2s（每 500ms poll 打会刷屏）。卡住时若
+                    // speed≈0 且 cache 窗口不再增长 → source 供给饿死（网络卡死/
+                    // 连接挂起）；若 speed 正常但 pos 冻结 → 解码/渲染/时钟问题。
+                    static LAST_NET_DIAG_AT: AtomicU64 = AtomicU64::new(0);
+                    if now_ms.saturating_sub(LAST_NET_DIAG_AT.load(Ordering::Relaxed)) > 2_000 {
+                        LAST_NET_DIAG_AT.store(now_ms, Ordering::Relaxed);
+                        let nd = p.network_diag();
+                        crate::diag(format!(
+                            "[net] speed={:.0}KB/s cache={:.1}/{:.1}MB prefetch={} dl={}B",
+                            nd.download_speed_bps / 1024.0,
+                            nd.cache_end.saturating_sub(nd.cache_start) as f64 / 1_048_576.0,
+                            nd.content_length.unwrap_or(0) as f64 / 1_048_576.0,
+                            nd.prefetch_in_flight,
+                            nd.downloaded_bytes,
+                        ));
+                    }
                     let value_age = now_ms.saturating_sub(LAST_VALUE_AT.load(Ordering::Relaxed));
                     let dragging = value_age < 1200;
                     let shown_pos = if dragging {
@@ -1625,11 +1857,22 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         .into_iter()
         .flatten()
         .collect();
-        return vstack(children)
-            .spacing(12.0)
-            .horizontal_alignment(HorizontalAlignment::Center)
-            .vertical_alignment(VerticalAlignment::Center)
-            .into();
+        // 加载中/失败同样带 WinUI 标题栏：TitleBar 从有到无时 host 不会恢复
+        // 系统标题栏（post_render 只在 find_titlebar 命中时 extend），
+        // 标题栏常驻避免"系统栏→WinUI 栏"闪烁。
+        // 标题栏是**叠加层**（Top 对齐、不占布局行）：参与 grid 行布局会破坏
+        // STAR 行高度（见 TITLEBAR_H 注释）。
+        return grid((
+            TitleBar::new("Bili-rs 播放")
+                .vertical_alignment(VerticalAlignment::Top)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .height(TITLEBAR_H),
+            vstack(children)
+                .spacing(12.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center),
+        ))
+        .into();
     }
 
     let detail_data = detail
@@ -1679,23 +1922,23 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         .padding(8.0)
         .into();
 
-    // 布局：标题整行 + 左列（播放器/简介）+ 右列（相关视频/评论 tab 切换）。
+    // 布局：左列（播放器/简介）+ 右列（相关视频/评论 tab 切换）。
     // 左列是 grid：播放器 Star 行（占满剩余高度）+ 简介 Auto 行（固定在下）。
     //   不能用 vstack——StackPanel 主轴不拉伸子元素，播放后 surface 的 desired
     //   高度塌缩为 0（SwapChainPanel 无内容），视频区会消失、控制栏上移。
     // 右列 320 宽固定，tab 内容（相关视频/评论）填满右列剩余高度。
     // 全屏：保持元素树结构不变（SwapChainPanel 不能重建——on_mounted 幂等，
-    // 新面板无画面会黑屏），只把标题/简介/侧栏的行列尺寸缩到 0，视频占满。
-    let (outer_cols, outer_rows, inner_rows) = if fullscreen.0 {
+    // 新面板无画面会黑屏），只把简介/侧栏的行列尺寸缩到 0，视频占满。
+    // 外层 body 是单行 grid（无 rows）；顶部预留标题栏高度走 padding-top
+    //（标题栏是叠加层、不参与布局，见 TITLEBAR_H 注释）。
+    let (outer_cols, inner_rows) = if fullscreen.0 {
         (
             [GridLength::STAR, GridLength::Pixel(0.0)],
-            [GridLength::Pixel(0.0), GridLength::STAR],
             [GridLength::STAR, GridLength::Pixel(0.0)],
         )
     } else {
         (
             [GridLength::STAR, GridLength::Pixel(320.0)],
-            [GridLength::Auto, GridLength::STAR],
             // 信息区固定高度（INFO_AREA_H）：收藏/分享浮窗作为溢出层显示在
             // 上方视频区，不撑大此行 → 打开浮窗时播放器 STAR 行稳定。
             [GridLength::STAR, GridLength::Pixel(INFO_AREA_H)],
@@ -1813,13 +2056,39 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             move || set_req.call(req + 1)
         },
     );
+    // 字幕样式调节 → 实时应用播放器 + 持久化 + 更新渲染状态（面板 on_change 用）
+    let apply_subtitle_style = {
+        let player = player.clone();
+        let set_style = subtitle_style.1.clone();
+        move |style: crate::subtitle_settings::SubtitleStyle| {
+            let mut guard = player.borrow_mut();
+            if let Some(p) = guard.as_mut() {
+                p.apply_subtitle_style(&style);
+            }
+            crate::subtitle_settings::save(&style);
+            set_style.call(style);
+        }
+    };
+    // 弹幕样式调节 → 写实时 ref + 应用播放器 + 持久化 + 更新渲染状态
+    let apply_danmaku_style = {
+        let player = player.clone();
+        let set_style = danmaku_style.1.clone();
+        let style_ref = danmaku_style_ref.clone();
+        move |style: crate::danmaku_settings::DanmakuStyle| {
+            *style_ref.borrow_mut() = style.clone();
+            let mut guard = player.borrow_mut();
+            if let Some(p) = guard.as_mut() {
+                p.apply_danmaku_style(&style);
+            }
+            crate::danmaku_settings::save(&style);
+            set_style.call(style);
+        }
+    };
+    // 窗口 WinUI 标题栏：**不在 body 里**（参与布局会破坏 STAR 行高度），
+    // 作为独立叠加层放在 root 顶部（见下方 root grid + TITLEBAR_H 注释）。
+    // host 检测到 TitleBar widget 自动 SetExtendsContentIntoTitleBar + SetTitleBar，
+    // 替换 Windows 原生标题栏；左上角显示视频标题，超长用感叹号省略。
     let body = grid((
-        text_block(&detail_data.title)
-            .font_size(20.0)
-            .bold()
-            .wrap()
-            .grid_row(0)
-            .grid_column_span(2),
         grid((
             player_area(
                 cx,
@@ -1879,6 +2148,61 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     let input = danmaku_input.borrow().clone();
                     move |s: String| *input.lock().unwrap() = s
                 },
+                (danmaku_input_open.0, danmaku_input_open.1.clone()),
+                subtitle_tracks.clone(),
+                subtitle_idx.clone(),
+                {
+                    // 字幕选择：0=关闭；≥1 → 后台下载正文转 VTT 写临时文件，
+                    // 存 pending，UI 轮询加载（HookRef 非 Send，跨线程只能走 Arc<Mutex>）
+                    let player = player.clone();
+                    // idx 保留 HookRef（borrow_mut 写选中态）；tracks/pending 解出
+                    // Arc（后台线程 move，HookRef 是 Rc<RefCell> 非 Send）
+                    let tracks = subtitle_tracks.borrow().clone();
+                    let idx = subtitle_idx.clone();
+                    let pending = pending_subtitle.borrow().clone();
+                    move |sel: usize| {
+                        *idx.borrow_mut() = sel;
+                        if sel == 0 {
+                            let mut guard = player.borrow_mut();
+                            if let Some(p) = guard.as_mut() {
+                                p.disable_subtitle();
+                            }
+                            return;
+                        }
+                        let track = tracks.lock().unwrap().get(sel - 1).cloned();
+                        let Some(track) = track else { return };
+                        let pending2 = pending.clone();
+                        std::thread::spawn(move || {
+                            match service::video::subtitle_vtt(&track.url) {
+                                Ok(vtt) => {
+                                    let path = std::env::temp_dir()
+                                        .join(format!("bili-rs-sub-{}.vtt", track.id));
+                                    if let Err(e) = std::fs::write(&path, vtt) {
+                                        crate::diag(format!("[subtitle] 写临时文件失败: {e}"));
+                                        return;
+                                    }
+                                    *pending2.lock().unwrap() =
+                                        Some((track.id, path.display().to_string()));
+                                    crate::diag(format!(
+                                        "[subtitle] 已下载待应用: {}",
+                                        path.display()
+                                    ));
+                                }
+                                Err(e) => crate::diag(format!("[subtitle] 下载失败: {e}")),
+                            }
+                        });
+                    }
+                },
+                // 字幕样式：当前值（面板显示）/ 调节回调（应用+保存）/ 面板开关
+                subtitle_style.0.clone(),
+                apply_subtitle_style,
+                (style_open.0, style_open.1.clone()),
+                // 弹幕样式：当前值 / 调节回调（应用+保存）/ 面板开关
+                danmaku_style.0.clone(),
+                apply_danmaku_style,
+                (danmaku_style_open.0, danmaku_style_open.1.clone()),
+                // 字幕"自定义颜色"子视图开关
+                (color_picker_open.0, color_picker_open.1.clone()),
             )
             .grid_row(0),
             action_bar.grid_row(1),
@@ -1889,7 +2213,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         ))
         .rows(inner_rows)
         .row_spacing(12.0)
-        .grid_row(1)
         .grid_column(0),
         side_panel(
             active_tab.0,
@@ -1904,7 +2227,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             },
             &comment_items,
             comment_total_val,
-            *comment_error.borrow().lock().unwrap(),
+            comment_error.borrow().lock().unwrap().clone(),
             comment_page.0,
             comment_loading,
             {
@@ -1991,15 +2314,16 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 move |cid: u64| set_page.call(cid)
             },
         )
-        .grid_row(1)
         .grid_column(1),
     ))
     .columns(outer_cols)
     .column_spacing(16.0)
-    .rows(outer_rows)
     .row_spacing(12.0)
-    // 全屏去边距，视频铺满整个窗口
-    .padding(if fullscreen.0 { 0.0 } else { 16.0 });
+    // 全屏去边距；非全屏顶部多留 TITLEBAR_H 给叠加标题栏（内容不被它盖住）
+    .padding(Thickness {
+        top: if fullscreen.0 { 0.0 } else { TITLEBAR_H + 16.0 },
+        ..Thickness::uniform(if fullscreen.0 { 0.0 } else { 16.0 })
+    });
 
     // FPS 面板（右上角叠加，与诊断小浮窗一起挂在窗口右上角）
     let body_element: Element = body.into();
@@ -2029,7 +2353,12 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let corner: Element = fps_overlay
         .horizontal_alignment(HorizontalAlignment::Right)
         .vertical_alignment(VerticalAlignment::Top)
-        .margin(8.0);
+        // 避开叠加标题栏（extends content 后内容到窗口顶，原 margin 8 会与
+        // 最小化/最大化按钮重叠）；全屏无标题栏恢复 8
+        .margin(Thickness {
+            top: if fullscreen.0 { 8.0 } else { TITLEBAR_H + 8.0 },
+            ..Thickness::uniform(8.0)
+        });
 
     // 流诊断大浮窗（点击小浮窗展开）：覆盖播放区中央，显示完整流状态。
     // 外层固定 border（内容 Empty ↔ 面板），避免 overlay 结构切换触发 mirror bug。
@@ -2054,7 +2383,17 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     .horizontal_alignment(HorizontalAlignment::Center)
     .vertical_alignment(VerticalAlignment::Center)
     .into();
-    grid((body_element, corner, diag_overlay))
+    grid((
+        body_element,
+        // WinUI 标题栏叠加层：Top 对齐 + 固定高度，**不占布局行**（TitleBar 参与
+        // grid 行布局会让 STAR 行退化为内容高度，见 TITLEBAR_H 注释）。全屏隐藏。
+        TitleBar::new(title_bar_text(&detail_data.title))
+            .vertical_alignment(VerticalAlignment::Top)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .height(if fullscreen.0 { 0.0 } else { TITLEBAR_H }),
+        corner,
+        diag_overlay,
+    ))
         // ===== 键盘快捷键（挂播放窗口根元素，窗口聚焦即全局生效）=====
         // 状态经 500ms 播放轮询自动同步到 UI，回调只操作 Player。
         // 空格：播放/暂停（未 open 过则走 open 流程）
@@ -2231,13 +2570,18 @@ fn diagnostic_panel(
     } else {
         "已暂停"
     };
-    // 流类型：DASH 双流（video+audio m4s）优先，MP4 单文件兜底
+    // 流类型：DASH 双流（video+audio m4s）优先，MP4 单文件兜底；
+    // 全无时显示具体失败原因（网络/风控/权限/登录），诊断面板可直接定位
     let stream_type = if detail.dash_video_url.is_some() && detail.dash_audio_url.is_some() {
-        "DASH 双流"
+        "DASH 双流".to_string()
     } else if detail.play_url.is_some() {
-        "MP4 单流"
+        "MP4 单流".to_string()
     } else {
-        "无播放地址"
+        detail
+            .play_error
+            .as_deref()
+            .map(|e| format!("无播放地址：{e}"))
+            .unwrap_or_else(|| "无播放地址".to_string())
     };
     let video_host = detail
         .dash_video_url
@@ -2348,16 +2692,35 @@ fn player_area(
     on_switch_video: impl Fn(String) + Clone + 'static,
     controls: (bool, SetState<bool>, HookRef<Option<DispatcherTimer>>, HookRef<Option<DispatcherTimer>>),
     diag_float: Element,
-    // 弹幕发送（控制栏输入条）：状态 / 发送回调 / 输入回调
+    // 弹幕发送（控制栏输入条）：状态 / 发送回调 / 输入回调 / 弹窗开关
     danmaku_send_state: &MutationState<()>,
     on_send_danmaku: impl Fn() + Clone + 'static,
     on_danmaku_typed: impl Fn(String) + Clone + 'static,
+    danmaku_input_open: (bool, SetState<bool>),
+    // 字幕（控制条菜单）：轨道列表 / 当前选中索引 / 选择回调
+    subtitle_tracks: HookRef<Arc<Mutex<Vec<SubtitleTrackModel>>>>,
+    subtitle_idx: HookRef<usize>,
+    on_subtitle_select: impl Fn(usize) + Clone + 'static,
+    // 字幕样式（控制条"⚙ 样式"面板）：当前值 / 调节回调 / 面板开关
+    subtitle_style: crate::subtitle_settings::SubtitleStyle,
+    on_style_change: impl Fn(crate::subtitle_settings::SubtitleStyle) + Clone + 'static,
+    style_open: (bool, SetState<bool>),
+    // 弹幕样式（控制条"弹幕样式"面板）：当前值 / 调节回调 / 面板开关
+    danmaku_style: crate::danmaku_settings::DanmakuStyle,
+    on_danmaku_style_change: impl Fn(crate::danmaku_settings::DanmakuStyle) + Clone + 'static,
+    danmaku_style_open: (bool, SetState<bool>),
+    // 字幕"自定义颜色"子视图开关
+    color_picker_open: (bool, SetState<bool>),
 ) -> Element {
     let (play_state, set_play) = play;
     let (is_fullscreen, set_fullscreen) = fullscreen;
     let (is_ended, set_ended) = ended;
     let (ever_played, _set_ever_played) = ever_played;
     let (controls_visible, set_controls_visible, controls_hide_timer, controls_exit_delay) = controls;
+    let (style_open, set_style_open) = style_open;
+    let (color_picker_open, set_color_picker) = color_picker_open;
+    let (danmaku_style_open, set_danmaku_style_open) = danmaku_style_open;
+    let (danmaku_input_open, set_danmaku_input_open) = danmaku_input_open;
     // 面板合成缩放（DPI）。SwapChainPanel SizeChanged 给 DIP；Erika 的
     // physical_extent 是 swapchain 物理像素尺寸，须乘上缩放才匹配面板实际
     // 像素，否则 backbuffer 小于面板被拉伸（全屏下更明显）。
@@ -2374,6 +2737,9 @@ fn player_area(
     // 跟随 thumb 定位（canvas_left = value/max × 宽度），必须知道宽度。
     let slider_width = cx.use_state(0.0f64);
     let is_playing = play_state.is_playing;
+    // 封面 hover（视频未播放时鼠标悬停 → 显示居中播放按钮，同首页卡片效果；
+    // 点击封面/按钮 = 播放/继续播放。暂停只能用控制条播放按钮——播放中不显示）。
+    let cover_hover = cx.use_state(false);
 
     let surface = swap_chain_panel()
         .on_mounted({
@@ -2449,6 +2815,7 @@ fn player_area(
     // overlay 元素类型在 Empty/Image/border 间切换会触发 reactor 的
     // mirror 跟踪 bug（render fault：positional reconcile out of mirror bounds，
     // 破坏组件树 → cleanup 失效 → 关闭窗口仍在播）。
+    let show_play_error = !is_playing && !ever_played && detail.play_error.is_some();
     let overlay_content: Element = if is_ended {
         ended_overlay(detail, set_ended.clone(), {
             let set_ended = set_ended.clone();
@@ -2459,6 +2826,28 @@ fn player_area(
                 on_switch(bvid);
             }
         })
+    } else if show_play_error {
+        // 无播放地址：展示具体原因（网络/风控/权限/登录），比黑屏封面可操作
+        vstack((
+            text_block("无法播放").font_size(15.0).foreground(Color {
+                a: 255,
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            }),
+            text_block(detail.play_error.as_deref().unwrap_or("未获取到播放地址"))
+                .font_size(12.5)
+                .foreground(Color {
+                    a: 255,
+                    r: 0xCC,
+                    g: 0xCC,
+                    b: 0xCC,
+                }),
+        ))
+        .spacing(8.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .into()
     } else if play_state.buffering {
         // 缓冲中提示（open/拉流未就绪）
         vstack((
@@ -2474,28 +2863,79 @@ fn player_area(
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center)
         .into()
-    } else if !is_playing && !ever_played {
-        // 从未播放（尚未开始）→ 显示封面。**已播放过则暂停时保留最后一帧**：
-        // Empty 覆盖层透出 SwapChainPanel 的当前帧（用户要求：暂停停在当前帧，
-        // 不恢复成封面）。
-        Image::new_with_uri(&detail.cover)
-            .decode_width(480)
-            .stretch(Stretch::UniformToFill)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .vertical_alignment(VerticalAlignment::Stretch)
-            .into()
+    } else if !is_playing {
+        // 未播放：从未播放 → 封面；已播放过暂停 → Empty（透出最后一帧）。
+        // 两种都叠居中 hover 播放按钮（粉色圆环+白三角，同首页卡片）：
+        // 点击封面/按钮 = 播放/继续播放。播放中不显示——暂停只能用控制条按钮。
+        let base: Element = if ever_played {
+            Element::Empty
+        } else {
+            Image::new_with_uri(&detail.cover)
+                .decode_width(480)
+                .stretch(Stretch::UniformToFill)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .into()
+        };
+        let cover_white = Color {
+            a: 255,
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+        };
+        grid((
+            base,
+            border(
+                text_block("▶")
+                    .font_size(16.0)
+                    .foreground(cover_white)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center),
+            )
+            .background(Color {
+                a: 110,
+                r: 0xFB,
+                g: 0x72,
+                b: 0x99,
+            })
+            .border_brush(BILI_PINK)
+            .border_thickness(Thickness::uniform(2.0))
+            .corner_radius(24.0)
+            .width(48.0)
+            .height(48.0)
+            .opacity(if cover_hover.0 { 1.0 } else { 0.0 })
+            .with_opacity_transition(Duration::from_millis(150))
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center),
+        ))
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .on_pointer_entered({
+            let set_hover = cover_hover.1.clone();
+            move |_| set_hover.call(true)
+        })
+        .on_pointer_exited({
+            let set_hover = cover_hover.1.clone();
+            move || set_hover.call(false)
+        })
+        // 点击封面任意处 = 播放（与播放按钮一致；暂停只能用控制条按钮）
+        .on_tapped({
+            let on_play_requested = on_play_requested.clone();
+            move || on_play_requested()
+        })
+        .into()
     } else {
         Element::Empty
     };
     let overlay: Element = border(overlay_content)
         .background(Color {
-            a: if is_ended || play_state.buffering { 160 } else { 0 },
+            a: if is_ended || play_state.buffering || show_play_error { 160 } else { 0 },
             r: 0x10,
             g: 0x10,
             b: 0x14,
         })
         .corner_radius(8.0)
-        .padding(if is_ended || play_state.buffering { 20.0 } else { 0.0 })
+        .padding(if is_ended || play_state.buffering || show_play_error { 20.0 } else { 0.0 })
         // 鼠标交互：overlay 盖在 surface 上（透明背景 Border 也参与 hit test），
         // surface 收不到指针事件——这里才是视频区指针事件的接收者。
         // PiliPlus 桌面端逻辑：移动 → 显示 + 刷新交互时间戳（3s 静止自动隐藏）；
@@ -2543,11 +2983,12 @@ fn player_area(
                 (drag_tip_ms.0, drag_tip_ms.1.clone()),
                 (slider_width.0, slider_width.1.clone()),
                 (slider_hover.0, slider_hover.1.clone()),
-            ),
-            danmaku_input_bar(
-                danmaku_send_state,
-                on_send_danmaku,
-                on_danmaku_typed,
+                subtitle_tracks.clone(),
+                subtitle_idx.clone(),
+                on_subtitle_select,
+                (style_open, set_style_open.clone()),
+                (danmaku_style_open, set_danmaku_style_open.clone()),
+                (danmaku_input_open, set_danmaku_input_open.clone()),
             ),
         ))
         .spacing(8.0),
@@ -2581,8 +3022,105 @@ fn player_area(
     })
     .into();
 
-    // surface 固定结构（surface/overlay/control_bar/diag_float 四层始终存在，
-    // 不触发 mirror bug）。control_bar 用 Bottom 对齐悬浮在视频底部，
+    // 样式面板层（第五层）：固定 border 容器 + 内容动态（overlay 同款防
+    // mirror bug）。三个面板互斥显示：字幕"自定义颜色"子视图 > 弹幕样式 >
+    // 字幕样式；都关时 Empty（透明背景高度 0，不拦截视频区点击）。
+    // 打开时在控制条上方（Bottom+margin 110px）展示。
+    let style_panel_layer: Element = border(
+        if color_picker_open {
+            color_picker_view(
+                &subtitle_style,
+                on_style_change.clone(),
+                {
+                    let set_color_picker = set_color_picker.clone();
+                    move || set_color_picker.call(false)
+                },
+            )
+            .into()
+        } else if danmaku_style_open {
+            danmaku_style_panel(
+                &danmaku_style,
+                on_danmaku_style_change.clone(),
+                {
+                    let set_danmaku_style_open = set_danmaku_style_open.clone();
+                    move || set_danmaku_style_open.call(false)
+                },
+            )
+            .into()
+        } else if style_open {
+            subtitle_style_panel(
+                &subtitle_style,
+                on_style_change.clone(),
+                {
+                    let set_style_open = set_style_open.clone();
+                    move || set_style_open.call(false)
+                },
+                {
+                    let set_style_open = set_style_open.clone();
+                    let set_color_picker = set_color_picker.clone();
+                    move || {
+                        set_style_open.call(false);
+                        set_color_picker.call(true);
+                    }
+                },
+            )
+            .into()
+        } else {
+            Element::Empty
+        },
+    )
+    .background(Color {
+        a: 0,
+        r: 0,
+        g: 0,
+        b: 0,
+    })
+    .horizontal_alignment(HorizontalAlignment::Right)
+    .vertical_alignment(VerticalAlignment::Bottom)
+    .margin(Thickness {
+        left: 0.0,
+        top: 0.0,
+        right: 12.0,
+        bottom: 110.0,
+    })
+    .into();
+
+    // 发弹幕输入弹窗层：控制条上方浮出输入框（仅开关打开时挂载，Enter 加速键
+    // 随弹窗挂载/卸载——关闭时不拦截输入）。发送成功由外层 effect 收起。
+    let danmaku_input_layer: Element = border(
+        if danmaku_input_open {
+            danmaku_input_panel(
+                danmaku_send_state,
+                on_send_danmaku,
+                on_danmaku_typed,
+                {
+                    let set_open = set_danmaku_input_open.clone();
+                    move || set_open.call(false)
+                },
+            )
+            .into()
+        } else {
+            Element::Empty
+        },
+    )
+    .background(Color {
+        a: 0,
+        r: 0,
+        g: 0,
+        b: 0,
+    })
+    .horizontal_alignment(HorizontalAlignment::Right)
+    .vertical_alignment(VerticalAlignment::Bottom)
+    .margin(Thickness {
+        left: 0.0,
+        top: 0.0,
+        right: 12.0,
+        bottom: 68.0,
+    })
+    .into();
+
+    // surface 固定结构（surface/overlay/control_bar/diag_float/style_panel 五层
+    // 始终存在，不触发 mirror bug）。control_bar 用 Bottom 对齐悬浮在视频底部，
     // 宽度 Stretch 贴满视频区。显式 Stretch 对齐防止 grid 默认 Auto 列把
     // 宽度收缩到内容宽。
     let surface_element: Element = grid((
@@ -2595,6 +3133,8 @@ fn player_area(
             .horizontal_alignment(HorizontalAlignment::Left)
             .vertical_alignment(VerticalAlignment::Top)
             .margin(8.0),
+        style_panel_layer,
+        danmaku_input_layer,
     ))
     .horizontal_alignment(HorizontalAlignment::Stretch)
     .vertical_alignment(VerticalAlignment::Stretch)
@@ -2803,7 +3343,7 @@ fn playlist_panel(
     scroll_viewer(vstack(rows).spacing(4.0)).into()
 }
 
-/// 控制栏：播放/暂停、进度、音量、倍速、弹幕开关、画质、全屏
+/// 控制栏：播放/暂停、进度、音量、倍速、弹幕开关、画质、字幕、全屏
 #[allow(clippy::too_many_arguments)]
 fn control_bar(
     play: &PlayState,
@@ -2819,6 +3359,15 @@ fn control_bar(
     drag_tip: (u32, SetState<u32>),
     slider_width: (f64, SetState<f64>),
     slider_hover: (bool, SetState<bool>),
+    subtitle_tracks: HookRef<Arc<Mutex<Vec<SubtitleTrackModel>>>>,
+    subtitle_idx: HookRef<usize>,
+    on_subtitle_select: impl Fn(usize) + Clone + 'static,
+    // 字幕样式面板开关（面板本体在 player_area 的 style_panel_layer）
+    style_open: (bool, SetState<bool>),
+    // 弹幕样式面板开关（面板本体同样在 style_panel_layer）
+    danmaku_style_open: (bool, SetState<bool>),
+    // 发弹幕弹窗开关（点击"发弹幕"按钮弹出输入框）
+    danmaku_input_open: (bool, SetState<bool>),
 ) -> Element {
     let is_playing = play.is_playing;
     let rate = play.rate;
@@ -2829,6 +3378,13 @@ fn control_bar(
     let (drag_tip_ms, set_drag_tip) = drag_tip;
     let (slider_w, set_slider_w) = slider_width;
     let (hovering, set_hovering) = slider_hover;
+    let (style_open, set_style_open) = style_open;
+    let (danmaku_style_open, set_danmaku_style_open) = danmaku_style_open;
+    let (danmaku_input_open, set_danmaku_input_open) = danmaku_input_open;
+    // 字幕：轨道列表 + 当前选中索引（0=关闭；1..=轨道第 idx-1 项）
+    let subtitle_list: Vec<SubtitleTrackModel> =
+        subtitle_tracks.borrow().lock().unwrap().clone();
+    let subtitle_current = *subtitle_idx.borrow();
     // 按钮 set_play 基于此快照改字段，保留 position/duration——
     // 否则用 PlayState::default() 重建会把进度条/时间归零（整页刷新观感）。
     let play_snapshot = play.clone();
@@ -3070,6 +3626,22 @@ fn control_bar(
                 set.call(cur);
             }
         }),
+        // 发弹幕（点击弹出输入框浮层，控制条上方）。与两个样式面板互斥。
+        button(if danmaku_input_open {
+            "✎ 发弹幕"
+        } else {
+            "发弹幕"
+        })
+        .on_click({
+            let set_open = set_danmaku_input_open.clone();
+            let set_style = set_style_open.clone();
+            let set_danmaku_style = set_danmaku_style_open.clone();
+            move || {
+                set_style.call(false);
+                set_danmaku_style.call(false);
+                set_open.call(!danmaku_input_open);
+            }
+        }),
         // 音量
         Slider::new(volume)
             .range(0.0, 1.0)
@@ -3091,6 +3663,29 @@ fn control_bar(
             }),
         // 画质
         quality_combo(detail, on_qn_change),
+        // 字幕（PiliPlus 式：关闭 + 轨道列表，AI 字幕已标（AI））
+        subtitle_combo(&subtitle_list, subtitle_current, on_subtitle_select),
+        // 字幕样式（打开调节面板；无字幕轨道也可先调好，作用于之后选中的字幕）。
+        // 与弹幕面板互斥：开字幕面板先关弹幕面板。
+        button("⚙ 样式")
+            .on_click({
+                let set_open = set_style_open.clone();
+                let set_danmaku_open = set_danmaku_style_open.clone();
+                move || {
+                    set_danmaku_open.call(false);
+                    set_open.call(!style_open);
+                }
+            }),
+        // 弹幕样式（打开调节面板：字号/透明度/描边/阴影）。与字幕面板互斥。
+        button("弹幕样式")
+            .on_click({
+                let set_open = set_danmaku_style_open.clone();
+                let set_style_open = set_style_open.clone();
+                move || {
+                    set_style_open.call(false);
+                    set_open.call(!danmaku_style_open);
+                }
+            }),
         // 全屏（F 切换 / Esc 退出，按钮文案带快捷键提示）
         button(if is_fullscreen {
             "⤢ 退出全屏 (F / Esc)"
@@ -3143,6 +3738,447 @@ fn quality_combo(
             }
         })
         .into()
+}
+
+/// 字幕下拉（PiliPlus 式：第一项"关闭字幕"，其后为轨道列表，AI 字幕已标（AI））。
+/// 无字幕轨道时禁用（button 文案提示"字幕 无"）。
+fn subtitle_combo(
+    tracks: &[SubtitleTrackModel],
+    current: usize,
+    on_subtitle_select: impl Fn(usize) + Clone + 'static,
+) -> Element {
+    if tracks.is_empty() {
+        return button("字幕 无").enabled(false).into();
+    }
+    let items: Vec<String> = std::iter::once("关闭字幕".to_string())
+        .chain(tracks.iter().map(|t| t.lan_doc.clone()))
+        .collect();
+    ComboBox::new(items)
+        .header("字幕")
+        .selected_index(current as i32)
+        .on_selection_changed({
+            let on_subtitle_select = on_subtitle_select.clone();
+            move |idx: i32| {
+                if idx >= 0 {
+                    on_subtitle_select(idx as usize);
+                }
+            }
+        })
+        .into()
+}
+
+/// 字幕样式面板的一行：标签 + Slider + 数值（字号/描边/阴影/位置共用）。
+fn style_slider_row(
+    label: &str,
+    min: f64,
+    max: f64,
+    step: f64,
+    value: f64,
+    format_value: impl Fn(f64) -> String + 'static,
+    on_value: impl Fn(f64) + Clone + 'static,
+) -> Element {
+    hstack((
+        text_block(label).font_size(12.0).foreground(TEXT_SECONDARY).width(44.0),
+        Slider::new(value)
+            .range(min, max)
+            .step(step)
+            .horizontal()
+            .on_value_changed(on_value)
+            .width(130.0),
+        text_block(format_value(value)).font_size(11.0).width(42.0),
+    ))
+    .spacing(8.0)
+    .vertical_alignment(VerticalAlignment::Center)
+    .into()
+}
+
+/// 字幕样式调节面板（控制条"⚙ 样式"按钮弹出，视频区右下、控制条上方）：
+/// 字号缩放 / 颜色预设 / 描边 / 粗体 / 阴影 / 底部位置。调节即时触发
+/// `on_change`（调用方接住：写播放器 + 持久化 + 更新渲染状态）。
+#[allow(clippy::too_many_arguments)]
+fn subtitle_style_panel(
+    style: &crate::subtitle_settings::SubtitleStyle,
+    on_change: impl Fn(crate::subtitle_settings::SubtitleStyle) + Clone + 'static,
+    on_close: impl Fn() + Clone + 'static,
+    on_open_color: impl Fn() + Clone + 'static,
+) -> Element {
+    // 文本色预设：白/黄/青/绿/粉/橙。字节序 0xRRGGBBAA（Erika 解析
+    // to_be_bytes → [R,G,B,A]）。色块背景=颜色，文字深浅按亮度自适应；
+    // 选中粉色描边。
+    let color_presets: &[(u32, &str)] = &[
+        (0xffff_ffff, "白"),
+        (0xfff0_00ff, "黄"),
+        (0x00c0_ffff, "青"),
+        (0x00cc_00ff, "绿"),
+        (0xff66_b2ff, "粉"),
+        (0xff99_33ff, "橙"),
+    ];
+    let color_cells: Vec<Element> = color_presets
+        .iter()
+        .map(|(rgba, name)| {
+            let cur = style.primary_color_rgba == *rgba;
+            let target = *rgba;
+            let on_change = on_change.clone();
+            let base = style.clone();
+            let (r, g, b) = (
+                ((rgba >> 24) & 0xff) as u8,
+                ((rgba >> 16) & 0xff) as u8,
+                ((rgba >> 8) & 0xff) as u8,
+            );
+            let luma = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+            let fg = if luma > 150.0 {
+                Color { a: 255, r: 0x20, g: 0x20, b: 0x20 }
+            } else {
+                Color { a: 255, r: 0xff, g: 0xff, b: 0xff }
+            };
+            border(text_block(*name).font_size(11.0).foreground(fg))
+                .corner_radius(6.0)
+                .background(Color { a: 255, r, g, b })
+                .padding(4.0)
+                .border_brush(if cur {
+                    Color { a: 255, r: 0xFB, g: 0x72, b: 0x99 }
+                } else {
+                    Color { a: 0, r: 0, g: 0, b: 0 }
+                })
+                .border_thickness(Thickness::uniform(2.0))
+                .on_tapped(move || {
+                    let mut s = base.clone();
+                    s.primary_color_rgba = target;
+                    on_change(s);
+                })
+                .into()
+        })
+        .collect();
+
+    border(
+        vstack((
+            // 标题行：字幕样式 + 关闭按钮
+            hstack((
+                text_block("字幕样式").font_size(13.0).bold(),
+                text_block("").width(120.0),
+                button("✕").on_click({
+                    let on_close = on_close.clone();
+                    move || on_close()
+                }),
+            ))
+            .spacing(4.0)
+            .vertical_alignment(VerticalAlignment::Center),
+            // 字号（全局缩放）
+            style_slider_row(
+                "字号",
+                0.5,
+                2.0,
+                0.05,
+                style.font_scale,
+                |v| format!("{:.0}%", v * 100.0),
+                {
+                    let on_change = on_change.clone();
+                    let base = style.clone();
+                    move |v| {
+                        let mut s = base.clone();
+                        s.font_scale = v;
+                        on_change(s);
+                    }
+                },
+            ),
+            // 实时预览（字号/颜色/粗体直观反馈；描边/阴影 WinUI TextBlock 难表达）
+            {
+                let (pr, pg, pb) = (
+                    ((style.primary_color_rgba >> 24) & 0xff) as u8,
+                    ((style.primary_color_rgba >> 16) & 0xff) as u8,
+                    ((style.primary_color_rgba >> 8) & 0xff) as u8,
+                );
+                let mut preview: windows_reactor::TextBlock = text_block("预览：字幕文字效果")
+                    .font_size(14.0 * style.font_scale)
+                    .foreground(Color { a: 255, r: pr, g: pg, b: pb });
+                if style.bold {
+                    preview = preview.bold();
+                }
+                let preview_el: Element = preview.into();
+                preview_el
+            },
+            // 文本色：预设色块 + 自定义（WinUI ColorPicker 子视图任意选色）
+            hstack((
+                text_block("颜色").font_size(12.0).foreground(TEXT_SECONDARY).width(44.0),
+                hstack(color_cells).spacing(4.0),
+                button("自定义…").on_click({
+                    let on_open_color = on_open_color.clone();
+                    move || on_open_color()
+                }),
+            ))
+            .spacing(8.0),
+            // 描边
+            style_slider_row(
+                "描边",
+                0.0,
+                8.0,
+                0.5,
+                style.outline_width,
+                |v| format!("{v:.1}"),
+                {
+                    let on_change = on_change.clone();
+                    let base = style.clone();
+                    move |v| {
+                        let mut s = base.clone();
+                        s.outline_width = v;
+                        on_change(s);
+                    }
+                },
+            ),
+            // 粗体
+            hstack((
+                text_block("粗体").font_size(12.0).foreground(TEXT_SECONDARY).width(44.0),
+                ToggleSwitch::new(style.bold).on_toggled({
+                    let on_change = on_change.clone();
+                    let base = style.clone();
+                    move |on: bool| {
+                        let mut s = base.clone();
+                        s.bold = on;
+                        on_change(s);
+                    }
+                }),
+            ))
+            .spacing(8.0)
+            .vertical_alignment(VerticalAlignment::Center),
+            // 阴影
+            style_slider_row(
+                "阴影",
+                0.0,
+                8.0,
+                0.5,
+                style.shadow_depth,
+                |v| format!("{v:.1}"),
+                {
+                    let on_change = on_change.clone();
+                    let base = style.clone();
+                    move |v| {
+                        let mut s = base.clone();
+                        s.shadow_depth = v;
+                        on_change(s);
+                    }
+                },
+            ),
+            // 底部位置
+            style_slider_row(
+                "位置",
+                0.0,
+                240.0,
+                4.0,
+                style.margin_vertical as f64,
+                |v| format!("{v:.0}"),
+                {
+                    let on_change = on_change.clone();
+                    let base = style.clone();
+                    move |v| {
+                        let mut s = base.clone();
+                        s.margin_vertical = v.round() as i32;
+                        on_change(s);
+                    }
+                },
+            ),
+            // 底部按钮：重置默认 / 关闭
+            hstack((
+                button("重置").on_click({
+                    let on_change = on_change.clone();
+                    move || on_change(crate::subtitle_settings::SubtitleStyle::default())
+                }),
+                button("关闭").on_click({
+                    let on_close = on_close.clone();
+                    move || on_close()
+                }),
+            ))
+            .spacing(8.0),
+        ))
+        .spacing(10.0)
+        .padding(14.0),
+    )
+    .corner_radius(10.0)
+    .background(POPUP_BG)
+    .width(300.0)
+    .into()
+}
+
+/// 字幕文本色自定义选择子视图（WinUI ColorPicker）：拖动色相/饱和度/明度
+/// 或输 HEX 即时应用（字幕实时变色）；"完成/✕"关闭回到样式面板。
+/// 弹幕无全局颜色（数据自带）不做选择。回调 tuple 顺序 (a, r, g, b)。
+fn color_picker_view(
+    style: &crate::subtitle_settings::SubtitleStyle,
+    on_change: impl Fn(crate::subtitle_settings::SubtitleStyle) + Clone + 'static,
+    on_close: impl Fn() + Clone + 'static,
+) -> Element {
+    // 当前文本色（0xRRGGBBAA）→ ColorArgb(a,r,g,b)
+    let rgba = style.primary_color_rgba;
+    let argb = ColorArgb::with_alpha(
+        (rgba & 0xff) as u8,
+        ((rgba >> 24) & 0xff) as u8,
+        ((rgba >> 16) & 0xff) as u8,
+        ((rgba >> 8) & 0xff) as u8,
+    );
+    border(
+        vstack((
+            hstack((
+                text_block("字幕颜色").font_size(13.0).bold(),
+                text_block("").width(140.0),
+                button("✕").on_click({
+                    let on_close = on_close.clone();
+                    move || on_close()
+                }),
+            ))
+            .spacing(4.0)
+            .vertical_alignment(VerticalAlignment::Center),
+            color_picker(argb).on_color_changed({
+                let on_change = on_change.clone();
+                let base = style.clone();
+                move |(a, r, g, b): (u8, u8, u8, u8)| {
+                    let mut s = base.clone();
+                    s.primary_color_rgba =
+                        ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | (a as u32);
+                    on_change(s);
+                }
+            }),
+            hstack((
+                button("重置").on_click({
+                    let on_change = on_change.clone();
+                    move || on_change(crate::subtitle_settings::SubtitleStyle::default())
+                }),
+                button("完成").on_click({
+                    let on_close = on_close.clone();
+                    move || on_close()
+                }),
+            ))
+            .spacing(8.0),
+        ))
+        .spacing(10.0)
+        .padding(14.0),
+    )
+    .corner_radius(10.0)
+    .background(POPUP_BG)
+    .into()
+}
+
+/// 弹幕样式调节面板（控制条"弹幕样式"按钮弹出）：字号 / 透明度 / 描边 /
+/// 阴影。B站弹幕无全局颜色（每条弹幕颜色由数据自带），样式只覆盖外观。
+/// 调节即时触发 `on_change`（调用方接住：写播放器 + 持久化 + 更新渲染状态）。
+/// Erika `set_danmaku_config` 增量应用：字号变化 Layout 重建、透明/描边
+/// PaintOnly 刷新、相同配置零开销。
+fn danmaku_style_panel(
+    style: &crate::danmaku_settings::DanmakuStyle,
+    on_change: impl Fn(crate::danmaku_settings::DanmakuStyle) + Clone + 'static,
+    on_close: impl Fn() + Clone + 'static,
+) -> Element {
+    // 阴影样式下拉：无/柔和/中等/强（对应 Erika DanmakuShadowStyle code 0-3）
+    let shadow_items: Vec<String> = ["无", "柔和", "中等", "强"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let shadow_idx = style.shadow.clamp(0, 3);
+
+    border(
+        vstack((
+            // 标题行：弹幕样式 + 关闭按钮
+            hstack((
+                text_block("弹幕样式").font_size(13.0).bold(),
+                text_block("").width(140.0),
+                button("✕").on_click({
+                    let on_close = on_close.clone();
+                    move || on_close()
+                }),
+            ))
+            .spacing(4.0)
+            .vertical_alignment(VerticalAlignment::Center),
+            // 字号（CSS px，Erika 默认 30）
+            style_slider_row(
+                "字号",
+                12.0,
+                60.0,
+                1.0,
+                style.font_size,
+                |v| format!("{v:.0}"),
+                {
+                    let on_change = on_change.clone();
+                    let base = style.clone();
+                    move |v| {
+                        let mut s = base.clone();
+                        s.font_size = v.round();
+                        on_change(s);
+                    }
+                },
+            ),
+            // 透明度
+            style_slider_row(
+                "透明",
+                0.1,
+                1.0,
+                0.05,
+                style.opacity,
+                |v| format!("{:.0}%", v * 100.0),
+                {
+                    let on_change = on_change.clone();
+                    let base = style.clone();
+                    move |v| {
+                        let mut s = base.clone();
+                        s.opacity = v;
+                        on_change(s);
+                    }
+                },
+            ),
+            // 描边
+            style_slider_row(
+                "描边",
+                0.0,
+                4.0,
+                0.5,
+                style.outline_width,
+                |v| format!("{v:.1}"),
+                {
+                    let on_change = on_change.clone();
+                    let base = style.clone();
+                    move |v| {
+                        let mut s = base.clone();
+                        s.outline_width = v;
+                        on_change(s);
+                    }
+                },
+            ),
+            // 阴影（无/柔和/中等/强）
+            hstack((
+                text_block("阴影").font_size(12.0).foreground(TEXT_SECONDARY).width(44.0),
+                ComboBox::new(shadow_items)
+                    .selected_index(shadow_idx)
+                    .on_selection_changed({
+                        let on_change = on_change.clone();
+                        let base = style.clone();
+                        move |idx: i32| {
+                            if (0..=3).contains(&idx) {
+                                let mut s = base.clone();
+                                s.shadow = idx;
+                                on_change(s);
+                            }
+                        }
+                    }),
+            ))
+            .spacing(8.0)
+            .vertical_alignment(VerticalAlignment::Center),
+            // 底部按钮：重置默认 / 关闭
+            hstack((
+                button("重置").on_click({
+                    let on_change = on_change.clone();
+                    move || on_change(crate::danmaku_settings::DanmakuStyle::default())
+                }),
+                button("关闭").on_click({
+                    let on_close = on_close.clone();
+                    move || on_close()
+                }),
+            ))
+            .spacing(8.0),
+        ))
+        .spacing(10.0)
+        .padding(14.0),
+    )
+    .corner_radius(10.0)
+    .background(POPUP_BG)
+    .width(300.0)
+    .into()
 }
 
 /// 相关视频列表（右侧 tab 内容；点击切换当前播放）。无标题——tab 头已标明。
@@ -3269,6 +4305,13 @@ fn info_section(
                     "{}播放 · {}弹幕",
                     fmt_count(detail.view),
                     fmt_count(detail.danmaku)
+                ))
+                .foreground(TEXT_SECONDARY),
+                // 第二行：发布时间 + 实时在线人数（x/player/online/total）
+                caption(format!(
+                    "{} 发布 · {} 人正在看",
+                    fmt_pubdate(detail.pubdate),
+                    fmt_count(detail.online)
                 ))
                 .foreground(TEXT_SECONDARY),
             ))
@@ -3599,6 +4642,8 @@ fn info_section(
                     &detail.desc
                 })
                 .wrap()
+                // 鼠标选中复制（WinUI IsTextSelectionEnabled）
+                .selectable()
                 .foreground(TEXT_PRIMARY)
                 .font_size(13.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch),
@@ -3736,7 +4781,7 @@ fn side_panel(
     on_switch: impl Fn(String) + Clone + 'static,
     comments: &[CommentItem],
     total: u64,
-    error: bool,
+    error: Option<String>,
     page: u32,
     loading: bool,
     on_page: impl Fn(u32) + Clone + 'static,
@@ -3825,7 +4870,7 @@ fn tab_button(
 fn comment_section(
     comments: &[CommentItem],
     total: u64,
-    error: bool,
+    error: Option<String>,
     page: u32,
     loading: bool,
     on_page: impl Fn(u32) + Clone + 'static,
@@ -3888,10 +4933,14 @@ fn comment_section(
     // 列表区填满右列剩余高度（tab 内容），内部滚动；加载失败/暂无/有内容
     // 切换时容器高度不变，不挤压左列播放器区。
     let inner: Element = if comments.is_empty() {
-        text_block(if error { "评论加载失败" } else { "暂无评论" })
-            .font_size(13.0)
-            .foreground(TEXT_SECONDARY)
-            .into()
+        text_block(match &error {
+            // 显示具体原因（如"评论功能已关闭"/网络错误），不再笼统报失败
+            Some(e) => format!("评论加载失败：{}", err_summary(e)),
+            None => "暂无评论".to_string(),
+        })
+        .font_size(13.0)
+        .foreground(TEXT_SECONDARY)
+        .into()
     } else {
         vstack(
             comments
@@ -3913,6 +4962,9 @@ fn comment_section(
                 .collect::<Vec<Element>>(),
         )
         .spacing(10.0)
+        // 宽度撑满右列：scroll_viewer 内 vstack 默认宽度=内容，长评论的
+        // text_block 因无界宽度不换行，撑出屏幕（用户反馈"字跑到屏幕外"）。
+        .horizontal_alignment(HorizontalAlignment::Stretch)
         .into()
     };
     let list = scroll_viewer(inner)
@@ -3995,12 +5047,23 @@ fn comment_item(
     } else {
         Element::Empty
     };
-    let btn_text = if is_expanded {
-        "收起回复".to_string()
-    } else if c.reply_count > 0 {
-        format!("{} 条回复", fmt_count(c.reply_count.max(0) as u64))
+    // 楼中楼切换按钮：只有存在回复才显示（"X 条回复"/"收起回复"）。无回复时
+    // 只保留右侧"回复"按钮——避免两个"回复"按钮并列混淆（用户反馈）。
+    let toggle_btn: Element = if c.reply_count > 0 {
+        let label = if is_expanded {
+            "收起回复".to_string()
+        } else {
+            format!("{} 条回复", fmt_count(c.reply_count.max(0) as u64))
+        };
+        button(label)
+            .subtle()
+            .on_click({
+                let on_toggle = on_toggle.clone();
+                move || on_toggle(rpid)
+            })
+            .into()
     } else {
-        "回复".to_string()
+        Element::Empty
     };
     // 本条评论的回复框（root=rpid, parent=0）
     let reply_is_open = reply_target
@@ -4018,54 +5081,51 @@ fn comment_item(
     } else {
         Element::Empty
     };
-    vstack((
-        hstack((
-            Image::new_with_uri(&c.avatar)
-                .decode_width(96) // 显示 28px，全尺寸解码浪费 100 倍
-                .stretch(Stretch::UniformToFill)
-                .width(28.0)
-                .height(28.0),
-            vstack((
-                text_block(&c.uname)
-                    .font_size(12.0)
-                    .bold()
-                    .foreground(TEXT_PRIMARY),
-                text_block(&c.message)
-                    .font_size(12.0)
-                    .wrap()
-                    .foreground(TEXT_PRIMARY),
-                hstack((
-                    caption(format!("👍 {}", fmt_count(c.like.max(0) as u64)))
-                        .foreground(TEXT_SECONDARY),
-                    caption(fmt_comment_time(c.ctime)).foreground(TEXT_SECONDARY),
-                    button(btn_text)
-                        .subtle()
-                        .on_click({
-                            let on_toggle = on_toggle.clone();
-                            move || on_toggle(rpid)
-                        }),
-                    button("回复")
-                        .subtle()
-                        .on_click({
-                            let on_open = on_open_reply.clone();
-                            let uname = c.uname.clone();
-                            // 闭包内 clone 局部副本，避免 move 走 uname 导致 FnOnce
-                            move || {
-                                let u = uname.clone();
-                                on_open((rpid, 0, u))
-                            }
-                        }),
-                ))
-                .spacing(8.0),
-                replies_section,
-                reply_box,
+    // 头像列固定（Auto）+ 文本列星号（STAR 有界宽 → message text_block 的
+    // wrap 生效）。不能用 hstack：hstack 内 vstack 宽度=内容，text_block 无界
+    // 宽不换行、长评论撑到屏幕外/被截断（用户反馈）。
+    grid((
+        Image::new_with_uri(&c.avatar)
+            .decode_width(96) // 显示 28px，全尺寸解码浪费 100 倍
+            .stretch(Stretch::UniformToFill)
+            .width(28.0)
+            .height(28.0),
+        vstack((
+            text_block(&c.uname)
+                .font_size(12.0)
+                .bold()
+                .foreground(TEXT_PRIMARY),
+            text_block(&c.message)
+                .font_size(12.0)
+                .wrap()
+                .foreground(TEXT_PRIMARY),
+            hstack((
+                caption(format!("👍 {}", fmt_count(c.like.max(0) as u64)))
+                    .foreground(TEXT_SECONDARY),
+                caption(fmt_comment_time(c.ctime)).foreground(TEXT_SECONDARY),
+                toggle_btn,
+                button("回复")
+                    .subtle()
+                    .on_click({
+                        let on_open = on_open_reply.clone();
+                        let uname = c.uname.clone();
+                        // 闭包内 clone 局部副本，避免 move 走 uname 导致 FnOnce
+                        move || {
+                            let u = uname.clone();
+                            on_open((rpid, 0, u))
+                        }
+                    }),
             ))
-            .spacing(2.0)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
+            .spacing(8.0),
+            replies_section,
+            reply_box,
         ))
-        .spacing(6.0)
-        .horizontal_alignment(HorizontalAlignment::Stretch),
+        .spacing(2.0)
+        .grid_column(1),
     ))
+    .columns([GridLength::Auto, GridLength::STAR])
+    .column_spacing(6.0)
+    .horizontal_alignment(HorizontalAlignment::Stretch)
     .into()
 }
 
@@ -4097,8 +5157,9 @@ fn comment_reply_item(
     } else {
         Element::Empty
     };
+    // 头像列固定（Auto）+ 文本列星号（STAR 有界宽 → message wrap 生效，同上）。
     vstack((
-        hstack((
+        grid((
             Image::new_with_uri(&r.avatar)
                 .decode_width(96) // 显示 24px，全尺寸解码浪费 100 倍
                 .stretch(Stretch::UniformToFill)
@@ -4131,9 +5192,10 @@ fn comment_reply_item(
                 .spacing(8.0),
             ))
             .spacing(1.0)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
+            .grid_column(1),
         ))
-        .spacing(6.0)
+        .columns([GridLength::Auto, GridLength::STAR])
+        .column_spacing(6.0)
         .horizontal_alignment(HorizontalAlignment::Stretch),
         reply_box,
     ))
@@ -4143,6 +5205,7 @@ fn comment_reply_item(
         right: 0.0,
         bottom: 0.0,
     })
+    .horizontal_alignment(HorizontalAlignment::Stretch)
     .into()
 }
 
@@ -4170,31 +5233,58 @@ fn reply_input_box(
     .into()
 }
 
-/// 控制栏下方弹幕输入条：输入框 + 发送（发送中禁点，成功显示 ✓）。
-fn danmaku_input_bar(
+/// 发弹幕弹窗输入：输入框 + 发送/取消（浮在控制条上方）。
+/// Enter 发送：accelerator 挂在弹窗 border 上，仅弹窗挂载（打开）时生效，
+/// 关闭即卸载不拦截其他输入。发送成功后外层 effect 收起弹窗。
+fn danmaku_input_panel(
     send_state: &MutationState<()>,
     on_send: impl Fn() + Clone + 'static,
     on_typed: impl Fn(String) + Clone + 'static,
+    on_cancel: impl Fn() + Clone + 'static,
 ) -> Element {
     let btn_text = match send_state {
         MutationState::Loading => "发送中…".to_string(),
-        MutationState::Success(_) => "✓ 已发送".to_string(),
+        MutationState::Error(_) => "发送失败，重试".to_string(),
         _ => "发送".to_string(),
     };
-    hstack((
-        text_box(String::new())
-            .placeholder_text("发个友善的弹幕见证当下…")
-            .on_text_changed({
-                let on_typed = on_typed.clone();
-                move |s: String| on_typed(s)
-            })
-            .horizontal_alignment(HorizontalAlignment::Stretch),
-        button(btn_text)
-            .on_click(move || on_send())
-            .enabled(!matches!(send_state, MutationState::Loading)),
+    border(
+        hstack((
+            text_box(String::new())
+                .placeholder_text("发个友善的弹幕见证当下…")
+                .on_text_changed({
+                    let on_typed = on_typed.clone();
+                    move |s: String| on_typed(s)
+                })
+                .width(320.0),
+            button(btn_text)
+                .on_click({
+                    let on_send = on_send.clone();
+                    move || on_send()
+                })
+                .enabled(!matches!(send_state, MutationState::Loading)),
+            button("取消").subtle().on_click({
+                let on_cancel = on_cancel.clone();
+                move || on_cancel()
+            }),
+        ))
+        .spacing(8.0)
+        .padding(10.0),
+    )
+    .background(Color {
+        a: 235,
+        r: 0x1a,
+        g: 0x1c,
+        b: 0x22,
+    })
+    .corner_radius(6.0)
+    .keyboard_accelerator(KeyboardAccelerator::new(
+        VirtualKey::Enter,
+        VirtualKeyModifiers::None,
+        {
+            let on_send = on_send.clone();
+            move || on_send()
+        },
     ))
-    .spacing(8.0)
-    .horizontal_alignment(HorizontalAlignment::Stretch)
     .into()
 }
 
@@ -4216,6 +5306,28 @@ fn fmt_comment_time(ctime: i64) -> String {
     } else {
         let (_, m, d) = civil_from_days(ctime.div_euclid(86400));
         format!("{m:02}-{d:02}")
+    }
+}
+
+/// 发布时间 → "yyyy-MM-dd HH:mm:ss"（本地时区精确时刻，用户要求不要相对时间）。
+/// jiff 处理 unix 秒 → 系统时区转换（Windows 时区正确，不写死 UTC 偏移）。
+fn fmt_pubdate(secs: i64) -> String {
+    match jiff::Timestamp::from_second(secs) {
+        Ok(ts) => {
+            let z = ts.to_zoned(jiff::tz::TimeZone::system());
+            let d = z.date();
+            let t = z.time();
+            format!(
+                "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+                d.year(),
+                d.month(),
+                d.day(),
+                t.hour(),
+                t.minute(),
+                t.second()
+            )
+        }
+        Err(_) => String::new(),
     }
 }
 

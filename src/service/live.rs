@@ -1,8 +1,7 @@
 //! 直播服务：推荐列表 / 直播间详情 / 实时弹幕
 //!
 //! 全部走 bpi-rs 直播 API（无需登录即可访问推荐与房间公开信息）。
-//! 注意：Erika 内核当前 ffmpeg 构建 `--disable-network`、无 flv demuxer，
-//! 因此直播流地址只能获取展示，尚不能在播放器内直接播放。
+//! 直播间详情拿到流地址后交给 Erika `open_live`（flv HttpStream）直接播放。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,9 +11,11 @@ use std::time::Duration;
 use bpi_rs::ids::{Mid, RoomId};
 use bpi_rs::live::{
     LiveDanmakuHistoryParams, LiveMasterParams, LiveMessage, LiveRoomPlayInfoParams,
+    LiveSecondListParams,
 };
+use bpi_rs::AppSigner;
 
-use crate::model::{LiveDanmakuLine, LiveRoomDetail, LiveRoomItem};
+use crate::model::{LiveAreaTab, LiveDanmakuLine, LiveRoomDetail, LiveRoomItem};
 
 use super::Service;
 
@@ -60,6 +61,129 @@ pub fn live_recommend() -> Result<Vec<LiveRoomItem>, String> {
     })
 }
 
+/// 直播父分区列表（web `Area/getList`，无需登录）。
+///
+/// 返回全部父分区（网游/手游/单机游戏/娱乐/电台/虚拟主播/聊天室/生活/知识/
+/// 赛事/互动玩法/购物），供直播页顶部 tab 栏使用。UI 侧缓存一次。
+pub fn live_area_list() -> Result<Vec<LiveAreaTab>, String> {
+    let service = Service::get();
+    service.block_on(async {
+        let data = service
+            .client()
+            .live()
+            .area_list()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(data
+            .into_iter()
+            .map(|p| LiveAreaTab { id: p.id, name: p.name })
+            .collect())
+    })
+}
+
+/// 按父分区拉取直播列表（APP `second/getList`，每页约 20 条）。
+///
+/// 需要登录——接口签名依赖持久化 access_token（TV 扫码/短信登录产物），
+/// 未登录时返回 Err（UI 展示"需登录"提示）。`page` 从 1 起。
+/// 卡片 `area` 字段取子分区名（`area_v2_name`，父分区混排时标注具体分区）。
+pub fn live_room_by_area(parent_area_id: i32, page: u32) -> Result<Vec<LiveRoomItem>, String> {
+    let service = Service::get();
+    service.block_on(async {
+        let token = crate::service::auth::load_access_token()
+            .ok_or_else(|| "分区直播需登录（TV 扫码或短信登录）".to_string())?;
+        crate::diag(format!(
+            "[live] live_room_by_area area={parent_area_id} page={page} token_len={}",
+            token.len()
+        ));
+        let signer = AppSigner::android();
+        let params = LiveSecondListParams::new_signed(&signer, AppSigner::now())
+            .map_err(|e| e.to_string())?
+            .parent_area(parent_area_id as u64)
+            .access_key(token)
+            .page(page)
+            .map_err(|e| e.to_string())?;
+        let data = service
+            .client()
+            .live()
+            .second_list(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        let code = data.get("code").and_then(|v| v.as_i64());
+        let msg = data.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        crate::diag(format!(
+            "[live] second_list area={parent_area_id} page={page} code={code:?} msg={msg}"
+        ));
+        // 解析房间列表。B 站此接口有两种响应形态：
+        // 1. 早期/错误：`{"code":N,"message":"...","data":{...}}`（code≠0 时
+        //    data 可能为 null）——业务错误要显式返回 Err（让 UI 显示失败，
+        //    而非"静默空列表 → UI 卡转圈"）。
+        // 2. 当前正常：**直接返回裸数据对象**（`{"activity_banner":[],
+        //    "banner":[...],"list":[...]}`，顶层无 code 也无 data 包装）——
+        //    旧代码 `data.data.list` 解析出 0 条 → 分区一直转圈（根因）。
+        let rooms = if let Some(c) = code {
+            if c != 0 {
+                let body = serde_json::to_string(&data).unwrap_or_default();
+                crate::diag(format!(
+                    "[live] second_list 业务错误 code={c} body={}",
+                    &body[..body.len().min(300)]
+                ));
+                return Err(format!("分区直播接口返回错误 code={c}（{msg}）"));
+            }
+            // code=0 的包装响应：取 data.list
+            data.get("data")
+                .and_then(|d| d.get("list"))
+                .and_then(|l| l.as_array())
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            // 无 code 字段的裸数据响应：顶层即 list
+            data.get("list")
+                .and_then(|l| l.as_array())
+                .cloned()
+                .unwrap_or_default()
+        };
+        crate::diag(format!(
+            "[live] second_list area={parent_area_id} 解析出 {} 条房间",
+            rooms.len()
+        ));
+        let mut out = Vec::with_capacity(rooms.len());
+        for r in rooms {
+            let Some(room_id) = r.get("roomid").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            if room_id <= 0 {
+                continue;
+            }
+            out.push(LiveRoomItem {
+                room_id: room_id as u64,
+                title: r.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                cover: r
+                    .get("user_cover")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        r.get("system_cover").and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("")
+                    .to_string(),
+                up_name: r.get("uname").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                face: String::new(), // APP 接口无主播头像字段
+                online: r.get("online").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64,
+                area: r
+                    .get("area_v2_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        r.get("area_v2_parent_name").and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
+        Ok(out)
+    })
+}
+
 /// 直播间详情：房间公开信息 + 主播信息 + 直播流地址 + 最近历史弹幕。
 /// 任一子接口失败即返回 Err（整页加载失败，由 UI 展示重试）。
 pub fn live_room_detail(room_id: u64) -> Result<LiveRoomDetail, String> {
@@ -73,33 +197,24 @@ pub fn live_room_detail(room_id: u64) -> Result<LiveRoomDetail, String> {
             .room_info(room_id.max(1) as i64)
             .await
             .map_err(|e| e.to_string())?;
-        // 2. 主播信息（头像/昵称/签名/粉丝数）
+        // 2-4. 主播信息 + 直播流地址 + 历史弹幕：三者彼此独立，**并发**拉取。
+        // 原串行 4 连等（每接口一次 RTT）→ 关键路径降到 room_info + 一次并发，
+        // 显著缩短"正在加载直播"等待。current-thread runtime 下 IO 多路复用
+        // 同样并发（各 future 持有对同一 client 的不可变借用，安全）。
         let uid = Mid::new(info.uid.max(0) as u64).map_err(|e| e.to_string())?;
-        let master = service
-            .client()
-            .live()
-            .master_info(LiveMasterParams::new(uid))
-            .await
-            .map_err(|e| e.to_string())?;
-        // 3. 直播流地址（仅直播中时尝试取流；未开播时接口返回无流）
-        let play = service
-            .client()
-            .live()
-            .room_play_info(LiveRoomPlayInfoParams::new(rid))
-            .await
-            .map_err(|e| e.to_string())?;
+        // 绑定一次 LiveClient，三个 future 共享同一借用（避免临时值存活不足）
+        let live = service.client().live();
+        let (master, play, history) = tokio::try_join!(
+            live.master_info(LiveMasterParams::new(uid)),
+            live.room_play_info(LiveRoomPlayInfoParams::new(rid)),
+            live.danmaku_history(LiveDanmakuHistoryParams::new(rid)),
+        )
+        .map_err(|e| e.to_string())?;
         let stream_url = if play.live_status == 1 {
             play.first_stream_url()
         } else {
             None
         };
-        // 4. 最近历史弹幕（room 普通弹幕，取前 30 条）
-        let history = service
-            .client()
-            .live()
-            .danmaku_history(LiveDanmakuHistoryParams::new(rid))
-            .await
-            .map_err(|e| e.to_string())?;
         let danmaku: Vec<LiveDanmakuLine> = history
             .room
             .iter()
@@ -136,6 +251,22 @@ pub fn live_room_detail(room_id: u64) -> Result<LiveRoomDetail, String> {
 }
 
 // ===================== 实时弹幕（WebSocket） =====================
+
+/// 发送直播间弹幕（账号联动；需登录——依赖持久化 cookie 中的 csrf，未登录时
+/// B 站接口直接拒绝）。发送成功后弹幕会经实时弹幕 WS 回显到弹幕列表。
+pub fn send_live_danmaku(room_id: u64, msg: &str) -> Result<(), String> {
+    let service = Service::get();
+    service.block_on(async {
+        service
+            .client()
+            .live()
+            .live_send_danmu(room_id, msg, None, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
 
 /// 实时弹幕事件（后台线程 → UI 队列）
 #[derive(Debug, Clone, PartialEq)]
@@ -307,6 +438,35 @@ mod tests {
             !events.is_empty(),
             "房间 {room_id} 8 秒内未收到任何弹幕事件"
         );
+    }
+
+    /// 分区直播列表诊断：Service::init → 拉父分区 → 拉第一个分区的直播列表，
+    /// 结果写 diag 日志（看业务 code / 条数），定位"非推荐分区卡转圈"。
+    /// `#[ignore]` 手动运行（`cargo test -- --ignored`），需真实网络 + 已登录。
+    #[ignore]
+    #[test]
+    fn area_list_diag() {
+        Service::init();
+        let tabs = live_area_list().expect("area list 失败");
+        crate::diag(format!(
+            "[test] area_tabs={:?}",
+            tabs.iter().map(|t| (t.id, t.name.clone())).collect::<Vec<_>>()
+        ));
+        for t in tabs.iter().take(3) {
+            crate::diag(format!("[test] 拉分区 id={} name={} page=1", t.id, t.name));
+            match live_room_by_area(t.id, 1) {
+                Ok(rooms) => crate::diag(format!(
+                    "[test] OK {} 条: {:?}",
+                    rooms.len(),
+                    rooms
+                        .iter()
+                        .take(3)
+                        .map(|r| (r.room_id, r.title.clone()))
+                        .collect::<Vec<_>>()
+                )),
+                Err(e) => crate::diag(format!("[test] ERR {e}")),
+            }
+        }
     }
 }
 

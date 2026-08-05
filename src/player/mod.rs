@@ -26,6 +26,9 @@ const BILI_HEADERS: &[(&str, &str)] = &[
     ),
 ];
 
+/// 自发言弹幕 Manual 轨数量上限：单视频会话内发送超过后淘汰最旧轨，防无界累积。
+const SELF_DANMAKU_TRACK_CAP: usize = 32;
+
 /// GPU 设备丢失自愈已由 Erika 内部完成（GetDeviceRemovedReason 精确检测 →
 /// 重建渲染器 → 重新 open → 等 player Ready 后延迟恢复状态）。宿主不再
 /// 做 import_failures 启发式重建。
@@ -46,6 +49,8 @@ pub struct Player {
     diag_last_at_ms: AtomicU64,
     /// 渲染失败提示节流（ms）：Erika 自愈失败时 render_tick 持续报错，5s 一条
     last_render_error_at: AtomicU64,
+    /// 自发言弹幕注入的 Manual 轨 id 队列（按发送顺序，超上限淘汰最旧的）
+    self_danmaku_tracks: std::collections::VecDeque<u64>,
 }
 
 /// 流诊断浮窗数据：播放器网络/缓冲实时状态（由 `erika::source` 全局诊断槽
@@ -85,6 +90,7 @@ impl Player {
             diag_last_bytes: AtomicU64::new(0),
             diag_last_at_ms: AtomicU64::new(0),
             last_render_error_at: AtomicU64::new(0),
+            self_danmaku_tracks: std::collections::VecDeque::new(),
         })
     }
 
@@ -305,9 +311,92 @@ impl Player {
         self.runtime.set_danmaku_timeline(timeline);
     }
 
+    /// 应用弹幕样式（字号/透明度/描边/阴影）。Erika `set_danmaku_config`
+    /// 增量应用：相同配置 Unchanged 零开销（可在轮询中每次重设兜底自愈重建），
+    /// 字号变化 Layout 重建，透明/描边变化 PaintOnly 刷新。弹幕无全局颜色
+    /// （B站每条弹幕颜色由数据自带），config 只覆盖外观。
+    ///
+    /// **保留当前 enabled 开关**：`to_erika` 用 default() 重建 config 会把
+    /// `enabled` 重置为 true，而开关状态由 `set_danmaku_enabled` 单独管理。
+    /// 不保留的话，轮询兜底重设样式会把用户关闭的弹幕每 500ms 强制打开
+    /// （视觉上"点了没反应"）。
+    pub fn apply_danmaku_style(&mut self, style: &crate::danmaku_settings::DanmakuStyle) {
+        let mut config = style.to_erika();
+        if let Some(cur) = self.runtime.danmaku_config() {
+            config.enabled = cur.enabled;
+        }
+        self.runtime.set_danmaku_config(config);
+    }
+
     /// 弹幕显示开关
     pub fn set_danmaku_enabled(&mut self, enabled: bool) {
         self.runtime.set_danmaku_enabled(enabled);
+    }
+
+    /// 发送弹幕成功后立即在界面回显（自发言弹幕，带背景框）。
+    ///
+    /// Erika `add_danmaku_track` 注入一条独立 Manual 轨，不影响正在播放的
+    /// 正式弹幕时间线（默认轨）。`pts` 取当前播放位置 → 注入瞬间该弹幕即以
+    /// 滚动模式出现在屏上，无需等服务器回包或塞回原时间线。`is_self: true`
+    /// 触发 Erika 渲染端背景框。每发一条新轨；超 `SELF_DANMAKU_TRACK_CAP`
+    /// 淘汰最旧（防长时间观看无界累积）。播放器自愈重建后旧轨 id 失效，
+    /// 淘汰时 remove 返回 false 无害。
+    pub fn inject_self_danmaku(&mut self, text: &str, color_rgb: u32, position_secs: f64) {
+        use erika::danmaku::{
+            DanmakuColor, DanmakuItem, DanmakuMode, DanmakuTimeline, DanmakuTrackSource,
+        };
+        let (r, g, b) = ((color_rgb >> 16) & 0xFF, (color_rgb >> 8) & 0xFF, color_rgb & 0xFF);
+        let item = DanmakuItem {
+            id: 0,
+            pts: Duration::from_secs_f64(position_secs.max(0.0)),
+            text: text.to_string(),
+            mode: DanmakuMode::Scroll,
+            // 0 → 使用设置页弹幕字号（effective_font_size 解析为 config 默认）
+            font_size: 0.0,
+            color: DanmakuColor::rgb_u8(r as u8, g as u8, b as u8),
+            opacity: 1.0,
+            is_self: true,
+        };
+        let Ok(timeline) = DanmakuTimeline::new(vec![item]) else {
+            return;
+        };
+        let id = self.runtime.add_danmaku_track(
+            timeline,
+            "self",
+            DanmakuTrackSource::Manual,
+            Duration::ZERO.as_micros() as i64,
+        );
+        self.self_danmaku_tracks.push_back(id);
+        while self.self_danmaku_tracks.len() > SELF_DANMAKU_TRACK_CAP {
+            if let Some(old) = self.self_danmaku_tracks.pop_front() {
+                self.runtime.remove_danmaku_track(old);
+            }
+        }
+    }
+
+    /// 添加外部字幕轨（B站字幕 VTT 文本写临时 .vtt 文件后传入路径），自动选中。
+    /// 返回 Erika 轨道 id（换视频/分P 时可 remove_subtitle_track 清理旧轨）。
+    pub fn set_subtitle_vtt(&mut self, vtt_path: &str) -> Result<i64, String> {
+        let config = self
+            .runtime
+            .add_external_subtitle(vtt_path)
+            .map_err(|e| e.to_string())?;
+        self.runtime
+            .select_subtitle_track(Some(config.id))
+            .map_err(|e| e.to_string())?;
+        Ok(config.id)
+    }
+
+    /// 关闭字幕（None = 禁用所有字幕轨）
+    pub fn disable_subtitle(&mut self) {
+        let _ = self.runtime.select_subtitle_track(None);
+    }
+
+    /// 应用字幕样式（字号全局缩放 + 样式配置，override 全量强制）。换视频/分P
+    /// 或播放器自愈重建后需重设（Erika open 不清，但 presenter 重建会重置）。
+    pub fn apply_subtitle_style(&mut self, style: &crate::subtitle_settings::SubtitleStyle) {
+        self.runtime.set_subtitle_scale(style.font_scale);
+        self.runtime.set_subtitle_style(style.to_erika());
     }
 
     /// 渲染循环（UI 渲染帧驱动；暂停期间跳过，超时自动恢复防呆）。

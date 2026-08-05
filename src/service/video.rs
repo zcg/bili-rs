@@ -4,17 +4,26 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use bpi_rs::danmaku::danmaku_xml::DanmakuXmlListParams;
-use bpi_rs::search::SearchVideoParams;
-use bpi_rs::video::params::{
-    VideoDescParams, VideoHomepageRecommendationsParams, VideoPlayUrlParams,
-    VideoRelatedParams, VideoViewParams, VideoId,
+use bpi_rs::danmaku::DanmakuViewParams;
+use bpi_rs::err::error::ErrorCategory;
+use bpi_rs::search::{
+    SearchArticleParams, SearchBangumiParams, SearchBiliUserParams, SearchLiveRoomParams,
+    SearchMovieParams, SearchVideoParams,
 };
-use bpi_rs::video::{VideoCoinParams, VideoFavoriteParams, VideoLikeParams, VideoRelationParams};
+use bpi_rs::search::suggest::SearchSuggestParams;
+use bpi_rs::video::params::{
+    VideoDescParams, VideoHomepageRecommendationsParams, VideoOnlineTotalParams,
+    VideoPlayerInfoParams, VideoPlayUrlParams, VideoRelatedParams, VideoViewParams, VideoId,
+};
+use bpi_rs::video::{SubtitleParams, VideoCoinParams, VideoFavoriteParams, VideoLikeParams, VideoRelationParams};
 use bpi_rs::ids::{Bvid, Cid, Mid};
 use erika::danmaku::{DanmakuColor, DanmakuItem, DanmakuMode, DanmakuTimeline};
 
 use crate::cdn::{self, Cdn};
-use crate::model::{FeedItem, PageModel, PlayStream, RelatedItem, SearchResultItem, VideoDetailModel};
+use crate::model::{
+    CategorySearchItem, FeedItem, PageModel, PlayStream, RelatedItem, SearchKind,
+    SearchResultItem, SubtitleTrackModel, VideoDetailModel,
+};
 use super::Service;
 
 /// 测速样本视频（固定 BVID/cid，参考 PiliPlus）
@@ -71,6 +80,316 @@ pub fn search_videos(keyword: &str, page: u32) -> Result<(Vec<SearchResultItem>,
         let total = data.num_results.max(0) as u64;
         let items = data.result.unwrap_or_default();
         Ok((items.into_iter().map(SearchResultItem::from).collect(), total))
+    })
+}
+
+/// 分类搜索：按 `kind` 路由到对应 bpi-rs 分类接口，统一映射为 `CategorySearchItem`
+/// （分类 tab 切换时结果区一致渲染）。返回 (结果列表, 总结果数)，`page` 从 1 起。
+pub fn search_by_kind(
+    kind: SearchKind,
+    keyword: &str,
+    page: u32,
+) -> Result<(Vec<CategorySearchItem>, u64), String> {
+    let service = Service::get();
+    service.block_on(async {
+        match kind {
+            SearchKind::Video => {
+                let params = SearchVideoParams::new(keyword)
+                    .map_err(|e| e.to_string())?
+                    .with_page(page)
+                    .map_err(|e| e.to_string())?;
+                let data = service
+                    .client()
+                    .search()
+                    .video(params)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let total = data.num_results.max(0) as u64;
+                let items = data
+                    .result
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|v| CategorySearchItem {
+                        kind: SearchKind::Video,
+                        title: crate::model::strip_html(&v.title),
+                        cover: v.pic,
+                        desc: String::new(),
+                        bvid: Some(v.bvid),
+                        mid: Some(v.mid as i64),
+                        room_id: None,
+                        up_name: v.author,
+                        duration_secs: crate::model::parse_duration_clock(&v.duration),
+                        view: v.play,
+                        danmaku: v.danmaku,
+                        pubdate_secs: v.pubdate,
+                        score: None,
+                        areas: String::new(),
+                        styles: String::new(),
+                        badge: String::new(),
+                        online: 0,
+                        fans: 0,
+                        videos_count: 0,
+                        live_status: 0,
+                        like: 0,
+                        reply: 0,
+                    })
+                    .collect();
+                Ok((items, total))
+            }
+            SearchKind::Bangumi => {
+                let params = SearchBangumiParams::new(keyword)
+                    .map_err(|e| e.to_string())?
+                    .with_page(page)
+                    .map_err(|e| e.to_string())?;
+                let data = service
+                    .client()
+                    .search()
+                    .bangumi(params)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let total = data.num_results.max(0) as u64;
+                let items = data
+                    .result
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|b| CategorySearchItem {
+                        kind: SearchKind::Bangumi,
+                        title: crate::model::strip_html(&b.title),
+                        cover: b.cover,
+                        desc: b.desc,
+                        bvid: None,
+                        mid: None,
+                        room_id: None,
+                        up_name: b.staff,
+                        duration_secs: 0,
+                        view: 0,
+                        danmaku: 0,
+                        pubdate_secs: b.pubtime.max(0) as u64,
+                        score: Some(b.media_score.score),
+                        areas: b.areas,
+                        styles: b.styles,
+                        badge: b.index_show,
+                        online: 0,
+                        fans: 0,
+                        videos_count: 0,
+                        live_status: 0,
+                        like: 0,
+                        reply: 0,
+                    })
+                    .collect();
+                Ok((items, total))
+            }
+            SearchKind::Movie => {
+                let params = SearchMovieParams::new(keyword)
+                    .map_err(|e| e.to_string())?
+                    .with_page(page)
+                    .map_err(|e| e.to_string())?;
+                let data = service
+                    .client()
+                    .search()
+                    .movie(params)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let total = data.num_results.max(0) as u64;
+                let items = data
+                    .result
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| CategorySearchItem {
+                        kind: SearchKind::Movie,
+                        title: crate::model::strip_html(&m.title),
+                        cover: m.cover,
+                        desc: m.desc,
+                        bvid: None,
+                        mid: None,
+                        room_id: None,
+                        up_name: m.staff,
+                        duration_secs: 0,
+                        view: 0,
+                        danmaku: 0,
+                        pubdate_secs: m.pubtime.max(0) as u64,
+                        score: Some(m.media_score.score),
+                        areas: m.areas,
+                        styles: m.styles,
+                        badge: m.index_show,
+                        online: 0,
+                        fans: 0,
+                        videos_count: 0,
+                        live_status: 0,
+                        like: 0,
+                        reply: 0,
+                    })
+                    .collect();
+                Ok((items, total))
+            }
+            SearchKind::Live => {
+                let params = SearchLiveRoomParams::new(keyword)
+                    .map_err(|e| e.to_string())?
+                    .with_page(page)
+                    .map_err(|e| e.to_string())?;
+                let data = service
+                    .client()
+                    .search()
+                    .live_room(params)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let total = data.num_results.max(0) as u64;
+                let items = data
+                    .result
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| CategorySearchItem {
+                        kind: SearchKind::Live,
+                        title: crate::model::strip_html(&r.title),
+                        cover: r.cover,
+                        desc: r.cate_name.clone(),
+                        bvid: None,
+                        mid: Some(r.uid),
+                        room_id: Some(r.roomid.max(0) as u64),
+                        up_name: r.uname,
+                        duration_secs: 0,
+                        view: 0,
+                        danmaku: 0,
+                        pubdate_secs: 0,
+                        score: None,
+                        areas: r.cate_name,
+                        styles: String::new(),
+                        badge: String::new(),
+                        online: r.online,
+                        fans: r.attentions,
+                        videos_count: 0,
+                        live_status: r.live_status,
+                        like: 0,
+                        reply: 0,
+                    })
+                    .collect();
+                Ok((items, total))
+            }
+            SearchKind::User => {
+                let params = SearchBiliUserParams::new(keyword)
+                    .map_err(|e| e.to_string())?
+                    .with_page(page)
+                    .map_err(|e| e.to_string())?;
+                let data = service
+                    .client()
+                    .search()
+                    .bili_user(params)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let total = data.num_results.max(0) as u64;
+                let items = data
+                    .result
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|u| CategorySearchItem {
+                        kind: SearchKind::User,
+                        title: crate::model::strip_html(&u.uname),
+                        cover: u.upic,
+                        desc: u.usign,
+                        bvid: None,
+                        mid: Some(u.mid),
+                        room_id: Some(u.room_id.max(0) as u64),
+                        up_name: String::new(),
+                        duration_secs: 0,
+                        view: 0,
+                        danmaku: 0,
+                        pubdate_secs: 0,
+                        score: None,
+                        areas: String::new(),
+                        styles: String::new(),
+                        badge: String::new(),
+                        online: 0,
+                        fans: u.fans,
+                        videos_count: u.videos,
+                        live_status: u.is_live,
+                        like: 0,
+                        reply: 0,
+                    })
+                    .collect();
+                Ok((items, total))
+            }
+            SearchKind::Article => {
+                let params = SearchArticleParams::new(keyword)
+                    .map_err(|e| e.to_string())?
+                    .with_page(page)
+                    .map_err(|e| e.to_string())?;
+                let data = service
+                    .client()
+                    .search()
+                    .article(params)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let total = data.num_results.max(0) as u64;
+                let items = data
+                    .result
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|a| CategorySearchItem {
+                        kind: SearchKind::Article,
+                        title: crate::model::strip_html(&a.title),
+                        cover: a.image_urls.into_iter().next().unwrap_or_default(),
+                        desc: a.desc,
+                        bvid: None,
+                        mid: Some(a.mid),
+                        room_id: None,
+                        up_name: String::new(),
+                        duration_secs: 0,
+                        view: 0,
+                        danmaku: 0,
+                        pubdate_secs: a.pub_time.max(0) as u64,
+                        score: None,
+                        areas: String::new(),
+                        styles: String::new(),
+                        badge: a.category_name,
+                        online: 0,
+                        fans: 0,
+                        videos_count: 0,
+                        live_status: 0,
+                        like: a.like,
+                        reply: a.reply,
+                    })
+                    .collect();
+                Ok((items, total))
+            }
+        }
+    })
+}
+
+/// 搜索建议（输入时联想）：返回建议词列表。
+pub fn search_suggest(term: &str) -> Result<Vec<String>, String> {
+    let service = Service::get();
+    service.block_on(async {
+        let params = SearchSuggestParams::new(term).map_err(|e| e.to_string())?;
+        let data = service
+            .client()
+            .search()
+            .suggest(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(data
+            .tag
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| s.value.or(s.name))
+            .collect())
+    })
+}
+
+/// 热搜词榜：返回 (热搜词, 热度) 列表。
+pub fn search_hotwords() -> Result<Vec<(String, u64)>, String> {
+    let service = Service::get();
+    service.block_on(async {
+        let data = service
+            .client()
+            .search()
+            .hotwords()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(data
+            .list
+            .into_iter()
+            .map(|h| (h.show_name, h.heat_score))
+            .collect())
     })
 }
 
@@ -137,6 +456,16 @@ pub fn video_detail(bvid: &str) -> Result<VideoDetailModel, String> {
             Default::default()
         };
 
+        // 实时在线观看人数（x/player/online/total，匿名接口）。在线人数是
+        // 展示锦上添花，接口失败静默降级为 0，不阻塞视频详情。
+        let online = service
+            .client()
+            .video()
+            .online_total(VideoOnlineTotalParams::from_bvid(bvid.clone(), cid.clone()))
+            .await
+            .map(|d| d.total.parse::<u64>().unwrap_or(0))
+            .unwrap_or(0);
+
         Ok(VideoDetailModel {
             bvid: view.bvid.as_str().to_string(),
             aid: aid.get(),
@@ -154,6 +483,8 @@ pub fn video_detail(bvid: &str) -> Result<VideoDetailModel, String> {
             coin: view.stat.coin,
             favorite: view.stat.favorite.unwrap_or(0),
             share: view.stat.share,
+            pubdate: view.pubdate,
+            online,
             pages,
             related,
             dash_video_url: play_stream.dash_video,
@@ -162,7 +493,120 @@ pub fn video_detail(bvid: &str) -> Result<VideoDetailModel, String> {
             raw_play_url: play_stream.raw_mp4,
             qualities,
             current_qn: play_stream.actual_qn,
+            play_error: play_stream.error,
         })
+    })
+}
+
+/// 字幕轨道项统一抽象（player_info_v2 与 dm_view 两个来源结构一致）
+trait SubtitleTrackLike {
+    fn id(&self) -> u64;
+    fn lan(&self) -> &str;
+    fn lan_doc(&self) -> &str;
+    fn url(&self) -> &str;
+    /// type==1 即 AI 字幕（lan 形如 ai-zh/ai-en）
+    fn is_ai(&self) -> bool;
+}
+
+impl SubtitleTrackLike for bpi_rs::video::player::SubtitleItem {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn lan(&self) -> &str {
+        &self.lan
+    }
+    fn lan_doc(&self) -> &str {
+        &self.lan_doc
+    }
+    fn url(&self) -> &str {
+        &self.subtitle_url
+    }
+    fn is_ai(&self) -> bool {
+        self.subtitle_type == 1
+    }
+}
+
+impl SubtitleTrackLike for bpi_rs::danmaku::DanmakuViewSubtitleItem {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn lan(&self) -> &str {
+        &self.lan
+    }
+    fn lan_doc(&self) -> &str {
+        &self.lan_doc
+    }
+    fn url(&self) -> &str {
+        &self.subtitle_url
+    }
+    fn is_ai(&self) -> bool {
+        self.subtitle_type == 1
+    }
+}
+
+/// 拉取字幕轨道列表（PiliPlus 式：登录走播放信息接口，未登录回退弹幕 dmView）。
+///
+/// AI 字幕没有独立接口——它就是字幕列表里 `type==1` 的普通条目（与 CC/普通
+/// 字幕同列表返回），`lan_doc` 追加"（AI）"标记区分。
+pub fn subtitle_tracks(bvid: &str, cid: u64) -> Result<Vec<SubtitleTrackModel>, String> {
+    let service = Service::get();
+    service.block_on(async {
+        let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
+        let cid = Cid::new(cid).map_err(|e| e.to_string())?;
+        // 优先播放信息接口（登录时 subtitle.subtitles 完整）
+        if let Ok(info) = service
+            .client()
+            .video()
+            .player_info_v2(VideoPlayerInfoParams::from_bvid(bvid.clone(), cid.clone()))
+            .await
+        {
+            if let Some(sub) = info.subtitle
+                && !sub.subtitles.is_empty()
+            {
+                return Ok(sub.subtitles.iter().map(to_track).collect());
+            }
+        }
+        // 未登录回退：弹幕 dmView 的 subtitle 轨道
+        let view = service
+            .client()
+            .danmaku()
+            .dm_view(DanmakuViewParams::new(1, cid.get()).map_err(|e| e.to_string())?)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(view
+            .subtitle
+            .map(|sub| sub.subtitles.iter().map(to_track).collect())
+            .unwrap_or_default())
+    })
+}
+
+/// 轨道项 → UI 模型（type==1 即 AI 字幕，lan_doc 追加"（AI）"标记）
+fn to_track<T: SubtitleTrackLike>(s: &T) -> SubtitleTrackModel {
+    let is_ai = s.is_ai();
+    SubtitleTrackModel {
+        id: s.id(),
+        lan: s.lan().to_string(),
+        lan_doc: if is_ai {
+            format!("{}（AI）", s.lan_doc())
+        } else {
+            s.lan_doc().to_string()
+        },
+        url: s.url().to_string(),
+        is_ai,
+    }
+}
+
+/// 下载字幕正文并渲染为 WEBVTT 文本（调用方写临时 .vtt 文件供 Erika 加载）
+pub fn subtitle_vtt(url: &str) -> Result<String, String> {
+    let service = Service::get();
+    service.block_on(async {
+        let content = service
+            .client()
+            .video()
+            .subtitle(SubtitleParams::new(url).map_err(|e| e.to_string())?)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(content.render_vtt())
     })
 }
 
@@ -207,53 +651,91 @@ pub fn danmaku_timeline(cid: u64) -> Result<DanmakuTimeline, String> {
     })
 }
 
-/// MP4 直链请求：返回 (CDN替换URL, 原始URL, 实际 qn)。
+/// 把拉流错误转成对用户友好的中文原因，并写入诊断日志。
+///
+/// 语义优先分级：登录 → 大会员 → 风控 → 权限 → 网络，末位兜底业务码。
+/// 区分这些场景才能给用户可操作的提示（如"切换网络"或"登录后播放"）。
+fn friendly_play_error(e: &bpi_rs::BpiError, prefix: &str) -> String {
+    let detail = match e.semantic_error() {
+        Some("requires_login") => "需要登录后播放",
+        Some("requires_vip") => "该画质/视频需要大会员",
+        Some("risk_control") => "触发风控限流，请稍后重试或切换网络",
+        Some("permission_denied") => "无权播放该视频",
+        Some(sem) => return format!("{prefix}：{sem} (code={})", e.code().unwrap_or_default()),
+        None => {
+            if e.category() == ErrorCategory::Network {
+                "网络异常，请检查网络连接"
+            } else {
+                return format!("{prefix}：接口错误 (code={})", e.code().unwrap_or_default());
+            }
+        }
+    };
+    crate::diag(format!(
+        "[play_url] {prefix} {} (code={})",
+        detail,
+        e.code().unwrap_or_default()
+    ));
+    format!("{prefix}：{detail}")
+}
+
+/// MP4 直链请求：返回 (CDN替换URL, 原始URL, 实际 qn, 失败原因)。
 ///
 /// DASH 双流任一缺失（无 DASH/音频流）时的单文件兜底。
 /// 服务端按账号权限对 qn 降级，返回的 `quality` 即实际生效画质。
+///
+/// 失败时按 80 → 64 → 32 降级重试（高画质可能因权限/风控被拒，低档
+/// 更稳），全部失败返回 (None, None, 0, Some(原因))，原因供 UI 提示。
 async fn fetch_mp4_url(
     service: &Service,
     bvid: &Bvid,
     cid: u64,
     qn: u64,
-) -> (Option<String>, Option<String>, u64) {
+) -> (Option<String>, Option<String>, u64, Option<String>) {
     let cid = match Cid::new(cid) {
         Ok(c) => c,
-        Err(_) => return (None, None, 0),
+        Err(e) => return (None, None, 0, Some(format!("cid 非法: {e}"))),
     };
     // fourk 解锁 4K 请求位；qn 超限时服务端自动降级到可用档位。
     // fnval=1 强制返回 durl（MP4 直链）——不设 fnval 时 B 站可能返回
     // DASH 结构（durl 为空），MP4 兜底会拿到空地址。
-    let params = VideoPlayUrlParams::from_bvid(bvid.clone(), cid)
-        .quality(qn)
-        .format_flags(1)
-        .fourk(true);
-    match service.client().video().play_url(params).await {
-        Ok(data) => {
-            let raw = data.durl.and_then(|mut d| {
-                if d.is_empty() {
-                    eprintln!(
-                        "[play_url] MP4 兜底无 durl bvid={} cid={} qn={qn}",
-                        bvid.as_str(),
-                        cid.get()
-                    );
-                    None
-                } else {
-                    Some(d.remove(0).url)
+    let mut last_err: Option<String> = None;
+    for q in [qn, 80, 64, 32] {
+        let params = VideoPlayUrlParams::from_bvid(bvid.clone(), cid.clone())
+            .quality(q)
+            .format_flags(1)
+            .fourk(true);
+        match service.client().video().play_url(params).await {
+            Ok(data) => {
+                let raw = data.durl.and_then(|mut d| {
+                    if d.is_empty() {
+                        None
+                    } else {
+                        Some(d.remove(0).url)
+                    }
+                });
+                if let Some(raw) = raw {
+                    return (Some(apply_cdn(&raw)), Some(raw), data.quality, None);
                 }
-            });
-            let url = raw.as_deref().map(apply_cdn);
-            (url, raw, data.quality)
-        }
-        Err(e) => {
-            eprintln!(
-                "[play_url] MP4 兜底失败 bvid={} cid={} qn={qn}: {e}",
-                bvid.as_str(),
-                cid.get()
-            );
-            (None, None, 0)
+                let msg = format!("MP4 兜底无 durl（fnval=1 未返回直链 qn={q}）");
+                crate::diag(format!(
+                    "[play_url] {msg} bvid={} cid={}",
+                    bvid.as_str(),
+                    cid.get()
+                ));
+                last_err = Some(msg);
+            }
+            Err(e) => {
+                let msg = friendly_play_error(&e, "MP4 直链获取失败");
+                crate::diag(format!(
+                    "[play_url] MP4 兜底失败 bvid={} cid={} qn={q}: {e}",
+                    bvid.as_str(),
+                    cid.get()
+                ));
+                last_err = Some(msg);
+            }
         }
     }
+    (None, None, 0, last_err)
 }
 
 /// 按 qn 拉取可播放流：一次 DASH 请求（fnval=16+fourk）取流与完整画质
@@ -356,28 +838,61 @@ async fn fetch_play_stream(
             if let Some(url) = audio_url {
                 stream.dash_audio = Some(url);
             }
+            // DASH 双流任一缺失：记录原因，供 MP4 兜底仍失败时提示用户
+            if stream.dash_video.is_none() || stream.dash_audio.is_none() {
+                let missing = match (stream.dash_video.is_none(), stream.dash_audio.is_none()) {
+                    (true, true) => "视频/音频流均缺失",
+                    (true, false) => "视频流缺失",
+                    (false, true) => "音频流缺失",
+                    (false, false) => unreachable!("guard 已排除双流齐全"),
+                };
+                crate::diag(format!(
+                    "[play_url] DASH 不完整 bvid={} cid={} qn={qn}: {missing}",
+                    bvid.as_str(),
+                    cid.get()
+                ));
+                stream.error = Some(missing.to_string());
+            }
             } else {
-                eprintln!(
+                crate::diag(format!(
                     "[play_url] DASH 无流数据 bvid={} cid={} qn={qn}",
                     bvid.as_str(),
                     cid.get()
-                );
+                ));
+                stream.error = Some("DASH 未返回流数据".to_string());
             }
         }
         Err(e) => {
-            eprintln!(
+            let msg = friendly_play_error(&e, "DASH 拉流失败");
+            crate::diag(format!(
                 "[play_url] DASH 拉流失败 bvid={} cid={} qn={qn}: {e}",
                 bvid.as_str(),
                 cid.get()
-            );
+            ));
+            stream.error = Some(msg);
         }
     }
     // MP4 兜底：DASH 双流任一缺失（无 DASH/音频流）时提供单文件直链
-    let (mp4, raw_mp4, mp4_qn) = fetch_mp4_url(service, bvid, cid.get(), qn).await;
+    let (mp4, raw_mp4, mp4_qn, mp4_err) = fetch_mp4_url(service, bvid, cid.get(), qn).await;
     stream.mp4 = mp4;
     stream.raw_mp4 = raw_mp4;
     if stream.actual_qn == 0 {
         stream.actual_qn = mp4_qn;
+    }
+    // 双路（DASH + MP4）全无 → 汇总原因，UI 据此展示可操作提示
+    if stream.dash_video.is_none() && stream.dash_audio.is_none() && stream.mp4.is_none() {
+        let reason = match (stream.error.take(), mp4_err) {
+            (Some(dash), Some(mp4)) => format!("{dash}；{mp4}"),
+            (Some(dash), None) => dash,
+            (None, Some(mp4)) => mp4,
+            (None, None) => "未获取到任何播放地址".to_string(),
+        };
+        crate::diag(format!(
+            "[play_url] 最终无播放地址 bvid={} cid={} qn={qn}: {reason}",
+            bvid.as_str(),
+            cid.get()
+        ));
+        stream.error = Some(reason);
     }
     (stream, qualities)
 }
@@ -505,8 +1020,10 @@ pub fn video_relation(bvid: &str) -> Result<bpi_rs::video::VideoRelationStatus, 
 pub fn like_video(bvid: &str, like: bool) -> Result<(), String> {
     let service = Service::get();
     service.block_on(async {
-        let params = VideoLikeParams::from_bvid(bvid, if like { 1 } else { 0 })
-            .map_err(|e| e.to_string())?;
+        // bpi-rs 语义：1=点赞、2=取消（内部映射 APP 0/1）。传 0 会被
+        // validate_like_action 拒绝（"value must be 1 or 2"）→ 取消赞必然失败。
+        let val = if like { 1 } else { 2 };
+        let params = VideoLikeParams::from_bvid(bvid, val).map_err(|e| e.to_string())?;
         service
             .client()
             .video()

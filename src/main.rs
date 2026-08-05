@@ -5,6 +5,7 @@
 
 mod app;
 mod cdn;
+mod danmaku_settings;
 mod img_cache;
 mod live_window;
 mod model;
@@ -12,6 +13,7 @@ mod player;
 mod player_window;
 mod qr;
 mod service;
+mod subtitle_settings;
 mod ui;
 
 use windows_reactor::*;
@@ -89,6 +91,13 @@ fn main() -> windows_core::Result<()> {
     // 必须在任何 Erika HttpRangeSource 创建前设置（main 单线程阶段安全）。
     unsafe {
         std::env::set_var("ERIKA_HTTP_READAHEAD_BYTES", "33554432");
+        // HTTP 预取诊断：B站源下载慢（缓冲建立不起来）排查时开启，写
+        // %TEMP%\erika_http_trace.jsonl（prefetch start/join/timeout 明细）。
+        std::env::set_var("ERIKA_HTTP_TRACE", "1");
+        std::env::set_var(
+            "ERIKA_HTTP_TRACE_FILE",
+            std::env::temp_dir().join("erika_http_trace.jsonl"),
+        );
     }
     service::Service::init();
     // 封面图片磁盘缓存：建目录 + 启动清理过期文件（使用过程中保留）
@@ -112,7 +121,7 @@ fn main() -> windows_core::Result<()> {
             // 不设置 backdrop（无背景材质）
         }
         _ => {
-            app = app.backdrop(Backdrop::Mica);
+            app = app.backdrop(Backdrop::Acrylic);
         }
     }
     app.render(app::app)

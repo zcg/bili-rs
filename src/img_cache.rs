@@ -73,22 +73,38 @@ fn path_for(url: &str) -> PathBuf {
     cache_dir().join(file_name(url))
 }
 
+/// 协议相对 URL 归一化：B 站搜索等接口返回 `//i0.hdslb.com/...`（缺 scheme），
+/// WinUI `Image.UriSource` 要求绝对 URI，直接设置报 0x80070057「不是有效绝对 URI」
+/// （reactor set_prop 失败 + 图片裂 + WinUI 内部 stowed exception 风险）。
+/// 统一补 `https:`（hdslb.com 支持 HTTPS）。其余 URL 原样返回。
+fn normalize_cover_url(url: &str) -> Cow<'_, str> {
+    let t = url.trim();
+    if t.starts_with("//") {
+        Cow::Owned(format!("https:{t}"))
+    } else {
+        Cow::Borrowed(t)
+    }
+}
+
 /// 追加 B 站图片 CDN 缩略图参数，让服务端按目标尺寸降采样（PiliPlus 借鉴）。
 /// 仅对 hdslb.com 域名位图 URL 生效（官方支持 `@w_h_1c.webp` 参数）；
 /// 其余 URL（动态图、非 CDN 图）原样返回，安全回落。
 /// 剥离已有 `@...` 参数后追加 `@480w_270h_1c.webp`：480 宽与 Image.decode_width(480)
 /// 一致（显示 ~240-256 DIP，2 倍清晰度足够），下载体积比全尺寸原图小约 6 倍。
 /// 注意：转换后 URL 作为缓存 key，播放窗口等不走 local_uri 的路径不受影响。
+/// 输入先经 [`normalize_cover_url`] 补全 scheme —— 缓存 key、下载 URL、本地
+/// 文件路径三处必须一致，否则协议相对封面下载失败、local_uri 永远不命中。
 fn thumbnail_url(url: &str) -> Cow<'_, str> {
-    let is_hdslb = url.contains("hdslb.com");
+    let url = normalize_cover_url(url);
     let lower = url.to_ascii_lowercase();
+    let is_hdslb = url.contains("hdslb.com");
     let is_bitmap = [".jpg", ".jpeg", ".png", ".webp", ".gif"]
         .iter()
         .any(|e| lower.contains(e));
     if !is_hdslb || !is_bitmap {
-        return Cow::Borrowed(url);
+        return url;
     }
-    let base = url.split_once('@').map_or(url, |(b, _)| b);
+    let base = url.split_once('@').map_or(url.as_ref(), |(b, _)| b);
     Cow::Owned(format!("{base}@480w_270h_1c.webp"))
 }
 
@@ -108,6 +124,14 @@ pub fn local_uri(url: &str) -> Option<String> {
     };
     cache.lock().unwrap().insert(key, result.clone());
     result
+}
+
+/// 封面显示 URI：本地缓存命中 → `file://`（秒开）；未命中 → 归一化网络 URL
+/// （补全 scheme，WinUI Image 可用）。UI 渲染统一用这个，替代
+/// `local_uri(url).unwrap_or_else(|| url)`——协议相对 `//i0...` 直接回落原值
+/// 会被 Image 拒收（0x80070057）。
+pub fn display_uri(url: &str) -> String {
+    local_uri(url).unwrap_or_else(|| normalize_cover_url(url).into_owned())
 }
 
 /// 后台线程并发下载缺失封面到缓存（默认 6 并发）。主线程调用，收集后立即返回。

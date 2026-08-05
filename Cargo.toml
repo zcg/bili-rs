@@ -28,6 +28,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
 ] }
 url = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # --- QR 扫码登录（二维码渲染 → PNG） ---
@@ -35,8 +36,9 @@ qrcode = { version = "0.14", default-features = false, features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 # --- Player kernel (Erika, native deps built via xtask) ---
-# libass 字幕栈未构建（--all），默认 feature 关闭；字幕后续需要时再开。
-erika = { path = "D:/Projects/Erika/crates/erika", default-features = false }
+# libass 字幕渲染栈：需先 `cargo run -p xtask -- deps build --all` 构建
+# libass/harfbuzz/freetype/fribidi 四个 native 库，再开启 libass feature。
+erika = { path = "D:/Projects/Erika/crates/erika", default-features = false, features = ["libass"] }
 jiff = "0.2.35"
 
 [build-dependencies]

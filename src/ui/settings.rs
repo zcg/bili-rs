@@ -60,7 +60,6 @@ pub fn settings_ui(
     testing: bool,
     on_select: impl Fn(String) + Clone + 'static,
     on_test: impl Fn() + Clone + 'static,
-    on_back: impl Fn() + Clone + 'static,
     backdrop: BackdropOption,
     on_backdrop: impl Fn(BackdropOption) + Clone + 'static,
     on_decode: impl Fn(String) + Clone + 'static,
@@ -109,12 +108,8 @@ pub fn settings_ui(
     }
 
     vstack((
-        // 返回 + 标题
-        hstack((
-            button("← 返回").on_click(on_back),
-            title("设置").font_size(18.0),
-        ))
-        .spacing(12.0),
+        // 标题（返回按钮已移除：左侧导航栏可直接切回，返回按钮无意义）
+        title("设置").font_size(18.0),
         // 解码模式
         section_title("解码模式"),
         hstack((

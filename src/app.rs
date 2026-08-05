@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use windows_reactor::*;
 
 use crate::model::{
-    FavFolderModel, FavVideoModel, FeedItem, HistoryItemModel, LiveRoomItem, SearchResultItem,
-    ToViewItemModel,
+    CategorySearchItem, FavFolderModel, FavVideoModel, FeedItem, HistoryItemModel, LiveAreaTab,
+    LiveRoomItem, SearchKind, ToViewItemModel,
 };
 use crate::player_window;
 use crate::service;
@@ -92,12 +92,12 @@ fn backdrop_from_name(name: &str) -> ui::settings::BackdropOption {
         "mica_alt" => ui::settings::BackdropOption::MicaAlt,
         "acrylic" => ui::settings::BackdropOption::Acrylic,
         "none" => ui::settings::BackdropOption::None,
-        _ => ui::settings::BackdropOption::Mica,
+        _ => ui::settings::BackdropOption::Acrylic,
     }
 }
 
 /// 页面路由（无 Detail——详情在独立播放窗口）
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 enum Route {
     Home,
     Search(String),
@@ -106,6 +106,14 @@ enum Route {
     Settings,
 }
 
+/// 独立 FPS 覆盖层组件：内部持有 fps 状态 + 1s 计时器。
+///
+/// ⚠️ 已移除（2026-08）：任何 set_state 都触发全局 request_render →
+/// `render_once_inner` 每次重新调用根渲染回调 app()（engine.rs），子组件
+/// 隔离只保证「UI 更新收敛在子树」，拦不住「app() 函数体每秒重跑 + 全树
+/// reconcile」。fps 的每秒 set_fps 成为搜索页持续重渲染的唯一来源，干扰
+/// 微信输入法 TSF 组合。移除以做排除实验；如需 fps 显示，须走不触发
+/// request_render 的通道（直接更新控件 Text，不经 reactor state）。
 pub fn app(cx: &mut RenderCx) -> Element {
     // 渲染耗时测量（resize 卡顿定位）：Drop 时累计，每秒输出 [perf] 行
     let _render_perf = RenderPerfGuard::new();
@@ -190,19 +198,30 @@ pub fn app(cx: &mut RenderCx) -> Element {
 
     // 搜索数据（keyword 驱动；切走再切回保留上次结果）
     let search_keyword = cx.use_state(String::new());
-    let search_items = cx.use_ref(Arc::new(Mutex::new(Vec::<SearchResultItem>::new())));
+    // 搜索输入框当前文本（受控；独立于已提交 keyword，输入只更新本 state，
+    // 提交（按钮）才触发网络搜索。不再用 NavigationView AutoSuggestBox：
+    // 顶栏位置怪 + 每字符触发 mutation 重渲染打断 IME 中文合成）。
+    let search_input = cx.use_state(String::new());
+    let search_items = cx.use_ref(Arc::new(Mutex::new(Vec::<CategorySearchItem>::new())));
     let search_total = cx.use_ref(Arc::new(Mutex::new(0u64)));
     let search_error = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
     let search_page = cx.use_state(1u32);
+    // 分页跳转标记：分页栏点击 = true（清空替换当前结果），滚动加载 = false（追加）
+    let search_replace = cx.use_ref(Arc::new(Mutex::new(false)));
     let (search_mutation, search_trigger) = cx.use_mutation::<()>();
     // 搜索加载中共享状态（on_view_changed 动态读，防滚动触底连发分页）
     let search_loading = cx.use_ref(Arc::new(Mutex::new(false)));
+    // 搜索分类 tab（当前选中；切换时重置分页重拉）
+    let search_kind = cx.use_state(SearchKind::Video);
+    // 热搜词（应用启动拉一次：搜索首页热搜榜 + 搜索页热搜条）
+    let search_hot = cx.use_ref(Arc::new(Mutex::new(Vec::<(String, u64)>::new())));
+    let (_hot_mutation, hot_trigger) = cx.use_mutation::<()>();
 
     // 登录：弹窗开关 + 登录态（从持久化 cookie 恢复）
     let login_open = cx.use_state(false);
     let logged_in = cx.use_state(crate::service::auth::is_logged_in());
 
-    // ===== 直播页（推荐列表 + 直播间详情，fire 通道同首页）=====
+    // ===== 直播页（分区 tab 列表 + 虚拟化网格，fire 通道同首页）=====
     let live_rooms = cx.use_ref(Arc::new(Mutex::new(Vec::<LiveRoomItem>::new())));
     let live_error = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
     // 首屏是否已加载（防切走再切回重复拉列表）
@@ -210,7 +229,26 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let (_live_mutation, live_trigger) = cx.use_mutation::<()>();
     // 封面缓存完成信号（下载完 → fire → 重渲染切本地 file:// URI）
     let (_live_cover_mutation, live_cover_trigger) = cx.use_mutation::<()>();
-    let live_hover = cx.use_state(None::<usize>);
+    // hover 用 room_id（Option<u64>）而非全局索引：索引随虚拟窗口平移/滑窗
+    // 变化会失效，room_id 稳定 → 卡片事件回调可安全按 room_id 缓存复用（同首页 bvid）。
+    let live_hover = cx.use_state(None::<u64>);
+    // 直播父分区 tab（懒加载一次；成功才置 loaded——拉取失败可重试）
+    let live_tabs = cx.use_ref(Arc::new(Mutex::new(Vec::<LiveAreaTab>::new())));
+    let live_tabs_loaded = cx.use_ref(Arc::new(Mutex::new(false)));
+    // 当前选中 tab（0 = 推荐，>0 = 父分区 id）；共享槽供 fire 闭包读取
+    let live_cur = cx.use_state(0i32);
+    let live_cur_ref = cx.use_ref(Arc::new(Mutex::new(0i32)));
+    // 当前分区已加载页码 + 是否还有更多（每页 20 条，滚动触底 +1 追加）
+    let live_page = cx.use_ref(Arc::new(Mutex::new(1u32)));
+    let live_has_more = cx.use_ref(Arc::new(Mutex::new(true)));
+    // 加载中标志（fire 防连发 + 滚动触底防连发）
+    let live_loading = cx.use_ref(Arc::new(Mutex::new(false)));
+    // 直播虚拟化滚动：state 值驱动重渲染（on_view_changed 写回 live_scroll）
+    let live_scroll = cx.use_state(0.0);
+    // 直播卡片事件回调缓存（key = room_id，同首页 home_handlers）
+    let live_handlers = cx.use_ref(Arc::new(Mutex::new(
+        std::collections::HashMap::<u64, ui::live::LiveHandlers>::new(),
+    )));
 
     // ===== 页面组件 hooks（固定序列）=====
     // 路由切换时 app() 的 match 只改变"渲染哪个页面"，不改变 hook 槽位。
@@ -266,9 +304,6 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let (cdn_mutation, cdn_trigger) = cx.use_mutation::<()>();
     // 背景材质（从持久化恢复）
     let backdrop = cx.use_state(backdrop_from_name(&crate::cdn::backdrop_name()));
-    // FPS 面板（诊断主窗口流畅度）
-    // FPS 面板（诊断主窗口流畅度）
-    let fps_text = cx.use_state("UI -- fps".to_string());
     // Rendering revoker 持有（丢弃即注销事件）
     let rendering = cx.use_ref::<Option<Rendering>>(None);
 
@@ -388,34 +423,78 @@ pub fn app(cx: &mut RenderCx) -> Element {
         }
     });
 
-    // 直播列表统一 fire 通道：拉取推荐 → 后台并发缓存封面（完成后 fire 触发
-    // 重渲染切本地 file:// URI）→ 填充列表。
+    // 直播统一 fire 通道：按当前 tab 拉取列表 → 后台并发缓存封面（完成后 fire
+    // 触发重渲染切本地 file:// URI）→ 填充列表。cur==0 走推荐（一次拉多页）；
+    // cur>0 走分区接口（每页 20 条，page==1 替换、>1 追加去重）。
     let fire_live: std::rc::Rc<dyn Fn()> = std::rc::Rc::new({
         let rooms = live_rooms.borrow().clone();
         let err = live_error.borrow().clone();
         let trig = live_trigger.clone();
         let ctrig = live_cover_trigger.clone();
+        let cur_ref = live_cur_ref.borrow().clone();
+        let page_ref = live_page.borrow().clone();
+        let has_more = live_has_more.borrow().clone();
+        let loading = live_loading.borrow().clone();
         move || {
             let rooms = rooms.clone();
             let err = err.clone();
             let trig = trig.clone();
             let ctrig = ctrig.clone();
-            trig.fire(move || match service::live::live_recommend() {
-                Ok(list) => {
-                    crate::img_cache::ensure_cached_with(
-                        list.iter().map(|it| it.cover.clone()).collect(),
-                        Some(Box::new(move || {
-                            let t = ctrig.clone();
-                            t.fire(|| Ok(()));
-                        })),
-                    );
-                    *rooms.lock().unwrap() = list;
-                    *err.lock().unwrap() = None;
-                    Ok(())
-                }
-                Err(e) => {
-                    *err.lock().unwrap() = Some(e.clone());
-                    Err(e)
+            let cur_ref = cur_ref.clone();
+            let page_ref = page_ref.clone();
+            let has_more = has_more.clone();
+            let loading = loading.clone();
+            if *loading.lock().unwrap() {
+                return; // 加载中防连发
+            }
+            *loading.lock().unwrap() = true;
+            let cur = *cur_ref.lock().unwrap();
+            let page = *page_ref.lock().unwrap();
+            trig.fire(move || {
+                let result = if cur == 0 {
+                    service::live::live_recommend()
+                } else {
+                    service::live::live_room_by_area(cur, page)
+                };
+                *loading.lock().unwrap() = false;
+                match result {
+                    Ok(list) => {
+                        // 首屏空列表（真 0 条分区，如深夜无人播的购物区）：
+                        // 置空态文案让 UI 退出"正在加载"转圈分支——否则 items 空
+                        // + error None 永远显示加载中（用户反馈"分区一直转圈"）。
+                        if page == 1 && list.is_empty() {
+                            *err.lock().unwrap() = Some("该分区暂无直播".to_string());
+                        } else {
+                            *err.lock().unwrap() = None;
+                        }
+                        crate::img_cache::ensure_cached_with(
+                            list.iter().map(|it| it.cover.clone()).collect(),
+                            Some(Box::new(move || {
+                                let t = ctrig.clone();
+                                t.fire(|| Ok(()));
+                            })),
+                        );
+                        // 先算"是否还有更多"（list 随后被移动进列表）
+                        let has_more_next = cur != 0 && list.len() >= 20;
+                        let mut g = rooms.lock().unwrap();
+                        if page == 1 {
+                            *g = list;
+                        } else {
+                            // 滚动分页追加，按 room_id 去重（分区流跨页可能重复）
+                            for item in &list {
+                                if !g.iter().any(|x| x.room_id == item.room_id) {
+                                    g.push(item.clone());
+                                }
+                            }
+                        }
+                        drop(g);
+                        *has_more.lock().unwrap() = has_more_next;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        *err.lock().unwrap() = Some(e.clone());
+                        Err(e)
+                    }
                 }
             });
         }
@@ -435,6 +514,28 @@ pub fn app(cx: &mut RenderCx) -> Element {
             }
             *init.lock().unwrap() = true;
             fire();
+        }
+    });
+
+    // 直播父分区 tab 懒加载（仅 Route::Live 时执行；成功才置 loaded，失败可重试）
+    cx.use_effect(route.0.clone(), {
+        let route = route.0.clone();
+        let tabs = live_tabs.borrow().clone();
+        let loaded = live_tabs_loaded.borrow().clone();
+        move || {
+            if !matches!(&route, Route::Live) {
+                return;
+            }
+            if *loaded.lock().unwrap() {
+                return;
+            }
+            match service::live::live_area_list() {
+                Ok(list) => {
+                    *tabs.lock().unwrap() = list;
+                    *loaded.lock().unwrap() = true;
+                }
+                Err(e) => crate::diag(format!("[live] 分区列表拉取失败: {e}")),
+            }
         }
     });
 
@@ -474,37 +575,97 @@ pub fn app(cx: &mut RenderCx) -> Element {
         }
     });
 
-    // 搜索：keyword/page 变化时拉取（页 1 清空续传，其余追加）
-    cx.use_effect((search_keyword.0.clone(), search_page.0), {
+    // 应用启动：拉热搜（一次；失败静默，仅影响搜索框下拉/热搜条）
+    {
+        let hot = search_hot.borrow().clone();
+        let trig = hot_trigger.clone();
+        cx.use_effect((), move || {
+            let hot = hot.clone();
+            let trig = trig.clone();
+            std::thread::spawn(move || {
+                if let Ok(list) = service::video::search_hotwords() {
+                    *hot.lock().unwrap() = list;
+                }
+                trig.fire(|| Ok(()));
+            });
+        });
+    }
+
+    // 搜索：keyword/page/分类变化时拉取（页 1 清空续传，其余追加）
+    // ⚠️ 网络请求必须在后台线程跑：搜索接口带 WBI 签名，偶尔慢（数秒）。
+    // 原来在 trig.fire 闭包内同步执行 → 提交"rust"后 UI 主线程阻塞 ~18s，
+    // 用户看到"卡住不动"，XAML 文本输入管道超时 → stowed exception 崩溃
+    // （WER 异常 88000fa8）。热搜榜（search_hotwords）就是 thread::spawn +
+    // fire 的正确范例，照抄。线程化引入"过期响应覆盖新结果"竞态：翻页/换词
+    // 时旧请求可能后完成 → 用请求序号丢弃非最新响应。
+    static SEARCH_REQ_SEQ: AtomicU64 = AtomicU64::new(0);
+    cx.use_effect((search_keyword.0.clone(), search_page.0, search_kind.0), {
         let kw = search_keyword.0.clone();
+        let kind = search_kind.0;
         let items = search_items.borrow().clone();
         let total = search_total.borrow().clone();
         let err = search_error.borrow().clone();
         let trigger = search_trigger.clone();
+        // 进入 effect 时快照页码（deps 含 page，page 变 → effect 重建 → 新快照）
+        let page = search_page.0;
+        // 分页跳转标记：goto 置 true → 清空替换；load_more 置 false → 追加
+        let replace_flag = search_replace.borrow().clone();
         move || {
             if kw.is_empty() {
                 return;
             }
+            let replace = *replace_flag.lock().unwrap();
             let kw2 = kw.clone();
+            let kind2 = kind;
             let items2 = items.clone();
             let total2 = total.clone();
             let err2 = err.clone();
             let trig = trigger.clone();
-            // 封面下载完成触发重渲染用的独立 trigger 副本（与主流程 trig 分离，
-            // 内层闭包 move 捕获 cover_trig，避免借用 trig 逃逸）
-            let cover_trig = trigger.clone();
-            trig.fire(move || {
-                match service::video::search_videos(&kw2, search_page.0) {
+            let seq = SEARCH_REQ_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            std::thread::spawn(move || {
+                crate::diag(format!(
+                    "[search] bg start seq={seq} kw=\"{kw2}\" p{page} kind={kind2:?}"
+                ));
+                // catch_unwind：后台线程 panic 不再杀进程（Rust panic 若跨 FFI
+                // 边界会以 stowed exception 崩溃），捕获记录后返回，UI 保持可用。
+                let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    service::video::search_by_kind(kind2, &kw2, page)
+                }));
+                let result = match guarded {
+                    Ok(r) => r,
+                    Err(payload) => {
+                        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                            s.to_string()
+                        } else if let Some(s) = payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            "unknown panic".into()
+                        };
+                        crate::diag(format!("[search] bg PANIC seq={seq}: {msg}"));
+                        return;
+                    }
+                };
+                match result {
                     Ok((list, t)) => {
+                        crate::diag(format!(
+                            "[search] bg resp ok seq={seq} {} items",
+                            list.len()
+                        ));
                         // 后台预下载本页封面到磁盘缓存（复用 img_cache：下次渲染
-                        // local_uri 命中直接读本地文件，避免重复网络下载 + 每次渲染 stat）
+                        // local_uri 命中直接读本地文件，避免重复网络下载 + 每次渲染 stat）。
+                        // on_done 在后台线程 fire，只触发一次重渲染，无副作用。
                         let covers: Vec<String> = list.iter().map(|it| it.cover.clone()).collect();
+                        let ctrig = trig.clone();
                         crate::img_cache::ensure_cached_with(covers, Some(Box::new(move || {
-                            let t = cover_trig.clone();
+                            let t = ctrig.clone();
                             t.fire(|| Ok(()));
                         })));
+                        // 期间用户又发起新搜索/翻页（序号已递增）→ 丢弃本次过期结果
+                        if SEARCH_REQ_SEQ.load(Ordering::Relaxed) != seq {
+                            return;
+                        }
                         let mut guard = items2.lock().unwrap();
-                        if search_page.0 == 1 {
+                        if replace || page == 1 {
                             *guard = list;
                         } else {
                             guard.extend(list);
@@ -521,11 +682,15 @@ pub fn app(cx: &mut RenderCx) -> Element {
                         drop(guard);
                         *total2.lock().unwrap() = t;
                         *err2.lock().unwrap() = None;
-                        Ok(())
+                        trig.fire(|| Ok(()));
                     }
                     Err(e) => {
+                        if SEARCH_REQ_SEQ.load(Ordering::Relaxed) != seq {
+                            return;
+                        }
+                        crate::diag(format!("[search] bg resp err seq={seq} {e:?}"));
                         *err2.lock().unwrap() = Some(e.clone());
-                        Err(e)
+                        trig.fire(|| Err(e));
                     }
                 }
             });
@@ -655,24 +820,22 @@ pub fn app(cx: &mut RenderCx) -> Element {
         }
     });
 
-    // 每秒刷新主窗口 FPS（use_ref 持有，随组件销毁释放）
-    let fps_timer = cx.use_ref::<Option<DispatcherTimer>>(None);
-    cx.use_effect((), {
-        let fps_timer = fps_timer.clone();
-        let set_fps = fps_text.1.clone();
-        move || {
-            if let Ok(t) = DispatcherTimer::new(Duration::from_secs(1), move || {
-                static LAST: AtomicU64 = AtomicU64::new(0);
-                let frames = MAIN_UI_FRAMES.load(Ordering::Relaxed);
-                let fps = frames.saturating_sub(LAST.swap(frames, Ordering::Relaxed));
-                set_fps.call(format!("UI {fps} fps"));
-            }) {
-                *fps_timer.borrow_mut() = Some(t);
-            }
-        }
-    });
-
     // ===================== 渲染 =====================
+    // 路由诊断（节流 500ms）：确认当前渲染页面 + 搜索状态，定位"首页重影搜索内容"
+    {
+        static ROUTE_LOG_AT_MS: AtomicU64 = AtomicU64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if now.saturating_sub(ROUTE_LOG_AT_MS.load(Ordering::Relaxed)) >= 500 {
+            ROUTE_LOG_AT_MS.store(now, Ordering::Relaxed);
+            crate::diag(format!(
+                "[route] {:?} kw={:?} input={:?}",
+                route.0, search_keyword.0, search_input.0
+            ));
+        }
+    }
     let selected_tag = match &route.0 {
         Route::Home => "home",
         Route::Search(_) => "search",
@@ -753,7 +916,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     h
                 }
             };
-            grid((ui::home::home_ui(
+            let feed_grid: Element = grid((ui::home::home_ui(
                 cols,
                 cover_height,
                 &feed_items,
@@ -797,12 +960,12 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 home_hover.0,
                 home_card_handlers,
             ),))
-            // Star 行显式撑满 NavigationView 内容区：scroll_viewer 高度=
-            // 视口高度，内容超出才可滚动分页（不依赖 grid 默认 Auto 行）
             .columns([GridLength::STAR])
             .rows([GridLength::STAR])
-            .with_key("page:home")
-            .into()
+            .into();
+            // 首页 = 纯推荐流（用户要求回归：顶部不再常驻搜索栏，搜索入口走
+            // 导航栏「搜索」项 → 搜索页）。feed_grid 内层已是 grid 单 cell 填满。
+            feed_grid.with_key("page:home").into()
         }
         Route::Search(keyword) => {
             // 同步当前加载态到共享 Arc（search_ui 滚动回调动态读取，防分页连发）
@@ -811,55 +974,235 @@ pub fn app(cx: &mut RenderCx) -> Element {
             // 渲染路径持锁传引用（hover/加载重渲染不 clone 结果列表）
             let search_items_ref = search_items.borrow();
             let search_items_guard = search_items_ref.lock().unwrap();
-            vstack((group(vec![ui::search::search_ui(
+            crate::diag(format!(
+                "[render] Search START kw={keyword:?} items={} mut_loading={} err={}",
+                search_items_guard.len(),
+                matches!(&search_mutation, MutationState::Loading),
+                search_error.borrow().lock().unwrap().is_some(),
+            ));
+            let search_page_el: Element = vstack((group(vec![ui::search::search_ui(
                 keyword.clone(),
+                // 输入框初始 value（非受控：用户输入不回流此 state，tree value 恒定
+                // → reconcile 不 SetText → 不打断 IME 组合）
+                search_input.0.clone(),
+                {
+                    // 输入变化：仅更新本地 state（不触发网络，避免打断 IME 中文）
+                    let set_input = search_input.1.clone();
+                    move |s: String| set_input.call(s)
+                },
+                {
+                    // 提交搜索：推历史、回写关键词、重置分页、跳搜索页。
+                    // 注意：绝不 set_input 回写搜索栏 value！TextBox 渲染 SetText
+                    // 会打断正在进行的 IME 组合（微信输入法打中文时点按钮/热词 →
+                    // WinRT stowed exception 崩溃，WER 异常 88000fa8，加载模块
+                    // msctf.dll / textinputframework.dll）。搜索栏完全非受控：
+                    // tree value 恒定 → reconcile 判定无变化 → 不 SetText，
+                    // 用户输入保留在控件内部，由用户自己编辑。
+                    let set_keyword = search_keyword.1.clone();
+                    let set_page = search_page.1.clone();
+                    let set_route = route.1.clone();
+                    let trig = search_trigger.clone();
+                    move |raw: String| {
+                        let kw = raw.trim().to_string();
+                        if kw.is_empty() {
+                            return;
+                        }
+                        crate::diag(format!("[search] submit \"{kw}\""));
+                        search_history_push(&kw);
+                        // 先标记 Loading（先于 set_* 的 render 入队 → 渲染时
+                        // search_loading=true）→ ScrollViewer 复用旧 offset 触发
+                        // ViewChanged 时 on_view_changed 有连发保护，不会在无保护
+                        // 窗口反复 load_more（首页有 fire Loading 保护，搜索此前缺失）。
+                        trig.begin();
+                        set_keyword.call(kw.clone());
+                        set_page.call(1);
+                        set_route.call(Route::Search(kw));
+                    }
+                },
+                search_kind.0,
                 &search_items_guard,
                 *search_total.borrow().lock().unwrap(),
                 search_page.0,
                 search_error.borrow().lock().unwrap().clone(),
                 matches!(&search_mutation, MutationState::Loading),
                 search_loading.borrow().clone(),
-            {
-                // 点击结果 → 打开独立播放窗口
-                move |bvid: String| {
-                    player_window::open_player_window(bvid);
-                }
-            },
-            {
-                let set_page = search_page.1.clone();
-                move || {
-                    set_page.call(search_page.0 + 1);
-                }
-            },
-            search_hover.0,
-            {
-                let set = search_hover.1.clone();
-                move |h: Option<usize>| set.call(h)
-            },
-        )]),))
+                search_hot.borrow().lock().unwrap().clone(),
+                // 搜索历史（空关键词搜索首页展示）
+                search_history_cell().lock().unwrap().clone(),
+                {
+                    // 切分类 tab：重置页码 → deps(kind, page=1) 变化自动重拉；
+                    // 同步跳搜索页（首页顶部 tab 点击也进对应分类）
+                    let set_kind = search_kind.1.clone();
+                    let set_page = search_page.1.clone();
+                    let set_route = route.1.clone();
+                    let cur_kw = search_keyword.0.clone();
+                    move |k: SearchKind| {
+                        set_page.call(1);
+                        set_kind.call(k);
+                        set_route.call(Route::Search(cur_kw.clone()));
+                    }
+                },
+                {
+                    // 点击视频结果 → 打开独立播放窗口
+                    move |bvid: String| {
+                        player_window::open_player_window(bvid);
+                    }
+                },
+                {
+                    // 点击直播结果 → 弹窗播放直播间
+                    move |room_id: u64| {
+                        crate::live_window::open_live_window(room_id);
+                    }
+                },
+                {
+                    // 热搜词 / 历史点击 → 直接发起搜索。同样不回写输入框 value
+                    //（见提交分支注释：SetText 打断 IME 组合 → stowed exception 崩溃）。
+                    let set_keyword = search_keyword.1.clone();
+                    let set_page = search_page.1.clone();
+                    let set_route = route.1.clone();
+                    let trig = search_trigger.clone();
+                    move |w: String| {
+                        let kw = w.trim().to_string();
+                        if kw.is_empty() {
+                            return;
+                        }
+                        crate::diag(format!("[search] word \"{kw}\""));
+                        search_history_push(&kw);
+                        trig.begin();
+                        set_keyword.call(kw.clone());
+                        set_page.call(1);
+                        set_route.call(Route::Search(kw));
+                    }
+                },
+                {
+                    // 滚动触底加载更多：append 模式（replace=false → effect 里 extend）。
+                    let set_page = search_page.1.clone();
+                    let set_replace = search_replace.borrow().clone();
+                    move || {
+                        *set_replace.lock().unwrap() = false;
+                        set_page.call(search_page.0 + 1);
+                    }
+                },
+                {
+                    // 分页栏跳转：整页替换当前结果（replace=true → effect 里清空
+                    // 后写入，避免与旧结果拼接错位）。页码越界由 UI 按钮 enabled
+                    // 约束，这里只保下限。
+                    let set_page = search_page.1.clone();
+                    let set_replace = search_replace.borrow().clone();
+                    let trig = search_trigger.clone();
+                    move |p: u32| {
+                        crate::diag(format!("[search] goto page {p}"));
+                        *set_replace.lock().unwrap() = true;
+                        trig.begin();
+                        set_page.call(p.max(1));
+                    }
+                },
+                search_hover.0,
+                {
+                    let set = search_hover.1.clone();
+                    move |h: Option<usize>| set.call(h)
+                },
+            )]),))
         .with_key("page:search")
-        .into()
-    },
+        .into();
+            crate::diag("[render] Search DONE");
+            search_page_el
+        },
         Route::Live => {
             // 列数随窗口宽度连续自适应（同首页）：内容区宽 = 窗口客户区宽
             // - 导航栏 200 - scroll_viewer 内边距 32 - 滚动条 ~12；卡片最大宽
             // 240（列间距 16）。直播封面 16:9，随列宽变化。col_w 由上方去抖提供。
             let cover_height = col_w / 16.0 * 9.0;
+            // 直播卡片事件回调缓存死键惰性清理（切换分区后旧 room_id 残留）
+            {
+                let cache = live_handlers.borrow().clone();
+                let mut map = cache.lock().unwrap();
+                let alive: std::collections::HashSet<u64> =
+                    live_rooms.borrow().lock().unwrap().iter().map(|i| i.room_id).collect();
+                map.retain(|k, _| alive.contains(k));
+            }
+            let live_items = live_rooms.borrow().lock().unwrap().clone();
+            let live_tabs_snapshot = live_tabs.borrow().lock().unwrap().clone();
+            let live_error_snapshot = live_error.borrow().lock().unwrap().clone();
+            // 按 room_id 缓存稳定卡片回调（同首页 home_card_handlers）：三个
+            // Callback 只构建一次，跨渲染复用同一 Arc（Callback PartialEq 是
+            // Arc::ptr_eq）→ can_skip_update 命中、重渲染跳过 diff（虚拟化
+            // 滚动 FPS 卡顿根因消除）。
+            let live_card_handlers = {
+                let cache = live_handlers.borrow().clone();
+                let set_hover = live_hover.1.clone();
+                move |room_id: u64| -> ui::live::LiveHandlers {
+                    let mut map = cache.lock().unwrap();
+                    if let Some(h) = map.get(&room_id) {
+                        return h.clone();
+                    }
+                    let tapped = Callback::<()>::new(move |()| {
+                        crate::diag(format!("[live] 点击直播卡片 room_id={room_id}，直接弹窗"));
+                        crate::live_window::open_live_window(room_id);
+                    });
+                    let set = set_hover.clone();
+                    let entered = Callback::<PointerEventInfo>::new(move |_| set.call(Some(room_id)));
+                    let set = set_hover.clone();
+                    let exited = Callback::<()>::new(move |()| set.call(None));
+                    let h = (tapped, entered, exited);
+                    map.insert(room_id, h.clone());
+                    h
+                }
+            };
             grid((ui::live::live_list_ui(
                 cols,
                 cover_height,
-                live_rooms.borrow().lock().unwrap().clone(),
-                live_error.borrow().lock().unwrap().clone(),
-                live_hover.0,
+                &live_items,
+                live_error_snapshot,
+                &live_tabs_snapshot,
+                live_cur.0,
                 {
-                    let set = live_hover.1.clone();
-                    move |h: Option<usize>| set.call(h)
+                    // 切换分区：更新共享槽 + 重置页码/列表 → fire 重拉。
+                    let set = live_cur.1.clone();
+                    let cur_ref = live_cur_ref.borrow().clone();
+                    let page = live_page.borrow().clone();
+                    let has_more = live_has_more.borrow().clone();
+                    let rooms = live_rooms.borrow().clone();
+                    let error = live_error.borrow().clone();
+                    let fire = fire_live.clone();
+                    move |tab: i32| {
+                        if tab == *cur_ref.lock().unwrap() {
+                            return; // 同 tab 忽略
+                        }
+                        *cur_ref.lock().unwrap() = tab;
+                        *page.lock().unwrap() = 1;
+                        *has_more.lock().unwrap() = true;
+                        // 清空旧列表 → 内容区进入 loading 态
+                        rooms.lock().unwrap().clear();
+                        error.lock().unwrap().take();
+                        set.call(tab); // 更新 state 触发重渲染
+                        fire();
+                    }
                 },
+                live_hover.0,
+                live_card_handlers,
+                live_scroll.0,
                 {
-                    // 点击直播间卡片 → 直接弹窗播放（不在主窗口渲染直播详情页）
-                    move |room_id: u64| {
-                        crate::diag(format!("[live] 点击直播卡片 room_id={room_id}，直接弹窗"));
-                        crate::live_window::open_live_window(room_id);
+                    let set_scroll = live_scroll.1.clone();
+                    move |offset: f64| set_scroll.call(offset)
+                },
+                inner_size.height.max(240.0),
+                {
+                    // 滚动触底加载下一页（加载中/无更多时忽略）
+                    let loading = live_loading.borrow().clone();
+                    let has_more = live_has_more.borrow().clone();
+                    let page = live_page.borrow().clone();
+                    let fire = fire_live.clone();
+                    move || {
+                        if *loading.lock().unwrap() {
+                            return;
+                        }
+                        if !*has_more.lock().unwrap() {
+                            return;
+                        }
+                        let p = *page.lock().unwrap();
+                        *page.lock().unwrap() = p + 1;
+                        fire();
                     }
                 },
                 {
@@ -954,10 +1297,6 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     set_req.call(cdn_test_request.0 + 1);
                 }
             },
-            {
-                let set_route = set_route.clone();
-                move || set_route.call(Route::Me)
-            },
             backdrop.0,
             {
                 let set_state = backdrop.1.clone();
@@ -995,6 +1334,9 @@ pub fn app(cx: &mut RenderCx) -> Element {
 
     let menu_items = vec![
         NavViewItem::new("首页").icon(Symbol::Home).tag("home"),
+        // 搜索独立入口：点击即进入搜索页（保留上次关键词；空关键词=搜索首页
+        // tab+热搜+历史）。此前只有顶栏搜索框，且它因 reactor bug 从未渲染。
+        NavViewItem::new("搜索").icon(Symbol::Find).tag("search"),
         NavViewItem::new("直播").icon(Symbol::Video).tag("live"),
         NavViewItem::new("我的").icon(Symbol::Contact).tag("me"),
         NavViewItem::new("设置").icon(Symbol::Setting).tag("settings"),
@@ -1013,8 +1355,14 @@ pub fn app(cx: &mut RenderCx) -> Element {
             .selected_tag(selected_tag)
             .on_selection_changed({
                 let set_route = route.1.clone();
-                move |tag: String| match tag.as_str() {
+                // 搜索入口保留上次关键词（快照在闭包外 clone，move 闭包安全）
+                let last_kw = search_keyword.0.clone();
+                move |tag: String| {
+                    crate::diag(format!("[nav] selected {tag}"));
+                    match tag.as_str() {
                     "home" => set_route.call(Route::Home),
+                    // 空关键词也进入：search_ui 渲染搜索首页（tab+热搜+历史）
+                    "search" => set_route.call(Route::Search(last_kw.clone())),
                     "live" => set_route.call(Route::Live),
                     "me" => {
                         // 重新进入"我的"回到概览（子视图状态保留，再进时展示）
@@ -1025,23 +1373,9 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     "settings" => set_route.call(Route::Settings),
                     _ => {}
                 }
-            })
-            .pane_title("Bili-rs")
-            .auto_suggest_placeholder("搜索视频 / UP主 / 分区……")
-            .on_query_submitted({
-                let set_route = route.1.clone();
-                let set_keyword = search_keyword.1.clone();
-                let set_page = search_page.1.clone();
-                move |keyword: String| {
-                    let kw = keyword.trim().to_string();
-                    if kw.is_empty() {
-                        return;
-                    }
-                    set_keyword.call(kw.clone());
-                    set_page.call(1); // 新搜索从第 1 页开始
-                    set_route.call(Route::Search(kw));
                 }
             })
+            .pane_title("Bili-rs")
             .pane_display_mode(NavigationViewPaneDisplayMode::Left)
             .open_pane_length(200.0)
             .settings_visible(false)
@@ -1052,35 +1386,6 @@ pub fn app(cx: &mut RenderCx) -> Element {
     ))
     .columns([GridLength::STAR])
     .rows([GridLength::Auto, GridLength::STAR])
-    .into();
-    let fps_overlay: Element = border(
-        text_block(&fps_text.0)
-            .font_size(11.0)
-            .foreground(Color {
-                a: 230,
-                r: 0xFF,
-                g: 0xFF,
-                b: 0xFF,
-            }),
-    )
-    .background(Color {
-        a: 120,
-        r: 0x10,
-        g: 0x10,
-        b: 0x14,
-    })
-    .corner_radius(4.0)
-    .padding(6.0)
-    // 右上角标题栏按钮（最大化/最小化/关闭）下方：标题栏标准高度 ~48，
-    // top=60 让 FPS 落在标题栏下方那一小块，不重叠。
-    .margin(Thickness {
-        left: 0.0,
-        top: 60.0,
-        right: 8.0,
-        bottom: 0.0,
-    })
-    .horizontal_alignment(HorizontalAlignment::Right)
-    .vertical_alignment(VerticalAlignment::Top)
     .into();
     // 首页浮动刷新按钮（仅首页显示，右下角）：点击重置分页回第一页重拉。
     // 叠加在主窗口根 grid（与 FPS 面板同层）——scroll_viewer 上叠放浮动
@@ -1143,7 +1448,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
     } else {
         Element::Empty
     };
-    grid((main_content, home_refresh, fps_overlay, ui::login::login_dialog(
+    grid((main_content, home_refresh, ui::login::login_dialog(
         cx,
         login_open.0,
         {
@@ -1189,4 +1494,42 @@ fn now_break_time() -> String {
     };
     unsafe { GetLocalTime(&mut t) };
     format!("{:02}-{:02} {:02}:{:02}", t.month, t.day, t.hour, t.minute)
+}
+
+// ---- 搜索历史（本地文件持久化：static 单例 + 写盘同步）----
+
+fn search_history_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("bili-rs").join("search_history.txt")
+}
+
+fn search_history_load() -> Vec<String> {
+    std::fs::read_to_string(search_history_path())
+        .ok()
+        .map(|s| {
+            s.lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 搜索历史单例（惰性载入；供顶部搜索框下拉空态读取）
+fn search_history_cell() -> &'static std::sync::Mutex<Vec<String>> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+        std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(search_history_load()))
+}
+
+/// 记录一条搜索历史（去重置顶 + 上限 20 + 写盘）。UI 线程调用。
+fn search_history_push(kw: &str) {
+    let kw = kw.trim();
+    if kw.is_empty() {
+        return;
+    }
+    let mut h = search_history_cell().lock().unwrap();
+    h.retain(|x| x != kw);
+    h.insert(0, kw.to_string());
+    h.truncate(20);
+    let _ = std::fs::write(search_history_path(), h.join("\n"));
 }

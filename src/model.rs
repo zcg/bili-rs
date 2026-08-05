@@ -45,6 +45,19 @@ pub struct PlayStream {
     pub raw_mp4: Option<String>,
     /// 服务端实际生效画质
     pub actual_qn: u64,
+    /// 拉流失败原因（DASH 与 MP4 均失败时填充，供诊断面板/提示用）
+    pub error: Option<String>,
+}
+
+/// 字幕轨道（控制条字幕菜单项；B站播放接口 `subtitle.subtitles`，type==1 即 AI）
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleTrackModel {
+    pub id: u64,
+    pub lan: String,
+    pub lan_doc: String,
+    pub url: String,
+    /// type==1 即 AI 字幕（lan 形如 ai-zh/ai-en）
+    pub is_ai: bool,
 }
 
 /// 视频详情（UI 层模型）
@@ -65,6 +78,10 @@ pub struct VideoDetailModel {
     pub coin: u64,
     pub favorite: u64,
     pub share: u64,
+    /// 发布时间（unix 秒）
+    pub pubdate: i64,
+    /// 实时在线观看人数（x/player/online/total，匿名接口）
+    pub online: u64,
     pub pages: Vec<PageModel>,
     /// 相关视频
     pub related: Vec<RelatedItem>,
@@ -82,6 +99,8 @@ pub struct VideoDetailModel {
     pub current_qn: u64,
     /// 当前播放分P 的 cid（分P 切换后更新）
     pub current_cid: u64,
+    /// 播放地址获取失败的具体原因（无地址时展示，区分网络/风控/权限/登录）
+    pub play_error: Option<String>,
 }
 
 /// 分P
@@ -165,8 +184,97 @@ impl From<bpi_rs::search::Video> for SearchResultItem {
     }
 }
 
+// ---- 搜索页模型（PiliPlus 式分类搜索）----
+
+/// 搜索分类 tab
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchKind {
+    Video,
+    Bangumi,
+    Movie,
+    Live,
+    User,
+    Article,
+}
+
+impl SearchKind {
+    /// 全部 tab（UI 顺序）
+    pub const ALL: [SearchKind; 6] = [
+        SearchKind::Video,
+        SearchKind::Bangumi,
+        SearchKind::Movie,
+        SearchKind::Live,
+        SearchKind::User,
+        SearchKind::Article,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            SearchKind::Video => "视频",
+            SearchKind::Bangumi => "番剧",
+            SearchKind::Movie => "影视",
+            SearchKind::Live => "直播",
+            SearchKind::User => "用户",
+            SearchKind::Article => "专栏",
+        }
+    }
+
+    /// 结果空态提示（"没有找到相关视频/番剧…"）
+    pub fn empty_tip(&self) -> &'static str {
+        match self {
+            SearchKind::Video => "视频",
+            SearchKind::Bangumi => "番剧",
+            SearchKind::Movie => "影视",
+            SearchKind::Live => "直播间",
+            SearchKind::User => "用户",
+            SearchKind::Article => "专栏文章",
+        }
+    }
+}
+
+/// 分类搜索结果项：各搜索分类统一到一个模型，UI 按 `kind` 取对应字段渲染。
+/// （视频/番剧/影视/直播/用户/专栏字段并集，未命中分类的字段保持默认值）
+#[derive(Debug, Clone, PartialEq)]
+pub struct CategorySearchItem {
+    pub kind: SearchKind,
+    pub title: String,
+    pub cover: String,
+    pub desc: String,
+    /// 视频：bvid（点击打开播放窗口）
+    pub bvid: Option<String>,
+    /// 用户 mid
+    pub mid: Option<i64>,
+    /// 直播 room_id（点击打开直播间）
+    pub room_id: Option<u64>,
+    pub up_name: String,
+    /// 视频时长（秒）
+    pub duration_secs: u64,
+    pub view: u64,
+    pub danmaku: u64,
+    /// 发布时间戳（秒）
+    pub pubdate_secs: u64,
+    /// 番剧/影视评分（如 9.5）
+    pub score: Option<f32>,
+    /// 番剧/影视：地区、类型标签
+    pub areas: String,
+    pub styles: String,
+    /// 番剧/影视角标（"完结"/"连载"/"会员"等）
+    pub badge: String,
+    /// 直播在线人数
+    pub online: i64,
+    /// 用户粉丝数
+    pub fans: i64,
+    /// 用户投稿视频数
+    pub videos_count: i64,
+    /// 用户/直播：是否直播中
+    pub live_status: i64,
+    /// 专栏点赞 / 评论
+    pub like: i64,
+    pub reply: i64,
+}
+
 /// 剥离 HTML 标签（搜索结果标题的 `<em class="keyword">` 等）
-fn strip_html(s: &str) -> String {
+pub(crate) fn strip_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -184,7 +292,7 @@ fn strip_html(s: &str) -> String {
 }
 
 /// 解析 "mm:ss" / "h:mm:ss" 时钟格式 → 秒
-fn parse_duration_clock(s: &str) -> u64 {
+pub(crate) fn parse_duration_clock(s: &str) -> u64 {
     let parts: Vec<&str> = s.split(':').collect();
     match parts.len() {
         3 => {
@@ -305,6 +413,13 @@ pub fn fmt_relative(secs: u64) -> String {
 }
 
 // ---- 直播页数据模型 ----
+
+/// 直播父分区 tab（UI 层模型，来自 web Area/getList）
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveAreaTab {
+    pub id: i32,
+    pub name: String,
+}
 
 /// 直播推荐列表项（UI 层模型）
 #[derive(Debug, Clone, PartialEq)]

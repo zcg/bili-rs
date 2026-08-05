@@ -9,3 +9,10 @@ LIBCLANG_PATH = { value = "D:/Applications/Scoop/apps/llvm/current/bin", force =
 # include 路径并注入 -isystem。PATH 上 llvm-mingw 排在前面会探测到 MinGW 头，
 # 注入后 MSVC target 解析出错。用 CLANG_PATH 强制它用 MSVC 版 clang 探测。
 CLANG_PATH = { value = "D:/Applications/Scoop/apps/llvm/current/bin/clang.exe", force = true }
+# 静态 CRT 统一：erika 的 libass/harfbuzz/freetype 等 native 库已用 /MT 编译
+# （/failifmismatch RuntimeLibrary 检查），而 cc crate 默认 /MD。soundtouch
+# (bundled)、erika 的 libass_log_bridge.c 等用 cc crate 编译，必须同样 /MT，
+# 否则 rust-lld 报 RuntimeLibrary mismatch。仅对 MSVC target 设置，避免影响
+# 其他工具链。
+CXXFLAGS_x86_64_pc_windows_msvc = { value = "/MT", force = true }
+CFLAGS_x86_64_pc_windows_msvc = { value = "/MT", force = true }

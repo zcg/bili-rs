@@ -472,7 +472,7 @@ fn video_row(
         b: 0xFF,
     };
     let duration = fmt_duration(duration_secs);
-    let cover_uri = crate::img_cache::local_uri(cover).unwrap_or_else(|| cover.to_string());
+    let cover_uri = crate::img_cache::display_uri(cover);
 
     let cover: Element = grid((
         Image::new_with_uri(cover_uri)
