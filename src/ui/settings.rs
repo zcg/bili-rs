@@ -191,11 +191,6 @@ pub fn settings_ui(
     // ===== 全局字体（系统字体枚举下拉；FontFamily 继承 → 即时全窗口生效）=====
     sections.push(section_title("全局字体"));
     let fonts = crate::theme::system_fonts();
-    crate::diag(format!(
-        "[settings] 字体下拉渲染：{} 个字体族，当前选中 '{}'",
-        fonts.len(),
-        font_name
-    ));
     let font_idx = fonts.iter().position(|f| *f == font_name).unwrap_or(0) as i32;
     sections.push(
         ComboBox::new(fonts.iter().map(|s| s.clone()).collect::<Vec<String>>())

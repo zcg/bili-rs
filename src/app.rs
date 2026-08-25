@@ -1396,7 +1396,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
             space_el.with_key("page:me").into()
         }
     }
-        Route::Settings => vstack((fragment(vec![ui::settings::settings_ui(
+        Route::Settings => ui::settings::settings_ui(
             &cdn_speeds.borrow().lock().unwrap().clone(),
             matches!(&cdn_mutation, MutationState::Loading),
             {
@@ -1486,7 +1486,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     set_version.call(cdn_version.0 + 1);
                 }
             },
-        )]),))
+        )
         .with_key("page:settings")
         .into(),
         Route::About => vstack(fragment(vec![ui::settings::about_ui({

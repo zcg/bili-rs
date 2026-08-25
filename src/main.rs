@@ -34,10 +34,11 @@ static GLOBAL: MiMalloc = MiMalloc;
 /// 分配器调优：目标 = **尽快回收 > 低常驻 > 必要时才增长**。
 ///
 /// 与 mimalloc 默认值的差异（默认值核对自 v3.5.0 options.c）：
-/// - `purge_delay` 1000ms → **0**：空闲页延迟 1 秒才归还 OS，改为页一空立刻
-///   decommit。播放/直播峰值内存（弹幕时间线、解码缓冲、封面位图）用完即还，
-///   常驻 RSS 贴着实际用量走。代价是分配振荡时多付 commit/decommit 系统调用
-///   + 缺页（若日后观察到 CPU 升高可放宽到 50~100ms，一行改动）。
+/// - `purge_delay` 1000ms → **100ms**：空闲页 100ms 后归还 OS（默认 1 秒）。
+///   实测 0（页一空立刻 decommit）会让窗口拖拽/缩放的分配-释放风暴每帧
+///   触发 decommit/commit 系统调用 + 缺页 → 明显掉帧，100ms 消除抖动且
+///   内存峰值与 0 几乎一致。播放/直播峰值内存（弹幕时间线、解码缓冲、
+///   封面位图）用完即还，常驻 RSS 贴着实际用量走。
 /// - `purge_decommits` true（保持显式声明）：purge 用真 decommit
 ///   （Windows MEM_DECOMMIT），commit 配额随工作集同步回落，而不只是清零页面。
 /// - `generic_collect` 10000 → **1000**：全量收集频率提高 10×，废弃页更快被
@@ -78,7 +79,10 @@ static GLOBAL: MiMalloc = MiMalloc;
 ///   （自定义 arena 容器）目前不存在。
 fn init_allocator() {
     let mut cfg = MiMallocConfig {
-        purge_delay: Some(0),
+        // 100ms：实测 0（立即回收）会让窗口拖拽/缩放时的分配-释放风暴每帧
+        // 触发 decommit/commit 系统调用 + 缺页 → 明显掉帧。100ms 仍比默认
+        // 1000ms 快 10×，内存峰值几乎不变，拖拽恢复流畅。
+        purge_delay: Some(100),
         purge_decommits: Some(true),
         generic_collect: Some(1000),
         ..MiMallocConfig::default()
