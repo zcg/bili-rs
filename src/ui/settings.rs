@@ -479,17 +479,27 @@ pub fn settings_ui(
             .into(),
     );
 
-    vstack((
+    // 整页垂直滚动：设置区块多（空降助手/字体/主题色/画质/音质/CDN/背景），
+    // 外层 ScrollViewer 包裹全部区块。⚠️ 必须用 grid STAR 行约束高度：
+    // vstack（StackPanel）主轴不拉伸 → scroll_viewer 高度=内容 → 永不滚动。
+    let scroller = scroll_viewer(vstack((
         vstack(sections).spacing(12.0),
-        // CDN 列表（滚动：固定高度，否则被视口裁剪）
+        // CDN 列表（内部滚动：固定高度）
         scroll_viewer(vstack(rows).spacing(8.0))
             .height(440.0)
             .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
             .padding(8.0),
     ))
-    .spacing(12.0)
+    .spacing(12.0))
+    .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
     .padding(16.0)
-    .into()
+    .horizontal_alignment(HorizontalAlignment::Stretch);
+    grid((border(scroller).grid_row(0).grid_column(0),))
+        .rows([GridLength::STAR])
+        .columns([GridLength::STAR])
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .into()
 }
 
 fn section_title(text: &str) -> Element {

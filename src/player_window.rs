@@ -6087,16 +6087,22 @@ fn side_panel(
             Some(col) => collection_list(col, current_bvid, on_switch),
             None => related_list(related, on_switch),
         }
-    } else {
+    } else if pages.len() > 1 {
         playlist_panel(pages, current_cid, on_page_change)
+    } else {
+        // 单 P 且停在播放列表 tab（tab 已隐藏）：回落相关视频
+        related_list(related, on_switch)
     };
     // tab 头 Auto 行 + 内容 Star 行：内容填满右列剩余高度。
     // 不能用 vstack——StackPanel 主轴不拉伸，tab 内容高度会塌缩/溢出。
     let mut tabs: Vec<Element> = vec![
         tab_button("相关视频", active == 0, 0, on_select.clone()),
         tab_button("评论", active == 1, 1, on_select.clone()),
-        tab_button("播放列表", active == 2, 2, on_select.clone()),
     ];
+    // 播放列表 tab：仅多 P（>1）时显示——单 P 视频没有"列表"可言（用户反馈）
+    if pages.len() > 1 {
+        tabs.push(tab_button("播放列表", active == 2, 2, on_select.clone()));
+    }
     // 合集 tab 条件显示：单视频/不在合集内 → 无此 tab
     if collection.is_some() {
         tabs.push(tab_button("合集", active == 3, 3, on_select.clone()));

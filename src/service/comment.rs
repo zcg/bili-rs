@@ -72,12 +72,44 @@ pub fn list_typed(
         if let Some(offset) = &offset {
             params = params.offset(offset.clone());
         }
-        let data = service
+        // 主接口（wbi/main）失败（个别视频风控/解码失败）→ 回退老接口
+        // x/v2/reply（无 WBI，风控更宽松；仅首页，游标置尽）
+        let data = match service
             .client()
             .comment()
             .main(params)
             .await
-            .map_err(|e| e.to_string())?;
+            {
+                Ok(d) => d,
+                Err(main_err) => {
+                    eprintln!("[comment] wbi/main 失败，回退老接口 x/v2/reply: {main_err}");
+                    let lp = bpi_rs::comment::CommentListParams::new(
+                        CommentTarget::new(comment_type as i32, oid).map_err(|e| e.to_string())?,
+                    );
+                    let legacy = service
+                        .client()
+                        .comment()
+                        .list(lp)
+                        .await
+                        .map_err(|e| format!("{main_err}; 老接口也失败: {e}"))?;
+                    let items: Vec<CommentItem> = legacy
+                        .replies
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(to_item)
+                        .collect();
+                    return Ok(CommentPage {
+                        is_end: true,
+                        next_offset: None,
+                        total: legacy
+                            .page
+                            .as_ref()
+                            .map(|p| p.count)
+                            .unwrap_or(items.len() as u64),
+                        items,
+                    });
+                }
+            };
 
         // bpi-rs 保留原始 JSON（条目结构常变），这里转强类型模型；
         // 单条解析失败跳过，不因个别脏数据丢整页
