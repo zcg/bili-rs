@@ -69,6 +69,9 @@ pub fn settings_ui(
     on_accent: impl Fn(u32) + Clone + 'static,
     audio_qn: u64,
     on_audio_qn: impl Fn(u64) + Clone + 'static,
+    // 空降助手（SponsorBlock）
+    sb: crate::sponsorblock::Settings,
+    on_sb: impl Fn(crate::sponsorblock::Settings) + Clone + 'static,
 ) -> Element {
     let current = cdn::current_name();
 
@@ -276,6 +279,158 @@ pub fn settings_ui(
             })
             .horizontal_alignment(HorizontalAlignment::Left)
             .into(),
+    );
+    // ===== 空降助手（SponsorBlock）：片段跳过 =====
+    sections.push(section_title("空降助手（跳过赞助/广告片段）"));
+    // 总开关
+    sections.push(
+        ToggleSwitch::new(sb.enabled)
+            .header("启用空降助手（播放时自动跳过片段）")
+            .on_toggled({
+                let cb = on_sb.clone();
+                let s = sb.clone();
+                move |on| {
+                    let mut s2 = s.clone();
+                    s2.enabled = on;
+                    cb(s2);
+                }
+            })
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .into(),
+    );
+    // 最短片段时长 + Toast 开关 + 统计开关（一行三列）
+    let min_options = [(0.0f64, "不限制"), (1.0, "1 秒"), (2.0, "2 秒"), (5.0, "5 秒")];
+    let min_idx = min_options
+        .iter()
+        .position(|(v, _)| (v - sb.min_duration).abs() < 0.01)
+        .unwrap_or(1) as i32;
+    sections.push(
+        grid((
+            ComboBox::new(min_options.iter().map(|(_, l)| l.to_string()).collect::<Vec<_>>())
+                .selected_index(min_idx)
+                .header("最短片段时长（忽略短于此时长的片段）")
+                .on_selection_changed({
+                    let cb = on_sb.clone();
+                    let sb_base = sb.clone();
+                    move |i: i32| {
+                        if i >= 0 {
+                            if let Some((v, _)) = min_options.get(i as usize) {
+                                let mut s2 = sb_base.clone();
+                                s2.min_duration = *v;
+                                cb(s2);
+                            }
+                        }
+                    }
+                })
+                .grid_column(0),
+            ToggleSwitch::new(sb.show_toast)
+                .header("跳过 Toast")
+                .on_toggled({
+                    let cb = on_sb.clone();
+                    let s = sb.clone();
+                    move |on| {
+                        let mut s2 = s.clone();
+                        s2.show_toast = on;
+                        cb(s2);
+                    }
+                })
+                .grid_column(1),
+            ToggleSwitch::new(sb.track_stats)
+                .header("跳过统计上报")
+                .on_toggled({
+                    let cb = on_sb.clone();
+                    let s = sb.clone();
+                    move |on| {
+                        let mut s2 = s.clone();
+                        s2.track_stats = on;
+                        cb(s2);
+                    }
+                })
+                .grid_column(2),
+        ))
+        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+        .column_spacing(24.0)
+        .into(),
+    );
+    // 各类别动作（两列下拉）
+    sections.push(caption("各类别动作").foreground(TEXT_SECONDARY).font_size(12.0).into());
+    let action_labels = ["禁用", "总是跳过", "跳过一次", "手动跳过"];
+    let action_idx = |a: crate::sponsorblock::SegmentAction| -> i32 {
+        match a {
+            crate::sponsorblock::SegmentAction::Disabled => 0,
+            crate::sponsorblock::SegmentAction::AlwaysSkip => 1,
+            crate::sponsorblock::SegmentAction::SkipOnce => 2,
+            crate::sponsorblock::SegmentAction::ManualButton => 3,
+        }
+    };
+    let cat_combo = |cat_idx: usize| -> Element {
+        let (cat, label, default_action) = crate::sponsorblock::CATEGORIES[cat_idx];
+        let current = sb.actions.get(cat).copied().unwrap_or(default_action);
+        ComboBox::new(action_labels.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            .selected_index(action_idx(current))
+            .header(label)
+            .on_selection_changed({
+                let cb = on_sb.clone();
+                let s = sb.clone();
+                let cat = cat.to_string();
+                move |i: i32| {
+                    if i >= 0 {
+                        let a = match i {
+                            1 => crate::sponsorblock::SegmentAction::AlwaysSkip,
+                            2 => crate::sponsorblock::SegmentAction::SkipOnce,
+                            3 => crate::sponsorblock::SegmentAction::ManualButton,
+                            _ => crate::sponsorblock::SegmentAction::Disabled,
+                        };
+                        let mut s2 = s.clone();
+                        s2.actions.insert(cat.clone(), a);
+                        cb(s2);
+                    }
+                }
+            })
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .into()
+    };
+    let mut cat_rows: Vec<Element> = Vec::new();
+    for chunk in crate::sponsorblock::CATEGORIES.chunks(2) {
+        let mut cells: Vec<Element> = chunk
+            .iter()
+            .enumerate()
+            .map(|(j, (cat, _, _))| {
+                let idx = crate::sponsorblock::CATEGORIES
+                    .iter()
+                    .position(|(c, _, _)| *c == *cat)
+                    .unwrap_or(0);
+                border(cat_combo(idx))
+                    .grid_column(j as i32)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .into()
+            })
+            .collect();
+        if cells.len() == 1 {
+            cells.push(
+                border(Element::Empty)
+                    .grid_column(1)
+                    .into(),
+            );
+        }
+        cat_rows.push(
+            grid(cells)
+                .columns([GridLength::STAR, GridLength::STAR])
+                .column_spacing(24.0)
+                .into(),
+        );
+    }
+    for row in cat_rows {
+        sections.push(row);
+    }
+    sections.push(
+        caption(format!(
+            "用户 ID：{}　·　服务器：https://www.bsbsb.top（BilibiliSponsorBlock 社区）",
+            if sb.user_id.is_empty() { "—" } else { &sb.user_id }
+        ))
+        .foreground(TEXT_SECONDARY)
+        .font_size(11.0)
+        .into(),
     );
     // 背景材质
     sections.push(section_title("背景材质"));

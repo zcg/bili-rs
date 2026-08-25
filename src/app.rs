@@ -1477,6 +1477,15 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     set_version.call(cdn_version.0 + 1);
                 }
             },
+            // ===== 空降助手（SponsorBlock）=====
+            crate::sponsorblock::snapshot(),
+            {
+                let set_version = cdn_version.1.clone();
+                move |s: crate::sponsorblock::Settings| {
+                    crate::sponsorblock::save(s);
+                    set_version.call(cdn_version.0 + 1);
+                }
+            },
         )]),))
         .with_key("page:settings")
         .into(),

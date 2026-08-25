@@ -247,6 +247,13 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // 而不是永远黑屏/显示"播放中"。open effect 每次 open 前重建候选列表并清零游标。
     let retry_sources = cx.use_ref(Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new())));
     let retry_index = cx.use_ref(Arc::new(AtomicUsize::new(0)));
+    // ===== 空降助手（SponsorBlock）=====
+    // 片段列表（后台拉取）/ 跳过 Toast（文本+时刻，3s 自动消失）/
+    // "跳过一次"已消费 UUID / 手动跳过按钮当前激活片段（uuid,start,end,标签）
+    let sb_segments = cx.use_ref(Arc::new(Mutex::new(Vec::<bpi_rs::sponsorblock::SegmentItem>::new())));
+    let sb_toast = cx.use_state(None::<(String, std::time::Instant)>);
+    let sb_skipped_once = cx.use_ref(Arc::new(Mutex::new(std::collections::HashSet::<String>::new())));
+    let sb_manual = cx.use_ref(Arc::new(Mutex::new(None::<(String, f64, f64, String)>)));
     // 弱网自适应（ABR）状态：连续饥饿/充裕 tick 计数（500ms poll 累计）/
     // 上次升降档时刻(ms)。"自动"模式（auto_qn，默认开）下：供给速度持续低于
     // 当前画质需求（×1.15 容差）4s → 自动降一档续播；带宽充裕（≥需求×1.6）
@@ -1026,6 +1033,30 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             if let Some(p) = guard.as_mut() {
                 p.stop();
             }
+        }
+    });
+
+    // 空降助手：片段拉取（详情加载完成且 cid 变化时重拉；后台线程更新数据）
+    cx.use_effect((detail_mutation.clone(), bvid.0.clone(), switch_page.0), {
+        let detail = detail.borrow().clone();
+        let sb_segments = sb_segments.borrow().clone();
+        move || {
+            if !crate::sponsorblock::enabled() {
+                return;
+            }
+            let d = detail.lock().unwrap().clone();
+            let Some(d) = d else { return };
+            let bvid = d.bvid.clone();
+            let cid = Some(d.current_cid);
+            let segs = sb_segments.clone();
+            std::thread::spawn(move || match crate::sponsorblock::fetch_segments(&bvid, cid) {
+                Ok(list) => {
+                    crate::diag(format!("[sb] 拉取到 {} 个片段", list.len()));
+                    *segs.lock().unwrap() = list;
+                }
+                // 无片段（404）或失败：清空即可（不打扰播放）
+                Err(_) => *segs.lock().unwrap() = Vec::new(),
+            });
         }
     });
 
@@ -1815,6 +1846,11 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let stall_last_reopen_ms = stall_last_reopen_ms.borrow().clone();
         let set_qn = switch_qn.1.clone();
         let set_notice = switch_notice.1.clone();
+        // 空降助手：片段/跳过记录/手动按钮状态/Toast
+        let sb_segments = sb_segments.borrow().clone();
+        let sb_skipped_once = sb_skipped_once.borrow().clone();
+        let sb_manual = sb_manual.borrow().clone();
+        let set_sb_toast = sb_toast.1.clone();
         let one_shot_timers = one_shot_timers.clone();
         move || {
             let p2 = player.clone();
@@ -2000,6 +2036,80 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     let pos = p.position();
                     let playing = p.is_playing();
                     let dur = p.duration().unwrap_or(0.0);
+                    // ===== 空降助手：片段跳过（赞助/推广/过场等）=====
+                    // 每 tick 检查当前位置是否落在片段内，按类别动作处理：
+                    // 总是跳过 → 直接 seek 到片段尾；跳过一次 → 本视频只跳一次；
+                    // 手动跳过 → 置激活片段（控制栏上方显示"跳过片段"按钮）；
+                    // 禁用 → 忽略。跳过时 Toast 提示 + 按设置上报统计。
+                    if crate::sponsorblock::enabled() && pos > 0.5 {
+                        let s = crate::sponsorblock::snapshot();
+                        let segs = sb_segments.lock().unwrap().clone();
+                        let mut manual_now: Option<(String, f64, f64, String)> = None;
+                        let mut skip_to: Option<(f64, String, String)> = None; // (目标秒, 类别, uuid)
+                        for seg in &segs {
+                            if seg.action_type != "skip" {
+                                continue; // mute/full/poi/chapter 暂不处理
+                            }
+                            let (start, end) = (seg.segment[0], seg.segment[1]);
+                            if end - start < s.min_duration {
+                                continue;
+                            }
+                            let action = crate::sponsorblock::action_of(&s, &seg.category);
+                            let in_segment = pos >= start && pos < end;
+                            match action {
+                                crate::sponsorblock::SegmentAction::Disabled => {}
+                                crate::sponsorblock::SegmentAction::AlwaysSkip
+                                | crate::sponsorblock::SegmentAction::SkipOnce => {
+                                    let already = action
+                                        == crate::sponsorblock::SegmentAction::SkipOnce
+                                        && sb_skipped_once.lock().unwrap().contains(&seg.uuid);
+                                    if in_segment && !already {
+                                        skip_to = Some((end, seg.category.clone(), seg.uuid.clone()));
+                                        break;
+                                    }
+                                }
+                                crate::sponsorblock::SegmentAction::ManualButton => {
+                                    if in_segment {
+                                        manual_now = Some((
+                                            seg.uuid.clone(),
+                                            start,
+                                            end,
+                                            crate::sponsorblock::category_label(&seg.category)
+                                                .to_string(),
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        // 手动跳过按钮状态（渲染层 ≤500ms 延迟显示）
+                        let mut m = sb_manual.lock().unwrap();
+                        if *m != manual_now {
+                            *m = manual_now;
+                        }
+                        drop(m);
+                        // 执行跳过（每 tick 最多一个）
+                        if let Some((target, category, uuid)) = skip_to {
+                            p.seek(target);
+                            sb_skipped_once.lock().unwrap().insert(uuid.clone());
+                            if s.show_toast {
+                                set_sb_toast.call(Some((
+                                    format!(
+                                        "已跳过 {}（{:.0}秒）",
+                                        crate::sponsorblock::category_label(&category),
+                                        target - pos
+                                    ),
+                                    std::time::Instant::now(),
+                                )));
+                            }
+                            if s.track_stats {
+                                crate::sponsorblock::report_viewed(&uuid);
+                            }
+                            crate::diag(format!(
+                                "[sb] 跳过 {category} 片段 → {target:.1}s"
+                            ));
+                        }
+                    }
                     // 观看进度上报（B 站历史记录云同步根因）：播放中每 15s 向
                     // x/v2/history/report 上报一次当前位置。不报 → 账号云历史里
                     // 没有本客户端看过的视频 → 我的页历史记录永远是空的。
@@ -3093,6 +3203,99 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     })
     .horizontal_alignment(HorizontalAlignment::Center)
     .vertical_alignment(VerticalAlignment::Center);
+    // 空降助手 Toast（顶部中央，3 秒自动消失）+ 手动跳过按钮（右下角）
+    let sb_toast_el: Element = match &sb_toast.0 {
+        Some((text, at)) if at.elapsed() < std::time::Duration::from_secs(3) => border(
+            text_block(text)
+                .font_size(13.0)
+                .foreground(Color {
+                    a: 255,
+                    r: 0xFF,
+                    g: 0xFF,
+                    b: 0xFF,
+                }),
+        )
+        .background(Color {
+            a: 200,
+            r: 0x10,
+            g: 0x12,
+            b: 0x16,
+        })
+        .border_brush(BILI_PINK())
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(6.0)
+        .padding(Thickness {
+            left: 14.0,
+            top: 8.0,
+            right: 14.0,
+            bottom: 8.0,
+        })
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Top)
+        .margin(Thickness {
+            top: if fullscreen.0 { 12.0 } else { TITLEBAR_H + 12.0 },
+            ..Thickness::uniform(8.0)
+        })
+        .into(),
+        _ => Element::Empty,
+    };
+    // 手动跳过按钮：当前位置处于"手动跳过"类别片段内时显示
+    let sb_manual_el: Element = match sb_manual.borrow().lock().unwrap().as_ref() {
+        Some((uuid, _start, end, label)) => {
+            let end = *end;
+            let uuid = uuid.clone();
+            border(
+                hstack((
+                    text_block(format!("正在播放 {}", label))
+                        .font_size(12.0)
+                        .foreground(Color {
+                            a: 230,
+                            r: 0xFF,
+                            g: 0xFF,
+                            b: 0xFF,
+                        }),
+                    button(format!("跳过 ›"))
+                        .background(BILI_PINK())
+                        .foreground(Color {
+                            a: 255,
+                            r: 0xFF,
+                            g: 0xFF,
+                            b: 0xFF,
+                        })
+                        .on_click({
+                            let player = player.clone();
+                            move || {
+                                if let Some(mut p) = player.borrow_mut().as_mut() {
+                                    p.seek(end);
+                                }
+                            }
+                        }),
+                ))
+                .spacing(10.0),
+            )
+            .background(Color {
+                a: 210,
+                r: 0x10,
+                g: 0x12,
+                b: 0x16,
+            })
+            .border_brush(BILI_PINK())
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(8.0)
+            .padding(Thickness {
+                left: 12.0,
+                top: 8.0,
+                right: 12.0,
+                bottom: 8.0,
+            })
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .margin(Thickness::uniform(12.0))
+            .into()
+        }
+        None => Element::Empty,
+    };
+
     grid((
         body_element,
         // WinUI 标题栏叠加层：Top 对齐 + 固定高度，**不占布局行**（TitleBar 参与
@@ -3102,6 +3305,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .height(if fullscreen.0 { 0.0 } else { TITLEBAR_H }),
         corner,
+        sb_toast_el,
+        sb_manual_el,
         diag_overlay,
     ))
         // ===== 键盘快捷键（挂播放窗口根元素，窗口聚焦即全局生效）=====

@@ -15,6 +15,7 @@ mod player;
 mod player_window;
 mod qr;
 mod service;
+mod sponsorblock;
 mod storage;
 mod subtitle_settings;
 mod theme;
@@ -216,6 +217,8 @@ fn main() -> windows_core::Result<()> {
     // 主题：强调色 + 全局字体（设置页可调，先加载后渲染）
     theme::load_accent();
     theme::load_font();
+    // 空降助手（SponsorBlock）设置
+    sponsorblock::load();
     service::Service::init();
     // 封面图片磁盘缓存：建目录 + 启动清理过期文件（使用过程中保留）
     img_cache::init();
