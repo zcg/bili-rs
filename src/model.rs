@@ -32,20 +32,21 @@ impl From<RcmdItem> for FeedItem {
     }
 }
 
-/// 可播放流：DASH 双流（video/audio m4s）优先，MP4 直链兜底。
+/// 可播放流：DASH 双流（video/audio m4s）。本客户端只走 DASH 播放，
+/// 无 MP4 直链兜底（用户明确要求不使用 MP4）。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PlayStream {
     /// DASH 视频流（avc1 m4s，已应用 CDN）
     pub dash_video: Option<String>,
     /// DASH 音频流（m4s，已应用 CDN）
     pub dash_audio: Option<String>,
-    /// MP4 直链（已应用 CDN）
-    pub mp4: Option<String>,
-    /// 原始 MP4（未替换 CDN host，CDN 源失败时回退用）
-    pub raw_mp4: Option<String>,
+    /// 备用视频流（官方 backup_url 直链，不替换 host）——自愈换源第二跳
+    pub alt_video_url: Option<String>,
+    /// 备用音频流（官方 backup_url 直链）——自愈换源第二跳
+    pub alt_audio_url: Option<String>,
     /// 服务端实际生效画质
     pub actual_qn: u64,
-    /// 拉流失败原因（DASH 与 MP4 均失败时填充，供诊断面板/提示用）
+    /// 拉流失败原因（DASH 双流缺失/失败时填充，供诊断面板/提示用）
     pub error: Option<String>,
 }
 
@@ -85,18 +86,25 @@ pub struct VideoDetailModel {
     pub pages: Vec<PageModel>,
     /// 相关视频
     pub related: Vec<RelatedItem>,
+    /// 所属合集（仅当视频在合集内时存在；播放页展示合集标题并支持合集内切换）
+    pub collection: Option<VideoCollectionModel>,
     /// DASH 视频流地址（avc1 m4s）
     pub dash_video_url: Option<String>,
     /// DASH 音频流地址（m4s）
     pub dash_audio_url: Option<String>,
-    /// 播放地址（第一 P，MP4 直链兜底）
-    pub play_url: Option<String>,
-    /// 原始播放地址（未替换 CDN host，CDN 源失败时回退用）
-    pub raw_play_url: Option<String>,
+    /// 备用视频流（官方直链，主源自愈换源第二跳）
+    pub alt_video_url: Option<String>,
+    /// 备用音频流（官方直链，自愈换源第二跳）
+    pub alt_audio_url: Option<String>,
     /// 可用画质档位 (qn, 描述)，如 (80, "1080P")
     pub qualities: Vec<(u64, String)>,
     /// 当前生效画质 qn
     pub current_qn: u64,
+    /// 当前账号对该视频（当前分P）的最高可用画质。详情页首次拉流请求最高档
+    /// （qn=120+fourk），服务端按账号权限降级 → actual_qn 即本账号上限：
+    /// 会员 4K 视频非会员=80，免费 4K 视频=120。`qn > max_available_qn` 的档位
+    /// 即为会员专属 → 画质菜单置灰不可点（免费 4K 不受影响）。
+    pub max_available_qn: u64,
     /// 当前播放分P 的 cid（分P 切换后更新）
     pub current_cid: u64,
     /// 播放地址获取失败的具体原因（无地址时展示，区分网络/风控/权限/登录）
@@ -109,6 +117,26 @@ pub struct PageModel {
     pub cid: u64,
     pub index: u32,
     pub title: String,
+    pub duration_secs: u64,
+}
+
+/// 视频合集（UI 层模型，来自 view 接口 `ugc_season`）。播放页展示合集标题
+/// 与合集内全部视频（含当前视频），可点击切换到合集内其他视频。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoCollectionModel {
+    pub id: u64,
+    pub title: String,
+    pub cover: String,
+    /// 合集内全部视频（按合集顺序，含当前播放的）
+    pub videos: Vec<CollectionVideoModel>,
+}
+
+/// 合集内的单个视频
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectionVideoModel {
+    pub bvid: String,
+    pub title: String,
+    pub cover: String,
     pub duration_secs: u64,
 }
 
@@ -144,44 +172,6 @@ pub struct CommentItem {
     pub ctime: i64,
     /// 回复数（一级评论）
     pub reply_count: i64,
-}
-
-/// 搜索结果项（视频，UI 层模型）
-#[derive(Debug, Clone, PartialEq)]
-pub struct SearchResultItem {
-    pub bvid: String,
-    pub aid: u64,
-    pub title: String,
-    pub cover: String,
-    pub duration_secs: u64,
-    pub up_name: String,
-    pub view: u64,
-    pub danmaku: u64,
-    /// 发布时间戳（秒）
-    pub pubdate_secs: u64,
-    /// 分区名称（如"游戏"）
-    pub typename: String,
-    /// 标签/简介摘要（搜索 API 的 tag 字段）
-    pub tag: String,
-}
-
-impl From<bpi_rs::search::Video> for SearchResultItem {
-    fn from(v: bpi_rs::search::Video) -> Self {
-        Self {
-            bvid: v.bvid,
-            aid: v.aid,
-            // 搜索 API 的标题带 <em class="keyword"> 高亮标签，需剥离
-            title: strip_html(&v.title),
-            cover: v.pic,
-            duration_secs: parse_duration_clock(&v.duration),
-            up_name: v.author,
-            view: v.play,
-            danmaku: v.danmaku,
-            pubdate_secs: v.pubdate,
-            typename: v.typename,
-            tag: v.tag,
-        }
-    }
 }
 
 // ---- 搜索页模型（PiliPlus 式分类搜索）----

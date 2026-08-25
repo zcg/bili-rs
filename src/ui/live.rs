@@ -17,12 +17,10 @@ use windows_reactor::*;
 use crate::model::{LiveAreaTab, LiveRoomItem, fmt_count};
 
 /// B站品牌粉
-const BILI_PINK: Color = Color {
-    a: 255,
-    r: 0xFB,
-    g: 0x72,
-    b: 0x99,
-};
+#[allow(non_snake_case)]
+fn BILI_PINK() -> Color {
+    crate::theme::accent()
+}
 /// 文字（深色亚克力背景 → 浅色）
 const TEXT_PRIMARY: Color = Color {
     a: 255,
@@ -107,7 +105,7 @@ pub fn live_list_ui(
         vstack((
             text_block("加载失败").font_size(18.0).bold(),
             text_block(err).foreground(TEXT_SECONDARY).wrap(),
-            button("重新加载").on_click(move || on_retry()),
+            button("重新加载").on_click(on_retry),
         ))
         .spacing(12.0)
         .horizontal_alignment(HorizontalAlignment::Center)
@@ -139,10 +137,17 @@ pub fn live_list_ui(
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch);
 
-    vstack((tab_bar, sv))
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .vertical_alignment(VerticalAlignment::Stretch)
-        .into()
+    // 根用 grid [Auto, STAR]：vstack（StackPanel）主轴不拉伸，scroll_viewer
+    // 高度=内容 → 永不滚动（用户反馈直播页滚不动）；STAR 行给有界高度。
+    grid((
+        border(tab_bar).grid_row(0).grid_column(0),
+        border(sv).grid_row(1).grid_column(0),
+    ))
+    .rows([GridLength::Auto, GridLength::STAR])
+    .columns([GridLength::STAR])
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .vertical_alignment(VerticalAlignment::Stretch)
+    .into()
 }
 
 /// 顶部父分区 tab 栏：横向滚动（13 个 tab 窄窗口一行放不下）。选中 tab 粉色
@@ -179,7 +184,7 @@ fn live_tab_button(
     border(
         text_block(name)
             .font_size(13.0)
-            .foreground(if selected { BILI_PINK } else { TEXT_SECONDARY }),
+            .foreground(if selected { BILI_PINK() } else { TEXT_SECONDARY }),
     )
     .background(if selected {
         Color {
@@ -197,7 +202,7 @@ fn live_tab_button(
         }
     })
     .border_brush(if selected {
-        BILI_PINK
+        BILI_PINK()
     } else {
         Color {
             a: 40,
@@ -230,8 +235,6 @@ struct LiveGridLayout {
     col_cum: Vec<Vec<f64>>,
     /// 各列总高（估算，去掉末尾间距）
     col_totals: Vec<f64>,
-    /// 整个网格区总高（估算 = max 列底）
-    total: f64,
 }
 
 /// 计算网格布局（最矮列插入；等高卡片下等价轮转分配）。
@@ -260,12 +263,10 @@ fn build_live_grid_layout(cols: usize, cover_height: f64, items: &[LiveRoomItem]
     let col_totals: Vec<f64> = (0..cols)
         .map(|c| col_cum[c].last().map_or(0.0, |x| *x - ROW_SPACING))
         .collect();
-    let total = col_totals.iter().cloned().fold(0.0, f64::max);
     LiveGridLayout {
         col_indices,
         col_cum,
         col_totals,
-        total,
     }
 }
 
@@ -389,12 +390,12 @@ fn live_card(
             .height(cover_height)
             .horizontal_alignment(HorizontalAlignment::Stretch),
         Image::new_with_uri(cover_uri)
-            .decode_width(480)
+            .decode_width(320)
             .stretch(Stretch::UniformToFill)
             .height(cover_height)
             .horizontal_alignment(HorizontalAlignment::Stretch),
         border(text_block(format!("{}人", fmt_count(item.online))).font_size(11.0).foreground(white))
-            .background(BILI_PINK)
+            .background(BILI_PINK())
             .corner_radius(4.0)
             .padding(4.0)
             .margin(6.0)
@@ -416,7 +417,7 @@ fn live_card(
                 border(
                     text_block(if item.area.is_empty() { "直播" } else { &item.area })
                         .font_size(11.0)
-                        .foreground(if hovered { BILI_PINK } else { TEXT_SECONDARY }),
+                        .foreground(if hovered { BILI_PINK() } else { TEXT_SECONDARY }),
                 )
                 .background(Color {
                     a: 40,
@@ -433,13 +434,13 @@ fn live_card(
                     .bold()
                     .wrap()
                     .max_lines(2)
-                    .text_trimming(1)
-                    .foreground(if hovered { BILI_PINK } else { TEXT_PRIMARY }),
+                    .text_trimming(TextTrimming::CharacterEllipsis)
+                    .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
                 // UP名（APP 分区接口无头像字段，只显示昵称；单行省略）
                 text_block(&item.up_name)
                     .font_size(13.0)
                     .foreground(TEXT_SECONDARY)
-                    .text_trimming(1)
+                    .text_trimming(TextTrimming::CharacterEllipsis)
                     .wrap(),
             ))
             .spacing(8.0)
@@ -451,7 +452,7 @@ fn live_card(
     )
     .corner_radius(8.0)
     .background(CARD_BG)
-    .border_brush(if hovered { BILI_PINK } else { CARD_BORDER })
+    .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
     .border_thickness(Thickness::uniform(1.0))
     .on_tapped(tapped)
     .on_pointer_entered(entered)
@@ -462,3 +463,4 @@ fn live_card(
     .with_key(format!("live-{}", item.room_id))
     .into()
 }
+

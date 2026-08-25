@@ -4,19 +4,124 @@
 // M0 播放器 surface 验证完成（见 docs/adr/0003），M1 起为应用外壳 + 首页推荐流。
 
 mod app;
+mod audio_pref;
 mod cdn;
 mod danmaku_settings;
 mod img_cache;
 mod live_window;
 mod model;
+mod playback_pref;
 mod player;
 mod player_window;
 mod qr;
 mod service;
+mod storage;
 mod subtitle_settings;
+mod theme;
 mod ui;
+mod up_window;
 
+use better_mimalloc_rs::{config, MiMalloc, MiMallocConfig};
 use windows_reactor::*;
+
+/// 全局内存分配器：mimalloc v3.5.0（替代默认 Windows 堆）。
+/// 所有 Rust 分配（Vec/String/JSON/图片解码缓冲…）与经过系统 malloc 的
+/// native 代码（FFmpeg/libass）统一走这里；调优见 `init_allocator`。
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
+
+/// 分配器调优：目标 = **尽快回收 > 低常驻 > 必要时才增长**。
+///
+/// 与 mimalloc 默认值的差异（默认值核对自 v3.5.0 options.c）：
+/// - `purge_delay` 1000ms → **0**：空闲页延迟 1 秒才归还 OS，改为页一空立刻
+///   decommit。播放/直播峰值内存（弹幕时间线、解码缓冲、封面位图）用完即还，
+///   常驻 RSS 贴着实际用量走。代价是分配振荡时多付 commit/decommit 系统调用
+///   + 缺页（若日后观察到 CPU 升高可放宽到 50~100ms，一行改动）。
+/// - `purge_decommits` true（保持显式声明）：purge 用真 decommit
+///   （Windows MEM_DECOMMIT），commit 配额随工作集同步回落，而不只是清零页面。
+/// - `generic_collect` 10000 → **1000**：全量收集频率提高 10×，废弃页更快被
+///   跨线程回收重用——本应用线程多且生命周期短（tokio per-call runtime、
+///   6 个图片下载 worker、播放/直播/弹幕线程），废弃页堆积是碎片主要来源。
+/// - `page_full_retain` 2 → **0**：不再为复用保留已全空的页（默认每尺寸类
+///   留 2 个），空页尽快归还 OS。
+///
+/// 保持默认不动的项及原因：
+/// - `arena_eager_commit=2`：大块预提交 arena 减少提交/反提交抖动与 VMA
+///   碎片，配合 purge_decommits 空闲时照样归还；
+/// - `allow_large_os_pages=0` / 不开 huge pages：大页 2MB 粒度会抬高内存
+///   占用下限，与低内存目标相反；
+/// - `destroy_on_exit=0`：FFmpeg/libass 的 C++ 静态析构可能在 main 返回后
+///   free，提前释放 OS 内存有退出崩溃风险（进程退出本就会整体回收）；
+/// - `page_reclaim_on_free=0`（跨线程 free 时立即回收废弃页）：作者默认值，
+///   跨线程抢页会让页在线程间弹跳产生争用；废弃页回收已由
+///   generic_collect=1000 高频兜底，收益重复；
+/// - `minimal_purge_size=64KiB`：更小可进一步压低回收粒度，但系统调用
+///   频次上升，64KiB 已足够细。
+///
+/// 编译期特性取舍（Cargo.toml features）：
+/// - `secure`（MI_SECURE=4）✅ 开启：地址随机化 + free list 指针加密 +
+///   页尾 guard 页 + 元数据损坏 abort。进程内有大量解析**不可信网络数据**
+///   的 C 库——libass 渲染用户上传的字幕（还会加载内嵌字体进
+///   freetype/harfbuzz）、FFmpeg 解封装网络流——这是真实攻击面，堆利用
+///   加固对它们是实打实的防线。代价约分配性能 -10%（本应用瓶颈在网络+GPU）；
+///   guard 页 = VirtualProtect(PAGE_NOACCESS)，占 commit 配额但无物理页背书，
+///   不影响工作集。
+/// - `win_direct_tls` ❌：编译掉 malloc 快速路径一个可完美预测的兜底分支，
+///   收益 <1%；若初始化时 TlsAlloc 已被占超 64 槽（安全软件注入钩子 DLL）
+///   分配器直接失败。上游 v3.5.0 已弃用；
+/// - `debug`/`debug_in_debug` ❌：MI_DEBUG=3 全量不变量检查，分配慢数倍，
+///   仅适合排查堆损坏时临时开启；
+/// - `override`/`local_dynamic_tls`/`no_thp` ❌：分别只作用于 Unix malloc
+///   替换、dlopen 插件场景、Linux THP，Windows 静态链接无关；
+/// - `nightly_allocator_api` ❌：需 nightly 工具链，且 Allocator API 场景
+///   （自定义 arena 容器）目前不存在。
+fn init_allocator() {
+    let mut cfg = MiMallocConfig {
+        purge_delay: Some(0),
+        purge_decommits: Some(true),
+        generic_collect: Some(1000),
+        ..MiMallocConfig::default()
+    };
+    cfg.set(config::mi_option_page_full_retain, 0);
+    // 分配器错误输出到 stderr（已被 redirect_stderr_to_file 落盘到
+    // %TEMP%\bili-rs-stderr.log）。默认关闭；开启零稳态开销，仅在出错时写。
+    cfg.set(config::mi_option_show_errors, 1);
+    // 必须在任何分配前、单线程阶段调用（option 设置非线程安全）
+    MiMalloc::init_with(&cfg);
+}
+
+/// 内存观测打点：mimalloc 进程级快照写入 diag 日志。
+/// rss = 工作集（真实物理占用），commit = 已提交（含换出/未触碰页）。
+pub fn mem_snapshot(tag: &str) {
+    let i = better_mimalloc_rs::ProcessInfo::get();
+    diag(format!(
+        "[mem:{tag}] rss={:.1}MB peak_rss={:.1}MB commit={:.1}MB peak_commit={:.1}MB",
+        i.current_rss as f64 / 1048576.0,
+        i.peak_rss as f64 / 1048576.0,
+        i.current_commit as f64 / 1048576.0,
+        i.peak_commit as f64 / 1048576.0,
+    ));
+}
+
+/// 周期内存采样（可选）：设环境变量 `BILI_RS_MI_STATS_SECS=<秒>` 开启，
+/// 每 N 秒写一条快照到 diag 日志——用应用一段时间后回看曲线即可验证
+/// 「峰值回落、常驻低位」。不开销任何资源（未设变量时不启动线程）。
+fn start_mem_sampler() {
+    let Some(secs) = std::env::var("BILI_RS_MI_STATS_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+    else {
+        return;
+    };
+    std::thread::Builder::new()
+        .name("mem-sampler".into())
+        .spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            mem_snapshot("tick");
+        })
+        .ok();
+}
 
 /// 将 stderr 重定向到临时文件（GUI 程序 stderr 不可见，
 /// 崩溃/错误日志统一落盘便于诊断）
@@ -72,11 +177,14 @@ fn extract_window_icon() -> String {
 }
 
 fn main() -> windows_core::Result<()> {
+    // 分配器调优：必须最先执行（之后的任何分配才走调优后的行为）
+    init_allocator();
     // 诊断日志：直接落盘 %TEMP%\bili-rs-diag.log（不依赖 stderr 重定向——GUI
     // 无控制台、SetStdHandle 可能失效导致 eprintln 丢弃）。启动清空，保持文件
     // 只含当前会话；卡死/崩溃排查用，关键路径逐步打点。
     let _ = std::fs::remove_file(std::env::temp_dir().join("bili-rs-diag.log"));
     diag("main: startup");
+    mem_snapshot("startup");
     redirect_stderr_to_file();
     // panic 捕获（GUI 程序 stderr 不可见，写文件诊断）
     std::panic::set_hook(Box::new(|info| {
@@ -87,10 +195,12 @@ fn main() -> windows_core::Result<()> {
     }));
     // 前瞻缓冲：Erika 默认 read-ahead 2MB（约 1-2 秒播放量）——网络抖动时
     // 预取跟不上消费，周期性饥饿（一顿一顿）。官方/PiliPlus 策略是持续
-    // 下载大缓冲（10-30 秒）再播放。32MB ≈ 1080P 60s+ 的缓冲。
+    // 下载大缓冲（10-30 秒）再播放。**24MB** ≈ 1080P 45s+ 的缓冲（保持抗
+    // 抖动的余量；原 32MB 稳定持有量大，降 8MB 优化内存——实测弱网预取
+    // 需求 ~1MB/s × 20s 即可建立，24MB 不缩水观感）。
     // 必须在任何 Erika HttpRangeSource 创建前设置（main 单线程阶段安全）。
     unsafe {
-        std::env::set_var("ERIKA_HTTP_READAHEAD_BYTES", "33554432");
+        std::env::set_var("ERIKA_HTTP_READAHEAD_BYTES", "25165824");
         // HTTP 预取诊断：B站源下载慢（缓冲建立不起来）排查时开启，写
         // %TEMP%\erika_http_trace.jsonl（prefetch start/join/timeout 明细）。
         std::env::set_var("ERIKA_HTTP_TRACE", "1");
@@ -99,9 +209,19 @@ fn main() -> windows_core::Result<()> {
             std::env::temp_dir().join("erika_http_trace.jsonl"),
         );
     }
+    // 持久化数据目录（LOCALAPPDATA）：**必须在 Service::init 之前**——
+    // Service 启动即从数据目录读 cookie/access_token 注入客户端；若先 init
+    // 后迁移，迁移首启会话会以游客态运行（凭据已迁到新路径但没被读到）。
+    storage::init();
+    // 主题：强调色 + 全局字体（设置页可调，先加载后渲染）
+    theme::load_accent();
+    theme::load_font();
     service::Service::init();
     // 封面图片磁盘缓存：建目录 + 启动清理过期文件（使用过程中保留）
     img_cache::init();
+    // 内存观测：基线快照 + 可选周期采样（BILI_RS_MI_STATS_SECS=<秒>）
+    mem_snapshot("after-init");
+    start_mem_sampler();
     // 背景材质：启动即应用设置页保存的选择（持久化）
     let saved = crate::cdn::backdrop_name();
     let mut app = App::new()

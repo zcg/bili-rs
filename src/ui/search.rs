@@ -13,12 +13,10 @@ use crate::model::{
 };
 
 /// B站品牌粉
-const BILI_PINK: Color = Color {
-    a: 255,
-    r: 0xFB,
-    g: 0x72,
-    b: 0x99,
-};
+#[allow(non_snake_case)]
+fn BILI_PINK() -> Color {
+    crate::theme::accent()
+}
 /// 卡片文字（浮在深色亚克力背景上 → 浅色）
 const TEXT_PRIMARY: Color = Color {
     a: 255,
@@ -74,6 +72,11 @@ pub fn search_ui(
     hotwords: Vec<(String, u64)>,
     // 搜索历史（空关键词搜索首页展示；点击即搜）
     history: Vec<String>,
+    // 搜索历史区折叠状态 + 操作回调（折叠/全部清除/删除单条）
+    history_collapsed: bool,
+    on_toggle_history: impl Fn() + Clone + 'static,
+    on_clear_history: impl Fn() + Clone + 'static,
+    on_remove_history: impl Fn(usize) + Clone + 'static,
     on_select_kind: impl Fn(SearchKind) + Clone + 'static,
     on_open_bvid: impl Fn(String) + Clone + 'static,
     on_open_live: impl Fn(u64) + Clone + 'static,
@@ -93,9 +96,18 @@ pub fn search_ui(
     // pending cell 不触发 mutation → 不会像早期版本每字符重渲染打断 IME 合成。
     let bar = search_bar_ui(input, on_input.clone(), on_submit.clone(), kind, on_select_kind.clone());
     crate::diag("[render] search_ui bar ok");
-    // 空关键词 = 搜索首页：提示 + 最近搜索 + 热搜榜。
+    // 空关键词 = 搜索首页：最近搜索（chips 可折叠/清除）+ 热搜榜。
     if keyword.is_empty() {
-        return search_home_page(bar, &hotwords, &history, on_search_word);
+        return search_home_page(
+            bar,
+            &hotwords,
+            &history,
+            history_collapsed,
+            on_toggle_history,
+            on_clear_history,
+            on_remove_history,
+            on_search_word,
+        );
     }
     // [诊断] 热搜条 hot_bar 暂移除（二分：submit 后首次呈现崩溃源候选）
     crate::diag("[render] search_ui hot ok (suppressed)");
@@ -237,7 +249,9 @@ pub fn search_ui(
         vstack((
             bar,
             grid((
-                pager_bar(page as usize, total_pages, on_goto_page).grid_row(0),
+                // pager_bar 返回 Element（内部 if-else 分支）：包 border 获得
+                // grid 位置修饰（新 reactor 只在具体控件类型上开放修饰）。
+                border(pager_bar(page as usize, total_pages, on_goto_page)).grid_row(0),
                 sc.grid_row(1),
             ))
             .rows(vec![GridLength::Auto, GridLength::STAR]),
@@ -335,7 +349,7 @@ fn pager_cell(
             .font_size(13.0)
             .bold()
             .foreground(if selected {
-                BILI_PINK
+                BILI_PINK()
             } else if enabled {
                 TEXT_PRIMARY
             } else {
@@ -358,7 +372,7 @@ fn pager_cell(
             b: 0,
         }
     })
-    .border_brush(if selected { BILI_PINK } else { CARD_BORDER })
+    .border_brush(if selected { BILI_PINK() } else { CARD_BORDER })
     .border_thickness(Thickness::uniform(1.0))
     .padding(10.0)
     .on_tapped(move || if enabled { on_tap() })
@@ -403,7 +417,9 @@ pub fn search_bar_ui(
     on_select_kind: impl Fn(SearchKind) + Clone + 'static,
 ) -> Element {
     // 提交走 on_submit（按钮），输入过程仅更新全局 pending cell。
-    let row = hstack((
+    // 用 Grid [STAR, Auto] 而非 hstack：横向 StackPanel 里子元素主轴不参与
+    // Stretch（宽度取内容 → 搜索框又短又小），Grid STAR 列才让输入框真正占满。
+    let row = grid((
         auto_suggest_box(input)
             .with_key("search-input")
             .placeholder_text("搜索视频 / UP主 / 分区……")
@@ -413,7 +429,7 @@ pub fn search_bar_ui(
             // mutation —— AutoSuggestBox 的 SetText 会打断进行中的 IME 组合。
             .height(44.0)
             .font_size(15.0)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
+            .grid_column(0),
         button("搜索")
             .on_click({
                 let on_submit = on_submit.clone();
@@ -423,9 +439,11 @@ pub fn search_bar_ui(
                 }
             })
             .height(44.0)
-            .font_size(15.0),
+            .font_size(15.0)
+            .grid_column(1),
     ))
-    .spacing(8.0)
+    .columns([GridLength::STAR, GridLength::Auto])
+    .column_spacing(8.0)
     .horizontal_alignment(HorizontalAlignment::Stretch);
     let tabs = tab_bar(kind, on_select_kind);
     vstack((row, tabs)).spacing(10.0).into()
@@ -441,7 +459,7 @@ fn tab_bar(kind: SearchKind, on_select: impl Fn(SearchKind) + Clone + 'static) -
                 text_block(k.label())
                     .font_size(14.0)
                     .bold()
-                    .foreground(if selected { BILI_PINK } else { TEXT_SECONDARY }),
+                    .foreground(if selected { BILI_PINK() } else { TEXT_SECONDARY }),
             )
             .corner_radius(16.0)
             .background(if selected {
@@ -459,7 +477,7 @@ fn tab_bar(kind: SearchKind, on_select: impl Fn(SearchKind) + Clone + 'static) -
                     b: 0,
                 }
             })
-            .border_brush(if selected { BILI_PINK } else { CARD_BORDER })
+            .border_brush(if selected { BILI_PINK() } else { CARD_BORDER })
             .border_thickness(Thickness::uniform(1.0))
             .padding(10.0)
             .on_tapped({
@@ -473,7 +491,13 @@ fn tab_bar(kind: SearchKind, on_select: impl Fn(SearchKind) + Clone + 'static) -
 }
 
 /// 热搜条（前 10 个热搜词胶囊，点击即搜）
-fn hot_bar(words: &[(String, u64)], on_search: impl Fn(String) + Clone + 'static) -> Element {
+// 热搜条：[诊断] 暂从 search_home_page 移除（二分 submit 后首次呈现崩溃源候选），
+// 修复后重新接线——保留实现避免回退时重写。
+#[allow(dead_code)]
+fn hot_bar(
+    words: &[(String, u64)],
+    on_search: impl Fn(String) + Clone + 'static,
+) -> Element {
     if words.is_empty() {
         return vstack(Vec::<Element>::new()).into();
     }
@@ -482,7 +506,7 @@ fn hot_bar(words: &[(String, u64)], on_search: impl Fn(String) + Clone + 'static
         .take(10)
         .enumerate()
         .map(|(i, (w, _heat))| {
-            let rank_color = if i < 3 { BILI_PINK } else { TEXT_SECONDARY };
+            let rank_color = if i < 3 { BILI_PINK() } else { TEXT_SECONDARY };
             border(
                 hstack((
                     text_block(format!("{}", i + 1))
@@ -558,7 +582,13 @@ fn video_cards_grid(
     let placed: Vec<Element> = cards
         .into_iter()
         .enumerate()
-        .map(|(i, c)| c.grid_row((i / COLS) as i32).grid_column((i % COLS) as i32))
+        .map(|(i, c)| {
+            // 卡片是 Element（if-else 产物）：包 border 获得 grid 位置修饰
+            border(c)
+                .grid_row((i / COLS) as i32)
+                .grid_column((i % COLS) as i32)
+                .into()
+        })
         .collect();
     // ⚠️ 行高必须显式 rows(Auto×行数)：WinUI Grid 的 RowDefinitions 为空时
     // 不会为 grid_row 越界索引隐式建行（那是 WPF 行为）→ 20 张卡全部挤进
@@ -595,7 +625,7 @@ fn search_video_card(
             .height(SEARCH_COVER_H)
             .horizontal_alignment(HorizontalAlignment::Stretch),
         Image::new_with_uri(cover_uri)
-            .decode_width(480)
+            .decode_width(320)
             .stretch(Stretch::UniformToFill)
             .height(SEARCH_COVER_H)
             .horizontal_alignment(HorizontalAlignment::Stretch),
@@ -624,7 +654,7 @@ fn search_video_card(
             g: 0x72,
             b: 0x99,
         })
-        .border_brush(BILI_PINK)
+        .border_brush(BILI_PINK())
         .border_thickness(Thickness::uniform(2.0))
         .corner_radius(24.0)
         .width(48.0)
@@ -651,8 +681,8 @@ fn search_video_card(
                     .bold()
                     .wrap()
                     .max_lines(2)
-                    .text_trimming(1)
-                    .foreground(if hovered { BILI_PINK } else { TEXT_PRIMARY }),
+                    .text_trimming(TextTrimming::CharacterEllipsis)
+                    .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
                 text_block(&item.up_name)
                     .font_size(13.0)
                     .foreground(TEXT_SECONDARY)
@@ -667,7 +697,7 @@ fn search_video_card(
     )
     .corner_radius(8.0)
     .background(CARD_BG)
-    .border_brush(if hovered { BILI_PINK } else { CARD_BORDER })
+    .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
     .border_thickness(Thickness::uniform(1.0))
     .on_tapped(tapped)
     .on_pointer_entered(entered)
@@ -715,7 +745,7 @@ fn category_row(
     )
     .corner_radius(10.0)
     .background(CARD_BG)
-    .border_brush(if hovered { BILI_PINK } else { CARD_BORDER })
+    .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
     .border_thickness(Thickness::uniform(1.0))
     .on_pointer_entered(move |_info| on_enter())
     .on_pointer_exited(on_exit)
@@ -739,7 +769,7 @@ fn category_row(
 fn cover_block(uri: &str, w: f64, h: f64, duration: Option<String>) -> Element {
     let cover_uri = crate::img_cache::display_uri(uri);
     let img = Image::new_with_uri(cover_uri)
-        .decode_width(480)
+        .decode_width(320)
         .stretch(Stretch::UniformToFill)
         .width(w)
         .height(h)
@@ -799,7 +829,7 @@ fn video_info(item: &CategorySearchItem, hovered: bool) -> Element {
             .font_size(15.0)
             .bold()
             .wrap()
-            .foreground(if hovered { BILI_PINK } else { TEXT_PRIMARY }),
+            .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
         text_block(&meta).font_size(12.0).foreground(TEXT_SECONDARY),
     ))
     .spacing(6.0)
@@ -814,7 +844,7 @@ fn live_info(item: &CategorySearchItem, hovered: bool) -> Element {
             .font_size(15.0)
             .bold()
             .wrap()
-            .foreground(if hovered { BILI_PINK } else { TEXT_PRIMARY })
+            .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY })
             .into()];
     if item.live_status == 1 {
         title_elems.push(
@@ -824,7 +854,7 @@ fn live_info(item: &CategorySearchItem, hovered: bool) -> Element {
                     .foreground(WHITE)
                     .bold(),
             )
-            .background(BILI_PINK)
+            .background(BILI_PINK())
             .corner_radius(3.0)
             .padding(3.0)
             .into(),
@@ -853,16 +883,16 @@ fn pgc_info(item: &CategorySearchItem, hovered: bool) -> Element {
             .font_size(15.0)
             .bold()
             .wrap()
-            .foreground(if hovered { BILI_PINK } else { TEXT_PRIMARY })
+            .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY })
             .into()];
     if !item.badge.is_empty() {
         title_elems.push(
             border(
                 text_block(&item.badge)
                     .font_size(10.0)
-                    .foreground(BILI_PINK),
+                    .foreground(BILI_PINK()),
             )
-            .border_brush(BILI_PINK)
+            .border_brush(BILI_PINK())
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(3.0)
             .padding(2.0)
@@ -870,11 +900,10 @@ fn pgc_info(item: &CategorySearchItem, hovered: bool) -> Element {
         );
     }
     let mut meta_parts: Vec<String> = Vec::new();
-    if let Some(s) = item.score {
-        if s > 0.0 {
+    if let Some(s) = item.score
+        && s > 0.0 {
             meta_parts.push(format!("★ {s:.1}"));
         }
-    }
     if !item.areas.is_empty() {
         meta_parts.push(item.areas.clone());
     }
@@ -913,7 +942,7 @@ fn user_info(item: &CategorySearchItem, hovered: bool) -> Element {
             .font_size(15.0)
             .bold()
             .wrap()
-            .foreground(if hovered { BILI_PINK } else { TEXT_PRIMARY })
+            .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY })
             .into(),
         text_block(&meta).font_size(12.0).foreground(TEXT_SECONDARY).into(),
     ];
@@ -936,14 +965,14 @@ fn article_info(item: &CategorySearchItem, hovered: bool) -> Element {
             .font_size(15.0)
             .bold()
             .wrap()
-            .foreground(if hovered { BILI_PINK } else { TEXT_PRIMARY })
+            .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY })
             .into()];
     if !item.badge.is_empty() {
         title_elems.push(
             border(
-                text_block(&item.badge).font_size(10.0).foreground(BILI_PINK),
+                text_block(&item.badge).font_size(10.0).foreground(BILI_PINK()),
             )
-            .border_brush(BILI_PINK)
+            .border_brush(BILI_PINK())
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(3.0)
             .padding(2.0)
@@ -985,44 +1014,30 @@ fn clip(s: &str, max_chars: usize) -> String {
 
 // ---- 空关键词搜索首页 ----
 
-/// 搜索首页：搜索栏（含 tab）+ 输入提示 + 最近搜索 + 热搜榜。
+/// 搜索首页：搜索栏（含 tab）+ 最近搜索（chips，可折叠/清除）+ 热搜榜。
 /// 空关键词进入搜索页时渲染（输入框未提交 / 导航"搜索"入口），
 /// 让分类 tab 与热搜在无搜索时也常驻可见。
+#[allow(clippy::too_many_arguments)]
 fn search_home_page(
     bar: Element,
     hotwords: &[(String, u64)],
     history: &[String],
+    history_collapsed: bool,
+    on_toggle_history: impl Fn() + Clone + 'static,
+    on_clear_history: impl Fn() + Clone + 'static,
+    on_remove_history: impl Fn(usize) + Clone + 'static,
     on_search_word: impl Fn(String) + Clone + 'static,
 ) -> Element {
-    let tip = border(
-        vstack((
-            text_block("🔍 搜索全站内容")
-                .font_size(22.0)
-                .bold()
-                .foreground(TEXT_PRIMARY),
-            text_block("在顶栏搜索框输入关键词，或点下方热搜词直接开搜")
-                .font_size(13.0)
-                .foreground(TEXT_SECONDARY),
-        ))
-        .spacing(6.0)
-        .horizontal_alignment(HorizontalAlignment::Left),
-    )
-    .corner_radius(12.0)
-    .background(Color {
-        a: 40,
-        r: 0xFB,
-        g: 0x72,
-        b: 0x99,
-    })
-    .border_brush(BILI_PINK)
-    .border_thickness(Thickness::uniform(1.0))
-    .padding(20.0)
-    .horizontal_alignment(HorizontalAlignment::Stretch);
-
     let mut blocks: Vec<Element> = Vec::new();
-    blocks.push(tip.into());
     if !history.is_empty() {
-        blocks.push(history_block(history, on_search_word.clone()));
+        blocks.push(history_block(
+            history,
+            history_collapsed,
+            on_toggle_history,
+            on_clear_history,
+            on_remove_history,
+            on_search_word.clone(),
+        ));
     }
     if !hotwords.is_empty() {
         blocks.push(hot_board(hotwords, on_search_word.clone()));
@@ -1036,49 +1051,130 @@ fn search_home_page(
         .into()
 }
 
-/// 最近搜索（点击即搜）
-fn history_block(history: &[String], on_search: impl Fn(String) + Clone + 'static) -> Element {
-    // 每条 = PiliPlus SearchText 式可点胶囊：非空背景 → WinUI hit test 命中
-    // （裸 hstack 无背景，空白/内边距处点击穿透，on_tapped 触发不了）。
-    let rows: Vec<Element> = history
-        .iter()
-        .map(|w| {
-            border(
-                hstack((
-                    text_block("🕐").font_size(13.0),
-                    text_block(w).font_size(13.0).foreground(TEXT_PRIMARY),
-                ))
-                .spacing(8.0),
-            )
-            .corner_radius(8.0)
-            .background(Color {
-                a: 255,
-                r: 0x2E,
-                g: 0x30,
-                b: 0x36,
+/// 最近搜索：标题行（折叠开关 + 全部清除）+ 4 列 chip 流式排布。
+/// 每个 chip = 主体按钮（点击即搜）+ 右侧 × 按钮（删除该条）——两者是兄弟
+/// 节点而非嵌套，避免 Tapped 冒泡导致「搜索+删除」同时触发。
+fn history_block(
+    history: &[String],
+    collapsed: bool,
+    on_toggle: impl Fn() + Clone + 'static,
+    on_clear: impl Fn() + Clone + 'static,
+    on_remove: impl Fn(usize) + Clone + 'static,
+    on_search: impl Fn(String) + Clone + 'static,
+) -> Element {
+    const COLS: usize = 4;
+    let header = grid((
+        text_block("最近搜索")
+            .font_size(15.0)
+            .bold()
+            .foreground(TEXT_PRIMARY)
+            .grid_column(0),
+        button(if collapsed { "▸" } else { "▾" })
+            .on_click(on_toggle)
+            .subtle()
+            .height(28.0)
+            .grid_column(1),
+        button("全部清除")
+            .on_click(on_clear)
+            .subtle()
+            .font_size(12.0)
+            .height(28.0)
+            .grid_column(2),
+    ))
+    .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+    .column_spacing(4.0)
+    .horizontal_alignment(HorizontalAlignment::Stretch);
+
+    let chips: Element = if collapsed {
+        vstack(Vec::<Element>::new()).into()
+    } else {
+        let cells: Vec<Element> = history
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                history_chip(
+                    w,
+                    i,
+                    (i / COLS) as i32,
+                    (i % COLS) as i32,
+                    on_search.clone(),
+                    on_remove.clone(),
+                )
             })
-            .padding(10.0)
+            .collect();
+        grid(cells)
+            .columns(vec![GridLength::STAR; COLS])
+            .row_spacing(8.0)
+            .column_spacing(8.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .on_tapped({
-                let w = w.clone();
-                let os = on_search.clone();
-                move || os(w.clone())
-            })
             .into()
-        })
-        .collect();
+    };
+
     border(
-        vstack((
-            text_block("最近搜索").font_size(15.0).bold().foreground(TEXT_PRIMARY),
-            vstack(rows).spacing(6.0),
-        ))
-        .spacing(10.0),
+        vstack((header, chips)).spacing(12.0),
     )
     .corner_radius(12.0)
     .background(CARD_BG)
     .border_brush(CARD_BORDER)
     .border_thickness(Thickness::uniform(1.0))
     .padding(16.0)
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .into()
+}
+
+/// 单个历史 chip：主体胶囊（点击即搜）+ × 按钮（删除该条）。
+/// 主体用 border+on_tapped（Button 无 corner_radius/border_thickness 样式 API），
+/// 与 × 按钮为兄弟节点而非嵌套，避免 Tapped 冒泡导致「搜索+删除」同时触发。
+fn history_chip(
+    word: &str,
+    index: usize,
+    row: i32,
+    col: i32,
+    on_search: impl Fn(String) + Clone + 'static,
+    on_remove: impl Fn(usize) + Clone + 'static,
+) -> Element {
+    let w = word.to_string();
+    let body = border(
+        text_block(w.clone())
+            .font_size(13.0)
+            .foreground(TEXT_PRIMARY)
+            .horizontal_alignment(HorizontalAlignment::Center),
+    )
+    .corner_radius(14.0)
+    .background(Color {
+        a: 255,
+        r: 0x2E,
+        g: 0x30,
+        b: 0x36,
+    })
+    .padding(Thickness {
+        left: 10.0,
+        top: 5.0,
+        right: 10.0,
+        bottom: 5.0,
+    })
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .on_tapped({
+        let os = on_search.clone();
+        move || os(w.clone())
+    });
+    grid((
+        body.grid_column(0),
+        button("✕")
+            .on_click({
+                let or = on_remove.clone();
+                move || or(index)
+            })
+            .subtle()
+            .width(28.0)
+            .height(28.0)
+            .font_size(12.0)
+            .grid_column(1),
+    ))
+    .columns([GridLength::STAR, GridLength::Auto])
+    .column_spacing(4.0)
+    .grid_row(row)
+    .grid_column(col)
     .horizontal_alignment(HorizontalAlignment::Stretch)
     .into()
 }
@@ -1091,11 +1187,11 @@ fn hot_board(words: &[(String, u64)], on_search: impl Fn(String) + Clone + 'stat
     let ranked: Vec<(usize, &(String, u64))> = words.iter().take(20).enumerate().collect();
     let mid = ranked.len().div_ceil(2);
     let (left, right) = ranked.split_at(mid);
-    let col = |rows: &[(usize, &(String, u64))]| -> Element {
+    let col = |rows: &[(usize, &(String, u64))]| -> StackPanel {
         let items: Vec<Element> = rows
             .iter()
             .map(|(rank, (w, heat))| {
-                let rank_color = if *rank < 3 { BILI_PINK } else { TEXT_SECONDARY };
+                let rank_color = if *rank < 3 { BILI_PINK() } else { TEXT_SECONDARY };
                 // 带背景行 → hit test 命中可点（裸 hstack 空白处点击穿透）
                 border(
                     hstack((
@@ -1130,7 +1226,6 @@ fn hot_board(words: &[(String, u64)], on_search: impl Fn(String) + Clone + 'stat
         vstack(items)
             .spacing(6.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .into()
     };
     border(
         vstack((
@@ -1152,3 +1247,4 @@ fn hot_board(words: &[(String, u64)], on_search: impl Fn(String) + Clone + 'stat
     .horizontal_alignment(HorizontalAlignment::Stretch)
     .into()
 }
+

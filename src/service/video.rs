@@ -10,7 +10,6 @@ use bpi_rs::search::{
     SearchArticleParams, SearchBangumiParams, SearchBiliUserParams, SearchLiveRoomParams,
     SearchMovieParams, SearchVideoParams,
 };
-use bpi_rs::search::suggest::SearchSuggestParams;
 use bpi_rs::video::params::{
     VideoDescParams, VideoHomepageRecommendationsParams, VideoOnlineTotalParams,
     VideoPlayerInfoParams, VideoPlayUrlParams, VideoRelatedParams, VideoViewParams, VideoId,
@@ -22,7 +21,7 @@ use erika::danmaku::{DanmakuColor, DanmakuItem, DanmakuMode, DanmakuTimeline};
 use crate::cdn::{self, Cdn};
 use crate::model::{
     CategorySearchItem, FeedItem, PageModel, PlayStream, RelatedItem, SearchKind,
-    SearchResultItem, SubtitleTrackModel, VideoDetailModel,
+    SubtitleTrackModel, VideoDetailModel,
 };
 use super::Service;
 
@@ -57,29 +56,6 @@ pub fn feed_page(fresh_idx: u32, fetch_row: u32) -> Result<Vec<FeedItem>, String
             .filter(|i| i.goto == "av")
             .map(FeedItem::from)
             .collect())
-    })
-}
-
-/// 搜索视频（按关键字分页）。
-///
-/// 返回 (结果列表, 总结果数)。`page` 从 1 起；分页结果直接追加，
-/// 由调用方决定是清空还是续传（页 1 时通常是新搜索）。
-pub fn search_videos(keyword: &str, page: u32) -> Result<(Vec<SearchResultItem>, u64), String> {
-    let service = Service::get();
-    service.block_on(async {
-        let params = SearchVideoParams::new(keyword)
-            .map_err(|e| e.to_string())?
-            .with_page(page)
-            .map_err(|e| e.to_string())?;
-        let data = service
-            .client()
-            .search()
-            .video(params)
-            .await
-            .map_err(|e| e.to_string())?;
-        let total = data.num_results.max(0) as u64;
-        let items = data.result.unwrap_or_default();
-        Ok((items.into_iter().map(SearchResultItem::from).collect(), total))
     })
 }
 
@@ -355,26 +331,6 @@ pub fn search_by_kind(
     })
 }
 
-/// 搜索建议（输入时联想）：返回建议词列表。
-pub fn search_suggest(term: &str) -> Result<Vec<String>, String> {
-    let service = Service::get();
-    service.block_on(async {
-        let params = SearchSuggestParams::new(term).map_err(|e| e.to_string())?;
-        let data = service
-            .client()
-            .search()
-            .suggest(params)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(data
-            .tag
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|s| s.value.or(s.name))
-            .collect())
-    })
-}
-
 /// 热搜词榜：返回 (热搜词, 热度) 列表。
 pub fn search_hotwords() -> Result<Vec<(String, u64)>, String> {
     let service = Service::get();
@@ -394,46 +350,60 @@ pub fn search_hotwords() -> Result<Vec<(String, u64)>, String> {
 }
 
 /// 拉取视频详情（标题/UP主/统计/分P/简介/相关视频/播放地址）
-pub fn video_detail(bvid: &str) -> Result<VideoDetailModel, String> {
+/// 视频详情（含按偏好画质请求播放地址）。
+///
+/// `prefer_qn`：偏好画质代号（playback_pref）。PiliPlus `defaultVideoQa`
+/// 同款策略——playurl **直接按偏好档请求**（服务端按账号权限/片源自动降级，
+/// 返回 actual_qn 即实际生效档），一次选定不做二次切换。
+pub fn video_detail(bvid: &str, prefer_qn: u64) -> Result<VideoDetailModel, String> {
     let service = Service::get();
-    service.block_on(async {
+    // **整体超时兜底**（用户反馈：打开播放页黑屏卡很久很久）：
+    // 某一路接口挂起（DNS/连接/CDN 异常）时，detail 不再无限等待——
+    // 最多 12s 出结果（成功或"加载失败"提示），绝不"永远黑屏"。
+    let result = service.block_on(async {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            video_detail_inner(service, bvid, prefer_qn).await
+        })
+        .await
+    });
+    match result {
+        // 成功
+        Ok(Ok(model)) => Ok(model),
+        // 接口失败（网络/风控等）——此前错误路径无日志，"卡住"与"失败"无法区分
+        Ok(Err(e)) => {
+            crate::diag(format!("[detail] 失败 bvid={bvid}: {e}"));
+            Err(e)
+        }
+        // 整体超时
+        Err(_) => {
+            crate::diag(format!("[detail] 整体超时 bvid={bvid}（12s）"));
+            Err("视频信息获取超时，请检查网络后重试".to_string())
+        }
+    }
+}
+
+async fn video_detail_inner(
+    service: &Service,
+    bvid: &str,
+    prefer_qn: u64,
+) -> Result<VideoDetailModel, String> {
         let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
+        crate::diag(format!("[detail] view 开始 bvid={}", bvid.as_str()));
         let view = service
             .client()
             .video()
             .view(VideoViewParams::from_bvid(bvid.clone()))
             .await
             .map_err(|e| e.to_string())?;
+        crate::diag(format!(
+            "[detail] view 完成 bvid={} aid={} cid={}",
+            bvid.as_str(),
+            view.aid,
+            view.cid
+        ));
 
         let aid = view.aid;
         let cid = view.cid;
-        let desc = service
-            .client()
-            .video()
-            .desc(VideoDescParams::from_aid(aid))
-            .await
-            .unwrap_or_default();
-
-        let related = service
-            .client()
-            .video()
-            .related_videos(VideoRelatedParams::from_aid(aid))
-            .await
-            .map(|list| {
-                list.into_iter()
-                    .map(|r| RelatedItem {
-                        aid: r.aid,
-                        bvid: r.bvid,
-                        title: r.title,
-                        cover: r.pic,
-                        duration_secs: r.duration,
-                        up_name: r.owner.name,
-                        view: r.stat.view,
-                        danmaku: r.stat.danmaku,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
 
         let pages = view
             .pages
@@ -446,26 +416,87 @@ pub fn video_detail(bvid: &str) -> Result<VideoDetailModel, String> {
             })
             .collect::<Vec<_>>();
 
-        // 播放地址（第一 P，DASH 双流优先 + MP4 兜底）。
-        // 请求 4K 档（qn=120 + fourk）：服务端按视频源与账号权限自动降级，
-        // actual_qn 即该视频实际最高可用画质（4K→120、1080P→80、720P→64），
-        // qualities 列表完整返回，画质选择器默认选中最高档而非固定 1080P。
-        let (play_stream, qualities) = if let Some(first) = pages.first() {
-            fetch_play_stream(service, &bvid, first.cid, 120).await
-        } else {
-            Default::default()
-        };
+        // 并行拉取剩余四路（简介/相关/播放地址/在线人数）：view 已就绪，
+        // 四者互不依赖。原实现 5 接口全串行——网络差时总耗时 = 各接口之和
+        //（可达数十秒），播放页"正在加载视频"全屏转圈等很久的根因。改为
+        // view 先行 + 其余并发，总耗时 ≈ view + 最慢单接口。open 依赖 detail
+        // 的 play_url，detail 尽快就绪即尽快 open（预载/播放）。
+        let bvid_ps = bvid.clone();
+        let bvid_ol = bvid.clone();
+        let cid_ol = cid;
+        crate::diag("[detail] 四路并发开始（desc/related/play_url/online）");
+        let (desc, related, (play_stream, qualities), online) = tokio::join!(
+            // 视频简介（锦上添花，失败空串）
+            async {
+                service
+                    .client()
+                    .video()
+                    .desc(VideoDescParams::from_aid(aid))
+                    .await
+                    .unwrap_or_default()
+            },
+            // 相关视频（失败空列表）
+            async {
+                service
+                    .client()
+                    .video()
+                    .related_videos(VideoRelatedParams::from_aid(aid))
+                    .await
+                    .map(|list| {
+                        list.into_iter()
+                            .map(|r| RelatedItem {
+                                aid: r.aid,
+                                bvid: r.bvid,
+                                title: r.title,
+                                cover: r.pic,
+                                duration_secs: r.duration,
+                                up_name: r.owner.name,
+                                view: r.stat.view,
+                                danmaku: r.stat.danmaku,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
+            // 播放地址（第一 P，DASH 双流优先 + MP4 兜底）。
+            // **按偏好画质请求**（PiliPlus defaultVideoQa 策略）：服务端按
+            // 权限/片源自动降级，actual_qn 即实际生效档——一次选定，不做
+            // "先拉最高档再降"的二次切换（每次切档 = 重开流 = 跳回开头）。
+            // qualities 列表完整返回，画质选择器仍可手动换档。
+            async {
+                if let Some(first) = pages.first() {
+                    fetch_play_stream(service, &bvid_ps, first.cid, prefer_qn.max(16)).await
+                } else {
+                    Default::default()
+                }
+            },
+            // 实时在线观看人数（x/player/online/total，匿名接口）。在线人数是
+            // 展示锦上添花，接口失败静默降级为 0，不阻塞视频详情。
+            async {
+                service
+                    .client()
+                    .video()
+                    .online_total(VideoOnlineTotalParams::from_bvid(bvid_ol, cid_ol))
+                    .await
+                    .map(|d| d.total.parse::<u64>().unwrap_or(0))
+                    .unwrap_or(0)
+            },
+        );
+        crate::diag(format!(
+            "[detail] 四路并发完成 bvid={} play_error={:?} dash_v={} dash_a={}",
+            bvid.as_str(),
+            play_stream.error,
+            play_stream.dash_video.is_some(),
+            play_stream.dash_audio.is_some()
+        ));
 
-        // 实时在线观看人数（x/player/online/total，匿名接口）。在线人数是
-        // 展示锦上添花，接口失败静默降级为 0，不阻塞视频详情。
-        let online = service
-            .client()
-            .video()
-            .online_total(VideoOnlineTotalParams::from_bvid(bvid.clone(), cid.clone()))
-            .await
-            .map(|d| d.total.parse::<u64>().unwrap_or(0))
-            .unwrap_or(0);
-
+        // 账号最高可用画质：accept_quality 首项（服务端按权限过滤后的
+        // 全量档位列表，高→低）。**不能再用 actual_qn**——按偏好请求后
+        // actual=偏好档而非账号上限，画质菜单靠它屏蔽会员专属档位。
+        let max_available_qn = qualities
+            .first()
+            .map(|(q, _)| *q)
+            .unwrap_or(play_stream.actual_qn);
         Ok(VideoDetailModel {
             bvid: view.bvid.as_str().to_string(),
             aid: aid.get(),
@@ -487,15 +518,31 @@ pub fn video_detail(bvid: &str) -> Result<VideoDetailModel, String> {
             online,
             pages,
             related,
+            collection: view.ugc_season.map(|s| crate::model::VideoCollectionModel {
+                id: s.id,
+                title: s.title,
+                cover: s.cover,
+                videos: s
+                    .sections
+                    .iter()
+                    .flat_map(|sec| sec.episodes.iter())
+                    .map(|e| crate::model::CollectionVideoModel {
+                        bvid: e.bvid.as_str().to_string(),
+                        title: e.arc.as_ref().map(|a| a.title.clone()).unwrap_or_else(|| e.title.clone()),
+                        cover: e.arc.as_ref().map(|a| a.pic.clone()).unwrap_or_default(),
+                        duration_secs: e.arc.as_ref().map(|a| a.duration).unwrap_or(0),
+                    })
+                    .collect(),
+            }),
             dash_video_url: play_stream.dash_video,
             dash_audio_url: play_stream.dash_audio,
-            play_url: play_stream.mp4,
-            raw_play_url: play_stream.raw_mp4,
+            alt_video_url: play_stream.alt_video_url,
+            alt_audio_url: play_stream.alt_audio_url,
             qualities,
             current_qn: play_stream.actual_qn,
+            max_available_qn,
             play_error: play_stream.error,
         })
-    })
 }
 
 /// 字幕轨道项统一抽象（player_info_v2 与 dm_view 两个来源结构一致）
@@ -557,15 +604,13 @@ pub fn subtitle_tracks(bvid: &str, cid: u64) -> Result<Vec<SubtitleTrackModel>, 
         if let Ok(info) = service
             .client()
             .video()
-            .player_info_v2(VideoPlayerInfoParams::from_bvid(bvid.clone(), cid.clone()))
+            .player_info_v2(VideoPlayerInfoParams::from_bvid(bvid.clone(), cid))
             .await
-        {
-            if let Some(sub) = info.subtitle
+            && let Some(sub) = info.subtitle
                 && !sub.subtitles.is_empty()
             {
                 return Ok(sub.subtitles.iter().map(to_track).collect());
             }
-        }
         // 未登录回退：弹幕 dmView 的 subtitle 轨道
         let view = service
             .client()
@@ -680,66 +725,10 @@ fn friendly_play_error(e: &bpi_rs::BpiError, prefix: &str) -> String {
 
 /// MP4 直链请求：返回 (CDN替换URL, 原始URL, 实际 qn, 失败原因)。
 ///
-/// DASH 双流任一缺失（无 DASH/音频流）时的单文件兜底。
-/// 服务端按账号权限对 qn 降级，返回的 `quality` 即实际生效画质。
-///
-/// 失败时按 80 → 64 → 32 降级重试（高画质可能因权限/风控被拒，低档
-/// 更稳），全部失败返回 (None, None, 0, Some(原因))，原因供 UI 提示。
-async fn fetch_mp4_url(
-    service: &Service,
-    bvid: &Bvid,
-    cid: u64,
-    qn: u64,
-) -> (Option<String>, Option<String>, u64, Option<String>) {
-    let cid = match Cid::new(cid) {
-        Ok(c) => c,
-        Err(e) => return (None, None, 0, Some(format!("cid 非法: {e}"))),
-    };
-    // fourk 解锁 4K 请求位；qn 超限时服务端自动降级到可用档位。
-    // fnval=1 强制返回 durl（MP4 直链）——不设 fnval 时 B 站可能返回
-    // DASH 结构（durl 为空），MP4 兜底会拿到空地址。
-    let mut last_err: Option<String> = None;
-    for q in [qn, 80, 64, 32] {
-        let params = VideoPlayUrlParams::from_bvid(bvid.clone(), cid.clone())
-            .quality(q)
-            .format_flags(1)
-            .fourk(true);
-        match service.client().video().play_url(params).await {
-            Ok(data) => {
-                let raw = data.durl.and_then(|mut d| {
-                    if d.is_empty() {
-                        None
-                    } else {
-                        Some(d.remove(0).url)
-                    }
-                });
-                if let Some(raw) = raw {
-                    return (Some(apply_cdn(&raw)), Some(raw), data.quality, None);
-                }
-                let msg = format!("MP4 兜底无 durl（fnval=1 未返回直链 qn={q}）");
-                crate::diag(format!(
-                    "[play_url] {msg} bvid={} cid={}",
-                    bvid.as_str(),
-                    cid.get()
-                ));
-                last_err = Some(msg);
-            }
-            Err(e) => {
-                let msg = friendly_play_error(&e, "MP4 直链获取失败");
-                crate::diag(format!(
-                    "[play_url] MP4 兜底失败 bvid={} cid={} qn={q}: {e}",
-                    bvid.as_str(),
-                    cid.get()
-                ));
-                last_err = Some(msg);
-            }
-        }
-    }
-    (None, None, 0, last_err)
-}
-
 /// 按 qn 拉取可播放流：一次 DASH 请求（fnval=16+fourk）取流与完整画质
-/// 列表，一次 MP4 请求兜底。
+/// 列表。**无 MP4 兜底**——本客户端只走 DASH 播放（用户明确要求不使用
+/// MP4 直链）。DASH 双流任一缺失或请求失败时，`stream.error` 已记录原因
+/// （缺失/失败），UI 据此展示提示。
 ///
 /// DASH 视频流选择 avc1（H.264）：按服务端实际生效画质就近取档
 /// （登录=1080P，游客=720P），音频取首个 mp4a 流；两者都套用 CDN host
@@ -757,7 +746,7 @@ async fn fetch_play_stream(
     };
     let mut stream = PlayStream::default();
     let mut qualities = Vec::new();
-    let params = VideoPlayUrlParams::from_bvid(bvid.clone(), cid.clone())
+    let params = VideoPlayUrlParams::from_bvid(bvid.clone(), cid)
         .quality(qn)
         .format_flags(16)
         .fourk(true);
@@ -770,62 +759,84 @@ async fn fetch_play_stream(
                 .zip(data.accept_description)
                 .collect();
             if let Some(dash) = data.dash {
-                // 视频流：avc1 优先，按实际生效画质就近取档。B 站会把流的
-            // base_url 指向 mcdn 节点（/v1/resource/ 直链 403 不可用），但其
-            // backup_url 是普通 upos 直链（可播）。故对每个流优先取非 mcdn
-            // 地址（base_url 或第一个非 mcdn backup_url），再按
-            // (avc1 且画质≤实际生效) > avc1 > 画质最高 择优；全部 mcdn 且
-            // 无可用 backup 时兜底取首条 base_url。
-            let video_url = dash
-                .video
-                .iter()
-                .filter(|s| !s.base_url.is_empty())
-                .filter_map(|s| {
-                    let url = if !s.base_url.contains("/v1/resource/") {
-                        Some(s.base_url.clone())
-                    } else {
-                        s.backup_url
+                // ===================== 源选择策略（用户定义） =====================
+                // 主源优先级：
+                //   1. 设置选了具体镜像（ali/hw/cos…）→ base_url host 替换为镜像
+                //   2. "default"（B站自动分配）→ 官方 base_url 直链
+                //   3. "backup" → 官方 backup_url 作主源
+                // 自愈链：主源失败 → 备用（alt = 与主源不同的官方直链/备用）。
+                // B 站会把部分流的 base_url 指向 mcdn 节点（直链 403 不可播），
+                // 此时该流必须用其 backup_url——择优时一并规避。
+                let prefer_backup = cdn::current_name() == "backup";
+                let video_pick = dash
+                    .video
+                    .iter()
+                    .filter(|s| !s.base_url.is_empty())
+                    .filter_map(|s| {
+                        let base = (!s.base_url.contains("/v1/resource/"))
+                            .then(|| s.base_url.clone());
+                        let backup = s
+                            .backup_url
                             .iter()
                             .find(|u| !u.contains("/v1/resource/"))
-                            .cloned()
+                            .cloned();
+                        // 该流至少有一个可播地址才参与择优；全 mcdn 流由下方兜底处理
+                        (base.is_some() || backup.is_some()).then_some((s, base, backup))
+                    })
+                    .max_by_key(|(s, _, _)| {
+                        (
+                            s.codecs.starts_with("avc1") && s.id <= stream.actual_qn,
+                            s.codecs.starts_with("avc1"),
+                            s.id,
+                        )
+                    });
+                if let Some((_, base, backup)) = video_pick {
+                    let official = base.as_ref().map(|u| strip_bw(u));
+                    let backup_u = backup.map(|u| strip_bw(&u));
+                    // 主源按模式三选一；备用链取与主源不同的那个（官方↔备用互备）
+                    let primary = if prefer_backup {
+                        backup_u.clone().or_else(|| official.clone())
+                    } else {
+                        official
+                            .clone()
+                            .map(|u| apply_cdn(&u))
+                            .or_else(|| backup_u.clone())
                     };
-                    url.map(|u| (s, u))
-                })
-                .max_by_key(|(s, _)| {
-                    (
-                        s.codecs.starts_with("avc1") && s.id <= stream.actual_qn,
-                        s.codecs.starts_with("avc1"),
-                        s.id,
-                    )
-                })
-                .map(|(_, url)| url)
-                .or_else(|| {
-                    dash.video
-                        .iter()
-                        .find(|s| !s.base_url.is_empty())
-                        .map(|s| s.base_url.clone())
-                });
-            if let Some(url) = video_url {
-                stream.dash_video = Some(apply_cdn(&url));
-            }
-            // 音频流：音质最高优先。B 站把最高音质流（如 30280）的 base_url
-            // 指向 mcdn 节点（/v1/resource/ 直链 404/403 不可用），但其
-            // backup_url 是官方普通 upos 直链（可播）。故对每个流优先用非
-            // mcdn 的 base_url，否则用第一个非 mcdn 的 backup_url，取音质
-            // 最高者。音频走官方直链，不应用 CDN host 替换。
+                    stream.dash_video = primary;
+                    stream.alt_video_url = if prefer_backup {
+                        official.clone().filter(|u| Some(u.as_str()) != stream.dash_video.as_deref())
+                    } else {
+                        backup_u
+                            .clone()
+                            .filter(|u| Some(u.as_str()) != stream.dash_video.as_deref())
+                            .or_else(|| {
+                                official.filter(|u| {
+                                    Some(u.as_str()) != stream.dash_video.as_deref()
+                                })
+                            })
+                    };
+                }
+                // 全 mcdn 且无可用 backup：兜底取首条 base_url 原样（自愈会重试）
+                if stream.dash_video.is_none()
+                    && let Some(s) = dash.video.iter().find(|s| !s.base_url.is_empty())
+                {
+                    stream.dash_video = Some(apply_cdn(&s.base_url));
+                }
+            // 音频流：音质最高优先。URL 选择移植 PiliPlus `VideoUtils.getCdnUrl`：
+            // 候选 = base_url + 全部 backup_url，按"正常 mirror > mcdn upgcxcode
+            // > mcdn TF"择优（pick_audio_url）——避开 mcdn 边缘节点（如
+            // `*.edge.mountaintoys.cn:4483`：HEAD 200 但并发 Range 支持差、偶发
+            // 数据异常导致 avformat 解析失败）；音频沿用"官方直链、不替换 CDN
+            // host"策略（与 PiliPlus 音频 disableAudioCDN 一致）。
             let audio_url = dash
                 .audio
                 .iter()
                 .filter(|s| !s.base_url.is_empty())
                 .filter_map(|s| {
-                    if !s.base_url.contains("/v1/resource/") {
-                        Some((s.id, s.base_url.clone()))
-                    } else {
-                        s.backup_url
-                            .iter()
-                            .find(|u| !u.contains("/v1/resource/"))
-                            .map(|u| (s.id, u.clone()))
-                    }
+                    let mut candidates = Vec::with_capacity(1 + s.backup_url.len());
+                    candidates.push(s.base_url.clone());
+                    candidates.extend(s.backup_url.iter().cloned());
+                    pick_audio_url(&candidates).map(|u| (s.id, u))
                 })
                 .max_by_key(|(id, _)| *id)
                 .map(|(_, url)| url)
@@ -833,11 +844,20 @@ async fn fetch_play_stream(
                     dash.audio
                         .iter()
                         .find(|s| !s.base_url.is_empty())
-                        .map(|s| s.base_url.clone())
+                        .map(|s| strip_bw(&s.base_url))
                 });
             if let Some(url) = audio_url {
                 stream.dash_audio = Some(url);
             }
+            // 音频备用链：与主音频不同源的首个 backup 直链（自愈第二跳用）。
+            let audio_primary = stream.dash_audio.clone();
+            stream.alt_audio_url = dash
+                .audio
+                .iter()
+                .filter(|s| !s.base_url.is_empty())
+                .flat_map(|s| s.backup_url.iter().cloned())
+                .map(|u| strip_bw(&u))
+                .find(|u| Some(u.as_str()) != audio_primary.as_deref());
             // DASH 双流任一缺失：记录原因，供 MP4 兜底仍失败时提示用户
             if stream.dash_video.is_none() || stream.dash_audio.is_none() {
                 let missing = match (stream.dash_video.is_none(), stream.dash_audio.is_none()) {
@@ -872,32 +892,13 @@ async fn fetch_play_stream(
             stream.error = Some(msg);
         }
     }
-    // MP4 兜底：DASH 双流任一缺失（无 DASH/音频流）时提供单文件直链
-    let (mp4, raw_mp4, mp4_qn, mp4_err) = fetch_mp4_url(service, bvid, cid.get(), qn).await;
-    stream.mp4 = mp4;
-    stream.raw_mp4 = raw_mp4;
-    if stream.actual_qn == 0 {
-        stream.actual_qn = mp4_qn;
-    }
-    // 双路（DASH + MP4）全无 → 汇总原因，UI 据此展示可操作提示
-    if stream.dash_video.is_none() && stream.dash_audio.is_none() && stream.mp4.is_none() {
-        let reason = match (stream.error.take(), mp4_err) {
-            (Some(dash), Some(mp4)) => format!("{dash}；{mp4}"),
-            (Some(dash), None) => dash,
-            (None, Some(mp4)) => mp4,
-            (None, None) => "未获取到任何播放地址".to_string(),
-        };
-        crate::diag(format!(
-            "[play_url] 最终无播放地址 bvid={} cid={} qn={qn}: {reason}",
-            bvid.as_str(),
-            cid.get()
-        ));
-        stream.error = Some(reason);
-    }
+    // 无 MP4 兜底（本客户端只走 DASH 播放，用户明确要求不使用 MP4 直链）。
+    // DASH 双流任一缺失/拉流失败时 `stream.error` 已在上方记录原因，
+    // UI 据此展示可操作提示；不再串行降级重试拖慢 detail 加载。
     (stream, qualities)
 }
 
-/// 切换画质：重新拉取指定 qn 的可播放流（DASH 优先，MP4 兜底）。
+/// 切换画质：重新拉取指定 qn 的可播放流（DASH，无 MP4 兜底）。
 /// 服务端按权限降级，返回的 actual_qn 即生效画质。
 pub fn play_stream_for_qn(bvid: &str, cid: u64, qn: u64) -> Result<PlayStream, String> {
     let service = Service::get();
@@ -998,6 +999,60 @@ fn strip_bw(url: &str) -> String {
     }
 }
 
+/// 从候选 URL 列表选择可播地址（移植 PiliPlus `VideoUtils.getCdnUrl` 规则，
+/// 音频版：不替换 CDN host，仅避开 mcdn 边缘节点）：
+/// 1. **正常 mirror**（upos-*/tf-* 的 bilivideo/akamaized 域名 + /upgcxcode/
+///    路径 + 非 os=mcdn、非 302 节点）→ 立即返回（B站直链，Range 支持好）；
+/// 2. **mcdn upgcxcode 节点**（mcdn 边缘域名/302/bcache + upgcxcode 路径，
+///    如 `*.edge.mountaintoys.cn:4483`）→ 次选兜底（HEAD 200 但并发 Range
+///    支持差、偶发数据异常）；
+/// 3. **mcdn TF 节点**（/v\d/resource 或 mcdn.bilivideo 域名）→ 最差兜底；
+/// 4. 全无 → 最后一个候选。
+///
+/// 统一 strip_bw（B站下发 URL 默认带 bw 带宽限速参数，如 bw=84445≈84KB/s）。
+///
+/// PiliPlus 原文（video_utils.dart `getCdnUrl`）：遍历 playUrls 按
+/// `_mirrorRegex`（正常 mirror）/`_mCdnTfRegex`（mcdn TF）/upgcxcode 分类，
+/// 正常 mirror 立即返回，mcdn 仅兜底；音频（disableAudioCDN）不换 host。
+fn pick_audio_url(candidates: &[String]) -> Option<String> {
+    let mut mcdn_upgcxcode: Option<String> = None;
+    let mut mcdn_tf: Option<String> = None;
+    let mut last: Option<String> = None;
+    for url in candidates {
+        last = Some(url.clone());
+        let parsed = url::Url::parse(url).ok();
+        let host = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("");
+        let is_mcdn_os = parsed.as_ref().is_some_and(|u| {
+            u.query_pairs().any(|(k, v)| k == "os" && v == "mcdn")
+        });
+        let is_upgcxcode = url.contains("/upgcxcode/");
+        // 正常 mirror：upos-*/tf-* + bilivideo/akamaized + /upgcxcode/ + 非 302
+        //（PiliPlus `_mirrorRegex`：upos-\w+-(?!302)\w+|(?:upos|proxy)-tf-）
+        let is_mirror = is_upgcxcode
+            && (host.starts_with("upos-") || host.starts_with("proxy-"))
+            && (host.contains(".bilivideo.") || host.contains(".akamaized."))
+            && !host.contains("302");
+        if is_mirror && !is_mcdn_os {
+            return Some(strip_bw(url));
+        }
+        // mcdn TF：IP 或 mcdn.bilivideo 域名 + /v\d/resource（PiliPlus `_mCdnTfRegex`）
+        if url.contains("/v1/resource/")
+            || (host.contains("mcdn") && host.contains("bilivideo"))
+        {
+            if mcdn_tf.is_none() {
+                mcdn_tf = Some(strip_bw(url));
+            }
+            continue;
+        }
+        // 其他 upgcxcode 节点（mcdn 边缘/302/bcache）→ 次级兜底
+        if is_upgcxcode && mcdn_upgcxcode.is_none() {
+            mcdn_upgcxcode = Some(strip_bw(url));
+            continue;
+        }
+    }
+    mcdn_upgcxcode.or(mcdn_tf).or(last).map(|u| strip_bw(&u))
+}
+
 /// 查询当前账号对视频的互动状态（点赞/投币/收藏；账号联动，未登录报错）。
 ///
 /// 对应 PiliPlus `VideoHttp.videoRelation`：一次请求返回 like/coin/favorite，
@@ -1068,6 +1123,38 @@ pub fn send_danmaku(bvid: &str, cid: u64, msg: &str, progress_ms: u32) -> Result
             .map_err(|e| e.to_string())?;
         Ok(())
     })
+}
+
+/// 上报视频观看进度到 B 站云端（`x/v2/history/report`）。
+///
+/// B 站历史记录是**账号云同步**的：客户端播放时不调用本接口上报，账号的
+/// 历史记录里就不会出现这些视频 → 我的页"历史记录"永远看不到本客户端看过的
+/// 内容。播放轮询每 15s 调用一次（播放中 + 位置 > 1s）。
+///
+/// 后台线程执行（fire-and-forget），失败静默——上报失败不影响播放，也不应
+/// 阻塞 UI 线程（网络差时 block_on 会卡界面）。未登录跳过（接口需要 csrf）。
+pub fn report_watch_progress(aid: u64, cid: u64, progress_secs: u64) {
+    if aid == 0 || cid == 0 {
+        return;
+    }
+    if !crate::service::auth::is_logged_in() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let service = Service::get();
+        let _ = service.block_on(async {
+            let params = bpi_rs::video::VideoWatchProgressParams::new(aid, cid)
+                .map_err(|e| e.to_string())?
+                .progress(progress_secs);
+            service
+                .client()
+                .video()
+                .report_watch_progress(params)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<(), String>(())
+        });
+    });
 }
 
 /// 收藏视频到指定收藏夹（账号联动；需登录）。

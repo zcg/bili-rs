@@ -104,6 +104,8 @@ enum Route {
     Live,
     Me,
     Settings,
+    /// 关于页（从设置底部进入；模仿 WinUI Gallery About 页）
+    About,
 }
 
 /// 独立 FPS 覆盖层组件：内部持有 fps 状态 + 1s 计时器。
@@ -216,6 +218,10 @@ pub fn app(cx: &mut RenderCx) -> Element {
     // 热搜词（应用启动拉一次：搜索首页热搜榜 + 搜索页热搜条）
     let search_hot = cx.use_ref(Arc::new(Mutex::new(Vec::<(String, u64)>::new())));
     let (_hot_mutation, hot_trigger) = cx.use_mutation::<()>();
+    // 搜索历史区折叠（搜索首页 chips 折叠/展开）+ 变更计数器（删除/清除/折叠后
+    // bump → 强制重渲染读最新 cell 内容）
+    let search_history_collapsed = cx.use_state(false);
+    let search_history_bump = cx.use_state(0u32);
 
     // 登录：弹窗开关 + 登录态（从持久化 cookie 恢复）
     let login_open = cx.use_state(false);
@@ -287,7 +293,12 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let me_fav_videos = cx.use_ref(Arc::new(Mutex::new(Vec::<FavVideoModel>::new())));
     // 当前打开的收藏夹 (media_id, title)
     let me_fav_cur = cx.use_ref(Arc::new(Mutex::new((0u64, String::new()))));
+    // 收藏夹展开加载触发（点击收藏夹卡片 → 递增 → effect 拉该夹视频）
+    let fav_detail_req = cx.use_state(0u32);
     let me_history = cx.use_ref(Arc::new(Mutex::new(Vec::<HistoryItemModel>::new())));
+    // 历史记录分页游标（cursor.max；None = 已到末尾）。加载更多时以它为
+    // 下一页游标追加（B 站 history/cursor 是游标分页，非页码）。
+    let me_history_max = cx.use_ref(Arc::new(Mutex::new(None::<u64>)));
     let me_toview = cx.use_ref(Arc::new(Mutex::new(Vec::<ToViewItemModel>::new())));
     let me_error = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
     // fire 通道读当前视图（effect 闭包每次运行 clone 最新快照）
@@ -295,7 +306,34 @@ pub fn app(cx: &mut RenderCx) -> Element {
     // 重试计数：递增触发 effect 重新拉取当前视图数据
     let me_refresh = cx.use_ref(Arc::new(Mutex::new(0u32)));
     let (me_mutation, me_trigger) = cx.use_mutation::<()>();
+    // 收藏夹展开：点击收藏夹卡片 → fav_detail_req 递增 → 拉该夹视频
+    cx.use_effect(fav_detail_req.0, {
+        let fav_cur = me_fav_cur.borrow().clone();
+        let fav_videos = me_fav_videos.borrow().clone();
+        let trig = me_trigger.clone();
+        move || {
+            if fav_detail_req.0 == 0 {
+                return;
+            }
+            let media_id = fav_cur.lock().unwrap().0;
+            if media_id == 0 {
+                *fav_videos.lock().unwrap() = Vec::new();
+                return;
+            }
+            let vids2 = fav_videos.clone();
+            let t = trig.clone();
+            t.fire(move || match service::fav::fav_folder_videos(media_id) {
+                Ok(list) => {
+                    *vids2.lock().unwrap() = list;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            });
+        }
+    });
     let me_hover = cx.use_state(None::<usize>);
+    // 历史记录"加载更多"触发计数（点击按钮递增；游标追加下一页）
+    let me_history_more = cx.use_state(0u32);
 
     // CDN 测速结果 + 请求开关 + 选择版本
     let cdn_speeds = cx.use_ref(Arc::new(Mutex::new(Vec::<(String, f64)>::new())));
@@ -304,6 +342,10 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let (cdn_mutation, cdn_trigger) = cx.use_mutation::<()>();
     // 背景材质（从持久化恢复）
     let backdrop = cx.use_state(backdrop_from_name(&crate::cdn::backdrop_name()));
+    // 偏好画质（从持久化恢复；设置页选择后 save + 更新 state）
+    let prefer_qn = cx.use_state(crate::playback_pref::load());
+    // 音质偏好（同款模式）
+    let audio_qn = cx.use_state(crate::audio_pref::load());
     // Rendering revoker 持有（丢弃即注销事件）
     let rendering = cx.use_ref::<Option<Rendering>>(None);
 
@@ -698,57 +740,90 @@ pub fn app(cx: &mut RenderCx) -> Element {
     });
 
     // 我的页：子视图切换 / 重试时拉取对应数据（未登录视图由 UI 拦截）
-    cx.use_effect((me_view.0.clone(), *me_refresh.borrow().lock().unwrap()), {
-        let view = me_view.0.clone();
+    // 进入"我的"页（已登录）→ 一次性拉取历史/收藏夹/稍后再看三套数据
+    // （空间页的私密 Tab 纯渲染这些数据；me_refresh 递增触发重试/刷新）
+    cx.use_effect((route.0.clone(), *me_refresh.borrow().lock().unwrap()), {
         let cur_view = me_cur_view.borrow().clone();
         let folders = me_folders.borrow().clone();
         let fav_videos = me_fav_videos.borrow().clone();
         let fav_cur = me_fav_cur.borrow().clone();
         let history = me_history.borrow().clone();
+        let history_max = me_history_max.borrow().clone();
         let toview = me_toview.borrow().clone();
         let err = me_error.borrow().clone();
         let trig = me_trigger.clone();
+        let on_me = route.0.clone() == Route::Me;
         move || {
-            *cur_view.lock().unwrap() = view.clone();
-            let v = view.clone();
+            if !on_me {
+                return;
+            }
+            *cur_view.lock().unwrap() = MeView::History;
             let folders2 = folders.clone();
             let fav_videos2 = fav_videos.clone();
             let fav_cur2 = fav_cur.clone();
             let history2 = history.clone();
+            let history_max2 = history_max.clone();
             let toview2 = toview.clone();
             let err2 = err.clone();
             let trig2 = trig.clone();
             trig2.fire(move || {
-                let result: std::result::Result<(), String> = match &v {
-                    MeView::Overview => Ok(()),
-                    MeView::History => service::fav::history_list()
-                        .map(|list| *history2.lock().unwrap() = list),
-                    MeView::Favorites => {
-                        let mid = service::auth::nav()?.map(|u| u.mid).unwrap_or(0);
-                        if mid == 0 {
-                            return Err("未获取到登录用户信息".to_string());
-                        }
-                        service::fav::fav_folders(mid)
-                            .map(|list| *folders2.lock().unwrap() = list)
+                // 三套独立拉取；单套失败不阻塞其余（错误聚合显示在对应 Tab）
+                if let Err(e) = service::fav::history_list(None).map(|(list, next)| {
+                    *history2.lock().unwrap() = list;
+                    *history_max2.lock().unwrap() = next;
+                }) {
+                    *err2.lock().unwrap() = Some(format!("历史: {e}"));
+                }
+                // 收藏夹 + 稍后再看
+                if let Err(e) = (|| -> std::result::Result<(), String> {
+                    let mid = service::auth::nav()?.map(|u| u.mid).unwrap_or(0);
+                    if mid == 0 {
+                        return Err("未获取到登录用户信息".to_string());
                     }
-                    MeView::FavDetail => {
-                        let media_id = fav_cur2.lock().unwrap().0;
-                        if media_id == 0 {
-                            return Err("收藏夹无效".to_string());
-                        }
-                        service::fav::fav_folder_videos(media_id)
-                            .map(|list| *fav_videos2.lock().unwrap() = list)
-                    }
-                    MeView::ToView => service::fav::toview_list()
-                        .map(|list| *toview2.lock().unwrap() = list),
-                };
-                match result {
-                    Ok(()) => {
-                        *err2.lock().unwrap() = None;
+                    service::fav::fav_folders(mid)
+                        .map(|list| *folders2.lock().unwrap() = list)
+                })() {
+                    *err2.lock().unwrap() = Some(format!("收藏: {e}"));
+                }
+                if let Err(e) =
+                    service::fav::toview_list().map(|list| *toview2.lock().unwrap() = list)
+                {
+                    *err2.lock().unwrap() = Some(format!("稍后再看: {e}"));
+                }
+                Ok(())
+            });
+        }
+    });
+
+    // 历史记录"加载更多"：以游标追加下一页（仅历史视图有效；其他视图点击
+    // 忽略——递增计数不会在非历史视图触发）。只在历史视图渲染该按钮。
+    cx.use_effect(me_history_more.0, {
+        let history = me_history.borrow().clone();
+        let history_max = me_history_max.borrow().clone();
+        let err = me_error.borrow().clone();
+        let trig = me_trigger.clone();
+        move || {
+            if me_history_more.0 == 0 {
+                return;
+            }
+            let h2 = history.clone();
+            let hm2 = history_max.clone();
+            let e2 = err.clone();
+            let trig2 = trig.clone();
+            trig2.fire(move || {
+                let max = *hm2.lock().unwrap();
+                match service::fav::history_list(max) {
+                    Ok((list, next)) => {
+                        // 游标是否延续由服务层按"原始页满页"裁决（list 可能为
+                        // archive 过滤后的空集，但满页时仍有下一页）——这里
+                        // 不能再按 list.is_empty() 置 None，会提前误判到底。
+                        h2.lock().unwrap().extend(list);
+                        *hm2.lock().unwrap() = next;
+                        *e2.lock().unwrap() = None;
                         Ok(())
                     }
                     Err(e) => {
-                        *err2.lock().unwrap() = Some(e.clone());
+                        *e2.lock().unwrap() = Some(e.clone());
                         Err(e)
                     }
                 }
@@ -842,10 +917,72 @@ pub fn app(cx: &mut RenderCx) -> Element {
         Route::Live => "live",
         Route::Me => "me",
         Route::Settings => "settings",
+        Route::About => "about",
     }
     .to_string();
 
     let set_route = route.1.clone();
+    // ===== 空间视图 hooks（无条件顶层声明，槽位稳定）=====
+    // "我的"页内嵌自己的 UP 主空间（投稿/合集/动态 + 私密 Tab）。非 Me 路由
+    // 时 enabled=false：effects 空转、渲染为空——hooks 不能按路由条件调用
+    // （槽位按全局顺序索引，条件调用 = "hook called in different order" 闪退）。
+    let on_me_route = route.0.clone() == Route::Me;
+    let space_mid = if on_me_route {
+        crate::service::auth::my_mid().unwrap_or(0)
+    } else {
+        0
+    };
+    let space_private = if on_me_route {
+        // 私密 Tab（历史/收藏/稍后）卡片更小更密：列宽 ~220px、3-5 列
+        let cols = ((content_w / 220.0).ceil() as usize).clamp(3, 5);
+        let cover_h = (content_w - 16.0 * (cols as f64 - 1.0)) / cols as f64 / 1.6;
+        ui::me::private_tabs(
+            me_history.borrow().lock().unwrap().clone(),
+            me_history_max.borrow().lock().unwrap().is_some(),
+            {
+                let set_more = me_history_more.1.clone();
+                move || set_more.call(me_history_more.0 + 1)
+            },
+            me_folders.borrow().lock().unwrap().clone(),
+            me_toview.borrow().lock().unwrap().clone(),
+            me_error.borrow().lock().unwrap().clone(),
+            matches!(&me_mutation, MutationState::Loading),
+            me_hover.0,
+            {
+                let set = me_hover.1.clone();
+                move |h: Option<usize>| set.call(h)
+            },
+            {
+                // 点击历史/收藏/稍后再看视频 → 打开独立播放窗口
+                move |bvid: String| player_window::open_player_window(bvid)
+            },
+            {
+                // 点击收藏夹卡片：同夹再点 = 收起；异夹 = 切换展开并加载
+                let cur = me_fav_cur.borrow().clone();
+                let set_req = fav_detail_req.1.clone();
+                let req_now = fav_detail_req.0;
+                move |id: u64, title: String| {
+                    let mut c = cur.lock().unwrap();
+                    if c.0 == id {
+                        *c = (0, String::new());
+                    } else {
+                        *c = (id, title);
+                    }
+                    drop(c);
+                    set_req.call(req_now + 1);
+                }
+            },
+            cols,
+            cover_h,
+            // 收藏夹展开状态：当前展开 media_id + 其视频 + 加载态
+            me_fav_cur.borrow().lock().unwrap().0,
+            me_fav_videos.borrow().lock().unwrap().clone(),
+            matches!(&me_mutation, MutationState::Loading),
+        )
+    } else {
+        Vec::new()
+    };
+    let space_el = crate::up_window::up_space_view(cx, space_mid, space_private, on_me_route);
     let content: Element = match &route.0 {
         Route::Home => {
             // 渲染路径持锁传引用（不 clone 全列表）：hover/每秒 FPS/窗口 resize
@@ -965,7 +1102,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
             .into();
             // 首页 = 纯推荐流（用户要求回归：顶部不再常驻搜索栏，搜索入口走
             // 导航栏「搜索」项 → 搜索页）。feed_grid 内层已是 grid 单 cell 填满。
-            feed_grid.with_key("page:home").into()
+            feed_grid.with_key("page:home")
         }
         Route::Search(keyword) => {
             // 同步当前加载态到共享 Arc（search_ui 滚动回调动态读取，防分页连发）
@@ -980,7 +1117,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 matches!(&search_mutation, MutationState::Loading),
                 search_error.borrow().lock().unwrap().is_some(),
             ));
-            let search_page_el: Element = vstack((group(vec![ui::search::search_ui(
+            let search_page_el: Element = vstack((fragment(vec![ui::search::search_ui(
                 keyword.clone(),
                 // 输入框初始 value（非受控：用户输入不回流此 state，tree value 恒定
                 // → reconcile 不 SetText → 不打断 IME 组合）
@@ -1029,6 +1166,35 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 search_hot.borrow().lock().unwrap().clone(),
                 // 搜索历史（空关键词搜索首页展示）
                 search_history_cell().lock().unwrap().clone(),
+                // 历史区折叠状态 + 操作回调（删除/清除后 bump → 重渲染读最新 cell）
+                search_history_collapsed.0,
+                {
+                    // 折叠/展开历史 chips
+                    let set_collapsed = search_history_collapsed.1.clone();
+                    let bump = search_history_bump.1.clone();
+                    move || {
+                        set_collapsed.call(!search_history_collapsed.0);
+                        bump.call(search_history_bump.0 + 1);
+                    }
+                },
+                {
+                    // 全部清除历史
+                    let bump = search_history_bump.1.clone();
+                    move || {
+                        crate::diag("[search] clear history");
+                        search_history_clear();
+                        bump.call(search_history_bump.0 + 1);
+                    }
+                },
+                {
+                    // 删除单条历史
+                    let bump = search_history_bump.1.clone();
+                    move |idx: usize| {
+                        crate::diag(format!("[search] remove history #{idx}"));
+                        search_history_remove(idx);
+                        bump.call(search_history_bump.0 + 1);
+                    }
+                },
                 {
                     // 切分类 tab：重置页码 → deps(kind, page=1) 变化自动重拉；
                     // 同步跳搜索页（首页顶部 tab 点击也进对应分类）
@@ -1215,73 +1381,22 @@ pub fn app(cx: &mut RenderCx) -> Element {
             .with_key("page:live")
             .into()
         }
-    Route::Me => vstack((group(vec![ui::me::me_ui(
-            logged_in.0,
-            me_acct.clone(),
-            me_view.0.clone(),
-            me_folders.borrow().lock().unwrap().clone(),
-            me_fav_videos.borrow().lock().unwrap().clone(),
-            me_fav_cur.borrow().lock().unwrap().1.clone(),
-            me_history.borrow().lock().unwrap().clone(),
-            me_toview.borrow().lock().unwrap().clone(),
-            me_error.borrow().lock().unwrap().clone(),
-            matches!(&me_mutation, MutationState::Loading),
-            me_hover.0,
-            {
-                let set = me_hover.1.clone();
-                move |h: Option<usize>| set.call(h)
-            },
-            {
+    Route::Me => {
+        if !logged_in.0 {
+            // 未登录：居中登录引导（点击弹登录窗）
+            vstack(fragment(vec![ui::me::login_prompt({
                 let set_open = login_open.1.clone();
                 move || set_open.call(true)
-            },
-            {
-                let set_logged = logged_in.1.clone();
-                move || {
-                    let _ = crate::service::auth::logout();
-                    set_logged.call(false);
-                }
-            },
-            {
-                let set_route = set_route.clone();
-                move || set_route.call(Route::Settings)
-            },
-            {
-                // 点击历史/收藏/稍后再看视频 → 打开独立播放窗口
-                move |bvid: String| {
-                    player_window::open_player_window(bvid);
-                }
-            },
-            {
-                // 点击收藏夹 → 记录 (media_id, title) 并进入收藏详情
-                let set_view = me_view.1.clone();
-                let cur = me_fav_cur.borrow().clone();
-                move |id: u64, title: String| {
-                    *cur.lock().unwrap() = (id, title);
-                    set_view.call(MeView::FavDetail);
-                }
-            },
-            {
-                // 子页返回概览
-                let set_view = me_view.1.clone();
-                move || set_view.call(MeView::Overview)
-            },
-            {
-                // 子页加载失败重试：递增计数触发 effect 重新拉取
-                let refresh = me_refresh.borrow().clone();
-                move || {
-                    *refresh.lock().unwrap() += 1;
-                }
-            },
-            {
-                // 概览功能卡导航到子视图
-                let set_view = me_view.1.clone();
-                move |v: MeView| set_view.call(v)
-            },
-        )]),))
-        .with_key("page:me")
-        .into(),
-        Route::Settings => vstack((group(vec![ui::settings::settings_ui(
+            })]))
+            .with_key("page:me-login")
+            .into()
+        } else {
+            // 已登录：内嵌自己的 UP 主空间（hooks 已在顶层无条件声明，
+            // 这里只取渲染结果；私密 Tab 历史/收藏/稍后再看已注入）
+            space_el.with_key("page:me").into()
+        }
+    }
+        Route::Settings => vstack((fragment(vec![ui::settings::settings_ui(
             &cdn_speeds.borrow().lock().unwrap().clone(),
             matches!(&cdn_mutation, MutationState::Loading),
             {
@@ -1319,16 +1434,57 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     set_state.call(option);
                 }
             },
+            prefer_qn.0,
             {
-                // 解码模式切换：持久化（播放窗口创建 Player 时读取）
+                // 偏好画质切换：持久化 + 更新 state（即时反馈选中态）。
+                // 播放窗口 detail 拉流时从文件读取生效。
+                let set_prefer = prefer_qn.1.clone();
                 let set_version = cdn_version.1.clone();
-                move |mode: String| {
-                    crate::cdn::select_decode(&mode);
+                move |qn: u64| {
+                    crate::playback_pref::save(qn);
+                    set_prefer.call(qn);
+                    set_version.call(cdn_version.0 + 1);
+                }
+            },
+            // ===== 字体 / 主题色 / 音质偏好 =====
+            crate::theme::font(),
+            {
+                // 字体切换：持久化 + 立即生效（NavigationView font_family
+                // 绑定随重渲染更新，FontFamily 继承全窗口）
+                let set_version = cdn_version.1.clone();
+                move |name: String| {
+                    crate::theme::set_font(&name);
+                    set_version.call(cdn_version.0 + 1);
+                }
+            },
+            crate::theme::accent_argb(),
+            {
+                // 强调色切换（预设色块/选色盘）：持久化 + 立即生效
+                let set_version = cdn_version.1.clone();
+                move |argb: u32| {
+                    crate::theme::set_accent(argb);
+                    set_version.call(cdn_version.0 + 1);
+                }
+            },
+            crate::audio_pref::load(),
+            {
+                // 音质偏好切换：持久化 + 即时反馈
+                let set_aq = audio_qn.1.clone();
+                let set_version = cdn_version.1.clone();
+                move |aq: u64| {
+                    crate::audio_pref::save(aq);
+                    set_aq.call(aq);
                     set_version.call(cdn_version.0 + 1);
                 }
             },
         )]),))
         .with_key("page:settings")
+        .into(),
+        Route::About => vstack(fragment(vec![ui::settings::about_ui({
+            let set_route = route.1.clone();
+            move || set_route.call(Route::Settings)
+        })]))
+        .with_key("page:about")
         .into(),
     };
 
@@ -1340,6 +1496,8 @@ pub fn app(cx: &mut RenderCx) -> Element {
         NavViewItem::new("直播").icon(Symbol::Video).tag("live"),
         NavViewItem::new("我的").icon(Symbol::Contact).tag("me"),
         NavViewItem::new("设置").icon(Symbol::Setting).tag("settings"),
+        // 关于：独立导航项（WinUI Gallery 同款位置——导航末尾）
+        NavViewItem::new("关于").icon(Symbol::Help).tag("about"),
     ];
 
     // 自定义标题栏 + NavigationView 主体 + FPS 面板（右下角）
@@ -1371,6 +1529,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
                         set_route.call(Route::Me);
                     }
                     "settings" => set_route.call(Route::Settings),
+                    "about" => set_route.call(Route::About),
                     _ => {}
                 }
                 }
@@ -1499,7 +1658,7 @@ fn now_break_time() -> String {
 // ---- 搜索历史（本地文件持久化：static 单例 + 写盘同步）----
 
 fn search_history_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("bili-rs").join("search_history.txt")
+    crate::storage::data_dir().join("search_history.txt")
 }
 
 fn search_history_load() -> Vec<String> {
@@ -1532,4 +1691,21 @@ fn search_history_push(kw: &str) {
     h.insert(0, kw.to_string());
     h.truncate(20);
     let _ = std::fs::write(search_history_path(), h.join("\n"));
+}
+
+/// 删除单条搜索历史（按索引；越界忽略）+ 写盘。UI 线程调用。
+fn search_history_remove(idx: usize) {
+    let mut h = search_history_cell().lock().unwrap();
+    if idx >= h.len() {
+        return;
+    }
+    h.remove(idx);
+    let _ = std::fs::write(search_history_path(), h.join("\n"));
+}
+
+/// 清空全部搜索历史 + 写盘。UI 线程调用。
+fn search_history_clear() {
+    let mut h = search_history_cell().lock().unwrap();
+    h.clear();
+    let _ = std::fs::write(search_history_path(), String::new());
 }

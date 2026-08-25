@@ -171,7 +171,7 @@ pub fn ensure_cached_with(urls: Vec<String>, on_done: Option<Box<dyn Fn() + Send
                 scope.spawn(move || loop {
                     let url = { queue.lock().unwrap().pop_front() };
                     match url {
-                        Some(url) => download_one(&svc, &url),
+                        Some(url) => download_one(svc, &url),
                         None => break,
                     }
                 });
@@ -202,7 +202,15 @@ fn download_one(svc: &crate::service::Service, url: &str) {
             return;
         }
     };
-    let _ = std::fs::write(path_for(url), bytes);
+    // 落盘成功后清掉 URI_CACHE 里可能的负缓存（None）：首次渲染发生在
+    // 下载完成前时，local_uri 已把 (url → None) 写进缓存——不清除的话
+    // on_done 触发的重渲染仍命中旧 None，本会话内永远回落网络 URL，
+    // 预下载"下次渲染秒开"的目的落空。
+    if std::fs::write(path_for(url), bytes).is_ok()
+        && let Some(cache) = URI_CACHE.get()
+    {
+        cache.lock().unwrap().remove(url);
+    }
     if let Some(s) = IN_FLIGHT.get() {
         s.lock().unwrap().remove(url);
     }

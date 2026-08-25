@@ -1,6 +1,7 @@
 //! 字幕样式（持久化）：用户可调的字幕外观（字号缩放 / 颜色 / 描边 / 粗体 /
-//! 阴影 / 位置）。存 `%TEMP%\bili-rs\subtitle_style.json`，播放器调节时实时
-//! 应用 + 保存，打开新视频/分P 时重设（Erika Presenter 自愈重建可能重置）。
+//! 阴影 / 位置）。存应用数据目录（`%LOCALAPPDATA%\bili-rs\subtitle_style.json`），
+//! 播放器调节时实时应用 + 保存，打开新视频/分P 时重设（Erika Presenter 自愈
+//! 重建可能重置）。
 
 use serde::{Deserialize, Serialize};
 
@@ -74,7 +75,7 @@ impl SubtitleStyle {
 }
 
 fn config_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("bili-rs").join("subtitle_style.json")
+    crate::storage::data_dir().join("subtitle_style.json")
 }
 
 /// 读取已保存字幕样式（文件缺失/损坏回退默认值）。

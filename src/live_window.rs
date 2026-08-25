@@ -18,12 +18,10 @@ use crate::player::Player;
 use crate::service::live::{start_danmaku_stream, LiveDanmakuEvent, LiveDanmakuStream};
 
 /// B站品牌粉
-const BILI_PINK: Color = Color {
-    a: 255,
-    r: 0xFB,
-    g: 0x72,
-    b: 0x99,
-};
+#[allow(non_snake_case)]
+fn BILI_PINK() -> Color {
+    crate::theme::accent()
+}
 const TEXT_PRIMARY: Color = Color {
     a: 255,
     r: 0xEF,
@@ -179,7 +177,7 @@ fn danmaku_alpha_inner() -> &'static Mutex<f64> {
 }
 
 fn danmaku_alpha_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("bili-rs").join("danmaku_alpha.json")
+    crate::storage::data_dir().join("danmaku_alpha.json")
 }
 
 /// 当前弹幕面板透明度（0-1）
@@ -823,7 +821,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         .corner_radius(16.0)
         .width(32.0)
         .height(32.0)
-        .on_tapped(on_exit.clone()),
+        .on_tapped(on_exit),
         vstack((
             text_block(if up_name.0.is_empty() {
                 String::new()
@@ -836,7 +834,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         .spacing(2.0)
         .horizontal_alignment(HorizontalAlignment::Stretch),
         border(text_block("● 直播中").font_size(12.0).foreground(WHITE))
-            .background(BILI_PINK)
+            .background(BILI_PINK())
             .corner_radius(4.0)
             .padding(6.0),
     ))
@@ -945,11 +943,13 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         .vertical_alignment(VerticalAlignment::Center)
         .into()
     } else if detail_loading {
+        // 详情加载中：视频区中央加载提示（转圈 + "正在加载直播…"文字）。
+        // 用户反馈纯黑无字难看——恢复带文字提示，背景透明透出材质。
         vstack((
-            text_block("正在加载直播…").font_size(16.0).foreground(WHITE),
-            ProgressRing::indeterminate().width(36.0).height(36.0),
+            ProgressRing::indeterminate().width(32.0).height(32.0),
+            text_block("正在加载直播…").font_size(14.0).foreground(TEXT_SECONDARY),
         ))
-        .spacing(16.0)
+        .spacing(12.0)
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center)
         .into()
@@ -996,7 +996,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
                 text_block(format!("{uname}："))
                     .font_size(13.0)
                     .bold()
-                    .foreground(BILI_PINK),
+                    .foreground(BILI_PINK()),
                 text_block(text)
                     .font_size(13.0)
                     .foreground(danmaku_color(*color))
@@ -1047,10 +1047,9 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
     .horizontal_alignment(HorizontalAlignment::Right)
     .vertical_alignment(VerticalAlignment::Stretch)
     .into();
-    let video_area: Element = grid((surface, danmaku_layer, overlay))
+    let video_area = grid((surface, danmaku_layer, overlay))
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .vertical_alignment(VerticalAlignment::Stretch)
-        .into();
+        .vertical_alignment(VerticalAlignment::Stretch);
 
     // 底部控制条：播放/暂停 + "直播" + 音量
     let control_bar = hstack((
@@ -1061,7 +1060,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         } else {
             "▶ 播放"
         })
-        .background(BILI_PINK)
+        .background(BILI_PINK())
         .foreground(WHITE)
         .on_click(on_toggle_play),
         text_block("直播").font_size(13.0).foreground(TEXT_SECONDARY),
@@ -1092,7 +1091,7 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
             .into(),
         Some(Err(e)) => text_block(e.clone())
             .font_size(12.0)
-            .foreground(BILI_PINK)
+            .foreground(BILI_PINK())
             .into(),
         None => Element::Empty,
     };

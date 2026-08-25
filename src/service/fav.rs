@@ -64,18 +64,32 @@ pub fn fav_folder_videos(media_id: u64) -> Result<Vec<FavVideoModel>, String> {
     })
 }
 
-/// 云历史记录（只看 UGC 稿件：`business == "archive"` 且带 bvid）
-pub fn history_list() -> Result<Vec<HistoryItemModel>, String> {
+/// 云历史记录（只看 UGC 稿件：`business == "archive"` 且带 bvid）。
+///
+/// `max` 为上一页返回的游标（`cursor.max`）；第一页传 `None`。返回
+/// `(条目列表, 下一页游标)`——`next` 为 `None` 表示已到末尾（列表为空或
+/// 返回条数 < 请求页大小）。B 站 `x/web-interface/history/cursor` 用游标
+/// 分页（非页码），首页 ps=20。
+pub fn history_list(max: Option<u64>) -> Result<(Vec<HistoryItemModel>, Option<u64>), String> {
     let service = Service::get();
     service.block_on(async {
-        let params = HistoryListParams::new();
+        let mut params = HistoryListParams::new();
+        params = match max {
+            Some(m) => params.with_max(m),
+            None => params,
+        };
+        params = params.with_page_size(20).map_err(|e| e.to_string())?;
         let data = service
             .client()
             .historytoview()
             .history_list(params)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(data
+        // 先取原始列表长度再消费：下一页判断必须基于**原始页**是否满页，
+        // 而非 archive 过滤后的 items——某页全是直播/番剧历史时过滤结果为空，
+        // 按 items 判空会把后续真正的视频历史误判成"已到末尾"。
+        let full_page = data.list.len() >= 20;
+        let items: Vec<HistoryItemModel> = data
             .list
             .into_iter()
             .filter(|h| h.history.business == "archive")
@@ -91,7 +105,11 @@ pub fn history_list() -> Result<Vec<HistoryItemModel>, String> {
                     duration_secs: h.duration.unwrap_or(0),
                 })
             })
-            .collect())
+            .collect();
+        // 下一页游标：cursor.max 是本页最后一项的时间节点。满页才可能有
+        // 下一页；空列表/不足一页即到底。
+        let next = if full_page { Some(data.cursor.max) } else { None };
+        Ok((items, next))
     })
 }
 

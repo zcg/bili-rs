@@ -304,7 +304,25 @@ pub struct LoginUser {
     pub mid: u64,
 }
 
-/// 拉取当前登录用户信息（nav 接口）
+/// 当前登录用户 mid 缓存（nav 接口结果；logout 清空）。
+static MY_MID: OnceLock<Mutex<Option<u64>>> = OnceLock::new();
+
+/// 当前登录用户 mid（nav 结果缓存；未登录/未拉到 → None）。
+/// up_window 判"自己的空间"用它——me 页登录后已拉过 nav，通常零开销命中。
+pub fn my_mid() -> Option<u64> {
+    if let Some(mid) = *MY_MID.get_or_init(|| Mutex::new(None)).lock().unwrap() {
+        return Some(mid);
+    }
+    match nav() {
+        Ok(Some(u)) if u.mid != 0 => {
+            *MY_MID.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(u.mid);
+            Some(u.mid)
+        }
+        _ => None,
+    }
+}
+
+/// 拉取当前登录用户信息（nav 接口；成功时同步填充 my_mid 缓存）
 pub fn nav() -> Result<Option<LoginUser>, String> {
     let service = Service::get();
     service.block_on(async {
@@ -315,10 +333,14 @@ pub fn nav() -> Result<Option<LoginUser>, String> {
             .await
             .map_err(|e| e.to_string())?;
         Ok(if nav.is_login {
+            let mid = nav.mid.map(|m| m.get()).unwrap_or(0);
+            if mid != 0 {
+                *MY_MID.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(mid);
+            }
             Some(LoginUser {
                 uname: nav.uname.unwrap_or_default(),
                 face: nav.face.unwrap_or_default(),
-                mid: nav.mid.map(|m| m.get()).unwrap_or(0),
+                mid,
             })
         } else {
             None
@@ -341,11 +363,13 @@ pub fn logout() -> Result<(), String> {
         std::fs::remove_file(&at).map_err(|e| e.to_string())?;
     }
     set_logged_in(false);
+    // my_mid 缓存同步清空（退出后"我的空间"判定回到未登录态）
+    *MY_MID.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
     Ok(())
 }
 
 fn cookie_path() -> PathBuf {
-    std::env::temp_dir().join("bili-rs").join("cookie.txt")
+    crate::storage::data_dir().join("cookie.txt")
 }
 
 // ===================== access_token（APP 写接口凭据） =====================
@@ -354,7 +378,7 @@ fn cookie_path() -> PathBuf {
 // 应用启动时注入 BpiClient。
 
 fn access_token_path() -> PathBuf {
-    std::env::temp_dir().join("bili-rs").join("access_token.txt")
+    crate::storage::data_dir().join("access_token.txt")
 }
 
 /// 持久化 access_token

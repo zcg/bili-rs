@@ -38,17 +38,18 @@ impl DanmakuStyle {
     /// 增量应用——相同配置 Unchanged 零开销，字号变化 Layout 重建，
     /// 透明/描边 PaintOnly 刷新。
     pub fn to_erika(&self) -> DanmakuLayoutConfig {
-        let mut c = DanmakuLayoutConfig::default();
-        c.font_size = self.font_size as f32;
-        c.opacity = self.opacity as f32;
-        c.outline_width = self.outline_width as f32;
-        c.shadow_style = DanmakuShadowStyle::from_code(self.shadow);
-        c
+        DanmakuLayoutConfig {
+            font_size: self.font_size as f32,
+            opacity: self.opacity as f32,
+            outline_width: self.outline_width as f32,
+            shadow_style: DanmakuShadowStyle::from_code(self.shadow),
+            ..DanmakuLayoutConfig::default()
+        }
     }
 }
 
 fn config_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("bili-rs").join("danmaku_style.json")
+    crate::storage::data_dir().join("danmaku_style.json")
 }
 
 /// 读取已保存弹幕样式（文件缺失/损坏回退默认值）。

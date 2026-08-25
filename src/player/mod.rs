@@ -32,7 +32,6 @@ const SELF_DANMAKU_TRACK_CAP: usize = 32;
 /// GPU 设备丢失自愈已由 Erika 内部完成（GetDeviceRemovedReason 精确检测 →
 /// 重建渲染器 → 重新 open → 等 player Ready 后延迟恢复状态）。宿主不再
 /// 做 import_failures 启发式重建。
-
 pub struct Player {
     runtime: PresenterRuntime,
     /// 当前已打开的媒体地址
@@ -43,20 +42,18 @@ pub struct Player {
     pub render_paused: AtomicBool,
     /// 暂停开始时间（ms，防呆：超时自动恢复）
     pub paused_since: AtomicU64,
-    /// 网络诊断差分采样：上次累计下载字节 / 采样时刻（ms）。供 `network_diag`
-    /// 计算实时下载速度（download_speed_bps）。
-    diag_last_bytes: AtomicU64,
-    diag_last_at_ms: AtomicU64,
     /// 渲染失败提示节流（ms）：Erika 自愈失败时 render_tick 持续报错，5s 一条
     last_render_error_at: AtomicU64,
     /// 自发言弹幕注入的 Manual 轨 id 队列（按发送顺序，超上限淘汰最旧的）
     self_danmaku_tracks: std::collections::VecDeque<u64>,
 }
 
-/// 流诊断浮窗数据：播放器网络/缓冲实时状态（由 `erika::source` 全局诊断槽
-/// 提供，demux 线程写、此处 UI 线程读）。
+/// 单条流的网络/缓冲诊断（数据来自 Erika `source` 对应诊断槽）。
+/// DASH 双流（video/audio）各占一份，独立发布互不覆盖。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct NetworkDiag {
+pub struct StreamDiag {
+    /// 是否有活动的源（非零快照即视为在播；源销毁后归零）
+    pub active: bool,
     /// 媒体总长度（字节）；未知为 None
     pub content_length: Option<u64>,
     /// 已缓存窗口起点（字节）
@@ -67,8 +64,40 @@ pub struct NetworkDiag {
     pub prefetch_in_flight: usize,
     /// 累计已下载字节
     pub downloaded_bytes: u64,
-    /// 实时下载速度（字节/秒，最近两次采样的差分）
+    /// 实时下载速度（字节/秒）。**用 Erika 源内带宽估算**（2s 滑动 EMA，
+    /// 每次 fetch 完成累加差分）——宿主轮询差分在慢网下（一段 2s+ 才
+    /// publish 一次）大部分采样为 0，ABR/诊断会误判"无供给"而永不降档。
     pub download_speed_bps: f64,
+}
+
+impl StreamDiag {
+    fn from_snapshot(snap: erika::source::SourceDiagSnapshot) -> Self {
+        // "有音频源" ≠ "已缓冲到数据"：content_length 由 HEAD 探测拿到（源就绪，
+        // 元信息已获取），cache_end/prefetch 才是实际缓冲。慢网下源就绪但还没
+        // 缓冲到数据很常见（音频源 head 成功但 dl=0）——此时应显示"已就绪、
+        // 缓冲 0%"，而非误判"无音频源"（浮窗整条音频消失/显示 0 误导）。
+        let active =
+            snap.content_length.is_some() || snap.cache_end > 0 || snap.prefetch_in_flight > 0;
+        Self {
+            active,
+            content_length: snap.content_length,
+            cache_start: snap.cache_start,
+            cache_end: snap.cache_end,
+            prefetch_in_flight: snap.prefetch_in_flight,
+            downloaded_bytes: snap.downloaded_bytes,
+            // 源内 est_bps 是 2s EMA 的稳定供给估算（与 poll 时机无关）
+            download_speed_bps: snap.est_bps,
+        }
+    }
+}
+
+/// 流诊断浮窗数据：播放器网络/缓冲实时状态（由 `erika::source` 诊断槽
+/// 提供，demux 线程写、此处 UI 线程读）。视频/音频分开保存——DASH 双流
+/// 各自独立的缓存窗口不再互相覆盖。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NetworkDiag {
+    pub video: StreamDiag,
+    pub audio: StreamDiag,
 }
 
 impl Drop for Player {
@@ -87,8 +116,6 @@ impl Player {
             rate: 1.0,
             render_paused: AtomicBool::new(false),
             paused_since: AtomicU64::new(0),
-            diag_last_bytes: AtomicU64::new(0),
-            diag_last_at_ms: AtomicU64::new(0),
             last_render_error_at: AtomicU64::new(0),
             self_danmaku_tracks: std::collections::VecDeque::new(),
         })
@@ -98,26 +125,21 @@ impl Player {
     /// 增强缓冲：B站网络直链下载波动时避免画面冻结。
     /// audio_lead_time 300ms 太小：B站直连抖动常达数百 ms，音频队列一空
     /// 就周期性饥饿（"播一小段卡一下"）。1.5s 缓冲吸收波动。
-    /// 解码模式：设置页选择（默认硬件 D3D11VA；软解仅主动选择）。
+    /// 解码策略：固定默认硬解（D3D11VA），打开失败由 Erika 自动回退软解。
     /// Erika 的 D3D11VA 帧池已由宿主增大（ffmpeg.rs d3d11va_pool_size），
     /// 吸收快 CDN 源的解码突发，避免帧池耗尽。
     fn make_config() -> PresenterConfig {
-        let sw = crate::cdn::decode_mode() == "sw";
         let player_config = PlayerConfig {
             // 帧队列容量：硬解下 30 只是 GPU 纹理引用（无害）；软解下每帧
             // 是 CPU NV12（1080p≈3MB），30 帧≈90MB 太大，降到 8 帧（≈24MB）。
-            video_frame_queue_capacity: if sw { 8 } else { 30 },
+            video_frame_queue_capacity: 30,
             audio_frame_queue_capacity: 30,
             playback: erika::playback::PlaybackSessionConfig {
                 timing: erika::playback::PlaybackTimingConfig {
                     audio_lead_time: Duration::from_millis(1500),
                     ..Default::default()
                 },
-                video_decode: if sw {
-                    erika::playback::VideoDecodePreference::Software
-                } else {
-                    erika::playback::VideoDecodePreference::default()
-                },
+                video_decode: erika::playback::VideoDecodePreference::default(),
                 ..Default::default()
             },
             ..Default::default()
@@ -462,32 +484,15 @@ impl Player {
 
     /// 网络/缓冲诊断快照（流诊断浮窗数据源）。
     ///
-    /// 读 `erika::source` 全局诊断槽；累计下载字节与上次采样差分得实时速度。
-    /// 无播放时（source 未创建/已销毁）返回零值——UI 据此显示"未在播放"。
+    /// 读 `erika::source` 各诊断槽（DASH：video=0 / audio=1，独立发布互不
+    /// 覆盖）；各槽累计下载字节与上次采样差分得实时速度。无播放时（source
+    /// 未创建/已销毁）对应槽回零——UI 据此显示"未在播放"。
     pub fn network_diag(&self) -> NetworkDiag {
-        let snap = erika::source::source_diag_snapshot();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let last_bytes = self
-            .diag_last_bytes
-            .swap(snap.downloaded_bytes, Ordering::Relaxed);
-        let last_at = self.diag_last_at_ms.swap(now, Ordering::Relaxed);
-        let mut download_speed_bps = 0.0;
-        if last_at != 0 && now > last_at && snap.downloaded_bytes >= last_bytes {
-            let dt = (now - last_at) as f64 / 1000.0;
-            if dt > 0.0 {
-                download_speed_bps = (snap.downloaded_bytes - last_bytes) as f64 / dt;
-            }
-        }
+        let video_snap = erika::source::source_diag_snapshot_slot(0);
+        let audio_snap = erika::source::source_diag_snapshot_slot(1);
         NetworkDiag {
-            content_length: snap.content_length,
-            cache_start: snap.cache_start,
-            cache_end: snap.cache_end,
-            prefetch_in_flight: snap.prefetch_in_flight,
-            downloaded_bytes: snap.downloaded_bytes,
-            download_speed_bps,
+            video: StreamDiag::from_snapshot(video_snap),
+            audio: StreamDiag::from_snapshot(audio_snap),
         }
     }
 }

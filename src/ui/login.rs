@@ -15,12 +15,10 @@ use windows_reactor::*;
 use crate::service;
 use crate::service::auth::{QrLogin, QrPollState};
 
-const BILI_PINK: Color = Color {
-    a: 255,
-    r: 0xFB,
-    g: 0x72,
-    b: 0x99,
-};
+#[allow(non_snake_case)]
+fn BILI_PINK() -> Color {
+    crate::theme::accent()
+}
 /// 弹窗文字（深色卡片上 → 浅色）
 const TEXT_PRIMARY: Color = Color {
     a: 255,
@@ -335,7 +333,7 @@ pub fn login_dialog(
             .horizontal_alignment(HorizontalAlignment::Stretch),
         // 状态提示（发送成功 / 错误）
         match sms_err {
-            Some(e) => text_block(e).font_size(12.0).foreground(BILI_PINK).wrap().into(),
+            Some(e) => text_block(e).font_size(12.0).foreground(BILI_PINK()).wrap().into(),
             None => {
                 if matches!(sms_send_mutation, MutationState::Success(_)) {
                     text_block("验证码已发送，5 分钟内有效")
@@ -391,7 +389,7 @@ pub fn login_dialog(
             .into()
         }
         Phase::Success => vstack((
-            text_block("✓").font_size(40.0).foreground(BILI_PINK),
+            text_block("✓").font_size(40.0).foreground(BILI_PINK()),
             text_block("登录成功").font_size(16.0).bold().foreground(TEXT_PRIMARY),
         ))
         .spacing(8.0)
@@ -504,7 +502,7 @@ fn qr_body(png: &str, hint: &str, confirm: bool) -> Element {
         }),
         text_block(hint)
             .font_size(13.0)
-            .foreground(if confirm { BILI_PINK } else { TEXT_SECONDARY }),
+            .foreground(if confirm { BILI_PINK() } else { TEXT_SECONDARY }),
     ))
     .spacing(14.0)
     .horizontal_alignment(HorizontalAlignment::Center)

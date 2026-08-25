@@ -46,8 +46,7 @@ pub fn find(name: &str) -> &'static Cdn {
 // ---- 持久化（用户数据目录 JSON）----
 
 fn config_path() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("bili-rs");
-    dir.join("cdn.json")
+    crate::storage::data_dir().join("cdn.json")
 }
 
 static CURRENT: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
@@ -84,7 +83,7 @@ pub fn select(name: &str) {
 // ---- 背景材质持久化 ----
 
 fn backdrop_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("bili-rs").join("backdrop.json")
+    crate::storage::data_dir().join("backdrop.json")
 }
 
 static BACKDROP: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
@@ -114,7 +113,7 @@ pub fn select_backdrop(name: &str) {
 // ---- 解码模式持久化（"hw" 硬解 / "sw" 软解，默认硬解）----
 
 fn decode_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("bili-rs").join("decode.json")
+    crate::storage::data_dir().join("decode.json")
 }
 
 static DECODE_MODE: OnceLock<std::sync::Mutex<String>> = OnceLock::new();

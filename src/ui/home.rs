@@ -14,12 +14,10 @@ use windows_reactor::*;
 use crate::model::{FeedItem, fmt_count, fmt_duration};
 
 /// B站品牌粉
-const BILI_PINK: Color = Color {
-    a: 255,
-    r: 0xFB,
-    g: 0x72,
-    b: 0x99,
-};
+#[allow(non_snake_case)]
+fn BILI_PINK() -> Color {
+    crate::theme::accent()
+}
 /// 卡片文字（浮在深色亚克力背景上 → 浅色）
 const TEXT_PRIMARY: Color = Color {
     a: 255,
@@ -60,8 +58,8 @@ const CARD_SPACING: f64 = 12.0;
 const BREAK_MARKER_HEIGHT: f64 = 44.0;
 /// 等高化文本区高度（PiliPlus 借鉴）：封面下播放量/标签/标题(截断2行)/UP名固定区域。
 /// 容器固定高 → 卡片高度 = cover_height + spacing + 该值，完全确定，不依赖文本测量，
-/// 虚拟化估算精确、缩放中布局稳定。按各元素行高 + 间距 + 内边距余量取 140。
-const TEXT_AREA_HEIGHT: f64 = 140.0;
+/// 虚拟化估算精确、缩放中布局稳定。推荐徽标移除后按 播放量+标题2行+UP主+间距 取 104。
+const TEXT_AREA_HEIGHT: f64 = 104.0;
 /// 虚拟化可见卡数统计（app.rs 每秒打印，验证虚拟窗口大小与缓冲是否过大）。
 pub static VIRTUAL_VISIBLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -256,7 +254,7 @@ pub fn home_ui(
             ProgressRing::indeterminate()
                 .width(20.0)
                 .height(20.0)
-                .foreground(BILI_PINK),
+                .foreground(BILI_PINK()),
             text_block("正在刷新…")
                 .font_size(13.0)
                 .foreground(TEXT_SECONDARY),
@@ -268,7 +266,7 @@ pub fn home_ui(
     } else {
         Element::Empty
     };
-    let pull_floating: Element = border(pull_content)
+    let pull_floating = border(pull_content)
     .background(Color {
         a: 200,
         r: 0x16,
@@ -285,15 +283,14 @@ pub fn home_ui(
     })
     .opacity(if pull_visible { 1.0 } else { 0.0 })
     .with_opacity_transition(Duration::from_millis(180))
-    .is_hit_test_visible(false)
+    .hit_test_visible(false)
     .horizontal_alignment(HorizontalAlignment::Center)
-    .vertical_alignment(VerticalAlignment::Top)
-    .into();
+    .vertical_alignment(VerticalAlignment::Top);
 
     // 真·下拉刷新（RefreshContainer，Windows App SDK 原生手势）：手势下拉触发
     // 回调——先存 deferral 保持"刷新中"指示器，再触发 on_refresh()；app 异步
     // 拉完数据后 complete() 收回指示器。保留原有滚轮贴顶刷新（鼠标无触摸屏）。
-    let pull_scroll: Element = RefreshContainer::new(sv)
+    let pull_scroll = RefreshContainer::new(sv)
         .pull_direction(RefreshPullDirection::TopToBottom)
         .on_refresh_requested({
             let on_refresh = on_refresh.clone();
@@ -306,8 +303,7 @@ pub fn home_ui(
             }
         })
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .vertical_alignment(VerticalAlignment::Stretch)
-        .into();
+        .vertical_alignment(VerticalAlignment::Stretch);
 
     // 浮窗叠放在滚动区之上（同 grid cell）：内容照常滚动，浮窗悬浮固定不随动。
     grid((
@@ -523,7 +519,7 @@ fn break_marker(break_time: Option<String>, on_refresh: impl Fn() + Clone + 'sta
     .columns([GridLength::STAR, GridLength::Auto, GridLength::STAR])
     .vertical_alignment(VerticalAlignment::Center)
     .horizontal_alignment(HorizontalAlignment::Stretch)
-    .on_tapped(move || on_refresh())
+    .on_tapped(on_refresh)
     .into()
 }
 
@@ -538,7 +534,6 @@ fn feed_card(
     entered: Callback<PointerEventInfo>,
     exited: Callback<()>,
 ) -> Element {
-    let reason = item.reason.as_deref().unwrap_or("推荐");
     let duration = fmt_duration(item.duration_secs);
     let white = Color {
         a: 255,
@@ -563,7 +558,7 @@ fn feed_card(
             .height(cover_height)
             .horizontal_alignment(HorizontalAlignment::Stretch),
         Image::new_with_uri(cover_uri)
-            .decode_width(480)
+            .decode_width(320)
             .stretch(Stretch::UniformToFill)
             .height(cover_height)
             .horizontal_alignment(HorizontalAlignment::Stretch),
@@ -598,7 +593,7 @@ fn feed_card(
             g: 0x72,
             b: 0x99,
         })
-        .border_brush(BILI_PINK)
+        .border_brush(BILI_PINK())
         .border_thickness(Thickness::uniform(2.0))
         .corner_radius(24.0)
         .width(48.0)
@@ -618,42 +613,27 @@ fn feed_card(
             // 文本区：固定高容器（PiliPlus 等高化，mainAxisExtent 等价）。
             // 高度 TEXT_AREA_HEIGHT 确定 → 卡片总高 = cover + spacing + 该值，
             // 与 estimate_card_height 精确一致，虚拟化零误差、缩放中不抖动。
+            // 推荐/分区理由徽标已移除（首页全是推荐，冗余占位——用户要求紧凑）
             vstack((
                 // 播放量
                 caption(format!("{}播放", fmt_count(item.view)))
                     .foreground(TEXT_SECONDARY)
                     .font_size(12.0),
-                // 分区/推荐理由标签（灰色圆角，hover 变粉）
-                border(
-                    text_block(reason)
-                        .font_size(11.0)
-                        .foreground(if hovered { BILI_PINK } else { TEXT_SECONDARY }),
-                )
-                .background(Color {
-                    a: 40,
-                    r: 0xFB,
-                    g: 0x72,
-                    b: 0x99,
-                })
-                .corner_radius(4.0)
-                .padding(4.0)
-                .horizontal_alignment(HorizontalAlignment::Left),
-                // 标题（hover 变粉提示可点；max_lines(2) 截断到 2 行 + 省略号，
-                // 保证文本区不溢出——PiliPlus `overflow: .ellipsis` 等价）
+                // 标题（hover 变粉提示可点；max_lines(2) 截断到 2 行 + 省略号）
                 text_block(&item.title)
                     .font_size(15.0)
                     .bold()
                     .wrap()
                     .max_lines(2)
-                    .text_trimming(1)
-                    .foreground(if hovered { BILI_PINK } else { TEXT_PRIMARY }),
+                    .text_trimming(TextTrimming::CharacterEllipsis)
+                    .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
                 // UP主
                 text_block(&item.up_name)
                     .font_size(13.0)
                     .foreground(TEXT_SECONDARY)
                     .wrap(),
             ))
-            .spacing(10.0)
+            .spacing(8.0)
             .height(TEXT_AREA_HEIGHT)
             .vertical_alignment(VerticalAlignment::Top),
         ))
@@ -662,7 +642,7 @@ fn feed_card(
     )
     .corner_radius(8.0)
     .background(CARD_BG)
-    .border_brush(if hovered { BILI_PINK } else { CARD_BORDER })
+    .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
     .border_thickness(Thickness::uniform(1.0))
     .on_tapped(tapped)
     .on_pointer_entered(entered)
@@ -674,3 +654,4 @@ fn feed_card(
     .with_key(item.bvid.clone())
     .into()
 }
+

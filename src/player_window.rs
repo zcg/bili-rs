@@ -5,7 +5,6 @@
 //! 拖拽/滚动/输入不再被播放渲染拖累（卡顿根治）。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,12 +18,10 @@ use crate::model::{
 use crate::player::{NetworkDiag, Player};
 use crate::service;
 
-const BILI_PINK: Color = Color {
-    a: 255,
-    r: 0xFB,
-    g: 0x72,
-    b: 0x99,
-};
+#[allow(non_snake_case)]
+fn BILI_PINK() -> Color {
+    crate::theme::accent()
+}
 // 文字/卡片色与主窗口一致：背景是深色亚克力材质，正文用浅色
 // （透明卡片 + 浅色文字浮在深色亚克力上，见 ui/home.rs 注释）。
 const TEXT_PRIMARY: Color = Color {
@@ -190,7 +187,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let detail = cx.use_ref(Arc::new(Mutex::new(None::<VideoDetailModel>)));
     let detail_error = cx.use_state(false);
     let (detail_mutation, detail_trigger) = cx.use_mutation::<()>();
-    let play_state = cx.use_state(PlayState::default());
+    // use_reducer（Updater）：函数式更新——弹幕加载完成等场景需保留 prev
+    //（position/duration），SetState 只能整值替换、无 getter 读当前值。
+    let play_state = cx.use_reducer(PlayState::default());
     // 弹幕开关真实源（use_ref）：播放轮询 effect 每 500ms 用快照重建
     // play_state，若硬编码 danmaku_on: true 会覆盖用户 toggle（"弹幕消失
     // 一下又重新出现"）。toggle 写这里，轮询/喂入 effect 从这里读。
@@ -200,9 +199,22 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // 倍速选择写这里，轮询重建/同步从这里读。
     let rate_ref = cx.use_ref(1.0f64);
     let play_timer = cx.use_ref::<Option<DispatcherTimer>>(None);
-    let one_shot_timers = cx.use_ref::<Vec<DispatcherTimer>>(Vec::new());
+    // 一次性定时器注册表：**容量上限 + 淘汰最旧**（防缓慢内存泄漏——
+    // 之前只 push 从不清理：每次 open/画质切换一个 DispatcherTimer 连同
+    // 闭包捕获（HookRef/Player clone、弹幕 timeline、PlayState）常驻。
+    // 这些一次性 timer 100ms 后必然完成，留最近 16 个足够（超时器完成
+    // 后再 Drop 无害）；被淘汰的旧 timer 立即释放闭包捕获。
+    let one_shot_timers = cx.use_ref(Arc::new(Mutex::new(Vec::<(u64, DispatcherTimer)>::new())));
     // 画质切换请求（非 0 执行）
     let switch_qn = cx.use_state(0u64);
+    // 画质"自动"模式（实时源，ABR 升降档的依据）：**默认关**——有偏好画质
+    // （playback_pref）就只用偏好（PiliPlus 策略），不自动切档（每次自动
+    // 切档=重开流="播一小段跳回开头"的根因）。用户在画质菜单选"自动"才开启
+    // ABR 带宽自适应；选具体档位即退出。渲染读它显示菜单态，poll 读它决定干预。
+    let auto_qn = cx.use_ref(false);
+    // 画质/分P 切换过渡提示（"正在切换画质…"）：切档时设置、open 完成清除。
+    // 切档黑屏/缓冲期给用户明确反馈（用户要求），避免"只看到黑屏"。
+    let switch_notice = cx.use_state(None::<String>);
     // 分P 切换请求（cid，0 表示无）
     let switch_page = cx.use_state(0u64);
     // 播放 URL 预探测结果（后台 HEAD，写入 Arc；完成信号用 probe_mutation
@@ -235,6 +247,18 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // 而不是永远黑屏/显示"播放中"。open effect 每次 open 前重建候选列表并清零游标。
     let retry_sources = cx.use_ref(Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new())));
     let retry_index = cx.use_ref(Arc::new(AtomicUsize::new(0)));
+    // 弱网自适应（ABR）状态：连续饥饿/充裕 tick 计数（500ms poll 累计）/
+    // 上次升降档时刻(ms)。"自动"模式（auto_qn，默认开）下：供给速度持续低于
+    // 当前画质需求（×1.15 容差）4s → 自动降一档续播；带宽充裕（≥需求×1.6）
+    // 持续 10s → 自动升一档。调整后 30s 冷却。用户手动选具体档位退出自动。
+    let abr_ticks = cx.use_ref(Arc::new(AtomicU32::new(0)));
+    let abr_last_downshift_ms = cx.use_ref(Arc::new(AtomicU64::new(0)));
+    // 卡死保护状态：播放中位置冻结累计 tick / 上次位置(ms) / 上次重开时刻(ms)。
+    // 位置冻结且网络供给≈0 持续 15s → 触发一次重开（重建 demux 与连接：
+    // 网络抖动恢复后立即续播，不必等 Erika 60s body 超时）；重开后 30s 冷却。
+    let stall_ticks = cx.use_ref(Arc::new(AtomicU32::new(0)));
+    let stall_last_pos_ms = cx.use_ref(Arc::new(AtomicU64::new(u64::MAX)));
+    let stall_last_reopen_ms = cx.use_ref(Arc::new(AtomicU64::new(0)));
     // 弹幕时间线（后台拉取，加载完成后喂给 Erika）
     let danmaku = cx.use_ref(Arc::new(Mutex::new(None::<erika::danmaku::DanmakuTimeline>)));
     let (danmaku_mutation, danmaku_trigger) = cx.use_mutation::<()>();
@@ -304,14 +328,29 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // 主评论：列表 + 当前页 + 总条数 + 错误标记；二级回复：展开的根 rpid
     // + 各根已加载回复缓存（点展开懒加载，重复点击不重复拉）。
     let comments = cx.use_ref(Arc::new(Mutex::new(Vec::<CommentItem>::new())));
-    let comment_page = cx.use_state(1u32);
+    // 评论游标（PiliPlus /wbi/main 游标式分页）：next_offset + 是否到底 +
+    // 拉取触发序号。无限滚动/切排序/发送后刷新都通过 seq+1 触发重新拉取。
+    let comment_cursor = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
+    let comment_is_end = cx.use_ref(Arc::new(AtomicBool::new(false)));
+    let comment_fetch_seq = cx.use_state(0u64);
+    // 评论排序：0=热度（默认，like）｜1=时间（官方时序，最新在前）
+    let comment_sort = cx.use_state(0u32);
     let comment_total = cx.use_ref(Arc::new(Mutex::new(0u64)));
     // 加载失败标记（后台线程写入，须 Arc<Mutex> 而非 SetState）
     let comment_error = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
     let (comment_mutation, comment_trigger) = cx.use_mutation::<()>();
-    let expanded_root = cx.use_state(0i64);
-    let replies_map =
-        cx.use_ref(Arc::new(Mutex::new(HashMap::<i64, Vec<CommentItem>>::new())));
+    // ===== 楼中楼下钻视图（PiliPlus/官方客户端同款交互）=====
+    // 点"查看 N 条回复"→ 面板内容整体替换为【返回栏 + 根评论置顶 + 回复
+    // 列表】；回复独立分页（每页 20 条）无限滚动懒加载——几十上百条的楼
+    // 不再内联展开撑爆主列表，滚到哪加载到哪。
+    let thread_root = cx.use_state(None::<CommentItem>);
+    let thread_replies = cx.use_ref(Arc::new(Mutex::new(Vec::<CommentItem>::new())));
+    let thread_loaded_pages = cx.use_ref(Arc::new(AtomicU32::new(0)));
+    let thread_total = cx.use_ref(Arc::new(Mutex::new(0u64)));
+    let thread_is_end = cx.use_ref(Arc::new(AtomicBool::new(false)));
+    // 拉取触发序号：打开楼/滚动触底 → seq+1 重跑分页 effect
+    let thread_fetch_seq = cx.use_state(0u64);
+    let (thread_mutation, thread_trigger) = cx.use_mutation::<()>();
     // 右侧 tab：0=相关视频，1=评论
     let active_tab = cx.use_state(0u32);
 
@@ -352,11 +391,11 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // mutation 携带动作类型（Success(act)/Loading 按动作区分按钮反馈）。
     let action_req = cx.use_state(None::<(PlayAction, u32)>);
     let (action_mutation, action_trigger) = cx.use_mutation::<PlayAction>();
-    cx.use_effect(action_req.0.clone(), {
+    cx.use_effect(action_req.0, {
         let detail = detail.borrow().clone();
         let trig = action_trigger.clone();
         move || {
-            let Some((act, _)) = action_req.0.clone() else {
+            let Some((act, _)) = action_req.0 else {
                 return;
             };
             let Some(d) = detail.lock().unwrap().clone() else {
@@ -423,13 +462,12 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let fk = has_fav.1.clone();
         let rm = rel_mutation.clone();
         move || {
-            if matches!(&rm, MutationState::Success(_)) {
-                if let Some(v) = sync.lock().unwrap().take() {
+            if matches!(&rm, MutationState::Success(_))
+                && let Some(v) = sync.lock().unwrap().take() {
                     lk.call(v.like);
                     ck.call(v.coin > 0);
                     fk.call(v.favorite);
                 }
-            }
         }
     });
     // UI 线程：点赞/投币成功 → 本地更新状态与计数（服务器已生效，参考 PiliPlus）
@@ -503,11 +541,10 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let fol = followed.1.clone();
         let fq = follow_query_mutation.clone();
         move || {
-            if matches!(&fq, MutationState::Success(_)) {
-                if let Some(v) = sync.lock().unwrap().take() {
+            if matches!(&fq, MutationState::Success(_))
+                && let Some(v) = sync.lock().unwrap().take() {
                     fol.call(v);
                 }
-            }
         }
     });
     // 关注/取关操作：请求计数触发；成功后 UI 线程反转 followed（服务器已生效）
@@ -557,15 +594,43 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let (danmaku_send_mutation, danmaku_send_trigger) = cx.use_mutation::<()>();
     // 发弹幕弹窗开关（点击"发弹幕"按钮弹出输入框）
     let danmaku_input_open = cx.use_state(false);
-    // 最近一次发起发送的 (内容, 进度ms)：UI 线程记录，发送成功 effect 据此
-    // 注入播放器回显自发言弹幕（mutate 闭包跑后台线程不能碰 Player/HookRef）。
-    let last_self_sent = cx.use_ref(Arc::new(Mutex::new(None::<(String, u32)>)));
+    // 弹窗与播放联动：打开弹窗暂停视频并记录原状态，关闭（取消/发送成功/toggle）
+    // 时若打开前在播放则恢复。单一 effect 监听弹窗开关 → 三处 set_open.call(false)
+    // 自动触发恢复，无需侵入 player_area/control_bar。用户要求"点发弹幕先暂停"、
+    // "发送后弹幕飘过"——暂停保证输入的弹幕时间点准确，恢复保证发完接着看。
+    let danmaku_was_playing = cx.use_ref(false);
+    cx.use_effect(danmaku_input_open.0, {
+        let player = player.clone();
+        let was = danmaku_was_playing.clone();
+        move || {
+            let mut guard = player.borrow_mut();
+            if let Some(p) = guard.as_mut() {
+                if danmaku_input_open.0 {
+                    *was.borrow_mut() = p.is_playing();
+                    if p.is_playing() {
+                        p.pause();
+                    }
+                } else {
+                    let wp = *was.borrow();
+                    if wp && !p.is_playing() {
+                        p.play();
+                    }
+                }
+            }
+        }
+    });
+    // 乐观回显：点击发送立即注入自发言弹幕（白框）并收起弹窗，**不等网络结果**。
+    // 原实现把回显挂在 mutation Success 分支——网络差时 send_danmaku 失败/超时
+    // → 永不进入 Success → 用户看不到自己的弹幕飘过（#21 反馈失效根因）。现在
+    // 注入/清输入/收弹窗在请求发出时即完成（UI 线程），请求结果只影响面板的
+    // "发送失败，重试"提示（MutationState::Error）。
     cx.use_effect(danmaku_send_req.0, {
         let detail = detail.borrow().clone();
         let pending = pending_danmaku.borrow().clone();
         let input = danmaku_input.borrow().clone();
         let trig = danmaku_send_trigger.clone();
-        let last = last_self_sent.borrow().clone();
+        let player = player.clone();
+        let set_open = danmaku_input_open.1.clone();
         move || {
             if danmaku_send_req.0 == 0 {
                 return;
@@ -580,36 +645,20 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let cid = d.cid;
             // 弹幕时间点 = 当前播放位置（req 变化时 effect 重建捕获最新快照）
             let progress_ms = (play_state.0.position.max(0.0) * 1000.0) as u32;
-            // 记录本次发送内容（供成功后 effect 注入播放器回显）
-            *last.lock().unwrap() = Some((msg.clone(), progress_ms));
-            let t = trig.clone();
-            let input2 = input.clone();
-            t.fire(move || {
-                crate::service::video::send_danmaku(&bvid, cid, &msg, progress_ms)?;
-                // 发送成功 → 清空输入框（mutation Success 重渲染时读到空 → set 空）
-                *input2.lock().unwrap() = String::new();
-                Ok(())
-            });
-        }
-    });
-    // 发送成功 → 注入播放器回显自发言弹幕（带背景框）+ 收起弹幕输入弹窗。
-    // mutate 闭包在后台线程跑（不能碰 Player/HookRef），成功结果经 mutation
-    // 状态回到 UI 线程此 effect 处理。
-    cx.use_effect(danmaku_send_mutation.clone(), {
-        let state = danmaku_send_mutation.clone();
-        let player = player.clone();
-        let last = last_self_sent.borrow().clone();
-        let set_open = danmaku_input_open.1.clone();
-        move || {
-            if let MutationState::Success(_) = state {
-                if let Some((msg, progress_ms)) = last.lock().unwrap().take() {
-                    let mut guard = player.borrow_mut();
-                    if let Some(p) = guard.as_mut() {
-                        p.inject_self_danmaku(&msg, 0xFFFFFF, progress_ms as f64 / 1000.0);
-                    }
-                    set_open.call(false);
-                }
+            // 乐观回显：注入播放器自发言弹幕 + 清空输入 + 收起弹窗。
+            // set_open(false) 触发暂停/恢复 effect → 发完自动继续播放，弹幕飘过。
+            // try_borrow_mut：借用冲突（其他回调持有期间重入）时跳过本地回显，
+            // 服务器发送照常 fire——弹幕仍会经实时流回来，只是少了即时回显。
+            if let Ok(mut guard) = player.try_borrow_mut()
+                && let Some(p) = guard.as_mut()
+            {
+                p.inject_self_danmaku(&msg, 0xFFFFFF, progress_ms as f64 / 1000.0);
             }
+            *input.lock().unwrap() = String::new();
+            set_open.call(false);
+            // 后台发送（失败时面板显示"发送失败，重试"，可重发）
+            let t = trig.clone();
+            t.fire(move || crate::service::video::send_danmaku(&bvid, cid, &msg, progress_ms));
         }
     });
 
@@ -623,6 +672,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let pending_comment = cx.use_ref(Arc::new(Mutex::new(None::<(String, i64, i64, String)>)));
     let comment_send_req = cx.use_state(0u32);
     let (comment_send_mutation, comment_send_trigger) = cx.use_mutation::<()>();
+    // 发送成功的 rpid + 内容 + root（后台风控检测线程读取）
+    let sent_rpid = cx.use_ref(Arc::new(Mutex::new(None::<(u64, String, i64)>)));
     cx.use_effect(comment_send_req.0, {
         let detail = detail.borrow().clone();
         let pending = pending_comment.borrow().clone();
@@ -638,43 +689,92 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 return;
             };
             let aid = d.aid;
+            let video_title = d.title.clone();
             let t = trig.clone();
+            // fire 返回值：mutation 成功时把 add 的 rpid 存入共享槽（风控检测用）
+            let sent_arc = sent_rpid.borrow().clone();
             t.fire(move || {
-                crate::service::comment::add(aid, &msg, root, parent)?;
+                let rpid = crate::service::comment::add(aid, &msg, root, parent)?;
+                *sent_arc.lock().unwrap() = Some((rpid, msg.clone(), root));
                 Ok(())
+            });
+            // **发送后风控双遍延迟检测**（PiliPlus biliSendCommAntifraud 同款）：
+            // 15s 首检（B站审核初步放行）+ 10min 复检（AI 审核长延迟），
+            // 结果走 Windows 系统通知（不弹窗打断）。独立线程不占 UI。
+            let _detail2 = detail.clone();
+            let sent_arc2 = sent_rpid.borrow().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(15));
+                let sent = sent_arc2.lock().unwrap().clone();
+                let Some((rpid, msg, root)) = sent else {
+                    return; // 发送失败（mutation Error），无需检测
+                };
+                let run_check = |round: &str, notify_always: bool| {
+                    let result = crate::service::comment::check_comment(
+                        aid, rpid, &msg, root,
+                    );
+                    let (ok, body) = match result {
+                        Ok(text) => (true, text),
+                        Err(text) => (false, text),
+                    };
+                    crate::diag(format!(
+                        "[comment-check] {round} aid={aid} rpid={rpid} ok={ok} {body}"
+                    ));
+                    // 通知策略：首检必通知；复检只在异常时通知（正常静默）
+                    if notify_always || !ok {
+                        let title = format!(
+                            "评论检查（{round}）· {}",
+                            if video_title.chars().count() > 24 {
+                                format!(
+                                    "{}…",
+                                    video_title.chars().take(24).collect::<String>()
+                                )
+                            } else {
+                                video_title.clone()
+                            }
+                        );
+                        let _ = windows_reactor::send_app_notification(&title, &body);
+                    }
+                };
+                // 首检（15s）：无论好坏都通知用户
+                run_check("15秒", true);
+                // 复检（10min）：AI 审核可能长延迟才放行；正常则静默
+                std::thread::sleep(Duration::from_secs(600));
+                run_check("10分钟", false);
             });
         }
     });
-    // 评论发送成功 → 重载当前页（新评论/回复上屏）
+    // 评论发送成功 → 重置游标刷新第一页（新评论/回复上屏）
     cx.use_effect(comment_send_mutation.clone(), {
-        let detail = detail.borrow().clone();
-        let comments = comments.borrow().clone();
-        let total = comment_total.borrow().clone();
-        let trig = comment_trigger.clone();
+        let comment_cursor = comment_cursor.clone();
+        let comment_is_end = comment_is_end.clone();
+        let comment_fetch_seq = comment_fetch_seq.clone();
+        // 楼中楼下钻视图：若正开着，重置后重拉第一页（回复上屏）
+        let thread_open_now = thread_root.0.clone();
+        let thread_replies_refresh = thread_replies.borrow().clone();
+        let thread_pages_refresh = thread_loaded_pages.borrow().clone();
+        let thread_total_refresh = thread_total.borrow().clone();
+        let thread_end_refresh = thread_is_end.borrow().clone();
+        let set_thread_seq = thread_fetch_seq.1.clone();
+        let thread_seq_now = thread_fetch_seq.0;
         let state = comment_send_mutation.clone(); // 闭包内 clone 快照，不 move 原值
         move || {
             if !matches!(state, MutationState::Success(_)) {
                 return;
             }
-            let Some(d) = detail.lock().unwrap().clone() else {
-                return;
-            };
-            let aid = d.aid;
-            let page = comment_page.0;
-            let comments2 = comments.clone();
-            let total2 = total.clone();
-            let t = trig.clone();
-            t.fire(move || match service::comment::list(aid, page) {
-                Ok((items, count)) => {
-                    *comments2.lock().unwrap() = items;
-                    *total2.lock().unwrap() = count;
-                    Ok(())
-                }
-                Err(e) => {
-                    eprintln!("[comment] 发送后刷新失败: {e}");
-                    Err(e)
-                }
-            });
+            // 发送成功 → 重置游标刷新第一页（新评论上屏）
+            *comment_cursor.borrow().lock().unwrap() = None;
+            comment_is_end.borrow().store(false, Ordering::Relaxed);
+            let set_seq = comment_fetch_seq.1.clone();
+            set_seq.call(comment_fetch_seq.0 + 1);
+            // 楼中楼详情开着 → 同步刷新回复列表
+            if thread_open_now.is_some() {
+                *thread_replies_refresh.lock().unwrap() = Vec::new();
+                thread_pages_refresh.store(0, Ordering::Relaxed);
+                *thread_total_refresh.lock().unwrap() = 0;
+                thread_end_refresh.store(false, Ordering::Relaxed);
+                set_thread_seq.call(thread_seq_now + 1);
+            }
         }
     });
 
@@ -716,7 +816,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         }
     });
     // 加入收藏夹（真实接口）
-    cx.use_effect(fav_add_req.0.clone(), {
+    cx.use_effect(fav_add_req.0, {
         let trig = fav_add_trigger.clone();
         move || {
             let Some((aid, media_id)) = fav_add_req.0 else {
@@ -754,7 +854,13 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             if let Ok(r) = on_rendering(move || {
                 // UI 帧计数（FPS 面板微分用）
                 UI_FRAMES.fetch_add(1, Ordering::Relaxed);
-                let mut guard = player.borrow_mut();
+                // **try_borrow_mut 防闪退**：渲染回调每帧触发，其他 UI 回调
+                //（如 open 的 borrow_mut 持有期间消息泵重入）可能正持有借用。
+                // 冲突时跳过本帧（下一帧再 tick），绝不能 panic——reactor 把
+                // 回调 panic 视为致命错误直接 abort 进程（闪退根因之一）。
+                let Ok(mut guard) = player.try_borrow_mut() else {
+                    return;
+                };
                 if let Some(p) = guard.as_mut()
                     && let Some(d) = p.tick()
                 {
@@ -787,7 +893,11 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 // 播放渲染帧率：rendered_video_frames 微分
                 let mut video_fps = 0.0f64;
                 let mut stats = erika::presenter::PresenterStats::default();
-                if let Some(p) = player.borrow().as_ref() {
+                // try_borrow 同渲染回调：与其他回调的 borrow_mut 撞车时跳过本轮
+                //（下轮 timer 再采样），不能 panic abort。
+                if let Ok(g) = player.try_borrow()
+                    && let Some(p) = g.as_ref()
+                {
                     stats = p.stats();
                     video_fps = stats
                         .rendered_video_frames
@@ -795,11 +905,37 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                             stats.rendered_video_frames,
                             Ordering::Relaxed,
                         )) as f64;
-                    // 流诊断浮窗数据：网络/缓冲快照（含下载速度差分）
-                    set_net.call(p.network_diag());
+                    // 流诊断浮窗数据：网络/缓冲快照。**速度用字节差分自算**——
+                    // Erika est_bps 是源内 2s EMA，慢网下长时间贴底不动，观感
+                    // "速度不可信"（用户反馈）。这里按累计下载字节每秒差分，
+                    // 真实反映当前下载速率（随网络波动实时变化）。
+                    static LAST_DL_V: AtomicU64 = AtomicU64::new(0);
+                    static LAST_DL_A: AtomicU64 = AtomicU64::new(0);
+                    static LAST_DL_AT: AtomicU64 = AtomicU64::new(0);
+                    let mut nd = p.network_diag();
+                    let now_ms_dl = now_ms();
+                    let at = LAST_DL_AT.swap(now_ms_dl, Ordering::Relaxed);
+                    let dt_s = now_ms_dl.saturating_sub(at) as f64 / 1000.0;
+                    if dt_s >= 0.3 {
+                        let v_dl = nd.video.downloaded_bytes;
+                        let a_dl = nd.audio.downloaded_bytes;
+                        let pv = LAST_DL_V.swap(v_dl, Ordering::Relaxed);
+                        let pa = LAST_DL_A.swap(a_dl, Ordering::Relaxed);
+                        nd.video.download_speed_bps =
+                            v_dl.saturating_sub(pv) as f64 / dt_s;
+                        nd.audio.download_speed_bps =
+                            a_dl.saturating_sub(pa) as f64 / dt_s;
+                    }
+                    set_net.call(nd);
                 }
                 set_stats.call(stats);
-                set_fps.call(format!("UI {ui_fps} fps · tick {tick_ms:.1}ms · 视频 {video_fps:.0} fps"));
+                // 进程内存（WS MB）挂进 FPS 行：测"越用越多"的增长曲线
+                let mem_txt = proc_working_set_mb()
+                    .map(|m| format!(" · mem {m:.0}MB"))
+                    .unwrap_or_default();
+                set_fps.call(format!(
+                    "UI {ui_fps} fps · tick {tick_ms:.1}ms · 视频 {video_fps:.0} fps{mem_txt}"
+                ));
             }) {
                 *fps_timer.borrow_mut() = Some(t);
             }
@@ -818,7 +954,10 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let bvid2 = bvid.clone();
             let trig = trigger.clone();
             let detail2 = detail.clone();
-            trig.fire(move || match service::video::video_detail(&bvid2) {
+            // 偏好画质（PiliPlus defaultVideoQa 策略）：拉流直接按偏好档请求，
+            // 一次选定——不做"先最高再降档"的二次切换（切档=重开流=跳回开头）。
+            let prefer_qn = crate::playback_pref::load();
+            trig.fire(move || match service::video::video_detail(&bvid2, prefer_qn) {
                 Ok(d) => {
                     *detail2.lock().unwrap() = Some(d);
                     Ok(())
@@ -846,10 +985,16 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let player = player.clone();
         let comments = comments.borrow().clone();
         let comment_total = comment_total.borrow().clone();
-        let set_comment_page = comment_page.1.clone();
+        // 评论游标重置（新视频 → 从首页重新拉取）
+        let comment_cursor_reset = comment_cursor.clone();
+        let comment_is_end_reset = comment_is_end.clone();
         let comment_error = comment_error.borrow().clone();
-        let set_expanded = expanded_root.1.clone();
-        let replies_map = replies_map.borrow().clone();
+        // 楼中楼下钻视图重置（新视频）
+        let set_thread_root = thread_root.1.clone();
+        let thread_replies_reset = thread_replies.borrow().clone();
+        let thread_pages_reset = thread_loaded_pages.borrow().clone();
+        let thread_total_reset = thread_total.borrow().clone();
+        let thread_end_reset = thread_is_end.borrow().clone();
         move || {
             req_atomic.store(0, Ordering::Relaxed);
             preload_pending.store(false, Ordering::Relaxed);
@@ -867,10 +1012,15 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             // 重置评论区（新视频）
             *comments.lock().unwrap() = Vec::new();
             *comment_total.lock().unwrap() = 0;
-            set_comment_page.call(1);
+            *comment_cursor_reset.borrow().lock().unwrap() = None;
+            comment_is_end_reset.borrow().store(false, Ordering::Relaxed);
             *comment_error.lock().unwrap() = None;
-            set_expanded.call(0);
-            *replies_map.lock().unwrap() = HashMap::new();
+            // 重置楼中楼下钻视图（新视频）
+            set_thread_root.call(None);
+            *thread_replies_reset.lock().unwrap() = Vec::new();
+            thread_pages_reset.store(0, Ordering::Relaxed);
+            *thread_total_reset.lock().unwrap() = 0;
+            thread_end_reset.store(false, Ordering::Relaxed);
             // 停止旧媒体
             let mut guard = player.borrow_mut();
             if let Some(p) = guard.as_mut() {
@@ -918,24 +1068,30 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 // 喂入 timeline 可能重置 Player 的 enabled 标志——重新同步用户偏好
                 p.set_danmaku_enabled(*danmaku_enabled.borrow());
             }
-            // 直接传值（SetState 不支持函数式更新）；弹幕加载通常在播放
+            // 直接传值（SetState 支持函数式更新）；弹幕加载通常在播放
             // 开始前完成，进度本就为 0，Default 重建无实际影响。
+            // **必须保留 prev 状态**：播放中弹幕加载完成时若用 `..Default::default()`
+            // 会把 position 重置为 0 → 之后切画质/降档的 resume 快照读到 0
+            // → 新流从 0 播（"切画质跳回开头"根因之一）。
             // danmaku_on 尊重 toggle（从 use_ref 读）
-            set_state.call(PlayState {
-                danmaku_on: *danmaku_enabled.borrow(),
-                ..Default::default()
+            let danmaku_on = *danmaku_enabled.borrow();
+            set_state.call(move |prev| PlayState {
+                danmaku_on,
+                ..prev
             });
         }
     });
 
     // ===== 评论区（M4 楼中楼） =====
-    // 主评论列表：cid 就绪 + 翻页时拉取。fire 完成（mutation 变化）触发 UI 重渲染。
+    // 主评论列表：游标式拉取（/wbi/main）。触发条件：视频就绪 / 无限滚动
+    // 触底（seq+1）/ 切排序（重置游标后 seq+1）。首页替换、后续追加。
     cx.use_effect(
         (
             detail_mutation.clone(),
             bvid.0.clone(),
             switch_page.0,
-            comment_page.0,
+            comment_fetch_seq.0,
+            comment_sort.0,
         ),
         {
             let detail = detail.borrow().clone();
@@ -943,12 +1099,21 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let total = comment_total.borrow().clone();
             let trigger = comment_trigger.clone();
             let set_error = comment_error.borrow().clone();
+            let cursor_ref = comment_cursor.clone();
+            let is_end_ref = comment_is_end.clone();
+            // fire 闭包要求 Send：HookRef(!Send) 只能在 UI 线程解引用，
+            // 把内部 Arc clone 出去供后台闭包读写
+            let cursor_arc = cursor_ref.borrow().clone();
+            let is_end_arc = is_end_ref.borrow().clone();
             move || {
                 let d = detail.lock().unwrap().clone();
                 let Some(d) = d else { return };
                 // 评论区按视频整体划分：oid 用 aid，不用分 P 的 cid
                 let aid = d.aid;
-                let page = comment_page.0;
+                let hot = comment_sort.0 == 0;
+                let offset = cursor_arc.lock().unwrap().clone();
+                // 首次请求（offset=None）整体替换；带游标的追加
+                let is_first_page = offset.is_none();
                 let comments2 = comments.clone();
                 let total2 = total.clone();
                 let trig = trigger.clone();
@@ -956,62 +1121,101 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 // 请求所属视频的 bvid：fire 后台执行，返回时若已切到别的视频则
                 // 丢弃结果——否则旧视频请求失败会把新视频误报"评论加载失败"。
                 let bvid_owner = d.bvid.clone();
-                trig.fire(move || match service::comment::list(aid, page) {
-                    Ok((items, t)) => {
-                        let cur = detail.lock().unwrap().clone();
-                        if cur.as_ref().map(|c| &c.bvid) != Some(&bvid_owner) {
-                            return Ok(()); // 已切走，丢弃旧视频结果
+                trig.fire(move || {
+                    match service::comment::list(aid, hot, offset.clone()) {
+                        Ok(page) => {
+                            let cur = detail.lock().unwrap().clone();
+                            if cur.as_ref().map(|c| &c.bvid) != Some(&bvid_owner) {
+                                return Ok(()); // 已切走，丢弃旧视频结果
+                            }
+                            // 首页替换（切排序/换视频）；后续页追加（无限滚动）
+                            let mut list = comments2.lock().unwrap();
+                            if is_first_page {
+                                *list = page.items;
+                            } else {
+                                list.extend(page.items);
+                            }
+                            *total2.lock().unwrap() = page.total;
+                            *cursor_arc.lock().unwrap() = page.next_offset;
+                            is_end_arc.store(page.is_end, Ordering::Relaxed);
+                            // 成功必须清 error：否则上次失败（如翻页失败/切视频时旧
+                            // 请求报错）会把这次的正常评论误显示成"评论加载失败"。
+                            *err2.lock().unwrap() = None;
+                            Ok(())
                         }
-                        *comments2.lock().unwrap() = items;
-                        *total2.lock().unwrap() = t;
-                        // 成功必须清 error：否则上次失败（如翻页失败/切视频时旧
-                        // 请求报错）会把这次的正常评论误显示成"评论加载失败"。
-                        *err2.lock().unwrap() = None;
-                        Ok(())
-                    }
-                    Err(e) => {
-                        eprintln!("[comment] list aid={aid} page={page} 失败: {e}");
-                        // 存具体错误（UI 显示原因；并让重渲染用错误覆盖"暂无"）
-                        *err2.lock().unwrap() = Some(e.clone());
-                        Err(e)
+                        Err(e) => {
+                            eprintln!("[comment] list aid={aid} hot={hot} 失败: {e}");
+                            // 存具体错误（UI 显示原因；并让重渲染用错误覆盖"暂无"）
+                            *err2.lock().unwrap() = Some(e.clone());
+                            Err(e)
+                        }
                     }
                 });
             }
         },
     );
 
-    // 二级回复：展开某根评论时懒加载（缓存命中不重复拉）。
-    // fire 复用 comment_trigger（mutation 变化统一驱动 UI 重渲染）。
-    cx.use_effect(expanded_root.0, {
-        let detail = detail.borrow().clone();
-        let replies_map = replies_map.borrow().clone();
-        let trigger = comment_trigger.clone();
-        move || {
-            let root = expanded_root.0;
-            if root == 0 {
-                return;
-            }
-            if replies_map.lock().unwrap().contains_key(&root) {
-                return; // 已展开过，命中缓存
-            }
-            let d = detail.lock().unwrap().clone();
-            let Some(d) = d else { return };
-            // 二级回复同主评论：oid 用 aid
-            let aid = d.aid;
-            let map2 = replies_map.clone();
-            let trig = trigger.clone();
-            trig.fire(move || match service::comment::replies(aid, root) {
-                Ok(items) => {
-                    map2.lock().unwrap().insert(root, items);
-                    Ok(())
+    // ===== 楼中楼下钻视图：回复分页懒加载（无限滚动）=====
+    // 触发条件：打开某楼（root 变化）/ 滚动触底（seq+1）。已加载页数存
+    // thread_loaded_pages，每次拉下一页追加；空页/不满页/拉满总数 → 置底。
+    // root 快照在闭包外取（闭包内不可引用状态元组，见其他 effect 同款处理）
+    cx.use_effect(
+        (thread_fetch_seq.0, thread_root.0.clone()),
+        {
+            let detail = detail.borrow().clone();
+            let thread_replies_list = thread_replies.borrow().clone();
+            let thread_total_out = thread_total.borrow().clone();
+            let thread_pages = thread_loaded_pages.borrow().clone();
+            let thread_end = thread_is_end.borrow().clone();
+            let trigger = thread_trigger.clone();
+            let root_snapshot = thread_root.0.clone();
+            move || {
+                let Some(root) = root_snapshot.clone() else {
+                    return; // 未打开任何楼
+                };
+                if thread_end.load(Ordering::Relaxed) {
+                    return; // 已到底
                 }
-                Err(e) => {
-                    eprintln!("[comment] replies aid={aid} root={root} 失败: {e}");
-                    Err(e)
-                }
-            });
-        }
-    });
+                let Some(d) = detail.lock().unwrap().clone() else {
+                    return;
+                };
+                // 二级回复同主评论：oid 用 aid；页码 = 已加载页数 + 1
+                let aid = d.aid;
+                let page = thread_pages.load(Ordering::Relaxed) + 1;
+                let root_rpid = root.rpid;
+                let list2 = thread_replies_list.clone();
+                let total2 = thread_total_out.clone();
+                let pages2 = thread_pages.clone();
+                let end2 = thread_end.clone();
+                let trig = trigger.clone();
+                trig.fire(move || match service::comment::replies_page(aid, root_rpid, page)
+                {
+                    Ok(p) => {
+                        let mut list = list2.lock().unwrap();
+                        list.extend(p.items.iter().cloned());
+                        if p.total > 0 {
+                            *total2.lock().unwrap() = p.total;
+                        }
+                        pages2.store(page, Ordering::Relaxed);
+                        // 判底：空页 / 累计拉满该楼总数 / 本页不满一页
+                        let fetched = list.len() as u64;
+                        let done =
+                            p.items.is_empty()
+                                || (p.total > 0 && fetched >= p.total)
+                                || p.items.len() < 20;
+                        end2.store(done, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[comment] replies_page aid={aid} root={root_rpid} page={page} 失败: {e}"
+                        );
+                        Err(e)
+                    }
+                });
+            }
+        },
+    );
 
     // 详情加载完成 → 恢复上次播放进度（若保存过且未接近片尾）
     cx.use_effect((detail_mutation.clone(), bvid.0.clone()), {
@@ -1033,6 +1237,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             if saved > 10.0 && saved < dur - 30.0 {
                 *resume.borrow_mut() = saved;
             }
+            // 画质：**偏好档已在 detail 拉流时一次性生效**（video_detail 按偏好
+            // qn 请求，actual_qn 即生效档），这里不再做"上次画质记忆 / 720P
+            // 起步"等二次切换——每次切档 = 重开流 = "播一小段跳回开头"。
         }
     });
 
@@ -1054,10 +1261,16 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     save_progress(&bvid, saved_pos);
                 }
                 // 立即停止播放（关闭窗口后不得继续出声/解码）
+                // **take() 释放 Player**：Player drop 即销毁 Erika runtime
+                //（解码器/GPU 表面/流缓冲/弹幕纹理全部回收）。不依赖组件树
+                // 卸载时 HookRef 引用计数链（若 timer 闭包仍持 Rc，Player 会
+                // 晚释放甚至不释放——"关窗后内存不回落"的根因路径）。
+                // 树卸载后 HookRef 自然清空，这里主动归零不冲突。
                 let mut guard = player.borrow_mut();
                 if let Some(p) = guard.as_mut() {
                     p.stop();
                 }
+                *guard = None;
             })
         }
     });
@@ -1071,12 +1284,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         move || {
             let d = detail.lock().unwrap().clone();
             let Some(d) = d else { return };
-            // 预探测：DASH 视频流优先（音频同域，一并信任），MP4 兜底
-            let Some(url) = d
-                .dash_video_url
-                .clone()
-                .or_else(|| d.play_url.clone())
-            else {
+            // 预探测：DASH 视频流（音频同域，一并信任）。只走 DASH，无 MP4 兜底
+            let Some(url) = d.dash_video_url.clone() else {
                 return;
             };
             let probe2 = probe.clone();
@@ -1144,6 +1353,13 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let last_req = last_handled_play_req.borrow().clone();
             let retry_sources = retry_sources.borrow().clone();
             let retry_index = retry_index.borrow().clone();
+            let set_notice = switch_notice.1.clone();
+            // timer100 的 Opening 分支要写"委托 poll 续播"标志（Ready 后 seek+play）
+            let resume_after_heal = resume_after_heal.borrow().clone();
+            let heal_resume_pos_ms = heal_resume_pos_ms.borrow().clone();
+            // 独立 clone（shadow）：timer 里 push 用；hooks 区变量不能被本 effect 的
+            // move 闭包捕获走（播放轮询 effect 也要用它——use after move 编译错）。
+            let one_shot_timers = one_shot_timers.clone();
             move || {
                 crate::diag(format!(
                     "[open-effect] 触发 probe={} play_req={} detail={}",
@@ -1185,36 +1401,31 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 crate::diag("[open-effect] 放行 → open");
                 let d = detail.lock().unwrap().clone();
                 let Some(d) = d else { return };
-                // 目标流：DASH 双流优先，MP4 直链兜底
+                // 目标流：DASH 双流（本客户端只走 DASH，无 MP4 兜底——
+                // 用户明确要求不使用 MP4 直链播放）。
                 let dash_video = d.dash_video_url.clone();
                 let dash_audio = d.dash_audio_url.clone();
-                let mp4 = d.play_url.clone();
-                let raw_mp4 = d.raw_play_url.clone();
-                let use_dash = dash_video.is_some() && dash_audio.is_some();
-                let primary = if use_dash {
-                    dash_video.clone().expect("dash video")
-                } else {
-                    match mp4.clone() {
-                        Some(url) => url,
-                        None => {
-                            crate::diag(format!(
-                                "[play] 无播放地址 bvid={} detail.play_error={:?}",
-                                d.bvid,
-                                d.play_error
-                            ));
-                            return;
-                        }
-                    }
+                let Some(primary) = dash_video else {
+                    crate::diag(format!(
+                        "[play] 无 DASH 视频流 bvid={} detail.play_error={:?}",
+                        d.bvid,
+                        d.play_error
+                    ));
+                    return;
+                };
+                let Some(dash_audio) = dash_audio else {
+                    crate::diag(format!(
+                        "[play] 无 DASH 音频流 bvid={} detail.play_error={:?}",
+                        d.bvid,
+                        d.play_error
+                    ));
+                    return;
                 };
                 let opened_url = {
                     let guard = player.borrow();
                     guard.as_ref().and_then(|p| p.opened_url().map(String::from))
                 };
-                let open_key = if use_dash {
-                    format!("{primary}#{}", dash_audio.clone().expect("dash audio"))
-                } else {
-                    primary.clone()
-                };
+                let open_key = format!("{primary}#{dash_audio}");
                 if opened_url.as_deref() == Some(open_key.as_str()) {
                     // 已 open 同一地址。**只在用户点过播放时才 play**——effect 可能
                     // 因无关重渲染/循环而重跑，进入窗口的 preload 不该被误触发成播放。
@@ -1255,91 +1466,58 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 // 未 open 过：点击播放 → 立即进入"缓冲中"（覆盖封面，反馈拉流/探测进度，
                 // 避免黑屏/封面残留等待无反馈）。open 完成（100ms timer）后清除。
                 {
-                    set_state.call(PlayState {
-                        buffering: true,
-                        ..Default::default()
+                    // 只置 buffering，保留其余字段（position/rate/danmaku_on
+                    // 等——Default 重建会让按钮闪回默认值直到下轮 poll）
+                    set_state.call(|mut prev| {
+                        prev.buffering = true;
+                        prev
                     });
                 }
                 let probe_data = probe.lock().unwrap().clone();
-                // probe 结果：探测完成且 URL 匹配才用其判定（未完成/不匹配按 detail
-                // 地址直开——进入窗口预载优先，不等探测）。DASH 分支**不用** probe_ok：
-                // probe HEAD 无 cookie 被拒 ≠ GET 拒（B 站 CDN 行为），DASH 真失败由
-                // poll 自愈换源兜底；probe_ok 只用于 MP4 分支的 mirror 地址选择。
-                let probe_ok = probe_data.as_ref().is_some_and(|(u, ok)| u == &primary && *ok);
-                let (video_target, audio_target): (String, Option<String>) = if use_dash {
-                    // probe 失败不弃 DASH：probe 是 HEAD 探测（**无 cookie**），B 站
-                    // CDN 常拒无 buvid 的 HEAD（404/405）但 Erika 的 GET（带完整防盗链
-                    // 头）可播——探测失败就弃 DASH 会误把可播视频打成"MP4 直链 404"。
-                    // 有 DASH 双流就优先试；mirror 真不通时 DASH open 失败走下方回退。
-                    (primary, Some(dash_audio.clone().expect("dash audio")))
-                } else if probe_ok {
-                    (primary, None)
-                } else {
-                    eprintln!("[play] 探测失败 → 回退原始地址");
-                    (raw_mp4.clone().unwrap_or_else(|| primary.clone()), None)
-                };
+                // probe 结果仅作诊断参考（不再参与选源）：probe HEAD 无 cookie
+                // 被拒 ≠ GET 拒（B 站 CDN 行为），DASH 真失败由 poll 自愈换源
+                // 兜底；只走 DASH，无 MP4 mirror 选择分支。
+                let _probe_ok = probe_data.as_ref().is_some_and(|(u, ok)| u == &primary && *ok);
+                let (video_target, audio_target): (String, String) = (primary, dash_audio);
                 // 构建自愈候选源：poll 检测 open 失败（state=Error）时按序换源重开。
-                // open 是异步的，同步回退链（下方 Err 分支）只覆盖提交期错误；
-                // bg_open 失败（如 URL 404）只能靠 poll 感知 state=Error 后重试这里。
+                // **两跳链**：主源（CDN策略选出的）→ 备用（官方直链，与主源不同）。
+                // 主源失败（URL 404/镜像失效）自动切备用；备用也失败则停重试提示用户。
                 {
                     let mut sources = retry_sources.lock().unwrap();
                     sources.clear();
-                    // 第一候选：当前选择的源（DASH 双流或 MP4 直链）；后续 MP4/raw 兜底
-                    sources.push((video_target.clone(), audio_target.clone()));
-                    if let Some(m) = mp4.clone() {
-                        if m != video_target {
-                            sources.push((m, None));
-                        }
-                    }
-                    if let Some(r) = raw_mp4.clone() {
-                        let m4 = mp4.as_deref().unwrap_or("");
-                        if r != m4 && r != video_target {
-                            sources.push((r, None));
+                    sources.push((video_target.clone(), Some(audio_target.clone())));
+                    if let (Some(alt_v), Some(alt_a)) =
+                        (&d.alt_video_url, &d.alt_audio_url)
+                    {
+                        let alt_pair = (alt_v.clone(), Some(alt_a.clone()));
+                        if !sources.contains(&alt_pair) {
+                            crate::diag("[open] 登记自愈备用源（官方直链）");
+                            sources.push(alt_pair);
                         }
                     }
                     retry_index.store(0, Ordering::Relaxed);
                 }
                 set_ended.call(false);
-                let mut guard = player.borrow_mut();
+                // **try_borrow_mut 防闪退**：open_dash 在借用内做阻塞网络 IO，
+                // Erika 内部等待时可能泵消息 → 其他回调（渲染/定时器/点击）重入。
+                // 冲突时放弃本次 open：opened_ref 未置位，用户再点播放或 poll
+                // 自愈（retry_sources 已登记候选）会重新走到这里重试。
+                let Ok(mut guard) = player.try_borrow_mut() else {
+                    crate::diag("[open] player 正被借用，本次 open 跳过（待重试）");
+                    return;
+                };
                 if let Some(p) = guard.as_mut() {
                     p.pause_rendering();
-                    let open_result = match &audio_target {
-                        Some(audio) => p.open_dash(&video_target, audio),
-                        None => p.open(&video_target),
-                    };
+                    let open_result = p.open_dash(&video_target, &audio_target);
                     match open_result {
                         Ok(_) => crate::diag("[open] open OK"),
                         Err(e) => {
                             crate::diag(format!("[open] open 失败: {e}"));
                             eprintln!("open failed: {e}");
-                            // DASH open 失败（双流任一不通）→ 回退 MP4
-                            if audio_target.is_some() {
-                                if let Some(m) = mp4.clone()
-                                    && m != video_target
-                                {
-                                    eprintln!("[play] DASH 失败 → 回退 MP4");
-                                    if let Err(e2) = p.open(&m) {
-                                        eprintln!("MP4 open failed: {e2}");
-                                        p.resume_rendering();
-                                        return;
-                                    }
-                                } else {
-                                    p.resume_rendering();
-                                    return;
-                                }
-                            } else if let Some(raw) = raw_mp4.clone()
-                                && raw != video_target
-                            {
-                                eprintln!("[play] CDN 地址失败 → 回退原始地址");
-                                if let Err(e2) = p.open(&raw) {
-                                    eprintln!("raw open failed: {e2}");
-                                    p.resume_rendering();
-                                    return;
-                                }
-                            } else {
-                                p.resume_rendering();
-                                return;
-                            }
+                            // 无 MP4 回退（只走 DASH）：提交期失败 → 恢复渲染，
+                            // 由 poll 自愈（state=Error 检测）换源重试同一 DASH。
+                            p.resume_rendering();
+                            return;
                         }
                     }
                     let p2 = player.clone();
@@ -1352,15 +1530,17 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         Duration::from_millis(100),
                         move || {
                             *opened2.borrow_mut() = true;
-                            let mut g = p2.borrow_mut();
+                            // **try_borrow_mut 防闪退**：曾出现 "RefCell already
+                            // borrowed" panic（timer 闭包执行时 player 被另一处
+                            // 借用持有，UI 线程重入）→ 进程 abort 闪退。冲突时
+                            // 跳过本次，由 poll 的 Ready 续播/自愈逻辑兜底
+                            // （resume_after_heal 机制不依赖 timer100）。
+                            let Ok(mut g) = p2.try_borrow_mut() else {
+                                crate::diag("[timer100] player 正被借用，跳过本次");
+                                return;
+                            };
                             if let Some(pp) = g.as_mut() {
                                 pp.resume_rendering();
-                                // 恢复上次进度（若有；用完清零）
-                                let saved = *resume.borrow();
-                                if saved > 1.0 {
-                                    *resume.borrow_mut() = 0.0;
-                                    pp.seek(saved);
-                                }
                                 // 画质/分P 切换场景：切前播放状态记录在 switch_ref。
                                 // 重开完成后按它 play / 保持暂停——切换不递增 req，
                                 // 走 req_atomic 会误判成 preload，导致"切完不播"。用一次即清。
@@ -1368,35 +1548,74 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                 // 用户点过播放（实时计数 >0）才真正 play；否则 preload。
                                 // 读 AtomicU32 而非 state 快照——见 effect 捕获处注释。
                                 let req_now = req_atomic.load(Ordering::Relaxed);
-                                crate::diag(format!("[timer100] open 完成，req_atomic={req_now} switch={switch_now:?}，走 {} 分支", if switch_now.is_some() { if switch_now == Some(true) { "switch-play" } else { "switch-pause" } } else if req_now > 0 { "play" } else { "preload" }));
                                 // open 是异步的（后台拉流）：立即返回 Ok 不代表成功。
                                 // 若 bg_open 已失败（状态回填 Error）→ 不能盲目显示"播放中"，
                                 // 交播放轮询自愈换源重试（open from Error 合法）。
-                                if pp.state() == erika::core::PlayerState::Error {
+                                let p_state_now = pp.state();
+                                if p_state_now == erika::core::PlayerState::Error {
                                     crate::diag("[timer100] open 已失败（state=Error），等自愈换源重试");
-                                    set2.call(PlayState {
+                                    set_notice.call(None);
+                                    set2.call(|_| PlayState {
                                         is_playing: false,
                                         buffering: false,
                                         ..Default::default()
                                     });
+                                } else if p_state_now == erika::core::PlayerState::Opening {
+                                    // **bg_open 未完成（慢网拉流 8-13s 常态）**：
+                                    // 此刻 seek()/play() 会失败（Erika playback 尚未创建，
+                                    // seek 直接 Err、被静默丢弃）→ 降档/切档后从 0 播放
+                                    // （用户看到的"黑屏后重新开始"）。委托 poll：
+                                    // Ready 后按 resume_after_heal 机制 seek 回位置 + play。
+                                    let saved = *resume.borrow();
+                                    *resume.borrow_mut() = 0.0;
+                                    if saved > 1.0 {
+                                        heal_resume_pos_ms
+                                            .store((saved * 1000.0) as u64, Ordering::Relaxed);
+                                    } else {
+                                        heal_resume_pos_ms.store(0, Ordering::Relaxed);
+                                    }
+                                    resume_after_heal
+                                        .store(switch_now == Some(true) || req_now > 0, Ordering::Relaxed);
+                                    crate::diag(format!(
+                                        "[timer100] open 仍在 Opening（bg_open 未完成），委托 poll Ready 续播（resume={saved:.1}s switch={switch_now:?}）"
+                                    ));
+                                    // 黑屏期反馈"缓冲中"（转圈），open 完成由 poll 清
+                                    set2.call(|_| PlayState {
+                                        is_playing: false,
+                                        buffering: true,
+                                        ..Default::default()
+                                    });
                                 } else if switch_now == Some(true) {
-                                    // 切画质/分P 前在播放 → 恢复播放（seek 已在上方恢复）
+                                    // 切画质/分P 前在播放 → 恢复播放（seek 在下文恢复）
+                                    set_notice.call(None); // 切换完成，清除过渡提示
+                                    let saved = *resume.borrow();
+                                    if saved > 1.0 {
+                                        *resume.borrow_mut() = 0.0;
+                                        pp.seek(saved);
+                                    }
                                     pp.play();
-                                    set2.call(PlayState {
+                                    set2.call(|_| PlayState {
                                         is_playing: true,
                                         buffering: false, // open 完成 → 清除"缓冲中"
                                         ..Default::default()
                                     });
                                 } else if switch_now == Some(false) {
                                     // 切画质/分P 前暂停 → 保持暂停（不 preload，避免顶掉暂停态）
-                                    set2.call(PlayState {
+                                    set_notice.call(None);
+                                    set2.call(|_| PlayState {
                                         is_playing: false,
                                         buffering: false,
                                         ..Default::default()
                                     });
                                 } else if req_now > 0 {
+                                    set_notice.call(None); // 切换完成，清除过渡提示
+                                    let saved = *resume.borrow();
+                                    if saved > 1.0 {
+                                        *resume.borrow_mut() = 0.0;
+                                        pp.seek(saved);
+                                    }
                                     pp.play();
-                                    set2.call(PlayState {
+                                    set2.call(|_| PlayState {
                                         is_playing: true,
                                         buffering: false, // open 完成 → 清除"缓冲中"
                                         ..Default::default()
@@ -1405,8 +1624,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                     // 进入窗口未点播放 → 预载第一段缓存（不播放），
                                     // 用户点播放时命中缓存秒开。is_playing 保持 false：
                                     // 未播放状态（否则按钮误显示"暂停"，观感像自动播放）。
+                                    set_notice.call(None);
                                     pp.preload(Duration::from_secs(60));
-                                    set2.call(PlayState {
+                                    set2.call(|_| PlayState {
                                         is_playing: false,
                                         buffering: false, // open 完成 → 清除"缓冲中"
                                         ..Default::default()
@@ -1415,7 +1635,15 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                             }
                         },
                     ) {
-                        one_shot_timers.borrow_mut().push(timer);
+                        // 容量 16 淘汰最旧（见 hook 注释：防一次性 timer 泄漏）
+                        let cell = one_shot_timers.borrow().clone();
+                        let mut v = cell.lock().unwrap();
+                        v.push((ONE_SHOT_TID.fetch_add(1, Ordering::Relaxed), timer));
+                        while v.len() > 16 {
+                            v.remove(0);
+                        }
+                    } else {
+                        eprintln!("[play] Player 未创建（SwapChainPanel 未挂载）");
                     }
                 } else {
                     eprintln!("[play] Player 未创建（SwapChainPanel 未挂载）");
@@ -1467,11 +1695,17 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         if let Some(model) = guard.as_mut() {
                             model.dash_video_url = stream.dash_video;
                             model.dash_audio_url = stream.dash_audio;
-                            model.play_url = stream.mp4;
-                            model.raw_play_url = stream.raw_mp4;
+                            model.alt_video_url = stream.alt_video_url;
+                            model.alt_audio_url = stream.alt_audio_url;
                             model.current_qn = stream.actual_qn;
                         }
                         drop(guard);
+                        // 画质记忆（手动切换与自动降档都走这里）：持久化实际生效
+                        // 画质，下次打开视频默认应用（弱网用户不用每次重新降档）。
+                        // 服务端可能降级（actual_qn < qn），存生效值而非请求值。
+                        if stream.actual_qn > 0 {
+                            save_last_qn(stream.actual_qn);
+                        }
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -1528,8 +1762,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         if let Some(model) = guard.as_mut() {
                             model.dash_video_url = stream.dash_video;
                             model.dash_audio_url = stream.dash_audio;
-                            model.play_url = stream.mp4;
-                            model.raw_play_url = stream.raw_mp4;
+                            model.alt_video_url = stream.alt_video_url;
+                            model.alt_audio_url = stream.alt_audio_url;
                             model.current_qn = stream.actual_qn;
                             model.current_cid = cid;
                         }
@@ -1569,6 +1803,19 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         // 弹幕样式实时 ref（HookRef 非 Send，effect 闭包 move 捕获——timer 在
         // UI 线程跑，与 rate_ref 同机制）：轮询每次重设，自愈重建后恢复。
         let danmaku_style_ref = danmaku_style_ref.clone();
+        // 观看进度上报：实时读 detail 取 aid/cid（timer 内每次上报时取最新值，
+        // 不依赖 effect 重建时机——首次进入时 detail 可能还没加载完成）。
+        let detail_for_report = detail.clone();
+        // 弱网自适应（ABR-lite）与卡死保护状态（见 hooks 区注释）
+        let abr_ticks = abr_ticks.borrow().clone();
+        let abr_last_downshift_ms = abr_last_downshift_ms.borrow().clone();
+        let auto_qn = auto_qn.clone();
+        let stall_ticks = stall_ticks.borrow().clone();
+        let stall_last_pos_ms = stall_last_pos_ms.borrow().clone();
+        let stall_last_reopen_ms = stall_last_reopen_ms.borrow().clone();
+        let set_qn = switch_qn.1.clone();
+        let set_notice = switch_notice.1.clone();
+        let one_shot_timers = one_shot_timers.clone();
         move || {
             let p2 = player.clone();
             let set2 = set_state.clone();
@@ -1587,10 +1834,24 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let pending_subtitle = pending_subtitle.clone();
             let saved_style = saved_style.clone();
             let danmaku_style_ref = danmaku_style_ref.clone();
+            let detail_for_report = detail_for_report.clone();
+            let abr_ticks = abr_ticks.clone();
+            let abr_last_downshift_ms = abr_last_downshift_ms.clone();
+            let auto_qn = auto_qn.clone();
+            let stall_ticks = stall_ticks.clone();
+            let stall_last_pos_ms = stall_last_pos_ms.clone();
+            let stall_last_reopen_ms = stall_last_reopen_ms.clone();
+            let set_qn = set_qn.clone();
+            let set_notice = set_notice.clone();
+            let one_shot_timers = one_shot_timers.clone();
             static LAST_KEY: AtomicU64 = AtomicU64::new(u64::MAX);
             static ENDED_ONCE: AtomicBool = AtomicBool::new(false);
             if let Ok(t) = DispatcherTimer::new(Duration::from_millis(500), move || {
-                let mut guard = p2.borrow_mut();
+                // try_borrow_mut 防闪退（同 timer100：UI 线程重入 borrow 冲突会
+                // panic abort）。冲突时跳过本轮（位置/自愈等下轮，罕见场景）。
+                let Ok(mut guard) = p2.try_borrow_mut() else {
+                    return;
+                };
                 if let Some(p) = guard.as_mut() {
                     // 字幕待应用（后台下载完成 → UI 线程加载外部字幕轨。HookRef
                     // 非 Send 不能跨线程，下载线程只写 pending，这里消费）
@@ -1657,7 +1918,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                     heal_resume_pos_ms.store(0, Ordering::Relaxed);
                                 }
                                 resume_after_heal.store(true, Ordering::Relaxed);
-                                set2.call(PlayState {
+                                set2.call(|_| PlayState {
                                     is_playing: false,
                                     buffering: true, // 换源重试中，反馈"缓冲中"而非黑屏
                                     ..Default::default()
@@ -1667,7 +1928,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                 // Erika 的 pending_preload（bg_open_ok 置 None），
                                 // 不能依赖排队自动执行 → 置标记由下方分支补发。
                                 preload_pending.store(true, Ordering::Relaxed);
-                                set2.call(PlayState {
+                                set2.call(|_| PlayState {
                                     is_playing: false,
                                     buffering: false,
                                     ..Default::default()
@@ -1678,7 +1939,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                             preload_pending.store(false, Ordering::Relaxed);
                             resume_after_heal.store(false, Ordering::Relaxed);
                             heal_resume_pos_ms.store(0, Ordering::Relaxed);
-                            set2.call(PlayState {
+                            set2.call(|_| PlayState {
                                 is_playing: false,
                                 buffering: false,
                                 ..Default::default()
@@ -1698,25 +1959,39 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     } else if resume_after_heal.load(Ordering::Relaxed)
                         && wants_play
                         && p_state == erika::core::PlayerState::Ready
-                        && !p.is_playing()
                     {
-                        // 换源续播：新源 Ready → play + seek 回换源前位置。
+                        // 换源续播：新源 Ready → seek 回换源前位置 + play。
                         // 不加此分支用户只能看到 Ready 停住（"需重新点播放"），
-                        // 且从 0 重播（进度归零）。**先 play 再 seek**：seek 在 Ready
-                        // 态发命令（resume_after_seek=false），play 后 state→Playing，
-                        // seek 的 resume_after_seek=true 自动恢复播放。seek 只对 >1s
-                        // 位置生效（首帧附近不 seek，避免无谓重新拉流）。
+                        // 且从 0 重播（进度归零）。**必须先 seek 再 play**：
+                        // play/seek 都是异步命令，`seek()` 发送时读 `inner.state`
+                        // 决定 resume_after_seek——若先 play，此刻 state 仍是 Ready
+                        //（play 尚未被 worker 处理）→ resume_after_seek=false →
+                        // worker 执行 seek 后引擎转 Paused，续播失效、新源从头播。
+                        // 先 seek（Ready→Paused，时钟落在目标位）再 play（Paused→
+                        // Playing，从目标位继续）与画质/分P切换的 resume 顺序一致。
+                        // seek 只对 >1s 位置生效（首帧附近不 seek，避免无谓重新拉流）。
+                        //
+                        // **不能要求 `!p.is_playing()`**：切档/换源的 open 在 Erika
+                        // Opening 状态时排队 play（core.rs：Opening → pending_play，
+                        // Ready 后自动播放）——bg_open 完成后 is_playing 已是 true，
+                        // 原条件直接跳过 seek → 新源从头播（"播一小段跳回开头重播"
+                        // 的根因：降档重开后没 seek 回位置）。无论 Erika 是否已自动
+                        // 播放，都要 seek 归位；未播（切档前暂停）则补 play。
                         resume_after_heal.store(false, Ordering::Relaxed);
                         let pos_ms = heal_resume_pos_ms.load(Ordering::Relaxed);
-                        p.play();
+                        let was_playing = p.is_playing();
                         if pos_ms > 1000 {
                             p.seek(pos_ms as f64 / 1000.0);
                         }
+                        if !was_playing {
+                            p.play();
+                        }
                         crate::diag(format!(
-                            "[self-heal] 换源 Ready → 续播 @{:.1}s",
-                            pos_ms as f64 / 1000.0
+                            "[self-heal] 换源 Ready → 续播 @{:.1}s（{}）",
+                            pos_ms as f64 / 1000.0,
+                            if was_playing { "Erika 已自动播，seek 归位" } else { "补 play" }
                         ));
-                        set2.call(PlayState {
+                        set2.call(|_| PlayState {
                             is_playing: true,
                             buffering: false,
                             ..Default::default()
@@ -1725,6 +2000,28 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     let pos = p.position();
                     let playing = p.is_playing();
                     let dur = p.duration().unwrap_or(0.0);
+                    // 观看进度上报（B 站历史记录云同步根因）：播放中每 15s 向
+                    // x/v2/history/report 上报一次当前位置。不报 → 账号云历史里
+                    // 没有本客户端看过的视频 → 我的页历史记录永远是空的。
+                    // 未登录/失败静默（report_watch_progress 内部处理）。
+                    if playing && pos > 1.0 {
+                        static LAST_REPORT_AT: AtomicU64 = AtomicU64::new(0);
+                        let rep_now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        if rep_now.saturating_sub(LAST_REPORT_AT.load(Ordering::Relaxed)) >= 15_000 {
+                            LAST_REPORT_AT.store(rep_now, Ordering::Relaxed);
+                            let meta = detail_for_report.borrow().lock().unwrap().clone();
+                            if let Some((aid, cid)) = meta.map(|d| (d.aid, d.cid)) {
+                                crate::service::video::report_watch_progress(
+                                    aid,
+                                    cid,
+                                    pos.max(0.0) as u64,
+                                );
+                            }
+                        }
+                    }
                     // 卡住诊断：playing 只反映 is_playing（state==Playing）。卡住时
                     // pos 冻结但 state 可能仍是 Playing（worker 阻塞）或已变
                     // Paused/Seeking——打完整 state 区分两种"卡住"。
@@ -1755,6 +2052,32 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
+                    // —— 网络变化检测（用户要求）—— 每 30s 读一次 WiFi SSID：
+                    // 网络名变化 = 网络环境切换 → 打日志 + 重置 ABR 冷却/计数，
+                    // 让画质按新网络的实测带宽立即重新评估（est_bps 由 Erika
+                    // 源实时估算，2s 内跟上新网络；重置冷却让升/降档不用等）。
+                    {
+                        static LAST_SSID_CHECK_AT: AtomicU64 = AtomicU64::new(0);
+                        static LAST_SSID: std::sync::Mutex<Option<String>> =
+                            std::sync::Mutex::new(None);
+                        if now_ms.saturating_sub(LAST_SSID_CHECK_AT.load(Ordering::Relaxed))
+                            >= 30_000
+                        {
+                            LAST_SSID_CHECK_AT.store(now_ms, Ordering::Relaxed);
+                            if let Some(ssid) = current_ssid() {
+                                let mut last = LAST_SSID.lock().unwrap();
+                                if last.as_deref() != Some(ssid.as_str()) {
+                                    crate::diag(format!(
+                                        "[net] 网络切换: {:?} -> {ssid}（重置 ABR 冷却，重新评估画质）",
+                                        *last
+                                    ));
+                                    *last = Some(ssid);
+                                    abr_last_downshift_ms.store(0, Ordering::Relaxed);
+                                    abr_ticks.store(0, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
                     // 网络诊断节流 2s（每 500ms poll 打会刷屏）。卡住时若
                     // speed≈0 且 cache 窗口不再增长 → source 供给饿死（网络卡死/
                     // 连接挂起）；若 speed 正常但 pos 冻结 → 解码/渲染/时钟问题。
@@ -1762,14 +2085,259 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     if now_ms.saturating_sub(LAST_NET_DIAG_AT.load(Ordering::Relaxed)) > 2_000 {
                         LAST_NET_DIAG_AT.store(now_ms, Ordering::Relaxed);
                         let nd = p.network_diag();
+                        let v = &nd.video;
+                        let a = &nd.audio;
                         crate::diag(format!(
-                            "[net] speed={:.0}KB/s cache={:.1}/{:.1}MB prefetch={} dl={}B",
-                            nd.download_speed_bps / 1024.0,
-                            nd.cache_end.saturating_sub(nd.cache_start) as f64 / 1_048_576.0,
-                            nd.content_length.unwrap_or(0) as f64 / 1_048_576.0,
-                            nd.prefetch_in_flight,
-                            nd.downloaded_bytes,
+                            "[net] V: speed={:.0}KB/s cache={:.1}/{:.1}MB pref={} dl={}B | A: speed={:.0}KB/s cache={:.1}/{:.1}MB pref={} dl={}B",
+                            v.download_speed_bps / 1024.0,
+                            v.cache_end.saturating_sub(v.cache_start) as f64 / 1_048_576.0,
+                            v.content_length.unwrap_or(0) as f64 / 1_048_576.0,
+                            v.prefetch_in_flight,
+                            v.downloaded_bytes,
+                            a.download_speed_bps / 1024.0,
+                            a.cache_end.saturating_sub(a.cache_start) as f64 / 1_048_576.0,
+                            a.content_length.unwrap_or(0) as f64 / 1_048_576.0,
+                            a.prefetch_in_flight,
+                            a.downloaded_bytes,
                         ));
+                        // 槽原始快照（诊断"缓存 0%"：区分 槽未 publish / 被 drop 清空）
+                        let sv = erika::source::source_diag_snapshot_slot(0);
+                        let sa = erika::source::source_diag_snapshot_slot(1);
+                        crate::diag(format!(
+                            "[slot] V: cl={:?} cs={} ce={} pref={} dl={} | A: cl={:?} cs={} ce={} pref={} dl={}",
+                            sv.content_length,
+                            sv.cache_start,
+                            sv.cache_end,
+                            sv.prefetch_in_flight,
+                            sv.downloaded_bytes,
+                            sa.content_length,
+                            sa.cache_start,
+                            sa.cache_end,
+                            sa.prefetch_in_flight,
+                            sa.downloaded_bytes,
+                        ));
+                    }
+                    // —— 画质"自动"模式（ABR）：带宽感知动态升降档 ——
+                    // 自动模式（auto_qn，默认开）：
+                    // - 饥饿：实测供给（视频+音频源内 est_bps，字节/秒×8 与
+                    //   位/秒需求对齐）持续低于当前画质需求 ×1.15 达 2s →
+                    //   **一次跳到带宽可承载的最高档**（qualities 里需求
+                    //   ≤ 供给的最高档；720P 起步的弱网用户在数秒内直达
+                    //   360P/480P，不再逐档试探死扛）——用户要求"卡顿就降"。
+                    // - 充裕：供给持续 ≥ 需求 ×1.6 达 10s → 自动升一档
+                    //   （逐步试探，升档谨慎防抖动）。
+                    // 任何调整后 10s 防抖（降档方向）；升档额外要求距上次
+                    // 调整 30s（防刚降就升的乒乓）。已到最低/最高可用档不调。
+                    // 手动模式（用户选过具体档）：不干预，尊重手动选择。
+                    let nd2 = p.network_diag();
+                    let supply_bps = nd2.video.download_speed_bps + nd2.audio.download_speed_bps;
+                    let detail_now = detail_for_report.borrow().lock().unwrap().clone();
+                    let auto_on = *auto_qn.borrow();
+                    if auto_on && playing && supply_bps > 0.0 {
+                        // 单位统一：supply_bps 是字节/秒，需求表是位/秒 → 乘 8 对齐
+                        let demand_bps = detail_now
+                            .as_ref()
+                            .map(|d| qn_demand_bps(d.current_qn))
+                            .unwrap_or(f64::INFINITY);
+                        let since_adjust = now_ms
+                            .saturating_sub(abr_last_downshift_ms.load(Ordering::Relaxed));
+                        if supply_bps * 8.0 < demand_bps * 1.15 {
+                            // —— 饥饿 → 逐档降级（用户策略）——
+                            // 降档序列：**优先 720P**（画质还行、勉强能看）；720P 仍
+                            // 卡顿才降 480P；360P 一般不用，仅作 480P 也卡死时的
+                            // 保底。不再"一步跳到带宽可承载最高档"（那会直接从
+                            // 1080P 掉到 360P，画质跳变太大）。
+                            let ticks = abr_ticks.fetch_add(1, Ordering::Relaxed) + 1;
+                            if ticks >= 4 && since_adjust >= 10_000 {
+                                let next_qn = detail_now.as_ref().and_then(|d| {
+                                    let current = d.current_qn;
+                                    let has = |q: u64| d.qualities.iter().any(|(x, _)| *x == q);
+                                    if current > 64 && has(64) {
+                                        // 当前高于 720P 且视频提供 720P → 优先降到 720P
+                                        Some(64)
+                                    } else if current > 32 {
+                                        // 无 720P 可降（视频没有 720P 档，或当前已
+                                        // 是 720P 且仍卡顿）→ 降 480P（取低于当前档
+                                        // 的最高 ≥480P 档；视频只有 [480P,360P] 时
+                                        // 默认就用 480P）
+                                        d.qualities
+                                            .iter()
+                                            .filter(|(q, _)| *q < current && *q >= 32)
+                                            .map(|(q, _)| *q)
+                                            .max()
+                                    } else if current > 16 {
+                                        // 480P 仍卡顿 → 360P 保底（一般不用，但网络
+                                        // 极差时总得能播）
+                                        Some(16)
+                                    } else {
+                                        None // 已最低档，不降
+                                    }
+                                });
+                                if let Some(nq) = next_qn {
+                                    crate::diag(format!(
+                                        "[abr] 自动降档 {} -> {}（供给 {:.0}KB/s < 需求 {:.0}KB/s）",
+                                        detail_now.as_ref().map(|d| d.current_qn).unwrap_or(0),
+                                        nq,
+                                        supply_bps / 1024.0,
+                                        demand_bps / 8.0 / 1024.0
+                                    ));
+                                    abr_last_downshift_ms.store(now_ms, Ordering::Relaxed);
+                                    abr_ticks.store(0, Ordering::Relaxed);
+                                    set_notice.call(Some("正在切换画质…".to_string()));
+                                    set_qn.call(nq);
+                                } else {
+                                    // 已是最低可用档：重置计数，避免每次 poll 空转
+                                    abr_ticks.store(0, Ordering::Relaxed);
+                                }
+                            }
+                        } else if supply_bps * 8.0 > demand_bps * 1.6 {
+                            // —— 带宽充裕 → 升档（网络质量分层，用户策略）——
+                            // **网络质量界定（标准确定）**：
+                            //   好网络 = 实测供给 ≥ 2MB/s（用户标准）→ 优先
+                            //   最高可用档（4K/1080P60/1080P，能流畅就行）。
+                            //   中网络 = 0.48~2MB/s（1080P 实际码率 ~3Mbps，
+                            //   0.48MB/s≈3.8Mbps 是"能流畅 1080P"的物理分界）
+                            //   → 升到 1080P 系列（不试 4K，卡顿少）。
+                            //   差网络 = < 0.48MB/s → 不升档（720P 策略，
+                            //   卡顿走降档到 480P/360P）。
+                            // 实测供给 = 源内 est_bps（持续测速，网络切换后
+                            // 2s 内自动跟上；SSID 变化还会重置冷却立即评估）。
+                            let up_ticks = abr_ticks.fetch_add(1, Ordering::Relaxed) + 1;
+                            if up_ticks >= 20 && since_adjust >= 30_000 {
+                                if supply_bps >= 2.0 * 1024.0 * 1024.0 {
+                                    // 好网络（≥2MB/s）：升到最高可用档
+                                    let next_qn = detail_now.as_ref().and_then(|d| {
+                                        d.qualities
+                                            .iter()
+                                            .filter(|(q, _)| {
+                                                *q > d.current_qn && *q <= d.max_available_qn
+                                            })
+                                            .map(|(q, _)| *q)
+                                            .max()
+                                    });
+                                    if let Some(nq) = next_qn {
+                                        crate::diag(format!(
+                                            "[abr] 好网络（{:.0}KB/s ≥ 2MB/s）升最高档 {} -> {}",
+                                            supply_bps / 1024.0,
+                                            detail_now.as_ref().map(|d| d.current_qn).unwrap_or(0),
+                                            nq
+                                        ));
+                                        abr_last_downshift_ms.store(now_ms, Ordering::Relaxed);
+                                        abr_ticks.store(0, Ordering::Relaxed);
+                                        set_notice.call(Some("正在切换画质…".to_string()));
+                                        set_qn.call(nq);
+                                    } else {
+                                        abr_ticks.store(0, Ordering::Relaxed); // 已最高
+                                    }
+                                } else if supply_bps >= 480.0 * 1024.0 {
+                                    // 中网络（0.48~2MB/s）：升到 1080P 系列（≤116）
+                                    let next_qn = detail_now.as_ref().and_then(|d| {
+                                        d.qualities
+                                            .iter()
+                                            .filter(|(q, _)| {
+                                                *q > d.current_qn
+                                                    && *q <= d.max_available_qn
+                                                    && *q <= 116
+                                            })
+                                            .map(|(q, _)| *q)
+                                            .max()
+                                    });
+                                    if let Some(nq) = next_qn {
+                                        crate::diag(format!(
+                                            "[abr] 中网络（{:.0}KB/s）升 1080P 档 {} -> {}",
+                                            supply_bps / 1024.0,
+                                            detail_now.as_ref().map(|d| d.current_qn).unwrap_or(0),
+                                            nq
+                                        ));
+                                        abr_last_downshift_ms.store(now_ms, Ordering::Relaxed);
+                                        abr_ticks.store(0, Ordering::Relaxed);
+                                        set_notice.call(Some("正在切换画质…".to_string()));
+                                        set_qn.call(nq);
+                                    } else {
+                                        abr_ticks.store(0, Ordering::Relaxed); // 已最高/已是 1080P
+                                    }
+                                } else {
+                                    // 差网络：不升档（720P 策略稳定），重置计数
+                                    abr_ticks.store(0, Ordering::Relaxed);
+                                }
+                            }
+                        } else {
+                            abr_ticks.store(0, Ordering::Relaxed);
+                        }
+                    } else {
+                        abr_ticks.store(0, Ordering::Relaxed);
+                    }
+                    // —— 卡死保护：播放中位置冻结 + 网络供给≈0 持续 15s → 重开 ——
+                    // 场景：网络瞬断/连接挂起，Erika 要等 60s body 超时才报错；
+                    // 主动重开（重建 demux + 连接）让恢复的网络立即续播。
+                    // seek 锁定期不判（seek 后追赶阶段 pos 本来就冻结）。重开
+                    // 复用 self-heal 的"Ready 后补 play + seek"机制续播当前位置。
+                    let seek_lock =
+                        now_ms.saturating_sub(LAST_SEEK_AT.load(Ordering::Relaxed)) < SEEK_LOCK_MS;
+                    if playing && !seek_lock {
+                        let pos_ms = (pos * 1000.0) as u64;
+                        let last_ms = stall_last_pos_ms.load(Ordering::Relaxed);
+                        let stalled = last_ms != u64::MAX && pos_ms.abs_diff(last_ms) <= 150;
+                        if stalled && supply_bps < 10.0 * 1024.0 {
+                            let ticks = stall_ticks.fetch_add(1, Ordering::Relaxed) + 1;
+                            let since_reopen =
+                                now_ms.saturating_sub(stall_last_reopen_ms.load(Ordering::Relaxed));
+                            if ticks >= 30 && since_reopen >= 30_000 {
+                                stall_last_reopen_ms.store(now_ms, Ordering::Relaxed);
+                                stall_ticks.store(0, Ordering::Relaxed);
+                                crate::diag(format!(
+                                    "[stall] 播放冻结约 {}s 且供给≈0 → 重开当前源 @{pos:.1}s",
+                                    ticks / 2
+                                ));
+                                // 重开当前源：先 pause_rendering（open 期竞态防护，
+                                // 与 open-effect 同款时序），100ms 后恢复渲染。
+                                let d = detail_for_report.borrow().lock().unwrap().clone();
+                                if let Some(d) = d {
+                                    p.pause_rendering();
+                                    let r = match (&d.dash_video_url, &d.dash_audio_url) {
+                                        (Some(v), Some(a)) => Some(p.open_dash(v, a)),
+                                        _ => None,
+                                    };
+                                    match r {
+                                        Some(Ok(())) => {
+                                            // 续播标记：新源 Ready 后 poll 补 play + seek
+                                            resume_after_heal.store(true, Ordering::Relaxed);
+                                            heal_resume_pos_ms
+                                                .store((pos.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+                                            let p2 = player.clone();
+                                            let opened2 = opened_ref.clone();
+                                            if let Ok(timer) = DispatcherTimer::new_one_shot(
+                                                Duration::from_millis(100),
+                                                move || {
+                                                    *opened2.borrow_mut() = true;
+                                                    let mut g = p2.borrow_mut();
+                                                    if let Some(pp) = g.as_mut() {
+                                                        pp.resume_rendering();
+                                                    }
+                                                },
+                                            ) {
+                                                let cell = one_shot_timers.borrow().clone();
+                                                let mut v = cell.lock().unwrap();
+                                                v.push((ONE_SHOT_TID.fetch_add(1, Ordering::Relaxed), timer));
+                                                while v.len() > 16 {
+                                                    v.remove(0);
+                                                }
+                                            }
+                                        }
+                                        Some(Err(e)) => {
+                                            crate::diag(format!("[stall] 重开提交失败: {e}"));
+                                            p.resume_rendering();
+                                        }
+                                        None => p.resume_rendering(),
+                                    }
+                                }
+                            }
+                        } else {
+                            stall_ticks.store(0, Ordering::Relaxed);
+                            stall_last_pos_ms.store(pos_ms, Ordering::Relaxed);
+                        }
+                    } else {
+                        stall_ticks.store(0, Ordering::Relaxed);
                     }
                     let value_age = now_ms.saturating_sub(LAST_VALUE_AT.load(Ordering::Relaxed));
                     let dragging = value_age < 1200;
@@ -1825,7 +2393,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         // 读最新 opened 值（use_ref）——若用 use_state 快照会永远停在
                         // effect 创建时的 false，导致"缓冲中"从不显示
                         buffering: !playing && dur <= 0.0 && *opened_ref.borrow(),
-                        ..Default::default()
                     };
                     // 程序更新 Slider：记录时间戳与目标值。reconciler 在下一 UI 帧
                     // 异步应用 Slider.Value，on_value_changed 那时才触发——布尔标志会
@@ -1834,7 +2401,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     // 失效，on_value_changed 用值匹配兜底识别程序刷新。
                     LAST_PROG_UPDATE_AT.store(now_ms, Ordering::Relaxed);
                     LAST_PROG_VALUE.store((shown_pos * 1000.0) as u64, Ordering::Relaxed);
-                    set2.call(cur);
+                    set2.call(move |_| cur);
                 }
                 let _ = was_ended;
             }) {
@@ -1844,33 +2411,64 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     });
 
     // ===================== 渲染 =====================
-    // 加载中 / 失败
+    // detail 未就绪：**立即进播放页**（PiliPlus 式——点击卡片直接看到播放器，
+    // 加载全程在后台，不做"正在加载视频"转圈页）。**版式与正常布局完全一致**
+    // （左列播放器 STAR + 简介区 + 右列 320），播放器区黑底占位——不会出现
+    // 占位播放器占满整个窗口、详情区被挤没的版式跳变。只有加载失败才提示。
     if detail.borrow().lock().unwrap().is_none() {
-        let children: Vec<Element> = [
-            Some(ProgressRing::indeterminate().width(48.0).height(48.0).into()),
-            Some(
-                text_block(if detail_error.0 { "加载失败" } else { "正在加载视频…" })
+        let body: Element = if detail_error.0 {
+            vstack((
+                text_block("加载失败")
+                    .font_size(18.0)
+                    .bold()
+                    .foreground(TEXT_PRIMARY),
+                text_block("请检查网络后重试")
                     .foreground(TEXT_SECONDARY)
-                    .into(),
-            ),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        // 加载中/失败同样带 WinUI 标题栏：TitleBar 从有到无时 host 不会恢复
-        // 系统标题栏（post_render 只在 find_titlebar 命中时 extend），
-        // 标题栏常驻避免"系统栏→WinUI 栏"闪烁。
-        // 标题栏是**叠加层**（Top 对齐、不占布局行）：参与 grid 行布局会破坏
-        // STAR 行高度（见 TITLEBAR_H 注释）。
+                    .wrap(),
+            ))
+            .spacing(8.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into()
+        } else {
+            // 纯黑播放器区占位（无转圈无文字——PiliPlus 直进播放页）
+            Element::Empty
+        };
+        // 主布局：左列（播放器 STAR + 简介区占位）+ 右列 320 占位，与正常
+        // 布局相同的 rows/cols/padding（播放器区高度 = 正常播放页的高度）。
+        let body_grid = grid((
+            grid((
+                border(body)
+                    .background(Color {
+                        a: 255,
+                        r: 0x0B,
+                        g: 0x0B,
+                        b: 0x0F,
+                    })
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch),
+                // 简介区占位（INFO_AREA_H 高度，透明）
+                border(Element::Empty),
+            ))
+            .rows([GridLength::STAR, GridLength::Pixel(INFO_AREA_H)])
+            .row_spacing(12.0),
+            // 右列占位（320，透明）
+            border(Element::Empty),
+        ))
+        .columns([GridLength::STAR, GridLength::Pixel(320.0)])
+        .column_spacing(16.0)
+        .padding(Thickness {
+            top: TITLEBAR_H + 16.0,
+            ..Thickness::uniform(16.0)
+        });
+        // 叠加 WinUI 标题栏（不占布局行，同正常布局）
+        let body_element: Element = body_grid.into();
         return grid((
+            body_element,
             TitleBar::new("Bili-rs 播放")
                 .vertical_alignment(VerticalAlignment::Top)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .height(TITLEBAR_H),
-            vstack(children)
-                .spacing(12.0)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center),
         ))
         .into();
     }
@@ -1888,17 +2486,30 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // 评论区渲染数据快照（comment_mutation 状态变化驱动重渲染）
     let comment_items = comments.borrow().lock().unwrap().clone();
     let comment_total_val = *comment_total.borrow().lock().unwrap();
-    let comment_replies = replies_map.borrow().lock().unwrap().clone();
     let comment_loading = matches!(&comment_mutation, MutationState::Loading);
+    // 楼中楼下钻视图快照（thread_mutation 驱动重渲染）
+    let thread_open_item = thread_root.0.clone();
+    let thread_items = thread_replies.borrow().lock().unwrap().clone();
+    let thread_total_val = *thread_total.borrow().lock().unwrap();
+    let thread_is_end_val = thread_is_end.borrow().load(Ordering::Relaxed);
+    let thread_loading = matches!(&thread_mutation, MutationState::Loading);
 
     // 流诊断小浮窗（叠在视频区左上角）：实时流状态摘要，点击展开大浮窗。
     let net = diag_net.0;
     let total_mb = net
+        .video
         .content_length
         .map(|b| b as f64 / 1_048_576.0)
         .unwrap_or(0.0);
-    let cache_mb = (net.cache_end.saturating_sub(net.cache_start)) as f64 / 1_048_576.0;
-    let speed_mb = net.download_speed_bps / 1_048_576.0;
+    let cache_mb = (net.video.cache_end.saturating_sub(net.video.cache_start)) as f64 / 1_048_576.0;
+    let speed_mb = net.video.download_speed_bps / 1_048_576.0;
+    let audio_mb = if net.audio.active {
+        Some(
+            (net.audio.cache_end.saturating_sub(net.audio.cache_start)) as f64 / 1_048_576.0,
+        )
+    } else {
+        None
+    };
     let has_media = total_mb > 0.0;
     let status = if play_state.0.buffering {
         "● 缓冲"
@@ -1908,19 +2519,24 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         "○ 暂停"
     };
     let diag_summary = if has_media {
-        format!(
-            "{status} · 缓存 {cache_mb:.1}/{total_mb:.0}MB · {speed_mb:.1}MB/s · {n}段",
-            n = net.prefetch_in_flight
-        )
+        match audio_mb {
+            Some(am) => format!(
+                "{status} · 缓存 {cache_mb:.1}/{total_mb:.0}MB · 音频 {am:.1}MB · {speed_mb:.1}MB/s · {n}段",
+                n = net.video.prefetch_in_flight
+            ),
+            None => format!(
+                "{status} · 缓存 {cache_mb:.1}/{total_mb:.0}MB · {speed_mb:.1}MB/s · {n}段",
+                n = net.video.prefetch_in_flight
+            ),
+        }
     } else {
         format!("{status} · 未播放")
     };
     let set_diag = diag_open.1.clone();
-    let diag_btn: Element = button(diag_summary)
+    let diag_btn = button(diag_summary)
         .subtle()
         .on_click(move || set_diag.call(!diag_open.0))
-        .padding(8.0)
-        .into();
+        .padding(8.0);
 
     // 布局：左列（播放器/简介）+ 右列（相关视频/评论 tab 切换）。
     // 左列是 grid：播放器 Star 行（占满剩余高度）+ 简介 Auto 行（固定在下）。
@@ -1938,7 +2554,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         )
     } else {
         (
-            [GridLength::STAR, GridLength::Pixel(320.0)],
+            // 右列 400：评论区加宽（用户反馈 360 窄 → 440 又略宽，取 400）——
+            // 正文行宽 ~330px，字号已上调（soft_wrap_column 列宽换算见其文档）
+            [GridLength::STAR, GridLength::Pixel(400.0)],
             // 信息区固定高度（INFO_AREA_H）：收藏/分享浮窗作为溢出层显示在
             // 上方视频区，不撑大此行 → 打开浮窗时播放器 STAR 行稳定。
             [GridLength::STAR, GridLength::Pixel(INFO_AREA_H)],
@@ -2055,6 +2673,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let req = follow_action_req.0;
             move || set_req.call(req + 1)
         },
+        // 合集已并入右侧面板"合集"tab——信息列不再接收合集数据
     );
     // 字幕样式调节 → 实时应用播放器 + 持久化 + 更新渲染状态（面板 on_change 用）
     let apply_subtitle_style = {
@@ -2111,8 +2730,22 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     }
                 },
                 {
+                    // 画质选择（含"自动"）：选"自动"→ 进入自动模式（ABR 接管
+                    // 升降档，不立即切流，从当前档继续）；选具体档 → 退出自动、
+                    // 尊重手动选择（切流 + 记忆该档）。
                     let set_qn = switch_qn.1.clone();
-                    move |qn: u64| set_qn.call(qn)
+                    let auto_ref = auto_qn.clone();
+                    let set_notice = switch_notice.1.clone();
+                    move |qn: u64| {
+                        if qn == AUTO_QN {
+                            *auto_ref.borrow_mut() = true;
+                            crate::diag("[abr] 画质切为自动（ABR 接管升降档）");
+                        } else {
+                            *auto_ref.borrow_mut() = false;
+                            set_notice.call(Some("正在切换画质…".to_string()));
+                            set_qn.call(qn);
+                        }
+                    }
                 },
                 {
                     let set_page = switch_page.1.clone();
@@ -2127,6 +2760,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     move |new_bvid: String| set_bvid.call(new_bvid)
                 },
                 (controls_visible.0, controls_visible.1.clone(), controls_hide_timer.clone(), controls_exit_delay.clone()),
+                *auto_qn.borrow(),
+                // 切画质过渡提示（切档黑屏/缓冲期显示，open 完成清除）
+                switch_notice.0.clone(),
                 diag_btn,
                 // 弹幕发送：请求计数触发 effect → 读取 pending 调真实接口
                 &danmaku_send_mutation,
@@ -2203,6 +2839,19 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 (danmaku_style_open.0, danmaku_style_open.1.clone()),
                 // 字幕"自定义颜色"子视图开关
                 (color_picker_open.0, color_picker_open.1.clone()),
+                // 已缓冲位置（秒）＝ 缓存字节末尾/总字节 × 总时长（PiliPlus
+                // `stream.buffer` 等价）。主函数 net 在这里计算，player_area
+                // 透传给控制条画进度条缓存条。
+                {
+                    let v = &net.video;
+                    let dur = play_state.0.duration;
+                    match v.content_length {
+                        Some(t) if t > 0 && dur > 0.0 => {
+                            (v.cache_end as f64 / t as f64) * dur
+                        }
+                        _ => 0.0,
+                    }
+                },
             )
             .grid_row(0),
             action_bar.grid_row(1),
@@ -2228,19 +2877,80 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             &comment_items,
             comment_total_val,
             comment_error.borrow().lock().unwrap().clone(),
-            comment_page.0,
             comment_loading,
+            // 无限滚动：滚到底部（提前 450px）→ 带游标拉下一批。到底/加载中不触发
             {
-                let set_page = comment_page.1.clone();
-                move |p: u32| set_page.call(p)
+                let set_seq = comment_fetch_seq.1.clone();
+                let is_end = comment_is_end.borrow().clone();
+                let loading_now = comment_loading;
+                move || {
+                    if loading_now || is_end.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    set_seq.call(comment_fetch_seq.0 + 1);
+                }
             },
-            expanded_root.0,
-            &comment_replies,
+            comment_sort.0,
             {
-                let set_expanded = expanded_root.1.clone();
-                move |root: i64| {
-                    let next = if expanded_root.0 == root { 0 } else { root };
-                    set_expanded.call(next);
+                // 切排序：重置游标 + 触发重拉（热度/时间）
+                let set_sort = comment_sort.1.clone();
+                let cursor_reset = comment_cursor.clone();
+                let is_end_reset = comment_is_end.clone();
+                let set_seq = comment_fetch_seq.1.clone();
+                move |s: u32| {
+                    if s != comment_sort.0 {
+                        diag_log(&format!(
+                            "[comment] 排序切为 {}（重置游标）",
+                            if s == 1 { "时间" } else { "热度" }
+                        ));
+                        *cursor_reset.borrow().lock().unwrap() = None;
+                        is_end_reset.borrow().store(false, Ordering::Relaxed);
+                        set_sort.call(s);
+                        set_seq.call(comment_fetch_seq.0 + 1);
+                    }
+                }
+            },
+            // ===== 楼中楼下钻视图 =====
+            thread_open_item.as_ref(),
+            &thread_items,
+            thread_total_val,
+            thread_is_end_val,
+            thread_loading,
+            {
+                // 打开某楼：重置回复分页数据 → 置根评论 + seq+1 触发首页拉取
+                let set_root = thread_root.1.clone();
+                let replies_reset = thread_replies.borrow().clone();
+                let pages_reset = thread_loaded_pages.borrow().clone();
+                let total_reset = thread_total.borrow().clone();
+                let end_reset = thread_is_end.borrow().clone();
+                let set_seq = thread_fetch_seq.1.clone();
+                let seq_now = thread_fetch_seq.0;
+                move |root_item: CommentItem| {
+                    *replies_reset.lock().unwrap() = Vec::new();
+                    pages_reset.store(0, Ordering::Relaxed);
+                    *total_reset.lock().unwrap() = 0;
+                    end_reset.store(false, Ordering::Relaxed);
+                    set_seq.call(seq_now + 1);
+                    set_root.call(Some(root_item));
+                }
+            },
+            {
+                // 返回主评论区（保留已加载的主列表数据，仅切换视图）
+                let set_root = thread_root.1.clone();
+                move || set_root.call(None)
+            },
+            {
+                // 楼中楼无限滚动：滚到底（提前 450px）→ seq+1 拉下一页。
+                // 到底/加载中不触发（懒加载：滚到哪加载到哪）
+                let set_seq = thread_fetch_seq.1.clone();
+                let end = thread_is_end.borrow().clone();
+                let loading_now = thread_loading;
+                let seq_now = thread_fetch_seq.0;
+                move || {
+                    if loading_now || end.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    set_seq.call(seq_now + 1);
                 }
             },
             // 发表一级评论（账号联动）：输入受控值 / 发送状态 / 输入回调 / 发送回调
@@ -2313,6 +3023,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                 let set_page = switch_page.1.clone();
                 move |cid: u64| set_page.call(cid)
             },
+            detail_data.collection.as_ref(),
+            &detail_data.bvid,
         )
         .grid_column(1),
     ))
@@ -2327,7 +3039,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
 
     // FPS 面板（右上角叠加，与诊断小浮窗一起挂在窗口右上角）
     let body_element: Element = body.into();
-    let fps_overlay: Element = border(
+    let fps_overlay = border(
         text_block(&fps_text.0)
             .font_size(11.0)
             .foreground(Color {
@@ -2346,11 +3058,10 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     .corner_radius(4.0)
     .padding(6.0)
     .horizontal_alignment(HorizontalAlignment::Right)
-    .vertical_alignment(VerticalAlignment::Top)
-    .into();
+    .vertical_alignment(VerticalAlignment::Top);
 
     // FPS 面板（右上角叠加；诊断小浮窗已移入视频区左上角）
-    let corner: Element = fps_overlay
+    let corner = fps_overlay
         .horizontal_alignment(HorizontalAlignment::Right)
         .vertical_alignment(VerticalAlignment::Top)
         // 避开叠加标题栏（extends content 后内容到窗口顶，原 margin 8 会与
@@ -2362,7 +3073,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
 
     // 流诊断大浮窗（点击小浮窗展开）：覆盖播放区中央，显示完整流状态。
     // 外层固定 border（内容 Empty ↔ 面板），避免 overlay 结构切换触发 mirror bug。
-    let diag_overlay: Element = border(if diag_open.0 {
+    let diag_overlay = border(if diag_open.0 {
         let close = diag_open.1.clone();
         diagnostic_panel(
             &play_state.0,
@@ -2381,8 +3092,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         b: 0x16,
     })
     .horizontal_alignment(HorizontalAlignment::Center)
-    .vertical_alignment(VerticalAlignment::Center)
-    .into();
+    .vertical_alignment(VerticalAlignment::Center);
     grid((
         body_element,
         // WinUI 标题栏叠加层：Top 对齐 + 固定高度，**不占布局行**（TitleBar 参与
@@ -2547,16 +3257,35 @@ fn diagnostic_panel(
     } else {
         0.0
     };
-    let total_bytes = net.content_length.unwrap_or(0);
-    let total_mb = total_bytes as f64 / 1_048_576.0;
-    let cache_mb = (net.cache_end.saturating_sub(net.cache_start)) as f64 / 1_048_576.0;
-    let cache_pct = if total_bytes > 0 {
-        (net.cache_end as f64 / total_bytes as f64 * 100.0).min(100.0)
-    } else {
-        0.0
-    };
-    let speed_mb = net.download_speed_bps / 1_048_576.0;
-    let downloaded_mb = net.downloaded_bytes as f64 / 1_048_576.0;
+    let v = &net.video;
+    let a = &net.audio;
+    let total_mb_v = v.content_length.unwrap_or(0) as f64 / 1_048_576.0;
+    let total_mb_a = a.content_length.unwrap_or(0) as f64 / 1_048_576.0;
+    let cache_v_mb = (v.cache_end.saturating_sub(v.cache_start)) as f64 / 1_048_576.0;
+    let cache_a_mb = (a.cache_end.saturating_sub(a.cache_start)) as f64 / 1_048_576.0;
+    // 缓冲前沿 = 缓存窗口终点在文件中的绝对位置（MB）——进度条与"前沿 %"
+    // 都指它，避免"已缓冲 X MB（缓存到 Y%）"里窗口大小与文件位置两个概念
+    // 挤一行互相打架（用户反馈"数字对不上号"）。
+    let frontier_v_mb = v.cache_end as f64 / 1_048_576.0;
+    let frontier_a_mb = a.cache_end as f64 / 1_048_576.0;
+    let cache_v_pct = v.content_length.map(|t| {
+        if t > 0 {
+            (v.cache_end as f64 / t as f64 * 100.0).min(100.0)
+        } else {
+            0.0
+        }
+    }).unwrap_or(0.0);
+    let cache_a_pct = a.content_length.map(|t| {
+        if t > 0 {
+            (a.cache_end as f64 / t as f64 * 100.0).min(100.0)
+        } else {
+            0.0
+        }
+    }).unwrap_or(0.0);
+    let speed_v_mb = v.download_speed_bps / 1_048_576.0;
+    let speed_a_mb = a.download_speed_bps / 1_048_576.0;
+    let downloaded_v_mb = v.downloaded_bytes as f64 / 1_048_576.0;
+    let downloaded_a_mb = a.downloaded_bytes as f64 / 1_048_576.0;
     let qn_text = detail
         .qualities
         .iter()
@@ -2574,8 +3303,6 @@ fn diagnostic_panel(
     // 全无时显示具体失败原因（网络/风控/权限/登录），诊断面板可直接定位
     let stream_type = if detail.dash_video_url.is_some() && detail.dash_audio_url.is_some() {
         "DASH 双流".to_string()
-    } else if detail.play_url.is_some() {
-        "MP4 单流".to_string()
     } else {
         detail
             .play_error
@@ -2586,7 +3313,6 @@ fn diagnostic_panel(
     let video_host = detail
         .dash_video_url
         .as_deref()
-        .or(detail.play_url.as_deref())
         .and_then(|u| url::Url::parse(u).ok())
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_else(|| "-".to_string());
@@ -2596,6 +3322,14 @@ fn diagnostic_panel(
         .and_then(|u| url::Url::parse(u).ok())
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_else(|| "-".to_string());
+    // 源策略（设置页 CDN 选择）：default=官方直链 / backup=备用优先 /
+    // 具体镜像名=host 替换。展示当前生效模式，与视频/音频源 host 对照可
+    // 直接看出"选的镜像是否真的在用"。
+    let source_policy = match crate::cdn::current_name().as_str() {
+        "default" => "官方直链（B站自动分配）".to_string(),
+        "backup" => "备用 URL 优先".to_string(),
+        other => format!("镜像 {other}"),
+    };
     let white = Color {
         a: 255,
         r: 0xFF,
@@ -2603,7 +3337,12 @@ fn diagnostic_panel(
         b: 0xFF,
     };
 
-    let body: Element = vstack(vec![
+    // 诊断面板行。音频行仅在存在独立音频源时显示（DASH 双流）：
+    // 慢网下音频源可能"已就绪（head 拿到元信息）但尚未缓冲到数据"——
+    // 此时显示"缓冲 0%"（如实反映），而非误导性的"无音频"或恒 0。
+    // MP4 单流（音视频一体）没有独立音频源 → 不显示音频行，避免"有声音
+    // 但音频缓冲 0%"的困惑。
+    let mut diag_body: Vec<Element> = vec![
         diag_row(
             "进度",
             format!(
@@ -2616,26 +3355,47 @@ fn diagnostic_panel(
         diag_row("状态", status_text.to_string()),
         diag_row("画质", qn_text),
         diag_row("流类型", stream_type.to_string()),
+        diag_row("源策略", source_policy),
         diag_row("视频源", video_host),
         diag_row("音频源", audio_host),
         diag_row("倍速", format!("×{:.2}", play.rate)),
-        diag_row("文件大小", format!("{total_mb:.1} MB")),
         diag_row(
-            "已缓冲",
-            format!("{cache_mb:.1} MB（缓存到 {cache_pct:.0}%）"),
+            "文件大小",
+            format!("视频 {total_mb_v:.1} + 音频 {total_mb_a:.1} MB"),
         ),
-        ProgressBar::new(cache_pct).height(4.0).into(),
-        diag_row("下载速度", format!("{speed_mb:.2} MB/s")),
-        diag_row("预取 in-flight", format!("{} 段", net.prefetch_in_flight)),
-        diag_row("累计下载", format!("{downloaded_mb:.1} MB")),
+        // 缓冲前沿 = 已下载到的文件位置；条形图即它在整个文件中的百分比
+        diag_row(
+            "缓冲前沿（视频）",
+            format!("{frontier_v_mb:.1} / {total_mb_v:.0} MB（{cache_v_pct:.1}%）"),
+        ),
+        ProgressBar::new(cache_v_pct).height(4.0).into(),
+        diag_row("缓冲窗宽（视频）", format!("{cache_v_mb:.2} MB")),
+    ];
+    if detail.dash_audio_url.is_some() {
+        diag_body.push(diag_row(
+            "缓冲前沿（音频）",
+            format!("{frontier_a_mb:.1} / {total_mb_a:.0} MB（{cache_a_pct:.1}%）"),
+        ));
+        diag_body.push(ProgressBar::new(cache_a_pct).height(4.0).into());
+        diag_body.push(diag_row(
+            "缓冲窗宽（音频）",
+            format!("{cache_a_mb:.2} MB"),
+        ));
+    }
+    diag_body.extend([
+        diag_row("下载速度（视频）", format!("{speed_v_mb:.2} MB/s")),
+        diag_row("下载速度（音频）", format!("{speed_a_mb:.2} MB/s")),
+        diag_row("预取 in-flight（视频）", format!("{} 段", v.prefetch_in_flight)),
+        diag_row("预取 in-flight（音频）", format!("{} 段", a.prefetch_in_flight)),
+        diag_row("累计下载（视频）", format!("{downloaded_v_mb:.1} MB")),
+        diag_row("累计下载（音频）", format!("{downloaded_a_mb:.1} MB")),
         diag_row("解码帧", stats.decoded_video_frames.to_string()),
         diag_row("渲染帧", stats.rendered_video_frames.to_string()),
         diag_row("背压丢弃", stats.video_frame_backpressure_drops.to_string()),
         diag_row("渲染失败", stats.render_failures.to_string()),
         diag_row("音频欠载", stats.audio_failures.to_string()),
-    ])
-    .spacing(8.0)
-    .into();
+    ]);
+    let body: Element = vstack(diag_body).spacing(8.0).into();
 
     let header = grid((
         text_block("流诊断")
@@ -2672,12 +3432,20 @@ fn diagnostic_panel(
         .into()
 }
 
+/// 控制栏显隐状态组：可见 / 显隐 setter / 静止自动隐藏 timer / 离开延迟 timer
+type ControlsVisibility = (
+    bool,
+    SetState<bool>,
+    HookRef<Option<DispatcherTimer>>,
+    HookRef<Option<DispatcherTimer>>,
+);
+
 /// 播放器区：SwapChainPanel + 控制栏 + 分P 选集 + 结束横幅
 #[allow(clippy::too_many_arguments)]
 fn player_area(
     cx: &mut RenderCx,
     player: HookRef<Option<Player>>,
-    play: (PlayState, SetState<PlayState>),
+    play: (PlayState, Updater<PlayState>),
     danmaku_enabled: HookRef<bool>,
     rate_ref: HookRef<f64>,
     detail: &VideoDetailModel,
@@ -2690,8 +3458,12 @@ fn player_area(
     ended: (bool, SetState<bool>),
     ever_played: (bool, SetState<bool>),
     on_switch_video: impl Fn(String) + Clone + 'static,
-    controls: (bool, SetState<bool>, HookRef<Option<DispatcherTimer>>, HookRef<Option<DispatcherTimer>>),
-    diag_float: Element,
+    controls: ControlsVisibility,
+    // 画质"自动"模式（渲染快照，500ms 轮询刷新）：ABR 动态升降档开关
+    auto_qn: bool,
+    // 切画质过渡提示（"正在切换画质…"）：切档黑屏/缓冲期显示
+    switch_notice: Option<String>,
+    diag_float: Button,
     // 弹幕发送（控制栏输入条）：状态 / 发送回调 / 输入回调 / 弹窗开关
     danmaku_send_state: &MutationState<()>,
     on_send_danmaku: impl Fn() + Clone + 'static,
@@ -2711,7 +3483,9 @@ fn player_area(
     danmaku_style_open: (bool, SetState<bool>),
     // 字幕"自定义颜色"子视图开关
     color_picker_open: (bool, SetState<bool>),
-) -> Element {
+    // 已缓冲位置（秒，PiliPlus `stream.buffer` 等价）：进度条缓存条数据源
+    buffered_secs: f64,
+) -> Grid {
     let (play_state, set_play) = play;
     let (is_fullscreen, set_fullscreen) = fullscreen;
     let (is_ended, set_ended) = ended;
@@ -2749,7 +3523,13 @@ fn player_area(
             let hide_timer = controls_hide_timer.clone();
             let set_controls_visible = set_controls_visible.clone();
             move |panel| {
-                let mut guard = player.borrow_mut();
+                // **try_borrow_mut 防闪退**：on_mounted 同为 extern 回调。幂等
+                // 检查前先拿借用——冲突时跳过本次挂载（极罕见：此时渲染/轮询
+                // 正忙；窗口未挂载则 surface 无画面，待下次窗口重开挂载）。
+                let Ok(mut guard) = player.try_borrow_mut() else {
+                    crate::diag("[surface] mount 跳过（player 正被借用）");
+                    return;
+                };
                 if guard.is_some() {
                     return; // 幂等
                 }
@@ -2792,7 +3572,14 @@ fn player_area(
             let player = player.clone();
             let scale_ref = surface_scale.clone();
             move |w, h| {
-                let mut guard = player.borrow_mut();
+                // **try_borrow_mut 防闪退**：SizeChanged 是 extern "system" 回调
+                //（不能 unwind），此借用在其他回调持有 player 期间被触发会
+                // panic→abort 整进程（"卡纸闪退"实锤：UI 卡顿 + 窗口 resize）。
+                // 冲突时跳过本次 resize，面板下一次尺寸变化再同步。
+                let Ok(mut guard) = player.try_borrow_mut() else {
+                    crate::diag("[surface] resize 跳过（player 正被借用）");
+                    return;
+                };
                 if let Some(p) = guard.as_mut() {
                     // DIP→物理像素（SizeChanged 给 DIP；Erika 要面板实际物理像素）
                     let sc = *scale_ref.borrow() as f64;
@@ -2849,20 +3636,31 @@ fn player_area(
         .vertical_alignment(VerticalAlignment::Center)
         .into()
     } else if play_state.buffering {
-        // 缓冲中提示（open/拉流未就绪）
-        vstack((
-            ProgressRing::indeterminate().width(28.0).height(28.0),
-            text_block("缓冲中…").font_size(13.0).foreground(Color {
-                a: 255,
-                r: 0xFF,
-                g: 0xFF,
-                b: 0xFF,
-            }),
-        ))
-        .spacing(8.0)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center)
-        .into()
+        // 缓冲中：中央小转圈（PiliPlus 式克制反馈，不盖满屏文字）。缓冲
+        // 进度由进度条缓存条实时体现；视频最后一帧保留（遮罩很淡，见下方）。
+        // 切画质/换流时叠加"正在切换画质…"过渡提示（用户要求：黑屏要有
+        // 明确反馈，否则只看到黑屏）。open 完成后提示清除。
+        let mut rows = vec![
+            ProgressRing::indeterminate().width(26.0).height(26.0).into(),
+        ];
+        if let Some(notice) = switch_notice.as_deref() {
+            rows.push(
+                text_block(notice)
+                    .font_size(13.0)
+                    .foreground(Color {
+                        a: 255,
+                        r: 0xE8,
+                        g: 0xE8,
+                        b: 0xEC,
+                    })
+                    .into(),
+            );
+        }
+        vstack(rows)
+            .spacing(10.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into()
     } else if !is_playing {
         // 未播放：从未播放 → 封面；已播放过暂停 → Empty（透出最后一帧）。
         // 两种都叠居中 hover 播放按钮（粉色圆环+白三角，同首页卡片）：
@@ -2871,7 +3669,7 @@ fn player_area(
             Element::Empty
         } else {
             Image::new_with_uri(&detail.cover)
-                .decode_width(480)
+                .decode_width(320)
                 .stretch(Stretch::UniformToFill)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .vertical_alignment(VerticalAlignment::Stretch)
@@ -2898,7 +3696,7 @@ fn player_area(
                 g: 0x72,
                 b: 0x99,
             })
-            .border_brush(BILI_PINK)
+            .border_brush(BILI_PINK())
             .border_thickness(Thickness::uniform(2.0))
             .corner_radius(24.0)
             .width(48.0)
@@ -2918,18 +3716,21 @@ fn player_area(
             let set_hover = cover_hover.1.clone();
             move || set_hover.call(false)
         })
-        // 点击封面任意处 = 播放（与播放按钮一致；暂停只能用控制条按钮）
-        .on_tapped({
-            let on_play_requested = on_play_requested.clone();
-            move || on_play_requested()
-        })
         .into()
     } else {
         Element::Empty
     };
     let overlay: Element = border(overlay_content)
         .background(Color {
-            a: if is_ended || play_state.buffering || show_play_error { 160 } else { 0 },
+            // 缓冲时用很淡的遮罩（40 vs 结束/错误 160）：保留视频最后一帧可见，
+            // 中央小转圈提示缓冲，进度条缓存条反映缓冲进度（PiliPlus 式）。
+            a: if is_ended || show_play_error {
+                160
+            } else if play_state.buffering {
+                40
+            } else {
+                0
+            },
             r: 0x10,
             g: 0x10,
             b: 0x14,
@@ -2955,6 +3756,31 @@ fn player_area(
             let exit_delay = controls_exit_delay.clone();
             move || schedule_controls_exit_delay(&exit_delay, set_visible.clone())
         })
+        // 点击视频区 = 播放/暂停 toggle（用户要求"随便点一下随时暂停"）。
+        // 统一收敛在 overlay：播放中点暂停；封面/暂停/结束/错误态走 on_play_requested
+        //（内部区分首次 open 与暂停恢复）。overlay_content 不再挂 on_tapped，
+        // 避免封面点击时"播放后又被 overlay 判为正在播放→立即暂停"的双重触发。
+        // 缓冲中不响应点击（避免打断加载）。
+        .on_tapped({
+            let player = player.clone();
+            let on_play_requested = on_play_requested.clone();
+            let is_buffering = play_state.buffering;
+            move || {
+                if is_buffering || is_ended {
+                    // 缓冲中不打断加载；结束态 overlay 是推荐横幅，点卡片切视频
+                    // 会冒泡到这里——跳过，避免"点推荐卡片又重播当前视频"。
+                    return;
+                }
+                let mut guard = player.borrow_mut();
+                match guard.as_mut() {
+                    Some(p) if p.is_playing() => p.pause(),
+                    _ => {
+                        drop(guard);
+                        on_play_requested();
+                    }
+                }
+            }
+        })
         // 不固定 960x540：播放器区是 Star 列自适应，固定尺寸会溢出被裁。
         // 改为填充播放器区，内容（结束横幅/缓冲提示/封面）在区内居中。
         .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -2967,7 +3793,7 @@ fn player_area(
     // 显隐与视频区统一（PiliPlus 桌面端逻辑）：移动显示 + 3s 静止自动隐藏 +
     // 离开立即隐藏。is_ended 时始终显示。
     // 半透明黑底贴满视频区宽度（视频窄它也窄）。
-    let control_bar_element: Element = border(
+    let control_bar_element = border(
         vstack((
             control_bar(
                 &play_state,
@@ -2976,6 +3802,7 @@ fn player_area(
                 danmaku_enabled.clone(),
                 rate_ref.clone(),
                 detail,
+                auto_qn,
                 on_play_requested,
                 on_qn_change,
                 is_fullscreen,
@@ -2989,6 +3816,7 @@ fn player_area(
                 (style_open, set_style_open.clone()),
                 (danmaku_style_open, set_danmaku_style_open.clone()),
                 (danmaku_input_open, set_danmaku_input_open.clone()),
+                buffered_secs,
             ),
         ))
         .spacing(8.0),
@@ -3019,8 +3847,7 @@ fn player_area(
         let set_visible = set_controls_visible.clone();
         let exit_delay = controls_exit_delay.clone();
         move || schedule_controls_exit_delay(&exit_delay, set_visible.clone())
-    })
-    .into();
+    });
 
     // 样式面板层（第五层）：固定 border 容器 + 内容动态（overlay 同款防
     // mirror bug）。三个面板互斥显示：字幕"自定义颜色"子视图 > 弹幕样式 >
@@ -3036,7 +3863,6 @@ fn player_area(
                     move || set_color_picker.call(false)
                 },
             )
-            .into()
         } else if danmaku_style_open {
             danmaku_style_panel(
                 &danmaku_style,
@@ -3046,7 +3872,6 @@ fn player_area(
                     move || set_danmaku_style_open.call(false)
                 },
             )
-            .into()
         } else if style_open {
             subtitle_style_panel(
                 &subtitle_style,
@@ -3064,7 +3889,6 @@ fn player_area(
                     }
                 },
             )
-            .into()
         } else {
             Element::Empty
         },
@@ -3098,7 +3922,6 @@ fn player_area(
                     move || set_open.call(false)
                 },
             )
-            .into()
         } else {
             Element::Empty
         },
@@ -3123,7 +3946,7 @@ fn player_area(
     // 始终存在，不触发 mirror bug）。control_bar 用 Bottom 对齐悬浮在视频底部，
     // 宽度 Stretch 贴满视频区。显式 Stretch 对齐防止 grid 默认 Auto 列把
     // 宽度收缩到内容宽。
-    let surface_element: Element = grid((
+    let surface_element = grid((
         surface,
         overlay,
         control_bar_element
@@ -3137,8 +3960,7 @@ fn player_area(
         danmaku_input_layer,
     ))
     .horizontal_alignment(HorizontalAlignment::Stretch)
-    .vertical_alignment(VerticalAlignment::Stretch)
-    .into();
+    .vertical_alignment(VerticalAlignment::Stretch);
 
     // 单行 grid rows/columns [Star]：视频区填满。外层也须 Star 列，否则
     // 内层 grid 按内容宽收缩，控制条不会占满视频宽度。
@@ -3146,7 +3968,6 @@ fn player_area(
     grid((surface_element,))
         .rows([GridLength::STAR])
         .columns([GridLength::STAR])
-        .into()
 }
 
 /// 播放结束推荐横幅（叠加在播放器区）
@@ -3302,26 +4123,29 @@ fn playlist_panel(
                 format!("P{} {}", p.index, p.title)
             };
             let mut row = border(
-                hstack((
+                // grid [Pixel(34), STAR, Auto]：标题 STAR 列有界宽 → 单行
+                // 省略号 + 悬停 Tooltip（原 hstack 无界宽长标题溢出）
+                grid((
                     text_block(format!("P{}", p.index))
                         .font_size(12.0)
-                        .width(34.0)
                         .foreground(if selected {
-                            BILI_PINK
+                            BILI_PINK()
                         } else {
                             TEXT_SECONDARY
                         })
-                        .vertical_alignment(VerticalAlignment::Center),
-                    text_block(&label)
-                        .font_size(12.0)
-                        .wrap()
-                        .foreground(white)
-                        .horizontal_alignment(HorizontalAlignment::Stretch),
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(0),
+                    row_title(&label, 12.0, white)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(1),
                     text_block(fmt_duration(p.duration_secs))
                         .font_size(10.0)
-                        .foreground(TEXT_SECONDARY),
+                        .foreground(TEXT_SECONDARY)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(2),
                 ))
-                .spacing(6.0)
+                .columns([GridLength::Pixel(34.0), GridLength::STAR, GridLength::Auto])
+                .column_spacing(6.0)
                 .padding(8.0),
             )
             .corner_radius(6.0);
@@ -3347,11 +4171,13 @@ fn playlist_panel(
 #[allow(clippy::too_many_arguments)]
 fn control_bar(
     play: &PlayState,
-    set_play: SetState<PlayState>,
+    set_play: Updater<PlayState>,
     player: HookRef<Option<Player>>,
     danmaku_enabled: HookRef<bool>,
     rate_ref: HookRef<f64>,
     detail: &VideoDetailModel,
+    // 画质"自动"模式：菜单显示 + ABR 动态升降档开关
+    auto_qn: bool,
     on_play_requested: impl Fn() + Clone + 'static,
     on_qn_change: impl Fn(u64) + Clone + 'static,
     is_fullscreen: bool,
@@ -3368,6 +4194,9 @@ fn control_bar(
     danmaku_style_open: (bool, SetState<bool>),
     // 发弹幕弹窗开关（点击"发弹幕"按钮弹出输入框）
     danmaku_input_open: (bool, SetState<bool>),
+    // 已缓冲到的位置（秒；PiliPlus `stream.buffer` 等价）。进度条上画一条
+    // "已缓冲"缓存条（mpv buffered 区），缓冲进度一目了然，不需要全屏转圈。
+    buffered_secs: f64,
 ) -> Element {
     let is_playing = play.is_playing;
     let rate = play.rate;
@@ -3385,9 +4214,8 @@ fn control_bar(
     let subtitle_list: Vec<SubtitleTrackModel> =
         subtitle_tracks.borrow().lock().unwrap().clone();
     let subtitle_current = *subtitle_idx.borrow();
-    // 按钮 set_play 基于此快照改字段，保留 position/duration——
-    // 否则用 PlayState::default() 重建会把进度条/时间归零（整页刷新观感）。
-    let play_snapshot = play.clone();
+    // 按钮 set_play 用函数式更新（Updater），基于最新状态改单字段——
+    // 无需渲染期快照，也不会把 position/duration 归零。
 
     let pos_text = format!(
         "{} / {}",
@@ -3400,7 +4228,7 @@ fn control_bar(
     grid((
         // 播放/暂停
         button(if is_playing { "⏸ 暂停" } else { "▶ 播放" })
-            .background(BILI_PINK)
+            .background(BILI_PINK())
             .foreground(Color {
                 a: 255,
                 r: 0xFF,
@@ -3411,7 +4239,6 @@ fn control_bar(
                 let player = player.clone();
                 let set = set_play.clone();
                 let on_play_requested = on_play_requested.clone();
-                let base = play_snapshot.clone();
                 move || {
                     if is_playing {
                         let mut guard = player.borrow_mut();
@@ -3421,9 +4248,11 @@ fn control_bar(
                     } else {
                         on_play_requested();
                     }
-                    let mut cur = base.clone();
-                    cur.is_playing = !is_playing;
-                    set.call(cur);
+                    // 函数式更新：基于最新状态翻转 is_playing，保留其余字段
+                    set.call(move |mut cur| {
+                        cur.is_playing = !is_playing;
+                        cur
+                    });
                 }
             })
             .grid_column(0),
@@ -3462,7 +4291,7 @@ fn control_bar(
                     (duration * 1000.0) as u64
                 ));
             }
-            let drag_tip: Element = border(
+            let drag_tip = border(
                 // tip_ms 是毫秒，jiff 版 fmt_duration_ms 直接吃毫秒——
                 // 单位错误从源头消除（手写 /1000 转秒曾把 188000ms 显示成 52 小时）
                 text_block(fmt_duration_ms(tip_ms))
@@ -3496,10 +4325,8 @@ fn control_bar(
                 bottom: 0.0,
             })
             .horizontal_alignment(HorizontalAlignment::Left)
-            .vertical_alignment(VerticalAlignment::Top)
-            .into();
-            let slider_elem: Element = Slider::new(position)
-                .range(0.0, duration.max(1.0))
+            .vertical_alignment(VerticalAlignment::Top);
+            let slider_elem = Slider::new(position)                .range(0.0, duration.max(1.0))
                     .step(1.0)
                     // 禁用原生 thumb tooltip（"1234" 数字），由自绘 drag_tip
                     // 显示时间点并跟随 thumb
@@ -3552,10 +4379,53 @@ fn control_bar(
                             // 更新拖拽 tooltip 显示位置（时间点）
                             set_drag_tip.call(v_ms as u32);
                         }
-                    })
-                    .into();
+                    });
+            // 已缓冲缓存条（PiliPlus `_drawBufferedBar` 等价）：叠在 Slider
+            // **上方**的半透明细条，只画"已播→已缓冲"区间（mpv/PiliPlus 视觉：
+            // 已播区 = Slider 自带粉色 fill，缓冲区 = 提亮灰条）。之前放在
+            // Slider 下层，被 Slider 不透明轨道完全遮住 → 播放时看不到缓存条。
+            // hit_test_visible(false) 让点击/拖拽穿透到 Slider（上层条若参与
+            // 命中测试会拦截 pointer，进度条拖拽失效）。
+            let progress_ratio = if duration > 1.0 {
+                (position / duration).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let buf_ratio = if duration > 1.0 {
+                (buffered_secs / duration).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            // 有缓存时至少 2px 可见（慢网下缓存占总长比例极小（如 0.3%），
+            // 纯按比例算宽度 <1px 完全看不到——用户反馈"缓存进度条看不到"）。
+            let buf_w = (slider_w * (buf_ratio - progress_ratio).max(0.0))
+                .max(if buffered_secs > 0.0 { 2.0 } else { 0.0 });
+            // PiliPlus `bufferedBarColor = primary.withValues(alpha: 0.4)`：
+            // 主题粉 40% 透明度（#FB7299 @ 40%），与已播区粉色 fill 同色系。
+            let buffered_bar = border(Element::Empty)
+                .height(4.0)
+                .width(buf_w)
+                .background(Color {
+                    a: 102,
+                    r: 0xFB,
+                    g: 0x72,
+                    b: 0x99,
+                })
+                .corner_radius(2.0)
+                .hit_test_visible(false)
+                .margin(Thickness {
+                    left: slider_w * progress_ratio,
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                })
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .vertical_alignment(VerticalAlignment::Center);
             grid((
                 slider_elem
+                    .grid_row(0)
+                    .grid_column(0),
+                buffered_bar
                     .grid_row(0)
                     .grid_column(0),
                 drag_tip
@@ -3590,7 +4460,6 @@ fn control_bar(
                 .on_selection_changed({
                     let player = player.clone();
                     let set = set_play.clone();
-                    let base = play_snapshot.clone();
                     let rate_ref = rate_ref.clone();
                     move |idx: i32| {
                         if idx >= 0 && let Some(r) = RATES.get(idx as usize) {
@@ -3601,9 +4470,10 @@ fn control_bar(
                             if let Some(p) = guard.as_mut() {
                                 p.set_rate(*r);
                             }
-                            let mut cur = base.clone();
-                            cur.rate = *r;
-                            set.call(cur);
+                            set.call(move |mut cur| {
+                                cur.rate = *r;
+                                cur
+                            });
                         }
                     }
                 })
@@ -3613,7 +4483,6 @@ fn control_bar(
         toggle_button("弹幕", danmaku_on).on_checked({
             let player = player.clone();
             let set = set_play.clone();
-            let base = play_snapshot.clone();
             let danmaku_enabled = danmaku_enabled.clone();
             move |on| {
                 *danmaku_enabled.borrow_mut() = on;
@@ -3621,9 +4490,10 @@ fn control_bar(
                 if let Some(p) = guard.as_mut() {
                     p.set_danmaku_enabled(on);
                 }
-                let mut cur = base.clone();
-                cur.danmaku_on = on;
-                set.call(cur);
+                set.call(move |mut cur| {
+                    cur.danmaku_on = on;
+                    cur
+                });
             }
         }),
         // 发弹幕（点击弹出输入框浮层，控制条上方）。与两个样式面板互斥。
@@ -3650,19 +4520,19 @@ fn control_bar(
             .on_value_changed({
                 let player = player.clone();
                 let set = set_play.clone();
-                let base = play_snapshot.clone();
                 move |v| {
                     let mut guard = player.borrow_mut();
                     if let Some(p) = guard.as_mut() {
                         p.set_volume(v);
                     }
-                    let mut cur = base.clone();
-                    cur.volume = v;
-                    set.call(cur);
+                    set.call(move |mut cur| {
+                        cur.volume = v;
+                        cur
+                    });
                 }
             }),
         // 画质
-        quality_combo(detail, on_qn_change),
+        quality_combo(detail, auto_qn, on_qn_change),
         // 字幕（PiliPlus 式：关闭 + 轨道列表，AI 字幕已标（AI））
         subtitle_combo(&subtitle_list, subtitle_current, on_subtitle_select),
         // 字幕样式（打开调节面板；无字幕轨道也可先调好，作用于之后选中的字幕）。
@@ -3705,39 +4575,74 @@ fn control_bar(
     .into()
 }
 
-/// 画质下拉
+/// 画质菜单"自动"项的哨兵 qn（真实 qn 不会到达此值；switch_qn 的 0 已被
+/// "无请求"占用）。点击后进入 ABR 自动模式（不立即切流）。
+const AUTO_QN: u64 = u64::MAX;
+
+/// 画质下拉（MenuFlyout 菜单式）：列表头"自动"项 + 可用档位。
+/// "自动"模式（auto_qn=true）下按钮显示"画质 自动"，ABR 按实测带宽动态
+/// 升降档；点具体档位退出自动并切流。
+///
+/// 会员专属档位（qn > max_available_qn）用 disabled 菜单项：字灰 + 不可点。
+/// 用 MenuFlyout 而非 ComboBox——ComboBox 的 items 是纯字符串列表，无法按项
+/// 禁用；MenuFlyout 的 MenuItemDef 支持 is_enabled（disabled 置灰且不触发点击）。
+/// 免费 4K 视频 max_available_qn=120（不屏蔽）；会员 4K 视频非会员被服务端
+/// 降级到 80 → 4K/1080P60 置灰。服务端仍按权限兜底降级（即使绕过 UI 点会员档，
+/// actual_qn 也会回落到可用档，不会缓冲卡死）。
 fn quality_combo(
     detail: &VideoDetailModel,
+    auto_qn: bool,
     on_qn_change: impl Fn(u64) + Clone + 'static,
 ) -> Element {
     if detail.qualities.is_empty() {
         return button("画质 自动").enabled(false).into();
     }
-    let items: Vec<String> = detail
+    let cur_desc = detail
         .qualities
         .iter()
-        .map(|(_, desc)| desc.clone())
-        .collect();
-    let snapshot: Vec<(u64, String)> = detail.qualities.clone();
-    let current_idx = detail
-        .qualities
+        .find(|(qn, _)| *qn == detail.current_qn)
+        .map(|(_, d)| d.clone())
+        .unwrap_or_else(|| "自动".to_string());
+    // 快照 (qn, 描述, 是否可用)：头部"自动"项（AUTO_QN 哨兵，恒可用）+
+    // qn > max_available_qn = 会员专属 → 置灰
+    let snapshot: Vec<(u64, String, bool)> =
+        std::iter::once((AUTO_QN, "自动".to_string(), true))
+            .chain(detail.qualities.iter().map(|(qn, desc)| {
+                (*qn, desc.clone(), *qn <= detail.max_available_qn)
+            }))
+            .collect();
+    let items: Vec<MenuItemDef> = snapshot
         .iter()
-        .position(|(qn, _)| *qn == detail.current_qn)
-        .unwrap_or(0) as i32;
-
-    ComboBox::new(items)
-        .header("画质")
-        .selected_index(current_idx)
-        .on_selection_changed({
-            let snapshot = snapshot.clone();
-            let on_qn_change = on_qn_change.clone();
-            move |idx: i32| {
-                if idx >= 0 && let Some((qn, _)) = snapshot.get(idx as usize) {
-                    on_qn_change(*qn);
-                }
+        .map(|(_qn, desc, enabled)| {
+            if *enabled {
+                menu_item(desc.clone())
+            } else {
+                menu_item_disabled(format!("{desc}（会员）"))
             }
         })
-        .into()
+        .collect();
+    button(format!(
+        "画质 {}",
+        // 自动模式也显示当前实际档位（用户要求：不能只显示"自动"让用户
+        // 猜当前分辨率）——"自动(1080P)"随 ABR 升降档实时变化。
+        if auto_qn {
+            format!("自动({cur_desc})")
+        } else {
+            cur_desc
+        }
+    ))
+    .menu_flyout(items)
+    .on_item_clicked({
+        let snapshot = snapshot.clone();
+        let on_qn_change = on_qn_change.clone();
+        move |text: String| {
+            // disabled 项不触发点击，text 恒为可用项的 desc（无"（会员）"后缀）
+            if let Some((qn, _, _)) = snapshot.iter().find(|(_, d, _)| d == &text) {
+                on_qn_change(*qn);
+            }
+        }
+    })
+    .into()
 }
 
 /// 字幕下拉（PiliPlus 式：第一项"关闭字幕"，其后为轨道列表，AI 字幕已标（AI））。
@@ -4182,6 +5087,20 @@ fn danmaku_style_panel(
 }
 
 /// 相关视频列表（右侧 tab 内容；点击切换当前播放）。无标题——tab 头已标明。
+/// 列表行标题：**单行省略号截断 + 悬停 Tooltip 显示全名**（移开即消失，
+/// WinUI ToolTipService 原生行为）。
+/// 超长视频名不再水平溢出（用户反馈合集/播放列表标题超出显示不全）。
+/// **必须放在有界宽容器（grid STAR 列）内**——hstack 子元素宽度无界，
+/// trimming 永不生效；调用处需用 grid 而非 hstack 排版行。
+fn row_title(text: &str, font_size: f64, color: Color) -> TextBlock {
+    text_block(text)
+        .font_size(font_size)
+        .max_lines(1)
+        .text_trimming(TextTrimming::CharacterEllipsis)
+        .foreground(color)
+        .tooltip(text)
+}
+
 fn related_list(items: &[RelatedItem], on_switch: impl Fn(String) + Clone + 'static) -> Element {
     let cards: Vec<Element> = items
         .iter()
@@ -4189,14 +5108,17 @@ fn related_list(items: &[RelatedItem], on_switch: impl Fn(String) + Clone + 'sta
             let bvid = item.bvid.clone();
             let on_switch = on_switch.clone();
             border(
-                hstack((
+                grid((
                     Image::new_with_uri(&item.cover)
-                        .decode_width(480)
+                        .decode_width(320)
                         .stretch(Stretch::UniformToFill)
                         .width(130.0)
                         .height(73.0),
                     vstack((
-                        text_block(&item.title).font_size(13.0).bold().wrap().width(130.0),
+                        // 标题 STAR 列有界宽：2 行上限省略号截断 + 悬停看全名
+                        row_title(&item.title, 13.0, TEXT_PRIMARY)
+                            .bold()
+                            .wrap(),
                         caption(format!(
                             "{} · {}播放",
                             fmt_duration(item.duration_secs),
@@ -4205,9 +5127,11 @@ fn related_list(items: &[RelatedItem], on_switch: impl Fn(String) + Clone + 'sta
                         .foreground(TEXT_SECONDARY)
                         .font_size(11.0),
                     ))
-                    .spacing(4.0),
+                    .spacing(4.0)
+                    .grid_column(1),
                 ))
-                .spacing(8.0),
+                .columns([GridLength::Pixel(130.0), GridLength::STAR])
+                .column_spacing(8.0),
             )
             .corner_radius(8.0)
             .padding(8.0)
@@ -4217,8 +5141,10 @@ fn related_list(items: &[RelatedItem], on_switch: impl Fn(String) + Clone + 'sta
         .collect();
 
     border(
-        // 卡片多时内部滚动；Stretch 填满右列剩余高度。
-        scroll_viewer(vstack(cards).spacing(8.0))
+        // 卡片多时内部滚动；Stretch 填满右列剩余高度。内容根包 border：
+        // ScrollViewer 内容无界宽，vstack Stretch 也拿不到有界宽 → 卡片
+        // 文本被右缘裁切（同评论区修复）。
+        scroll_viewer(border(vstack(cards).spacing(8.0)).horizontal_alignment(HorizontalAlignment::Stretch))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch),
     )
@@ -4266,7 +5192,7 @@ fn info_section(
     followed: bool,
     follow_state: &MutationState<()>,
     on_toggle_follow: impl Fn() + Clone + 'static,
-) -> (Element, Element) {
+) -> (Grid, Grid) {
     // 浮窗打开瞬间的按钮水平位置（估算 x）：use_ref 缓存，浮窗打开期间按钮
     // 文案变化（如"收藏中…"→"★ 已收藏"）不影响浮窗水平定位（避免跳动）。
     // 浮窗关闭时不清（下次打开会重新记录）。
@@ -4292,7 +5218,9 @@ fn info_section(
             .into()
     };
     // UP主行：头像 + 名字/统计 靠左，关注按钮靠右（grid 两列，中间 Star 弹性）。
-    // 参考 B 站播放页：名字下是简介/统计，右侧是关注。
+    // 参考 B 站播放页：名字下是简介/统计，右侧是关注。整个头像+名字区域可点击
+    // → 打开 UP 主空间窗口（user.space_info + 投稿列表）。
+    let up_mid = detail.up_mid;
     let up_row = grid((
         hstack((
             face,
@@ -4314,13 +5242,19 @@ fn info_section(
                     fmt_count(detail.online)
                 ))
                 .foreground(TEXT_SECONDARY),
+                // 第三行：AV/BV 号（可选中复制，方便分享/排查）
+                text_block(format!("AV{} · {}", detail.aid, detail.bvid))
+                    .font_size(11.0)
+                    .selectable()
+                    .foreground(TEXT_SECONDARY),
             ))
             .spacing(2.0)
             .horizontal_alignment(HorizontalAlignment::Left),
         ))
         .spacing(8.0)
         .grid_column(0)
-        .horizontal_alignment(HorizontalAlignment::Left),
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .on_tapped(move || crate::up_window::open_up_window(up_mid)),
         // 关注/已关注（真实账号接口；操作中/失败反馈到文字）
         {
             let mut btn_el = button(match follow_state {
@@ -4356,7 +5290,7 @@ fn info_section(
     };
     // 收藏浮窗内容（居中模态显示；参考 PiliPlus showFavBottomSheet + FavPanel）。
     // 打开时由下方 popup_overlay 承载，不再在操作栏下方展开占位区域。
-    let fav_popup_content: Element = {
+    let fav_popup_content = {
         let mut rows: Vec<Element> = Vec::new();
         rows.push(
             text_block("收藏到收藏夹")
@@ -4425,12 +5359,11 @@ fn info_section(
         .corner_radius(8.0)
         .background(POPUP_BG)
         .width(240.0) // 固定宽度，浮窗尺寸稳定
-        .into()
     };
 
     // 分享浮窗内容（居中模态显示；参考 PiliPlus actionShareVideo showDialog +
     // SimpleDialog 列表项）。本地操作反馈到浮窗内文字。
-    let share_popup_content: Element = {
+    let share_popup_content = {
         let mut rows: Vec<Element> = Vec::new();
         rows.push(
             text_block("分享")
@@ -4473,7 +5406,6 @@ fn info_section(
         .corner_radius(8.0)
         .background(POPUP_BG)
         .width(240.0) // 固定宽度，浮窗尺寸稳定
-        .into()
     };
 
     // ---- 浮窗层：锚定在收藏/分享按钮上方的浮窗 + 点击关闭遮罩 ----
@@ -4548,7 +5480,7 @@ fn info_section(
         Element::Empty
     };
 
-    let action_bar: Element = grid((
+    let action_bar = grid((
         vstack((
             up_row,
         hstack((
@@ -4629,9 +5561,10 @@ fn info_section(
                 _ => "📌 稍后再看".to_string(),
             })
             .enabled(logged_in)
-            .on_click(move || on_add_toview()),
+            .on_click(on_add_toview),
         ))
         .spacing(8.0),
+        // 合集已并入右侧面板"合集"tab（竖直列表，条件显示）——此处不再放横条
         // 简介：固定高度 + 内部滚动。简介特别长时不撑爆左列 → 视频区域始终固定
         // （PlayArea 在 grid Star 行，简介在 Auto 行；Auto 行高度锁死就不会挤压播放器）。
         border(
@@ -4660,33 +5593,31 @@ fn info_section(
         .horizontal_alignment(HorizontalAlignment::Stretch),
     ))
     .rows([GridLength::STAR])
-    .columns([GridLength::STAR])
-    .into();
+    .columns([GridLength::STAR]);
 
     // 浮窗层：grid_row_span(2) 覆盖整个左列（视频 + 操作栏）。遮罩填满点击
     // 关闭；浮窗 Bottom 对齐左列底部锚定按钮上方。z：浮窗 > 遮罩 > 视频/操作栏。
     // 必须放左列顶层：在 info_section（INFO_AREA_H 高）内 Bottom 对齐 + 大
     // margin_bottom 时，Arrange 可用高度只剩 INFO_AREA_H - margin_bottom = 40px，
     // 浮窗被压到只剩标题（用户反馈的现象）；左列顶层可用空间是整个左列。
-    let popup_layer: Element = if share_open || fav_open {
-        let content: Element = if fav_open {
+    let popup_layer = grid((
+        if share_open || fav_open { popup_mask } else { Element::Empty },
+        if fav_open {
             fav_floating
-        } else {
+        } else if share_open {
             share_floating
-        };
-        grid((
-            popup_mask,
-            content,
-        ))
-        .rows([GridLength::STAR])
-        .columns([GridLength::STAR])
-        .into()
-    } else {
-        Element::Empty
-    };
+        } else {
+            Element::Empty
+        },
+    ))
+    .rows([GridLength::STAR])
+    .columns([GridLength::STAR]);
 
     (action_bar, popup_layer)
 }
+
+/// 一次性定时器 id 分配器（one_shot_timers 淘汰用）
+static ONE_SHOT_TID: AtomicU64 = AtomicU64::new(0);
 
 /// 估算按钮渲染宽度（DIP）：13px 字体 + Button 默认 padding。
 /// 浮窗要锚定在收藏/分享按钮上方，但按钮文案随计数/状态变化（如
@@ -4729,13 +5660,16 @@ fn action_btn_label(
 /// 操作失败摘要（按钮宽度有限，取错误前缀 + 省略号）。
 /// 不再用"失败（未登录）"这种固定误导文案——未登录时按钮已禁用，
 /// 走到 Error 的都是"已登录但请求被拒"（如 B 站 -403 风控），如实显示原因。
+/// **错误信息宽度放宽**：评论加载失败等场景误报"失败(HTTP r…)"根本看不到
+/// 具体原因（用户反馈）。压缩到前 88 字符（约 280px 内），关键状态码/关键词
+/// （HTTP 4xx / -412 / 风控 / 超时）完整可读。
 fn err_summary(e: &str) -> String {
     let trimmed = e.trim();
     if trimmed.is_empty() {
         "失败".to_string()
     } else {
-        let head: String = trimmed.chars().take(6).collect();
-        format!("失败({head}…)")
+        let head: String = trimmed.chars().take(88).collect();
+        format!("失败: {head}")
     }
 }
 
@@ -4773,7 +5707,103 @@ fn open_browser(url: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// 合集竖直列表（右侧面板"合集"tab）：标题 + 分集行（序号/标题/时长），
+/// 当前集高亮。点击切换视频（on_switch_video → bvid 变化重走加载流程）。
+fn collection_list(
+    collection: &crate::model::VideoCollectionModel,
+    current_bvid: &str,
+    on_switch_video: impl Fn(String) + Clone + 'static,
+) -> Element {
+    let rows: Vec<Element> = collection
+        .videos
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let is_cur = v.bvid == current_bvid;
+            let on = on_switch_video.clone();
+            let bvid = v.bvid.clone();
+            border(
+                // grid [Auto, STAR, Auto]：标题进 STAR 列拿有界宽 → 省略号
+                // 截断生效（原 hstack 无界宽，长标题水平溢出——用户反馈）
+                grid((
+                    text_block(format!("{}", i + 1))
+                        .font_size(12.0)
+                        .foreground(if is_cur { TEXT_PRIMARY } else { TEXT_SECONDARY })
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(0),
+                    row_title(
+                        if v.title.is_empty() {
+                            format!("第{}集", i + 1)
+                        } else {
+                            v.title.clone()
+                        }
+                        .as_str(),
+                        13.0,
+                        if is_cur { BILI_PINK() } else { TEXT_PRIMARY },
+                    )
+                    .grid_column(1),
+                    text_block(fmt_duration(v.duration_secs))
+                        .font_size(11.0)
+                        .foreground(TEXT_SECONDARY)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(2),
+                ))
+                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                .column_spacing(10.0),
+            )
+            .background(if is_cur {
+                Color {
+                    a: 40,
+                    r: 0xFB,
+                    g: 0x72,
+                    b: 0x99,
+                }
+            } else {
+                Color { a: 0, r: 0, g: 0, b: 0 }
+            })
+            .corner_radius(6.0)
+            .padding(Thickness { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 })
+            .on_tapped(move || on(bvid.clone()))
+            .into()
+        })
+        .collect();
+
+    // 标题 Auto + 列表 STAR：列表高度受限才能滚动（用户反馈"合集右侧看不到
+    // 滚动条、无法上下滚动"——scroll_viewer 在 vstack 里高度=内容撑出 STAR
+    // 行被裁，滚动无触发）。
+    let header: Element = border(
+        text_block(format!(
+            "📚 {} · 共 {} 集",
+            collection.title,
+            collection.videos.len()
+        ))
+        .font_size(14.0)
+        .bold()
+        .foreground(TEXT_PRIMARY),
+    )
+    .grid_row(0)
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .into();
+    let list = border(
+        scroll_viewer(vstack(rows).spacing(4.0))
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible),
+    )
+    .grid_row(1)
+    .horizontal_alignment(HorizontalAlignment::Stretch);
+    border(
+        grid((header, list))
+            .rows([GridLength::Auto, GridLength::STAR])
+            .row_spacing(8.0),
+    )
+    .padding(8.0)
+    .horizontal_alignment(HorizontalAlignment::Stretch)
+    .into()
+}
+
 /// 右侧 tab 面板：相关视频 / 评论 左右切换。tab 头 + 内容容器填满右列高度。
+#[allow(clippy::too_many_arguments)]
 fn side_panel(
     active: u32,
     on_select: impl Fn(u32) + Clone + 'static,
@@ -4782,12 +5812,21 @@ fn side_panel(
     comments: &[CommentItem],
     total: u64,
     error: Option<String>,
-    page: u32,
     loading: bool,
-    on_page: impl Fn(u32) + Clone + 'static,
-    expanded: i64,
-    replies_map: &HashMap<i64, Vec<CommentItem>>,
-    on_toggle: impl Fn(i64) + Clone + 'static,
+    // 无限滚动 + 排序（评论）：见 comment_section
+    on_load_more: impl Fn() + Clone + 'static,
+    sort: u32,
+    on_sort: impl Fn(u32) + Clone + 'static,
+    // ===== 楼中楼下钻视图：Some(root)=正在查看该楼的回复详情 =====
+    thread_root: Option<&CommentItem>,
+    thread_replies: &[CommentItem],
+    thread_total: u64,
+    thread_is_end: bool,
+    thread_loading: bool,
+    on_open_thread: impl Fn(CommentItem) + Clone + 'static,
+    on_close_thread: impl Fn() + Clone + 'static,
+    // 楼中楼无限滚动（懒加载下一页）
+    on_load_more_replies: impl Fn() + Clone + 'static,
     // 发表评论 / 回复（账号联动）：见 comment_section
     comment_input: String,
     send_state: &MutationState<()>,
@@ -4803,7 +5842,10 @@ fn side_panel(
     pages: &[PageModel],
     current_cid: u64,
     on_page_change: impl Fn(u64) + Clone + 'static,
-) -> Element {
+    // 合集（仅当视频属于合集时 Some → 追加"合集"tab；否则不显示该 tab）
+    collection: Option<&crate::model::VideoCollectionModel>,
+    current_bvid: &str,
+) -> Grid {
     let content: Element = if active == 0 {
         related_list(related, on_switch)
     } else if active == 1 {
@@ -4811,12 +5853,18 @@ fn side_panel(
             comments,
             total,
             error,
-            page,
             loading,
-            on_page,
-            expanded,
-            replies_map,
-            on_toggle,
+            on_load_more,
+            sort,
+            on_sort,
+            thread_root,
+            thread_replies,
+            thread_total,
+            thread_is_end,
+            thread_loading,
+            on_open_thread,
+            on_close_thread,
+            on_load_more_replies,
             comment_input,
             send_state,
             on_comment_typed,
@@ -4828,24 +5876,38 @@ fn side_panel(
             on_send_reply,
             on_cancel_reply,
         )
+    } else if active == 3 {
+        // 合集 tab：仅在视频属于合集时可达（tab 头按条件渲染）
+        match collection {
+            Some(col) => collection_list(col, current_bvid, on_switch),
+            None => related_list(related, on_switch),
+        }
     } else {
         playlist_panel(pages, current_cid, on_page_change)
     };
     // tab 头 Auto 行 + 内容 Star 行：内容填满右列剩余高度。
     // 不能用 vstack——StackPanel 主轴不拉伸，tab 内容高度会塌缩/溢出。
+    let mut tabs: Vec<Element> = vec![
+        tab_button("相关视频", active == 0, 0, on_select.clone()),
+        tab_button("评论", active == 1, 1, on_select.clone()),
+        tab_button("播放列表", active == 2, 2, on_select.clone()),
+    ];
+    // 合集 tab 条件显示：单视频/不在合集内 → 无此 tab
+    if collection.is_some() {
+        tabs.push(tab_button("合集", active == 3, 3, on_select.clone()));
+    }
     grid((
-        hstack((
-            tab_button("相关视频", active == 0, 0, on_select.clone()),
-            tab_button("评论", active == 1, 1, on_select.clone()),
-            tab_button("播放列表", active == 2, 2, on_select.clone()),
-        ))
-        .spacing(8.0)
-        .grid_row(0),
-        content.grid_row(1),
+        hstack(tabs).spacing(8.0).grid_row(0),
+        // content 是 if-else 分支产物（Element，类型不统一）：包一层 border
+        // 获得具体类型再设 grid 位置（新 reactor 只在具体控件类型上开放修饰）。
+        // **必须水平 Stretch**：默认 border 宽度=内容宽，评论长行/操作行超
+        // 360 列时溢出右缘被窗口裁切、wrap 因无界宽失效（用户截图实锤）。
+        border(content)
+            .grid_row(1)
+            .horizontal_alignment(HorizontalAlignment::Stretch),
     ))
     .rows([GridLength::Auto, GridLength::STAR])
     .row_spacing(8.0)
-    .into()
 }
 
 /// tab 切换按钮：当前选中项用 accent 高亮。
@@ -4862,21 +5924,34 @@ fn tab_button(
     b.on_click(move || on_select(idx)).into()
 }
 
-/// 评论区（M4 楼中楼）：一级评论列表 + 二级回复展开 + 分页。
+/// 评论区（M4 楼中楼）：一级评论列表 + 楼中楼下钻视图。
 ///
 /// 纯渲染：数据与回调由播放窗口传入（hooks 固定在 player_window 顶层固定序列）。
 /// 列表区固定高度内部滚动——评论多时不撑爆窗口、视频区不被无限挤压。
+///
+/// **下钻视图**（PiliPlus/官方客户端同款）：点"查看 N 条回复"→ 整个面板内容
+/// 替换为【← 返回栏 + 根评论置顶 + 回复列表】；回复独立无限滚动懒加载，
+/// 几十上百条的楼不撑爆主列表；返回键随时回到主评论区（主列表数据保留）。
 #[allow(clippy::too_many_arguments)]
 fn comment_section(
     comments: &[CommentItem],
     total: u64,
     error: Option<String>,
-    page: u32,
     loading: bool,
-    on_page: impl Fn(u32) + Clone + 'static,
-    expanded: i64,
-    replies_map: &HashMap<i64, Vec<CommentItem>>,
-    on_toggle_replies: impl Fn(i64) + Clone + 'static,
+    // 无限滚动：接近列表底部时回调（加载下一页）
+    on_load_more: impl Fn() + Clone + 'static,
+    // 排序：0=热度（默认）｜1=时间（最新在前）
+    sort: u32,
+    on_sort: impl Fn(u32) + Clone + 'static,
+    // ===== 楼中楼下钻视图 =====
+    thread_root: Option<&CommentItem>,
+    thread_replies: &[CommentItem],
+    thread_total: u64,
+    thread_is_end: bool,
+    thread_loading: bool,
+    on_open_thread: impl Fn(CommentItem) + Clone + 'static,
+    on_close_thread: impl Fn() + Clone + 'static,
+    on_load_more_replies: impl Fn() + Clone + 'static,
     // 发表评论 / 回复（账号联动）
     comment_input: String,
     send_state: &MutationState<()>,
@@ -4889,7 +5964,26 @@ fn comment_section(
     on_send_reply: impl Fn() + Clone + 'static,
     on_cancel_reply: impl Fn() + Clone + 'static,
 ) -> Element {
-    let pages = ((total + 19) / 20).max(1) as u32;
+    // ===== 下钻视图：某楼的回复详情（覆盖主评论区）=====
+    if let Some(root) = thread_root {
+        return thread_view(
+            root,
+            thread_replies,
+            thread_total,
+            thread_is_end,
+            thread_loading,
+            on_close_thread,
+            on_load_more_replies,
+            reply_target,
+            reply_input,
+            on_reply_typed,
+            on_open_reply,
+            on_send_reply,
+            on_cancel_reply,
+        );
+    }
+
+    // ===== 主评论区 =====
     let title_row = hstack((
         text_block(format!("评论 · {}", fmt_count(total)))
             .font_size(14.0)
@@ -4903,6 +5997,12 @@ fn comment_section(
         } else {
             Element::Empty
         },
+        // 排序切换：热度（默认）/ 时间（官方时序，最新在前）。切换即重置分页重拉
+        hstack((
+            sort_chip("热度", sort == 0, 0, on_sort.clone()),
+            sort_chip("时间", sort == 1, 1, on_sort.clone()),
+        ))
+        .spacing(6.0),
     ))
     .spacing(6.0);
 
@@ -4948,9 +6048,7 @@ fn comment_section(
                 .map(|c| {
                     comment_item(
                         c,
-                        expanded,
-                        replies_map.get(&c.rpid),
-                        on_toggle_replies.clone(),
+                        on_open_thread.clone(),
                         reply_target.clone(),
                         reply_input.clone(),
                         on_reply_typed.clone(),
@@ -4967,48 +6065,162 @@ fn comment_section(
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .into()
     };
-    let list = scroll_viewer(inner)
+    // ScrollViewer 内容根 **必须用 border 包**：WinUI ScrollViewer 内容默认
+    // 期望尺寸宽（unbounded），vstack 即使 Stretch 也拿不到有界宽 → 评论
+    // 正文 wrap 失效、被右缘裁切（用户三连反馈）。border(content)
+    // 在 ScrollViewer 中按 viewport 宽度约束子元素——wrap 才能生效。
+    // **右 16px 边距**：垂直滚动条 ~12px 叠在内容右缘盖字（用户拍图实锤），
+    // 内容区主动右缩，文本行终点永远落在滚动条内侧、互不接触。
+    let inner_shell = border(inner)
+        .padding(Thickness {
+            left: 0.0,
+            top: 0.0,
+            right: 16.0,
+            bottom: 0.0,
+        })
+        .horizontal_alignment(HorizontalAlignment::Stretch);
+    let list = scroll_viewer(inner_shell)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .vertical_alignment(VerticalAlignment::Stretch);
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible);
 
-    let pager: Element = if pages > 1 {
+    // 分页栏废除 → 无限滚动（on_view_changed 提前 300px 触发加载）：底部
+    // 显示"加载中/已到底"轻提示（保持行存在防布局跳变）。
+    let footer: Element = if loading {
         hstack((
-            button("上一页")
-                .subtle()
-                .on_click({
-                    let on_page = on_page.clone();
-                    move || on_page(page.saturating_sub(1).max(1))
-                }),
-            caption(format!("{page}/{pages}")).foreground(TEXT_SECONDARY),
-            button("下一页").subtle().on_click({
-                let on_page = on_page.clone();
-                move || on_page((page + 1).min(pages))
-            }),
+            ProgressRing::indeterminate().width(12.0).height(12.0),
+            caption("加载中…").foreground(TEXT_SECONDARY),
         ))
-        .spacing(8.0)
+        .spacing(6.0)
         .into()
+    } else if comments.len() as u64 >= total && !comments.is_empty() {
+        caption("· 已到底 ·").foreground(TEXT_SECONDARY).into()
     } else {
         Element::Empty
     };
 
+    // 列表区要在"标题/输入/页脚"夹层中填满剩余高度才能真正滚动。不能用
+    // vstack——StackPanel 主轴不拉伸，scroll_viewer 高度=内容高度，长评论时
+    // 整体溢出被外层 STAR 行裁剪，底部被截断（用户反馈"只能显示屏幕高度"）。
+    // 用 Grid [Auto, Auto, STAR, Auto]：列表进 STAR 行 → 高度受限 → 内部滚动。
+    // list 的 on_view_changed 驱动无限滚动（offset+viewport 接近 scrollable）。
+    {
+        let on_load_more = on_load_more.clone();
+        let list = list.on_view_changed(move |offset, scrollable| {
+            // scrollable=可滚动总距离（content-viewport）；offset+450 触到底部
+            if scrollable > 0.0 && offset + 450.0 >= scrollable {
+                on_load_more();
+            }
+        });
+        border(
+            grid((
+                title_row.grid_row(0),
+                top_input.grid_row(1),
+                list.grid_row(2),
+                // footer 是 Element 分支产物：包一层 border（无视觉）获得
+                // 具体类型才能设 grid_row（注释见 side_panel 同款处理）
+                border(footer).grid_row(3),
+            ))
+            .rows([
+                GridLength::Auto,
+                GridLength::Auto,
+                GridLength::STAR,
+                GridLength::Auto,
+            ])
+            .row_spacing(8.0),
+        )
+        .corner_radius(8.0)
+        .background(CARD_BG)
+        .padding(12.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .into()
+    }
+}
+
+/// 按**注释列实际剩余宽度**提前折行（用户要求：固定宽度内永不超过父容器）。
+///
+/// 右列 400 − 容器 padding 12×2 − 头像 32 − 列间距 6 − 滚动条 ~12 ≈ **326px**
+/// 文本域。按视觉宽度（CJK=2、ASCII=1，13px 字 ≈ 6.5px/ASCII、13px/CJK，即
+/// 每行 ≈ 50 ASCII ≈ 25 CJK）软换行——长 URL/英文串在行宽到达前被 `\n`
+/// 强制折断，绝不溢出右缘（WinUI Wrap 对无空格长串不断行的漏洞用本函数
+/// 直接从源头消除）。尊重原始换行（如 B 站评论自带的段落）。
+/// 按 **48 列**折行，留滚动条内侧余量。
+fn soft_wrap_column(text: &str, col_width: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut w = 0usize;
+    for ch in text.chars() {
+        if ch == '\n' {
+            out.push('\n');
+            w = 0;
+            continue;
+        }
+        let cw = if ch as u32 >= 0x2E80 { 2usize } else { 1usize };
+        if w + cw > col_width {
+            out.push('\n');
+            w = 0;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out
+}
+
+/// 当前进程工作集（MB）：路径级内存观测（诊断面板/FPS 行）。
+/// 用 PSAPI GetProcessMemoryInfo——每 1s 采样，查明"内存越用越多"是
+/// 慢涨（泄漏）还是快涨（图片累积/缓冲扩张），先数据后优化。
+fn proc_working_set_mb() -> Option<f64> {
+    use windows::Win32::psapi::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::processthreadsapi::GetCurrentProcess;
+    let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+    unsafe {
+        if GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+        .as_bool()
+            && pmc.WorkingSetSize > 0
+        {
+            return Some(pmc.WorkingSetSize as f64 / (1024.0 * 1024.0));
+        }
+    }
+    None
+}
+
+/// 评论排序切换 chip：选中高亮，点击回调 idx。
+/// 评论排序切换 chip：选中高亮，点击回调 idx。
+fn sort_chip(
+    label: &str,
+    selected: bool,
+    idx: u32,
+    on_select: impl Fn(u32) + Clone + 'static,
+) -> Element {
     border(
-        vstack((title_row, top_input, list, pager)).spacing(8.0),
+        text_block(label)
+            .font_size(12.0)
+            .foreground(if selected { Color { a: 255, r: 0xFF, g: 0xFF, b: 0xFF } } else { TEXT_SECONDARY }),
     )
-    .corner_radius(8.0)
-    .background(CARD_BG)
-    .padding(12.0)
-    .horizontal_alignment(HorizontalAlignment::Stretch)
-    .vertical_alignment(VerticalAlignment::Stretch)
+    .background(if selected {
+        BILI_PINK()
+    } else {
+        Color { a: 40, r: 0xFB, g: 0x72, b: 0x99 }
+    })
+    .corner_radius(5.0)
+    .padding(6.0)
+    .on_tapped({
+        let cb = on_select.clone();
+        move || cb(idx)
+    })
     .into()
 }
 
-/// 单条一级评论（含楼中楼展开区 + "回复"输入框）。
+/// 主评论区单条一级评论：头像 + 昵称 + 正文（可选中复制）+ 元信息 +
+/// 操作行（回复 / 查看 N 条回复下钻）+ 回复输入框。
 #[allow(clippy::too_many_arguments)]
 fn comment_item(
     c: &CommentItem,
-    expanded: i64,
-    replies: Option<&Vec<CommentItem>>,
-    on_toggle: impl Fn(i64) + Clone + 'static,
+    on_open_thread: impl Fn(CommentItem) + Clone + 'static,
     reply_target: Option<(i64, i64, String)>,
     reply_input: String,
     on_reply_typed: impl Fn(String) + Clone + 'static,
@@ -5017,49 +6229,15 @@ fn comment_item(
     on_cancel_reply: impl Fn() + Clone + 'static,
 ) -> Element {
     let rpid = c.rpid;
-    let is_expanded = expanded == rpid;
-    // 楼中楼：一级展开二级回复（二级不嵌套，由独立函数渲染）
-    let replies_section: Element = if is_expanded {
-        match replies {
-            Some(list) if !list.is_empty() => vstack(
-                list.iter()
-                    .map(|r| {
-                        comment_reply_item(
-                            r,
-                            rpid,
-                            reply_target.clone(),
-                            reply_input.clone(),
-                            on_reply_typed.clone(),
-                            on_open_reply.clone(),
-                            on_send_reply.clone(),
-                            on_cancel_reply.clone(),
-                        )
-                    })
-                    .collect::<Vec<Element>>(),
-            )
-            .spacing(4.0)
-            .into(),
-            _ => text_block("暂无更多回复")
-                .font_size(12.0)
-                .foreground(TEXT_SECONDARY)
-                .into(),
-        }
-    } else {
-        Element::Empty
-    };
-    // 楼中楼切换按钮：只有存在回复才显示（"X 条回复"/"收起回复"）。无回复时
+    // 楼中楼下钻入口：只有存在回复才显示（"查看 N 条回复"）。无回复时
     // 只保留右侧"回复"按钮——避免两个"回复"按钮并列混淆（用户反馈）。
-    let toggle_btn: Element = if c.reply_count > 0 {
-        let label = if is_expanded {
-            "收起回复".to_string()
-        } else {
-            format!("{} 条回复", fmt_count(c.reply_count.max(0) as u64))
-        };
-        button(label)
+    let thread_btn: Element = if c.reply_count > 0 {
+        button(format!("💬 查看 {} 条回复", fmt_count(c.reply_count.max(0) as u64)))
             .subtle()
             .on_click({
-                let on_toggle = on_toggle.clone();
-                move || on_toggle(rpid)
+                let on_open = on_open_thread.clone();
+                let item = c.clone();
+                move || on_open(item.clone())
             })
             .into()
     } else {
@@ -5086,47 +6264,229 @@ fn comment_item(
     // 宽不换行、长评论撑到屏幕外/被截断（用户反馈）。
     grid((
         Image::new_with_uri(&c.avatar)
-            .decode_width(96) // 显示 28px，全尺寸解码浪费 100 倍
+            .decode_width(96) // 显示 32px，全尺寸解码浪费 100 倍
             .stretch(Stretch::UniformToFill)
-            .width(28.0)
-            .height(28.0),
+            .width(32.0)
+            .height(32.0),
         vstack((
             text_block(&c.uname)
-                .font_size(12.0)
+                .font_size(13.0)
                 .bold()
                 .foreground(TEXT_PRIMARY),
-            text_block(&c.message)
-                .font_size(12.0)
+            // soft_wrap_column：按右列文本域实际宽度提前换行。列宽节奏：
+            // 440 − padding 24 − 头像 32 − 间距 6 − **滚动条 12+边距 8** ≈ 358px
+            // ≈ 55 ASCII 列（13px 字）。按 54 折行保证行终点落在滚动条内侧。
+            // selectable：WinUI 原生文本选择，选中后 Ctrl+C / 右键"复制"
+            text_block(soft_wrap_column(&c.message, 48))
+                .font_size(13.0)
                 .wrap()
+                .selectable()
                 .foreground(TEXT_PRIMARY),
+            // 元信息行：👍 + 时间（只两个小部件，绝无溢出）
             hstack((
                 caption(format!("👍 {}", fmt_count(c.like.max(0) as u64)))
                     .foreground(TEXT_SECONDARY),
                 caption(fmt_comment_time(c.ctime)).foreground(TEXT_SECONDARY),
-                toggle_btn,
-                button("回复")
-                    .subtle()
-                    .on_click({
-                        let on_open = on_open_reply.clone();
-                        let uname = c.uname.clone();
-                        // 闭包内 clone 局部副本，避免 move 走 uname 导致 FnOnce
-                        move || {
-                            let u = uname.clone();
-                            on_open((rpid, 0, u))
-                        }
-                    }),
             ))
+            .spacing(10.0),
+            // 操作行（第二行）：回复 / 查看回复——**单独一行**。按钮与时间
+            // 挤一行时总宽 > 右列内容宽（WinUI Button 最小宽），整体溢出被
+            // 窗口右缘裁切（用户截图那一竖排悬空"回复"）。拆行后每行宽度
+            // 都远低于列宽，内容必然收缩进父容器。
+            hstack((button("回复").subtle().on_click({
+                let on_open = on_open_reply.clone();
+                let uname = c.uname.clone();
+                // 闭包内 clone 局部副本，避免 move 走 uname 导致 FnOnce
+                move || {
+                    let u = uname.clone();
+                    on_open((rpid, 0, u))
+                }
+            }), thread_btn,))
             .spacing(8.0),
-            replies_section,
             reply_box,
         ))
         .spacing(2.0)
+        // 文本列 Stretch：铺满 STAR 列有界宽 → 内部操作行 grid 的 STAR 才
+        // 是"剩余有限宽"（否则无约束链一路向上，回复按钮被推到列外）
+        .horizontal_alignment(HorizontalAlignment::Stretch)
         .grid_column(1),
     ))
     .columns([GridLength::Auto, GridLength::STAR])
     .column_spacing(6.0)
     .horizontal_alignment(HorizontalAlignment::Stretch)
     .into()
+}
+
+/// ===== 楼中楼下钻视图 =====
+/// 【← 返回栏】+【根评论置顶】+【回复列表无限滚动懒加载】。
+/// 整体覆盖主评论区；返回键随时回到主评论列表（主列表数据保留不重拉）。
+#[allow(clippy::too_many_arguments)]
+fn thread_view(
+    root: &CommentItem,
+    replies: &[CommentItem],
+    total: u64,
+    is_end: bool,
+    loading: bool,
+    on_close: impl Fn() + Clone + 'static,
+    on_load_more: impl Fn() + Clone + 'static,
+    reply_target: Option<(i64, i64, String)>,
+    reply_input: String,
+    on_reply_typed: impl Fn(String) + Clone + 'static,
+    on_open_reply: impl Fn((i64, i64, String)) + Clone + 'static,
+    on_send_reply: impl Fn() + Clone + 'static,
+    on_cancel_reply: impl Fn() + Clone + 'static,
+) -> Element {
+    // 返回栏：← 回主评论区 + 该楼总数
+    let header = hstack((
+        button("← 返回评论")
+            .subtle()
+            .on_click(move || on_close()),
+        text_block(format!(
+            "回复详情 · 共 {} 条",
+            fmt_count(total.max(replies.len() as u64))
+        ))
+        .font_size(14.0)
+        .bold()
+        .foreground(TEXT_PRIMARY),
+    ))
+    .spacing(10.0);
+
+    // 根评论置顶卡片：同 comment_item 的版式，但无下钻入口；
+    // 回复框 root=root.rpid, parent=0（直接回根）
+    let root_rpid = root.rpid;
+    let root_reply_open = reply_target
+        .as_ref()
+        .map(|(r, p, _)| *r == root_rpid && *p == 0)
+        .unwrap_or(false);
+    let root_card = grid((
+        Image::new_with_uri(&root.avatar)
+            .decode_width(96)
+            .stretch(Stretch::UniformToFill)
+            .width(32.0)
+            .height(32.0),
+        vstack((
+            text_block(&root.uname)
+                .font_size(13.0)
+                .bold()
+                .foreground(TEXT_PRIMARY),
+            text_block(soft_wrap_column(&root.message, 48))
+                .font_size(13.0)
+                .wrap()
+                .selectable()
+                .foreground(TEXT_PRIMARY),
+            hstack((
+                caption(format!("👍 {}", fmt_count(root.like.max(0) as u64)))
+                    .foreground(TEXT_SECONDARY),
+                caption(fmt_comment_time(root.ctime)).foreground(TEXT_SECONDARY),
+                button("回复").subtle().on_click({
+                    let on_open = on_open_reply.clone();
+                    let uname = root.uname.clone();
+                    move || {
+                        let u = uname.clone();
+                        on_open((root_rpid, 0, u))
+                    }
+                }),
+            ))
+            .spacing(10.0),
+            if root_reply_open {
+                reply_input_box(
+                    format!("回复 @{}", root.uname),
+                    reply_input.clone(),
+                    on_reply_typed.clone(),
+                    on_send_reply.clone(),
+                    on_cancel_reply.clone(),
+                )
+            } else {
+                Element::Empty
+            },
+        ))
+        .spacing(2.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .grid_column(1),
+    ))
+    .columns([GridLength::Auto, GridLength::STAR])
+    .column_spacing(6.0)
+    .horizontal_alignment(HorizontalAlignment::Stretch);
+
+    // 分隔线（根评论与回复列表之间）
+    let divider: Element = border(Element::Empty)
+        .height(1.0)
+        .background(Color {
+            a: 28,
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+        })
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .into();
+
+    // 回复列表 + 底部状态（加载中 / 已到底）
+    let mut children: Vec<Element> = vec![root_card.into(), divider];
+    if replies.is_empty() && !loading {
+        children.push(
+            text_block(if is_end { "暂无回复" } else { "" })
+                .font_size(13.0)
+                .foreground(TEXT_SECONDARY)
+                .into(),
+        );
+    }
+    for r in replies {
+        children.push(comment_reply_item(
+            r,
+            root_rpid,
+            reply_target.clone(),
+            reply_input.clone(),
+            on_reply_typed.clone(),
+            on_open_reply.clone(),
+            on_send_reply.clone(),
+            on_cancel_reply.clone(),
+        ));
+    }
+    if loading {
+        children.push(
+            hstack((
+                ProgressRing::indeterminate().width(12.0).height(12.0),
+                caption("加载中…").foreground(TEXT_SECONDARY),
+            ))
+            .spacing(6.0)
+            .into(),
+        );
+    } else if is_end && !replies.is_empty() {
+        children.push(caption("· 已到底 ·").foreground(TEXT_SECONDARY).into());
+    }
+
+    let inner_shell = border(vstack(children).spacing(10.0).horizontal_alignment(HorizontalAlignment::Stretch))
+        .padding(Thickness {
+            left: 0.0,
+            top: 0.0,
+            right: 16.0,
+            bottom: 0.0,
+        })
+        .horizontal_alignment(HorizontalAlignment::Stretch);
+    // 无限滚动：滚到底部（提前 450px）→ seq+1 拉下一页回复（懒加载：
+    // 滚到哪加载到哪，几十上百条的楼不再一次全量请求）
+    let list = scroll_viewer(inner_shell)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible);
+    {
+        let list = list.on_view_changed(move |offset, scrollable| {
+            if scrollable > 0.0 && offset + 450.0 >= scrollable {
+                on_load_more();
+            }
+        });
+        border(
+            grid((header.grid_row(0), list.grid_row(1)))
+                .rows([GridLength::Auto, GridLength::STAR])
+                .row_spacing(8.0),
+        )
+        .corner_radius(8.0)
+        .background(CARD_BG)
+        .padding(12.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .into()
+    }
 }
 
 /// 单条二级回复（楼中楼缩进展示；不嵌套）。带"回复"按钮 + 回复框。
@@ -5158,21 +6518,24 @@ fn comment_reply_item(
         Element::Empty
     };
     // 头像列固定（Auto）+ 文本列星号（STAR 有界宽 → message wrap 生效，同上）。
+    // 正文 selectable：可选中复制；soft_wrap 54 列与主评论一致（下钻视图
+    // 全宽展示，不再缩进 36px——楼就是这里的主体列表）
     vstack((
         grid((
             Image::new_with_uri(&r.avatar)
-                .decode_width(96) // 显示 24px，全尺寸解码浪费 100 倍
+                .decode_width(96) // 显示 28px，全尺寸解码浪费 100 倍
                 .stretch(Stretch::UniformToFill)
-                .width(24.0)
-                .height(24.0),
+                .width(28.0)
+                .height(28.0),
             vstack((
                 text_block(&r.uname)
-                    .font_size(11.0)
+                    .font_size(12.0)
                     .bold()
                     .foreground(TEXT_PRIMARY),
-                text_block(&r.message)
-                    .font_size(11.0)
+                text_block(soft_wrap_column(&r.message, 48))
+                    .font_size(12.5)
                     .wrap()
+                    .selectable()
                     .foreground(TEXT_PRIMARY),
                 hstack((
                     caption(format!("👍 {}", fmt_count(r.like.max(0) as u64)))
@@ -5200,7 +6563,7 @@ fn comment_reply_item(
         reply_box,
     ))
     .margin(Thickness {
-        left: 36.0,
+        left: 4.0,
         top: 0.0,
         right: 0.0,
         bottom: 0.0,
@@ -5225,8 +6588,8 @@ fn reply_input_box(
                 move |s: String| on_typed(s)
             })
             .horizontal_alignment(HorizontalAlignment::Stretch),
-        button("发送").on_click(move || on_send()),
-        button("取消").subtle().on_click(move || on_cancel()),
+        button("发送").on_click(on_send),
+        button("取消").subtle().on_click(on_cancel),
     ))
     .spacing(8.0)
     .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -5346,10 +6709,10 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-// ---- 播放进度记忆（%TEMP%\bili-rs\progress.json）----
+// ---- 播放进度记忆（数据目录 progress.json）----
 
 fn progress_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("bili-rs").join("progress.json")
+    crate::storage::data_dir().join("progress.json")
 }
 
 /// 保存播放进度（关闭播放窗口时）
@@ -5391,6 +6754,37 @@ fn load_progress(bvid: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
+// ---- 画质记忆与码率需求（弱网自适应 ABR-lite）----
+
+/// 按 qn 粗估播放码率需求（bps）。B 站 DASH 实际码率随视频源波动，
+/// 此表用于"供给速度 vs 当前画质需求"的自动降档判定，取典型值即可：
+/// 360P≈0.5 / 480P≈1.0 / 720P≈2.0 / 1080P≈3.0 / 1080P60≈4.0 / 4K≈6.0 Mbps。
+fn qn_demand_bps(qn: u64) -> f64 {
+    match qn {
+        120 | 125 | 126 => 6.0 * 1_000_000.0, // 4K / HDR / 杜比
+        112 | 116 => 4.0 * 1_000_000.0,       // 1080P+ / 1080P60
+        80 | 100 => 3.0 * 1_000_000.0,        // 1080P
+        64 => 2.0 * 1_000_000.0,              // 720P
+        32 => 1.0 * 1_000_000.0,              // 480P
+        16 => 0.5 * 1_000_000.0,              // 360P
+        _ => 1.5 * 1_000_000.0,
+    }
+}
+
+fn last_qn_path() -> std::path::PathBuf {
+    crate::storage::data_dir().join("last_qn.txt")
+}
+
+/// 保存上次生效画质（诊断记录：手动切换或自动降档后写入）。
+/// 画质初始选择已改由偏好（playback_pref）驱动，此文件仅留作观测。
+fn save_last_qn(qn: u64) {
+    let path = last_qn_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, qn.to_string());
+}
+
 // ---- FPS 面板共享计数 ----
 static UI_FRAMES: AtomicU64 = AtomicU64::new(0);
 static TICK_US: AtomicU64 = AtomicU64::new(0);
@@ -5403,6 +6797,19 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// 当前 WiFi SSID（网络标识；非 WiFi/无权限返回 None）。
+/// 用户要求"网络名变化 → 自动重新测速评估"：SSID 变化说明网络环境切换
+/// （换 WiFi/热点/恢复），重置 ABR 冷却让画质立即按新网络的实测带宽
+/// 重新评估（est_bps 由 Erika 源实时估算，2s 内跟上新网络）。
+fn current_ssid() -> Option<String> {
+    use windows::Networking::Connectivity::NetworkInformation;
+    let profile = NetworkInformation::GetInternetConnectionProfile().ok()?;
+    let details = profile.WlanConnectionProfileDetails().ok()?;
+    let ssid = details.GetConnectedSsid().ok()?;
+    let s = ssid.to_string_lossy();
+    if s.is_empty() { None } else { Some(s) }
 }
 
 /// 全屏/控制条/渲染尺寸诊断日志（追加写临时文件；每次测试前清空，
@@ -5564,3 +6971,4 @@ const SEEK_LOCK_MS: u64 = 8000;
 /// 最近一次 seek 的时间戳（ms）与目标（ms）。seek 后 shown_pos 据此锁定显示。
 static LAST_SEEK_AT: AtomicU64 = AtomicU64::new(0);
 static LAST_SEEK_TARGET: AtomicU64 = AtomicU64::new(0);
+

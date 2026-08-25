@@ -1,0 +1,706 @@
+warning: erika@0.1.5: cl: 命令行 warning D9025 :正在重写“/MD”(用“/MT”)
+warning: variable does not need to be mutable
+    --> D:\Projects\Erika\crates\erika\src\ffmpeg.rs:1367:13
+     |
+1367 |         let mut open_result = check(open_code, "avcodec_open2");
+     |             ----^^^^^^^^^^^
+     |             |
+     |             help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> D:\Projects\Erika\crates\erika\src\ffmpeg.rs:1578:13
+     |
+1578 |         let mut frame = Frame::alloc(self.time_base)?;
+     |             ----^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> D:\Projects\Erika\crates\erika\src\ffmpeg.rs:2322:13
+     |
+2322 |         let mut frame = Frame::alloc(self.time_base)?;
+     |             ----^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: constant `EMPTY_POSITION` is never used
+ --> D:\Projects\Erika\crates\erika\src\audio\spsc.rs:5:7
+  |
+5 | const EMPTY_POSITION: u64 = u64::MAX;
+  |       ^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `PcmSpscSlot` is never constructed
+  --> D:\Projects\Erika\crates\erika\src\audio\spsc.rs:15:8
+   |
+15 | struct PcmSpscSlot {
+   |        ^^^^^^^^^^^
+
+warning: associated function `empty` is never used
+  --> D:\Projects\Erika\crates\erika\src\audio\spsc.rs:21:8
+   |
+20 | impl PcmSpscSlot {
+   | ---------------- associated function in this implementation
+21 |     fn empty() -> Self {
+   |        ^^^^^
+
+warning: struct `PcmSpscRing` is never constructed
+  --> D:\Projects\Erika\crates\erika\src\audio\spsc.rs:40:19
+   |
+40 | pub(crate) struct PcmSpscRing {
+   |                   ^^^^^^^^^^^
+
+warning: multiple associated items are never used
+   --> D:\Projects\Erika\crates\erika\src\audio\spsc.rs:57:19
+    |
+ 56 | impl PcmSpscRing {
+    | ---------------- associated items in this implementation
+ 57 |     pub(crate) fn new(capacity_frames: usize, channels: usize) -> Option<Self> {
+    |                   ^^^
+...
+ 86 |     pub(crate) fn channels(&self) -> usize {
+    |                   ^^^^^^^^
+...
+ 90 |     pub(crate) fn read_position(&self) -> u64 {
+    |                   ^^^^^^^^^^^^^
+...
+ 94 |     pub(crate) fn push_interleaved(
+    |                   ^^^^^^^^^^^^^^^^
+...
+160 |     pub(crate) fn read_interleaved(&self, output: &mut [f32]) -> usize {
+    |                   ^^^^^^^^^^^^^^^^
+...
+219 |     pub(crate) fn clear(&self) {
+    |                   ^^^^^
+...
+227 |     pub(crate) fn set_volume(&self, volume: f32) {
+    |                   ^^^^^^^^^^
+...
+236 |     pub(crate) fn snap_volume(&self, volume: f32) {
+    |                   ^^^^^^^^^^^
+...
+242 |     pub(crate) fn stats(&self) -> AudioRingBufferStats {
+    |                   ^^^^^
+
+warning: method `superseded_open_error` is never used
+    --> D:\Projects\Erika\crates\erika\src\core.rs:1806:8
+     |
+1054 | impl Player {
+     | ----------- method in this implementation
+...
+1806 |     fn superseded_open_error(&self) -> PlayerError {
+     |        ^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `timestamp_to_microseconds` is never used
+    --> D:\Projects\Erika\crates\erika\src\ffmpeg.rs:4762:4
+     |
+4762 | fn timestamp_to_microseconds(timestamp: PacketTimestamp) -> i64 {
+     |    ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: enum `MediaCodecSeekRoute` is never used
+   --> D:\Projects\Erika\crates\erika\src\playback.rs:675:6
+    |
+675 | enum MediaCodecSeekRoute {
+    |      ^^^^^^^^^^^^^^^^^^^
+
+warning: methods `decoder_config` and `as_str` are never used
+   --> D:\Projects\Erika\crates\erika\src\playback.rs:681:8
+    |
+680 | impl MediaCodecSeekRoute {
+    | ------------------------ methods in this implementation
+681 |     fn decoder_config(self) -> DecoderConfig {
+    |        ^^^^^^^^^^^^^^
+...
+688 |     fn as_str(self) -> &'static str {
+    |        ^^^^^^
+
+warning: method `selected_video_codec` is never used
+    --> D:\Projects\Erika\crates\erika\src\playback.rs:1289:8
+     |
+ 820 | impl PlaybackSession {
+     | -------------------- method in this implementation
+...
+1289 |     fn selected_video_codec(&self) -> Option<String> {
+     |        ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `mediacodec_seek_route` is never used
+    --> D:\Projects\Erika\crates\erika\src\playback.rs:5614:4
+     |
+5614 | fn mediacodec_seek_route(
+     |    ^^^^^^^^^^^^^^^^^^^^^
+
+warning: variant `SharedHandle` is never constructed
+   --> D:\Projects\Erika\crates\erika\src\renderer\d3d11.rs:617:5
+    |
+615 | enum D3d11VideoImportMode {
+    |      -------------------- variant in this enum
+616 |     DirectDecoderDevice,
+617 |     SharedHandle,
+    |     ^^^^^^^^^^^^
+    |
+    = note: `D3d11VideoImportMode` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: associated function `from_frame` is never used
+  --> D:\Projects\Erika\crates\erika\src\renderer\frame.rs:32:8
+   |
+31 | impl VideoFrameDescriptor {
+   | ------------------------- associated function in this implementation
+32 |     fn from_frame(frame: &Frame) -> Self {
+   |        ^^^^^^^^^^
+
+warning: `erika` (lib) generated 16 warnings (run `cargo fix --lib -p erika` to apply 3 suggestions)
+    Checking bili-rs v0.1.0 (D:\Projects\bili-rs)
+error[E0425]: cannot find function `group` in this scope
+    --> src\app.rs:1034:51
+     |
+1034 |             let search_page_el: Element = vstack((group(vec![ui::search::search_ui(
+     |                                                   ^^^^^ not found in this scope
+
+error[E0425]: cannot find function `group` in this scope
+    --> src\app.rs:1298:26
+     |
+1298 |     Route::Me => vstack((group(vec![ui::me::me_ui(
+     |                          ^^^^^ not found in this scope
+
+error[E0425]: cannot find function `group` in this scope
+    --> src\app.rs:1381:36
+     |
+1381 |         Route::Settings => vstack((group(vec![ui::settings::settings_ui(
+     |                                    ^^^^^ not found in this scope
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\live_window.rs:1142:24
+     |
+1142 |             video_area.grid_row(1),
+     |                        ^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |         pub enum Element {
+     |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:2479:14
+     |
+2347 | /             player_area(
+2348 | |                 cx,
+2349 | |                 player.clone(),
+2350 | |                 (play_state.0.clone(), set_play.clone()),
+...    |
+2479 | |             .grid_row(0),
+     | |             -^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     | |_____________|
+     |
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |           pub enum Element {
+     |           ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:2480:24
+     |
+2480 |             action_bar.grid_row(1),
+     |                        ^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |         pub enum Element {
+     |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:2482:18
+     |
+2481 | /             popup_layer
+2482 | |                 .grid_row(0)
+     | |                 -^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     | |_________________|
+     |
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |           pub enum Element {
+     |           ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_column` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:2589:10
+     |
+2489 | /         side_panel(
+2490 | |             active_tab.0,
+2491 | |             {
+2492 | |                 let set_tab = active_tab.1.clone();
+...    |
+2589 | |         .grid_column(1),
+     | |_________-^^^^^^^^^^^
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |           pub enum Element {
+     |           ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `horizontal_alignment` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:2626:10
+     |
+2625 |       let corner: Element = fps_overlay
+     |  ___________________________-
+2626 | |         .horizontal_alignment(HorizontalAlignment::Right)
+     | |         -^^^^^^^^^^^^^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     | |_________|
+     |
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |           pub enum Element {
+     |           ---------------- doesn't satisfy `_: LayoutExt` or `_: Layout`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `windows_reactor::Element: windows_reactor::LayoutExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `&windows_reactor::Element: windows_reactor::LayoutExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `&mut windows_reactor::Element: windows_reactor::LayoutExt`
+
+error[E0599]: the method `horizontal_alignment` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:3459:14
+     |
+3458 | /         control_bar_element
+3459 | |             .horizontal_alignment(HorizontalAlignment::Stretch)
+     | |             -^^^^^^^^^^^^^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     | |_____________|
+     |
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |           pub enum Element {
+     |           ---------------- doesn't satisfy `_: LayoutExt` or `_: Layout`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `windows_reactor::Element: windows_reactor::LayoutExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `&windows_reactor::Element: windows_reactor::LayoutExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `&mut windows_reactor::Element: windows_reactor::LayoutExt`
+
+error[E0599]: the method `horizontal_alignment` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:3462:14
+     |
+3461 | /         diag_float
+3462 | |             .horizontal_alignment(HorizontalAlignment::Left)
+     | |             -^^^^^^^^^^^^^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     | |_____________|
+     |
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |           pub enum Element {
+     |           ---------------- doesn't satisfy `_: LayoutExt` or `_: Layout`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `windows_reactor::Element: windows_reactor::LayoutExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `&windows_reactor::Element: windows_reactor::LayoutExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `&mut windows_reactor::Element: windows_reactor::LayoutExt`
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:3911:22
+     |
+3910 | /                 buffered_bar
+3911 | |                     .grid_row(0)
+     | |                     -^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     | |_____________________|
+     |
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |           pub enum Element {
+     |           ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:3914:22
+     |
+3913 | /                 slider_elem
+3914 | |                     .grid_row(0)
+     | |                     -^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     | |_____________________|
+     |
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |           pub enum Element {
+     |           ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:3917:22
+     |
+3916 | /                 drag_tip
+3917 | |                     .grid_row(0)
+     | |                     -^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     | |_____________________|
+     |
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |           pub enum Element {
+     |           ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `vertical_alignment` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:4900:14
+     |
+4899 | /         fav_popup_content
+4900 | |             .vertical_alignment(VerticalAlignment::Bottom)
+     | |             -^^^^^^^^^^^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     | |_____________|
+     |
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |           pub enum Element {
+     |           ---------------- doesn't satisfy `_: LayoutExt` or `_: Layout`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `windows_reactor::Element: windows_reactor::LayoutExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `&windows_reactor::Element: windows_reactor::LayoutExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `&mut windows_reactor::Element: windows_reactor::LayoutExt`
+
+error[E0599]: the method `vertical_alignment` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:4916:14
+     |
+4915 | /         share_popup_content
+4916 | |             .vertical_alignment(VerticalAlignment::Bottom)
+     | |             -^^^^^^^^^^^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     | |_____________|
+     |
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |           pub enum Element {
+     |           ---------------- doesn't satisfy `_: LayoutExt` or `_: Layout`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `windows_reactor::Element: windows_reactor::LayoutExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `&windows_reactor::Element: windows_reactor::LayoutExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::Layout`
+             which is required by `&mut windows_reactor::Element: windows_reactor::LayoutExt`
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:5310:17
+     |
+5310 |         content.grid_row(1),
+     |                 ^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |         pub enum Element {
+     |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\player_window.rs:5470:19
+     |
+5470 |             pager.grid_row(3),
+     |                   ^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |         pub enum Element {
+     |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: no method named `on_pointer_wheel` found for struct `windows_reactor::StackPanel` in the current scope
+   --> src\ui\home.rs:207:10
+    |
+199 |       let inner = vstack((content,))
+    |  _________________-
+200 | |         .spacing(0.0)
+201 | |         .background(Color {
+202 | |             a: 0,
+...   |
+206 | |         })
+207 | |         .on_pointer_wheel({
+    | |_________-^^^^^^^^^^^^^^^^
+    |
+help: there is a method `on_pointer_moved` with a similar name
+    |
+207 -         .on_pointer_wheel({
+207 +         .on_pointer_moved({
+    |
+
+error[E0599]: no method named `is_hit_test_visible` found for struct `windows_reactor::Border` in the current scope
+   --> src\ui\home.rs:288:6
+    |
+271 |       let pull_floating: Element = border(pull_content)
+    |  __________________________________-
+272 | |     .background(Color {
+273 | |         a: 200,
+274 | |         r: 0x16,
+...   |
+287 | |     .with_opacity_transition(Duration::from_millis(180))
+288 | |     .is_hit_test_visible(false)
+    | |     -^^^^^^^^^^^^^^^^^^^ method not found in `windows_reactor::Border`
+    | |_____|
+    |
+
+error[E0599]: the method `grid_column` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+   --> src\ui\home.rs:314:21
+    |
+314 |         pull_scroll.grid_column(0).grid_row(0),
+    |                     ^^^^^^^^^^^
+    |
+   ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+    |
+165 |         pub enum Element {
+    |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+    |
+    = note: the following trait bounds were not satisfied:
+            `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+            `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+            `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+   --> src\ui\me.rs:535:22
+    |
+535 |                 card.grid_row((i / cols) as i32)
+    |                      ^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+    |
+   ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+    |
+165 |         pub enum Element {
+    |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+    |
+    = note: the following trait bounds were not satisfied:
+            `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+            `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+            `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_column` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+   --> src\ui\me.rs:632:19
+    |
+632 |             cover.grid_column(0).grid_row(0),
+    |                   ^^^^^^^^^^^
+    |
+   ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+    |
+165 |         pub enum Element {
+    |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+    |
+    = note: the following trait bounds were not satisfied:
+            `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+            `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+            `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+   --> src\ui\search.rs:254:69
+    |
+254 |                 pager_bar(page as usize, total_pages, on_goto_page).grid_row(0),
+    |                                                                     ^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+    |
+   ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+    |
+165 |         pub enum Element {
+    |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+    |
+    = note: the following trait bounds were not satisfied:
+            `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+            `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+            `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+   --> src\ui\search.rs:579:25
+    |
+579 |         .map(|(i, c)| c.grid_row((i / COLS) as i32).grid_column((i % COLS) as i32))
+    |                         ^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+    |
+   ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+    |
+165 |         pub enum Element {
+    |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+    |
+    = note: the following trait bounds were not satisfied:
+            `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+            `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+            `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_column` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\ui\search.rs:1151:14
+     |
+1151 |         body.grid_column(0),
+     |              ^^^^^^^^^^^
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |         pub enum Element {
+     |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_column` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\ui\search.rs:1227:29
+     |
+1227 |             grid((col(left).grid_column(0), col(right).grid_column(1)))
+     |                             ^^^^^^^^^^^
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |         pub enum Element {
+     |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_column` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+    --> src\ui\search.rs:1227:56
+     |
+1227 |             grid((col(left).grid_column(0), col(right).grid_column(1)))
+     |                                                        ^^^^^^^^^^^
+     |
+    ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+     |
+ 165 |         pub enum Element {
+     |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+     |
+     = note: the following trait bounds were not satisfied:
+             `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+             `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+             `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+             which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+error[E0599]: the method `grid_row` exists for enum `windows_reactor::Element`, but its trait bounds were not satisfied
+   --> src\up_window.rs:309:22
+    |
+309 |                 card.grid_row((i / cols) as i32)
+    |                      ^^^^^^^^ method cannot be called on `windows_reactor::Element` due to unsatisfied trait bounds
+    |
+   ::: D:\Projects\windows-rs\crates\libs\reactor\src\element.rs:165:9
+    |
+165 |         pub enum Element {
+    |         ---------------- doesn't satisfy `_: GridChildExt` or `_: GridChild`
+    |
+    = note: the following trait bounds were not satisfied:
+            `windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `windows_reactor::Element: windows_reactor::GridChildExt`
+            `&windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `&windows_reactor::Element: windows_reactor::GridChildExt`
+            `&mut windows_reactor::Element: windows_reactor::element::capability::GridChild`
+            which is required by `&mut windows_reactor::Element: windows_reactor::GridChildExt`
+
+Some errors have detailed explanations: E0425, E0599.
+For more information about an error, try `rustc --explain E0425`.
+error: could not compile `bili-rs` (bin "bili-rs") due to 29 previous errors

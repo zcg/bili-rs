@@ -11,6 +11,7 @@ pub mod auth;
 pub mod comment;
 pub mod fav;
 pub mod live;
+pub mod up;
 pub mod video;
 
 pub struct Service {

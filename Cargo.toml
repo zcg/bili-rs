@@ -12,7 +12,11 @@ windows = { path = "D:/Projects/windows-rs/crates/libs/windows", features = [
     "dxgi",
     "minwindef",
     "processenv",
+    "processthreadsapi",
+    "psapi",
     "winnt",
+    "dwrite",
+    "Networking_Connectivity",
 ] }
 windows-core = { path = "D:/Projects/windows-rs/crates/libs/core" }
 windows-threading = { path = "D:/Projects/windows-rs/crates/libs/threading" }
@@ -39,6 +43,23 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # libass 字幕渲染栈：需先 `cargo run -p xtask -- deps build --all` 构建
 # libass/harfbuzz/freetype/fribidi 四个 native 库，再开启 libass feature。
 erika = { path = "D:/Projects/Erika/crates/erika", default-features = false, features = ["libass"] }
+
+# --- 全局内存分配器：mimalloc v3.5.0 ---
+# 替换默认 Windows 堆：多线程吞吐更高、碎片更少；config 特性暴露全部
+# 调优旋钮（purge/collect 行为，见 main.rs::init_allocator），extended 提供
+# ProcessInfo/StatsJson 内存观测。
+# secure = MI_SECURE=4：堆利用加固（地址随机化 + free list 指针加密 +
+# 页尾 guard 页越界即崩 + 元数据损坏 abort）。进程内有大量解析不可信
+# 网络数据的 C 库（libass 字幕/freetype/harfbuzz 内嵌字体/FFmpeg 流），
+# 这是它们的真实攻击面；代价约为分配性能 -10%，guard 页占 commit 不占
+# 物理内存。详见 main.rs 注释。
+# 注：不开 win_direct_tls——它编译掉 malloc 快速路径里一个可完美预测的
+# 兜底分支，收益 <1%；代价是若 mimalloc 初始化时 TlsAlloc 槽位已用超 64 个
+# （安全软件注入的钩子 DLL 可能更早占用），分配器直接初始化失败。上游已弃用。
+better_mimalloc_rs = { path = "D:/Projects/better_mimalloc_rs", features = [
+    "config",
+    "secure",
+] }
 jiff = "0.2.35"
 
 [build-dependencies]
