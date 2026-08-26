@@ -580,28 +580,33 @@ fn feed_card(
         .horizontal_alignment(HorizontalAlignment::Right)
         .vertical_alignment(VerticalAlignment::Bottom),
         // 播放浮层（hover 显示：粉色圆环 + 白三角，居中）
-        border(
-            text_block("▶")
-                .font_size(16.0)
-                .foreground(white)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center),
-        )
-        .background(Color {
-            a: 110,
-            r: 0xFB,
-            g: 0x72,
-            b: 0x99,
-        })
-        .border_brush(BILI_PINK())
-        .border_thickness(Thickness::uniform(2.0))
-        .corner_radius(24.0)
-        .width(48.0)
-        .height(48.0)
-        .opacity(if hovered { 1.0 } else { 0.0 })
-        .with_opacity_transition(Duration::from_millis(150))
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center),
+        // ⚠️ 用条件渲染而非 opacity 切换——opacity+transition 在虚拟化
+        // 滚动时视觉状态不跟着重渲染走（所有卡都显示 hover 态的根因）
+        if hovered {
+            border(
+                text_block("▶")
+                    .font_size(16.0)
+                    .foreground(white)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center),
+            )
+            .background(Color {
+                a: 110,
+                r: 0xFB,
+                g: 0x72,
+                b: 0x99,
+            })
+            .border_brush(BILI_PINK())
+            .border_thickness(Thickness::uniform(2.0))
+            .corner_radius(24.0)
+            .width(48.0)
+            .height(48.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into()
+        } else {
+            Element::Empty
+        }
     ))
     .horizontal_alignment(HorizontalAlignment::Stretch)
     .into();
@@ -642,7 +647,9 @@ fn feed_card(
     )
     .corner_radius(8.0)
     .background(CARD_BG)
-    .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
+    // hover 效果只改标题色（border 固定色不做条件切换——reconciler
+    // 对同 key 元素的 brush 更新在虚拟化滚动时不可靠）
+    .border_brush(CARD_BORDER)
     .border_thickness(Thickness::uniform(1.0))
     .on_tapped(tapped)
     .on_pointer_entered(entered)
