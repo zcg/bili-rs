@@ -77,22 +77,32 @@ pub fn feed_page(fresh_idx: u32, fetch_row: u32, is_refresh: bool) -> Result<Vec
 pub fn feed_index_app_raw(idx: u64, pull: bool) -> Result<serde_json::Value, String> {
     let service = Service::get();
     service.block_on(async move {
-        service
+        let result = service
             .client()
             .video()
             .feed_index_app(bpi_rs::video::VideoFeedIndexAppParams::new(idx, pull))
-            .await
-            .map_err(|e| e.to_string())
+            .await;
+        match &result {
+            Ok(v) => crate::diag(format!(
+                "[app-feed] OK keys={:?} items={}",
+                v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
+                v["items"].as_array().map(|a| a.len()).unwrap_or(0),
+            )),
+            Err(e) => crate::diag(format!("[app-feed] ERR: {e}")),
+        }
+        result.map_err(|e| e.to_string())
     })
 }
 
 /// APP 推荐流卡片 → FeedItem。app 接口只给 aid（param），本地转 bvid；
-/// 播放量接口不给数字（cover_left_text1 文本放 reason 展示）。
+/// 播放量/弹幕是文本格式（"7.8万"/"545"），放 reason 展示。
 pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
     let mut out = Vec::new();
-    let Some(items) = payload["data"]["items"].as_array() else {
+    let Some(items) = payload["items"].as_array() else {
+        crate::diag("[sb-app] items 不存在");
         return out;
     };
+    crate::diag(format!("[sb-app] APP 推荐流返回 {} 条", items.len()));
     for it in items {
         if it["goto"].as_str() != Some("av") {
             continue;
@@ -116,16 +126,18 @@ pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
             duration_secs: player_args["duration"].as_u64().unwrap_or(0),
             up_name: it["args"]["up_name"]
                 .as_str()
-                .or_else(|| player_args["author"].as_str())
+                .or_else(|| it["desc"].as_str())
                 .unwrap_or_default()
                 .to_string(),
             view: 0,
-            danmaku: player_args["danmaku"].as_u64().unwrap_or(0),
-            reason: it["cover_left_text1"]
+            danmaku: 0,
+            // APP 接口字段名是 cover_left_text_1（播放量文本）
+            reason: it["cover_left_text_1"]
                 .as_str()
-                .map(|s| format!("APP·{s}")),
+                .map(|s| format!("APP·{s}播放")),
         });
     }
+    crate::diag(format!("[sb-app] 解析出 {} 个视频卡片", out.len()));
     out
 }
 

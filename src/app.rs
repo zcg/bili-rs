@@ -387,12 +387,21 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 let fetched: std::result::Result<Vec<FeedItem>, String> = if is_first {
                     let mut acc = Vec::new();
                     let mut fatal = None;
-                    for page in 0..HOME_FIRST_PAGES {
-                        match service::video::feed_page(1 + page * 12, 1, is_refresh) {
-                            Ok(mut l) => acc.append(&mut l),
-                            Err(e) => {
-                                fatal = Some(e);
-                                break;
+                    if crate::feed_mode::mode_u8() == 1 {
+                        // APP 接口：单次请求返回 8-10 条，首屏只调一次
+                        // （循环多次会触发限频导致空响应）
+                        match service::video::feed_page(1, 1, is_refresh) {
+                            Ok(l) => acc = l,
+                            Err(e) => fatal = Some(e),
+                        }
+                    } else {
+                        for page in 0..HOME_FIRST_PAGES {
+                            match service::video::feed_page(1 + page * 12, 1, is_refresh) {
+                                Ok(mut l) => acc.append(&mut l),
+                                Err(e) => {
+                                    fatal = Some(e);
+                                    break;
+                                }
                             }
                         }
                     }
