@@ -61,7 +61,7 @@ pub fn open_up_window(mid: u64) {
             h.close();
         }
     });
-    let is_self = crate::service::auth::my_mid() == Some(mid);
+    let is_self = crate::service::auth::my_mid_cached() == Some(mid);
     let saved = crate::cdn::backdrop_name();
     let mut window = ReactorWindow::new()
         .title(if is_self { "我的空间" } else { "UP 主空间" })
@@ -481,7 +481,7 @@ pub fn up_space_view(
     let is_end_val = is_end.borrow().load(Ordering::Relaxed);
     let err = error.borrow().lock().unwrap().clone();
     let loading = matches!(&load_mutation, MutationState::Loading);
-    let is_self = crate::service::auth::my_mid() == Some(mid);
+    let is_self = crate::service::auth::my_mid_cached() == Some(mid);
     let logged_in = crate::service::auth::is_logged_in();
     let followed_now = followed_override
         .0

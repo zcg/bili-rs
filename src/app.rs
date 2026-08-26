@@ -938,8 +938,16 @@ pub fn app(cx: &mut RenderCx) -> Element {
     // 时 enabled=false：effects 空转、渲染为空——hooks 不能按路由条件调用
     // （槽位按全局顺序索引，条件调用 = "hook called in different order" 闪退）。
     let on_me_route = route.0.clone() == Route::Me;
+    // 进 Me 页 → 后台确保 my_mid 缓存已填充（不在渲染路径做网络调用）
+    cx.use_effect(on_me_route, {
+        move || {
+            if on_me_route {
+                crate::service::auth::ensure_my_mid();
+            }
+        }
+    });
     let space_mid = if on_me_route {
-        crate::service::auth::my_mid().unwrap_or(0)
+        crate::service::auth::my_mid_cached().unwrap_or(0)
     } else {
         0
     };

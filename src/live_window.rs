@@ -663,16 +663,19 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         }
     });
 
-    // 窗口关闭（组件卸载）→ 立即停播
+    // 窗口关闭（组件卸载）→ 立即停播 + **take() 释放 Player**
+    // （照抄 player_window 1300-1304 的修复：只 stop 不 take 会因
+    // timer/on_rendering 闭包仍持 Rc 导致 Erika runtime 滞留不释放）
     cx.use_effect_with_cleanup((), {
         let player = player.clone();
         move || {
             Some(move || {
-                crate::diag("[live_window] cleanup 执行：stop 播放器");
+                crate::diag("[live_window] cleanup 执行：stop + take 播放器");
                 let mut guard = player.borrow_mut();
                 if let Some(p) = guard.as_mut() {
                     p.stop();
                 }
+                *guard = None;
             })
         }
     });

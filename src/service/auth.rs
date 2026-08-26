@@ -307,18 +307,23 @@ pub struct LoginUser {
 /// 当前登录用户 mid 缓存（nav 接口结果；logout 清空）。
 static MY_MID: OnceLock<Mutex<Option<u64>>> = OnceLock::new();
 
-/// 当前登录用户 mid（nav 结果缓存；未登录/未拉到 → None）。
-/// up_window 判"自己的空间"用它——me 页登录后已拉过 nav，通常零开销命中。
-pub fn my_mid() -> Option<u64> {
-    if let Some(mid) = *MY_MID.get_or_init(|| Mutex::new(None)).lock().unwrap() {
-        return Some(mid);
+/// 当前登录用户 mid——**只读缓存，绝不发起网络请求**。
+/// 渲染路径安全（up_space_view 每帧调用）。
+/// 缓存未命中返回 None；真正的 nav 拉取由 `ensure_my_mid()` 在后台 effect 里做。
+pub fn my_mid_cached() -> Option<u64> {
+    *MY_MID.get_or_init(|| Mutex::new(None)).lock().unwrap()
+}
+
+/// 后台确保 mid 缓存已填充（effect 调用，不在渲染路径）
+pub fn ensure_my_mid() {
+    if my_mid_cached().is_some() {
+        return;
     }
     match nav() {
         Ok(Some(u)) if u.mid != 0 => {
             *MY_MID.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(u.mid);
-            Some(u.mid)
         }
-        _ => None,
+        _ => {}
     }
 }
 

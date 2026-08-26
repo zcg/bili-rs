@@ -221,9 +221,11 @@ fn main() -> windows_core::Result<()> {
     // Service 启动即从数据目录读 cookie/access_token 注入客户端；若先 init
     // 后迁移，迁移首启会话会以游客态运行（凭据已迁到新路径但没被读到）。
     storage::init();
-    // 主题：强调色 + 全局字体（设置页可调，先加载后渲染）
+    // 主题：强调色（设置页可调，先加载后渲染）
     theme::load_accent();
-    theme::load_font();
+    // 偏好画质/音质（OnceLock 内存缓存，渲染路径零 I/O）
+    playback_pref::load_from_disk();
+    audio_pref::load_from_disk();
     // 空降助手（SponsorBlock）设置
     sponsorblock::load();
     // 首页推荐模式（web/APP）

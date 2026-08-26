@@ -8,6 +8,7 @@
 //! 持久化到应用数据目录（storage::data_dir），播放窗口独立线程直接读文件。
 
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 /// B 站画质代号（qn）。AUTO 仅作内部占位——设置页均为具体 qn。
 pub const QN_4K: u64 = 120;
@@ -37,17 +38,31 @@ fn config_path() -> PathBuf {
     crate::storage::data_dir().join("playback_pref.json")
 }
 
-/// 读取偏好画质（文件缺失/损坏回退默认 1080P）
+static PREF: OnceLock<Mutex<u64>> = OnceLock::new();
+
+fn pref_cell() -> &'static Mutex<u64> {
+    PREF.get_or_init(|| Mutex::new(DEFAULT_QN))
+}
+
+/// 读取偏好画质（启动时 load() 填充；渲染路径零 I/O）
 pub fn load() -> u64 {
-    std::fs::read_to_string(config_path())
+    *pref_cell().lock().unwrap()
+}
+
+/// 启动时从磁盘加载（main 调用一次）
+pub fn load_from_disk() {
+    if let Some(qn) = std::fs::read_to_string(config_path())
         .ok()
         .and_then(|s| serde_json::from_str::<u64>(&s).ok())
         .filter(|q| OPTIONS.iter().any(|(v, _)| v == q))
-        .unwrap_or(DEFAULT_QN)
+    {
+        *pref_cell().lock().unwrap() = qn;
+    }
 }
 
-/// 保存偏好画质
+/// 保存偏好画质（同步写内存 + 落盘）
 pub fn save(qn: u64) {
+    *pref_cell().lock().unwrap() = qn;
     if let Ok(json) = serde_json::to_string(&qn) {
         let _ = std::fs::write(config_path(), json);
     }

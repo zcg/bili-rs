@@ -132,8 +132,8 @@ impl Player {
         let player_config = PlayerConfig {
             // 帧队列容量：硬解下 30 只是 GPU 纹理引用（无害）；软解下每帧
             // 是 CPU NV12（1080p≈3MB），30 帧≈90MB 太大，降到 8 帧（≈24MB）。
-            video_frame_queue_capacity: 30,
-            audio_frame_queue_capacity: 30,
+            video_frame_queue_capacity: 8,
+            audio_frame_queue_capacity: 16,
             playback: erika::playback::PlaybackSessionConfig {
                 timing: erika::playback::PlaybackTimingConfig {
                     audio_lead_time: Duration::from_millis(1500),

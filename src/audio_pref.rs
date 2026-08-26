@@ -4,6 +4,7 @@
 //! 持久化到应用数据目录。
 
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 /// B 站音质代号（quality）
 pub const AQ_HIRES: u64 = 30251; // Hi-Res 无损
@@ -27,17 +28,31 @@ fn config_path() -> PathBuf {
     crate::storage::data_dir().join("audio_pref.json")
 }
 
-/// 读取偏好音质（文件缺失/损坏回退默认高码率）
+static AQ: std::sync::OnceLock<std::sync::Mutex<u64>> = std::sync::OnceLock::new();
+
+fn aq_cell() -> &'static std::sync::Mutex<u64> {
+    AQ.get_or_init(|| std::sync::Mutex::new(DEFAULT_AQ))
+}
+
+/// 读取偏好音质（启动时 load_from_disk 填充；渲染路径零 I/O）
 pub fn load() -> u64 {
-    std::fs::read_to_string(config_path())
+    *aq_cell().lock().unwrap()
+}
+
+/// 启动时从磁盘加载
+pub fn load_from_disk() {
+    if let Some(aq) = std::fs::read_to_string(config_path())
         .ok()
         .and_then(|s| serde_json::from_str::<u64>(&s).ok())
         .filter(|q| OPTIONS.iter().any(|(v, _)| v == q))
-        .unwrap_or(DEFAULT_AQ)
+    {
+        *aq_cell().lock().unwrap() = aq;
+    }
 }
 
-/// 保存偏好音质
+/// 保存偏好音质（同步写内存 + 落盘）
 pub fn save(aq: u64) {
+    *aq_cell().lock().unwrap() = aq;
     if let Ok(json) = serde_json::to_string(&aq) {
         let _ = std::fs::write(config_path(), json);
     }
