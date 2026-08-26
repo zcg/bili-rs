@@ -1,6 +1,6 @@
 //! 视频服务：首页推荐流分页 + 视频详情
 
-use std::sync::OnceLock;
+use std::sync::{OnceLock, Mutex};
 use std::time::{Duration, Instant};
 
 use bpi_rs::danmaku::danmaku_xml::DanmakuXmlListParams;
@@ -34,6 +34,16 @@ const SPEED_TEST_CID: u64 = 196_018_899;
 /// 分页约定（bpi-rs）：`fresh_idx` 每次 +12（与 page_size 相同），
 /// `fetch_row` 每次 +1。首页 fresh_idx=1, fetch_row=1。
 pub fn feed_page(fresh_idx: u32, fetch_row: u32) -> Result<Vec<FeedItem>, String> {
+    // 推荐模式：app 接口走独立通道（idx 单调游标；web 的 fresh_idx/fetch_row
+    // 语义不适用，直接把页号映射进 idx——单调即可拉到新内容）
+    if crate::feed_mode::mode_u8() == 1 {
+        let payload = feed_index_app_raw(fresh_idx as u64 * 1000, false)?;
+        let items = app_feed_items(&payload);
+        if items.is_empty() {
+            return Err("APP 推荐流为空".to_string());
+        }
+        return Ok(items);
+    }
     let service = Service::get();
     service.block_on(async {
         let params = VideoHomepageRecommendationsParams::new()
@@ -57,6 +67,77 @@ pub fn feed_page(fresh_idx: u32, fetch_row: u32) -> Result<Vec<FeedItem>, String
             .map(FeedItem::from)
             .collect())
     })
+}
+
+/// 获取 APP 端首页推荐流（返回原始 JSON；调用方解析为 FeedItem）。
+pub fn feed_index_app_raw(idx: u64, pull: bool) -> Result<serde_json::Value, String> {
+    let service = Service::get();
+    service.block_on(async move {
+        service
+            .client()
+            .video()
+            .feed_index_app(bpi_rs::video::VideoFeedIndexAppParams::new(idx, pull))
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// APP 推荐流卡片 → FeedItem。app 接口只给 aid（param），本地转 bvid；
+/// 播放量接口不给数字（cover_left_text1 文本放 reason 展示）。
+pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
+    let mut out = Vec::new();
+    let Some(items) = payload["data"]["items"].as_array() else {
+        return out;
+    };
+    for it in items {
+        if it["goto"].as_str() != Some("av") {
+            continue;
+        }
+        let Some(aid) = it["param"].as_str().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let player_args = &it["player_args"];
+        out.push(FeedItem {
+            bvid: aid_to_bvid(aid),
+            title: player_args["title"]
+                .as_str()
+                .or_else(|| it["title"].as_str())
+                .unwrap_or_default()
+                .to_string(),
+            cover: it["cover"]
+                .as_str()
+                .or_else(|| player_args["pic"].as_str())
+                .unwrap_or_default()
+                .replacen("http://", "https://", 1),
+            duration_secs: player_args["duration"].as_u64().unwrap_or(0),
+            up_name: it["args"]["up_name"]
+                .as_str()
+                .or_else(|| player_args["author"].as_str())
+                .unwrap_or_default()
+                .to_string(),
+            view: 0,
+            danmaku: player_args["danmaku"].as_u64().unwrap_or(0),
+            reason: it["cover_left_text1"]
+                .as_str()
+                .map(|s| format!("APP·{s}")),
+        });
+    }
+    out
+}
+
+/// aid → BV 号（bilibili-API-collect 标准算法）
+fn aid_to_bvid(mut aid: u64) -> String {
+    const XOR_CODE: u64 = 23442827791579;
+    const MASK_CODE: u64 = 2251799813685247;
+    const BASE: u64 = 58;
+    const ALPHABET: &[u8; 58] = b"fZodR9XQDSUm21yCkr6zBqiveYah8bt4xsWpHnJE7jL5VG3guMTKNPAwcF";
+    const POSITIONS: [usize; 6] = [9, 8, 1, 6, 2, 4];
+    let mut bytes = *b"BV1  4 1 7  ";
+    aid = (MASK_CODE | aid) ^ XOR_CODE;
+    for (i, pos) in POSITIONS.iter().enumerate() {
+        bytes[*pos] = ALPHABET[(aid / BASE.pow(i as u32) % BASE) as usize];
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// 分类搜索：按 `kind` 路由到对应 bpi-rs 分类接口，统一映射为 `CategorySearchItem`

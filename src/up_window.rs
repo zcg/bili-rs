@@ -12,7 +12,7 @@
 //! （`open_dynamic_comments`，只读浏览 + 无限滚动）。
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows_reactor::*;
@@ -78,7 +78,7 @@ pub fn open_up_window(mid: u64) {
             window = window.backdrop(Backdrop::Acrylic);
         }
     }
-    match window.render(move |cx| up_space_view(cx, mid, Vec::new(), true)) {
+    match window.render(move |cx| up_space_view(cx, mid, Vec::new(), true, None)) {
         Ok(h) => UP_WINDOW.with(|slot| *slot.borrow_mut() = Some(h)),
         Err(e) => eprintln!("[up_window] 打开 UP 空间窗口失败: {e}"),
     }
@@ -92,6 +92,8 @@ pub fn up_space_view(
     mid: u64,
     extra_tabs: Vec<(String, Element)>,
     enabled: bool,
+    // 嵌入"我的"页时的退出登录按钮（独立窗口传 None）
+    logout_slot: Option<Element>,
 ) -> Element {
     // ===================== hooks（固定序列，全部无条件） =====================
     let space = cx.use_ref(Arc::new(Mutex::new(None::<UpSpaceModel>)));
@@ -114,6 +116,10 @@ pub fn up_space_view(
     let up_sort = cx.use_state(0u8);
     // Tab 状态：0=投稿 1=合集 2=动态 3+=extra_tabs
     let tab = cx.use_state(0u8);
+    // Tab/合集展开的动态镜像：on_view_changed 只在首次挂载注册一次，
+    // 捕获 use_state 快照会让切 Tab 后滚动仍走旧 Tab 分支（无限滚动失效）
+    let tab_dyn = cx.use_ref(Arc::new(AtomicU8::new(0)));
+    let coll_open_dyn = cx.use_ref(Arc::new(AtomicBool::new(false)));
     // 合集 Tab
     let collections = cx.use_ref(Arc::new(Mutex::new(None::<Vec<UpCollection>>)));
     let coll_loaded = cx.use_ref(Arc::new(AtomicBool::new(false)));
@@ -464,6 +470,11 @@ pub fn up_space_view(
     if !enabled {
         return Element::Empty;
     }
+    // 同步动态镜像（滚动 handler 每帧动态读）
+    tab_dyn.borrow().store(tab.0, Ordering::Relaxed);
+    coll_open_dyn
+        .borrow()
+        .store(coll_open.0.is_some(), Ordering::Relaxed);
     let space_data = space.borrow().lock().unwrap().clone();
     let videos_data = videos.borrow().lock().unwrap().clone();
     let total_val = *total.borrow().lock().unwrap();
@@ -597,7 +608,12 @@ pub fn up_space_view(
                 hstack((stat(s.follower, "粉丝"), stat(s.following, "关注")))
                     .spacing(28.0)
                     .horizontal_alignment(HorizontalAlignment::Center),
-                right,
+                if is_self {
+                    // 自己的空间：退出登录按钮（嵌入"我的"页时由调用方传入）
+                    logout_slot.unwrap_or(Element::Empty)
+                } else {
+                    right
+                },
             ))
             .spacing(10.0)
             .into();
@@ -964,23 +980,27 @@ pub fn up_space_view(
         let set_coll_more = coll_more_req.1.clone();
         let coll_more_seq_a = coll_more_seq.borrow().clone();
         let coll_end = coll_end.borrow().clone();
-        let coll_open_now = coll_open_item.is_some();
+        let coll_open_dyn_a = coll_open_dyn.borrow().clone();
         let set_dyn_more = dyn_more_req.1.clone();
         let dyn_more_seq_a = dyn_more_seq.borrow().clone();
         let dyn_has_more = dyn_has_more.borrow().clone();
-        let tab_now = tab.0;
+        // ⚠️ on_view_changed 只在首次挂载注册：tab 用 Arc 镜像动态读，
+        // 快照会让切 Tab 后滚动仍走旧 Tab 分支（无限滚动失效根因）
+        let tab_dyn_a = tab_dyn.borrow().clone();
         scroller.on_view_changed(move |offset, scrollable| {
             if scrollable <= 0.0 || offset + 450.0 < scrollable {
                 return;
             }
-            match tab_now {
+            match tab_dyn_a.load(Ordering::Relaxed) {
                 0 => {
                     if !end.load(Ordering::Relaxed) {
                         set_more.call(more_seq_a.fetch_add(1, Ordering::Relaxed) as u32 + 1);
                     }
                 }
                 1 => {
-                    if coll_open_now && !coll_end.load(Ordering::Relaxed) {
+                    if coll_open_dyn_a.load(Ordering::Relaxed)
+                        && !coll_end.load(Ordering::Relaxed)
+                    {
                         set_coll_more
                             .call(coll_more_seq_a.fetch_add(1, Ordering::Relaxed) as u32 + 1);
                     }

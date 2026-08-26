@@ -346,6 +346,8 @@ pub fn app(cx: &mut RenderCx) -> Element {
     let prefer_qn = cx.use_state(crate::playback_pref::load());
     // 音质偏好（同款模式）
     let audio_qn = cx.use_state(crate::audio_pref::load());
+    // 首页推荐模式（web/APP）
+    let feed_mode_state = cx.use_state(crate::feed_mode::mode_u8());
     // Rendering revoker 持有（丢弃即注销事件）
     let rendering = cx.use_ref::<Option<Rendering>>(None);
 
@@ -982,7 +984,30 @@ pub fn app(cx: &mut RenderCx) -> Element {
     } else {
         Vec::new()
     };
-    let space_el = crate::up_window::up_space_view(cx, space_mid, space_private, on_me_route);
+    // 退出登录按钮：嵌入"我的"页时传入空间视图资料行
+    let me_logout: Option<Element> = if on_me_route && logged_in.0 {
+        Some(
+            button("退出登录")
+                .subtle()
+                .on_click({
+                    let set_logged = logged_in.1.clone();
+                    move || {
+                        let _ = crate::service::auth::logout();
+                        set_logged.call(false);
+                    }
+                })
+                .into(),
+        )
+    } else {
+        None
+    };
+    let space_el = crate::up_window::up_space_view(
+        cx,
+        space_mid,
+        space_private,
+        on_me_route,
+        me_logout,
+    );
     let content: Element = match &route.0 {
         Route::Home => {
             // 渲染路径持锁传引用（不 clone 全列表）：hover/每秒 FPS/窗口 resize
@@ -1483,6 +1508,17 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 let set_version = cdn_version.1.clone();
                 move |s: crate::sponsorblock::Settings| {
                     crate::sponsorblock::save(s);
+                    set_version.call(cdn_version.0 + 1);
+                }
+            },
+            // ===== 首页推荐算法 =====
+            crate::feed_mode::mode_u8(),
+            {
+                let set_mode = feed_mode_state.1.clone();
+                let set_version = cdn_version.1.clone();
+                move |m: u8| {
+                    crate::feed_mode::save_u8(m);
+                    set_mode.call(m);
                     set_version.call(cdn_version.0 + 1);
                 }
             },

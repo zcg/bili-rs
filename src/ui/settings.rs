@@ -72,6 +72,9 @@ pub fn settings_ui(
     // 空降助手（SponsorBlock）
     sb: crate::sponsorblock::Settings,
     on_sb: impl Fn(crate::sponsorblock::Settings) + Clone + 'static,
+    // 首页推荐算法（web/APP）
+    feed_mode: u8,
+    on_feed_mode: impl Fn(u8) + Clone + 'static,
 ) -> Element {
     let current = cdn::current_name();
 
@@ -426,6 +429,25 @@ pub fn settings_ui(
         .foreground(TEXT_SECONDARY)
         .font_size(11.0)
         .into(),
+    );
+    // ===== 首页推荐算法（web/APP 双通道，PiliPlus 同款）=====
+    sections.push(section_title("首页推荐算法"));
+    let fm_labels: Vec<String> = crate::feed_mode::options().iter().map(|(_, l)| l.to_string()).collect();
+    let fm_idx = feed_mode as i32;
+    sections.push(
+        ComboBox::new(fm_labels)
+            .selected_index(fm_idx)
+            .header("切换首页推荐流数据源（web=WBI 签名网页接口；APP=移动端接口，内容源不同）")
+            .on_selection_changed({
+                let cb = on_feed_mode.clone();
+                move |i: i32| {
+                    if i >= 0 {
+                        cb(i as u8);
+                    }
+                }
+            })
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .into(),
     );
     // 背景材质
     sections.push(section_title("背景材质"));
