@@ -143,13 +143,16 @@ pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
 
 /// aid → BV 号（bilibili-API-collect 标准算法）
 fn aid_to_bvid(mut aid: u64) -> String {
+    // ⚠️ OR 用 MAX_AID（2^51，单 bit）不是 MASK_CODE（2^51-1，全 1）——
+    // 全 1 OR 任何值 = 全 1 → 所有 aid 生成同一个 bvid → 所有卡片同 key
+    // → reconciler 混乱 → hover 全粘 + 虚拟化完全失效
     const XOR_CODE: u64 = 23442827791579;
-    const MASK_CODE: u64 = 2251799813685247;
+    const MAX_AID: u64 = 2251799813685248; // 1 << 51
     const BASE: u64 = 58;
     const ALPHABET: &[u8; 58] = b"fZodR9XQDSUm21yCkr6zBqiveYah8bt4xsWpHnJE7jL5VG3guMTKNPAwcF";
     const POSITIONS: [usize; 6] = [9, 8, 1, 6, 2, 4];
     let mut bytes = *b"BV1  4 1 7  ";
-    aid = (MASK_CODE | aid) ^ XOR_CODE;
+    aid = (MAX_AID | aid) ^ XOR_CODE;
     for (i, pos) in POSITIONS.iter().enumerate() {
         bytes[*pos] = ALPHABET[(aid / BASE.pow(i as u32) % BASE) as usize];
     }
