@@ -388,7 +388,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     let mut acc = Vec::new();
                     let mut fatal = None;
                     for page in 0..HOME_FIRST_PAGES {
-                        match service::video::feed_page(1 + page * 12, 1) {
+                        match service::video::feed_page(1 + page * 12, 1, is_refresh) {
                             Ok(mut l) => acc.append(&mut l),
                             Err(e) => {
                                 fatal = Some(e);
@@ -408,7 +408,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     // 想继续看新内容 → 回顶下拉刷新（新推荐整体置顶）。
                     Ok(Vec::new())
                 } else {
-                    service::video::feed_page(fresh_idx, fetch_row)
+                    service::video::feed_page(fresh_idx, fetch_row, is_refresh)
                 };
                 match fetched {
                     Ok(list) => {
@@ -1471,17 +1471,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     set_version.call(cdn_version.0 + 1);
                 }
             },
-            // ===== 字体 / 主题色 / 音质偏好 =====
-            crate::theme::font(),
-            {
-                // 字体切换：持久化 + 立即生效（NavigationView font_family
-                // 绑定随重渲染更新，FontFamily 继承全窗口）
-                let set_version = cdn_version.1.clone();
-                move |name: String| {
-                    crate::theme::set_font(&name);
-                    set_version.call(cdn_version.0 + 1);
-                }
-            },
+            // ===== 主题色 / 音质偏好 =====
             crate::theme::accent_argb(),
             {
                 // 强调色切换（预设色块/选色盘）：持久化 + 立即生效

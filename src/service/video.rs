@@ -33,11 +33,15 @@ const SPEED_TEST_CID: u64 = 196_018_899;
 ///
 /// 分页约定（bpi-rs）：`fresh_idx` 每次 +12（与 page_size 相同），
 /// `fetch_row` 每次 +1。首页 fresh_idx=1, fetch_row=1。
-pub fn feed_page(fresh_idx: u32, fetch_row: u32) -> Result<Vec<FeedItem>, String> {
-    // 推荐模式：app 接口走独立通道（idx 单调游标；web 的 fresh_idx/fetch_row
-    // 语义不适用，直接把页号映射进 idx——单调即可拉到新内容）
+pub fn feed_page(fresh_idx: u32, fetch_row: u32, is_refresh: bool) -> Result<Vec<FeedItem>, String> {
+    // 推荐模式：app 接口走独立通道
     if crate::feed_mode::mode_u8() == 1 {
-        let payload = feed_index_app_raw(fresh_idx as u64 * 1000, false)?;
+        // APP 接口：pull=true 拉新内容；idx 用时间戳（毫秒）保证每次不同
+        let idx = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let payload = feed_index_app_raw(idx, is_refresh)?;
         let items = app_feed_items(&payload);
         if items.is_empty() {
             return Err("APP 推荐流为空".to_string());
@@ -1295,7 +1299,8 @@ pub fn up_followed(fid: u64) -> Result<bool, String> {
         let followed = detail
             .relation
             .and_then(|v| v.get("attribute").and_then(|attr| attr.as_u64()))
-            .map(|attr| attr == 1)
+            // B 站 attribute：0=未关注 1=悄悄关注 2=已关注 6=互相关注
+            .map(|attr| attr >= 2)
             .unwrap_or(false);
         Ok(followed)
     })

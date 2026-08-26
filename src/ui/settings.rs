@@ -63,8 +63,7 @@ pub fn settings_ui(
     prefer_qn: u64,
     on_prefer_qn: impl Fn(u64) + Clone + 'static,
     // 字体（系统枚举下拉）/ 主题色（预设 + 选色盘）/ 音质偏好
-    font_name: String,
-    on_font: impl Fn(String) + Clone + 'static,
+
     accent_argb: u32,
     on_accent: impl Fn(u32) + Clone + 'static,
     audio_qn: u64,
@@ -191,33 +190,6 @@ pub fn settings_ui(
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .into(),
     );
-    // ===== 全局字体（系统字体枚举下拉；FontFamily 继承 → 即时全窗口生效）=====
-    sections.push(section_title("全局字体"));
-    let fonts = crate::theme::system_fonts();
-    let font_idx = fonts.iter().position(|f| *f == font_name).unwrap_or(0) as i32;
-    sections.push(
-        ComboBox::new(fonts.iter().map(|s| s.clone()).collect::<Vec<String>>())
-            .selected_index(font_idx)
-            .header("选择系统已安装的字体（立即生效）")
-            .on_selection_changed({
-                // ⚠️ 防重入死循环（同音质下拉）：值相同则忽略
-                let cb = on_font.clone();
-                let current = font_name.clone();
-                let fonts2 = fonts.clone();
-                move |i: i32| {
-                    if i < 0 {
-                        return;
-                    }
-                    if let Some(name) = fonts2.get(i as usize) {
-                        if *name != current {
-                            cb(name.clone());
-                        }
-                    }
-                }
-            })
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .into(),
-    );
     // ===== 主题色（预设色板 + 选色盘）=====
     sections.push(section_title("主题色"));
     let preset_swatch = |(name, argb): &(&str, u32)| -> Element {
@@ -263,17 +235,6 @@ pub fn settings_ui(
             .on_tapped({
                 let argb = accent_argb;
                 move || crate::theme::open_color_picker_window(argb)
-            })
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .into(),
-    );
-    // 恢复默认字体（选到不兼容字体时的快速恢复路径）
-    sections.push(
-        button("↺ 恢复默认字体")
-            .subtle()
-            .on_tapped({
-                let cb = on_font.clone();
-                move || cb("微软雅黑".to_string())
             })
             .horizontal_alignment(HorizontalAlignment::Left)
             .into(),
