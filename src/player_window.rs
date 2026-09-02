@@ -276,7 +276,11 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // - stall_ticks / stall_last_pos_ms / stall_last_reopen_ms：位置冻结检测
     //   与整流重开冷却（冻结 20s 且供给≈0 才重开，120s 冷却）
     // - starve_ticks / healthy_ticks：饥饿/充裕连续 tick 计数（3s 降档、
-    //   30s 升档、5s 清提示）
+    //   30s 升档）
+    // - recovered_ticks：供给已恢复的连续 tick 计数（5s 清提示）。**独立于
+    //   healthy_ticks**：后者要求 1.3× 富余，而 CDN 单连接稳态就是 ratio≈1.0，
+    //   用它做清除条件会让「网络较慢」提示在真实稳态下永不消失。
+    let recovered_ticks = cx.use_ref(Arc::new(AtomicU32::new(0)));
     let abr_last_downshift_ms = cx.use_ref(Arc::new(AtomicU64::new(0)));
     let stall_ticks = cx.use_ref(Arc::new(AtomicU32::new(0)));
     let stall_last_pos_ms = cx.use_ref(Arc::new(AtomicU64::new(u64::MAX)));
@@ -2257,6 +2261,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let starve_ticks = starve_ticks.borrow().clone();
         let net_notice_active = net_notice_active.borrow().clone();
         let healthy_ticks = healthy_ticks.borrow().clone();
+        let recovered_ticks = recovered_ticks.borrow().clone();
         let start_gate_deadline_ms = start_gate_deadline_ms.borrow().clone();
         let source_opened_at_ms = source_opened_at_ms.borrow().clone();
         let set_qn = switch_qn.1.clone();
@@ -2296,6 +2301,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let starve_ticks = starve_ticks.clone();
             let net_notice_active = net_notice_active.clone();
             let healthy_ticks = healthy_ticks.clone();
+            let recovered_ticks = recovered_ticks.clone();
             let start_gate_deadline_ms = start_gate_deadline_ms.clone();
             let source_opened_at_ms = source_opened_at_ms.clone();
             let set_qn = set_qn.clone();
@@ -2496,7 +2502,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         static LAST_PRELOAD_SWITCH_MS: AtomicU64 = AtomicU64::new(0);
                         let ndp = p.network_diag();
                         let total_dl = ndp.video.downloaded_bytes + ndp.audio.downloaded_bytes;
-                        let now_ms = now_ms();
+                        // 单调时钟：此段写 source_opened_at_ms（与策略段共用、
+                        // 供 since_open_sec 读），必须走 policy_now_ms 保持一致
+                        let now_ms = policy_now_ms();
                         if LAST_PRELOAD_DL.swap(total_dl, Ordering::Relaxed) != total_dl {
                             LAST_PRELOAD_GROWTH_MS.store(now_ms, Ordering::Relaxed);
                         }
@@ -2673,11 +2681,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     // 回到播放时同样触发，起速宽限自动重置。
                     static PREV_PLAYING: AtomicBool = AtomicBool::new(false);
                     if playing && !PREV_PLAYING.swap(playing, Ordering::Relaxed) {
-                        let wall_now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        source_opened_at_ms.store(wall_now, Ordering::Relaxed);
+                        // 单调时钟：source_opened_at_ms 同时被策略段 since_open_sec
+                        // 读取，必须与策略段同基准
+                        source_opened_at_ms.store(policy_now_ms(), Ordering::Relaxed);
                     }
                     // —— 续播纠偏：heal/降档重开期间用户又点了播放 → Erika 的
                     // pending_play 在 Ready 后从 0 自动开播，抢在续播 seek 之前
@@ -2828,10 +2834,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     // 刷新 → age <1200 → 显示值保持拖拽值。松手后无新值变化 → age 增长
                     // → 判定"拖拽停止"，若目标偏离播放位置 > 0.8s 才 seek（避免偶发
                     // 误判触发 seek 风暴）。
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
+                    // 策略全程用单调时钟：所有策略锚点的间隔测量都靠它，
+                    // 墙钟跳变会被放大成误判（见 policy_now_ms 注释）。
+                    let now_ms = policy_now_ms();
                     // —— 网络变化检测（用户要求）—— 每 30s 读一次 WiFi SSID：
                     // 网络名变化 = 网络环境切换 → 打日志 + 重置 ABR 冷却/计数，
                     // 让画质按新网络的实测带宽立即重新评估（est_bps 由 Erika
@@ -3014,6 +3019,7 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         frozen_ticks: 0,
                         starving_ticks: 0,
                         healthy_ticks: 0,
+                        recovered_ticks: 0,
                         since_switch_ms: {
                             let t = LAST_SOURCE_SWITCH_MS.load(Ordering::Relaxed);
                             if t == 0 { u64::MAX } else { now_ms.saturating_sub(t) }
@@ -3038,15 +3044,20 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         < SEEK_LOCK_MS;
                     snap.seek_locked = seek_lock;
                     if playing && !seek_lock {
-                        // 位置冻结检测（原 stall 判据保留）：连续 tick 位置几乎不动
+                        // 位置冻结检测：相邻两个 tick 之间位置几乎不动。
+                        // 基准**每 tick 都更新**——原写法只在位移足够大时才
+                        // 重置基准，实际语义变成「自上次重置以来累计前进
+                        // ≤150ms 就一直累加」，0.3x 以下的慢速播放会被一路
+                        // 计到触发重开，与注释「连续 tick 位置几乎不动」不符。
                         let pos_ms = (pos * 1000.0) as u64;
                         let last_ms = stall_last_pos_ms.load(Ordering::Relaxed);
-                        if last_ms != u64::MAX && pos_ms.abs_diff(last_ms) <= 150 {
+                        let moved = last_ms != u64::MAX && pos_ms.abs_diff(last_ms) > STALL_MOVE_MS;
+                        if !moved {
                             stall_ticks.fetch_add(1, Ordering::Relaxed);
                         } else {
                             stall_ticks.store(0, Ordering::Relaxed);
-                            stall_last_pos_ms.store(pos_ms, Ordering::Relaxed);
                         }
+                        stall_last_pos_ms.store(pos_ms, Ordering::Relaxed);
                         // 饥饿 / 充裕 tick 累计（判定标准见 policy 模块注释）
                         if policy::is_starving(&snap) {
                             starve_ticks.fetch_add(1, Ordering::Relaxed);
@@ -3058,14 +3069,23 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         } else {
                             healthy_ticks.store(0, Ordering::Relaxed);
                         }
+                        // 恢复计数（专供清除提示）：判据是「供给够用」而非
+                        // 「有 1.3× 富余」，见 policy::is_recovered
+                        if policy::is_recovered(&snap) {
+                            recovered_ticks.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            recovered_ticks.store(0, Ordering::Relaxed);
+                        }
                     } else {
                         stall_ticks.store(0, Ordering::Relaxed);
                         starve_ticks.store(0, Ordering::Relaxed);
                         healthy_ticks.store(0, Ordering::Relaxed);
+                        recovered_ticks.store(0, Ordering::Relaxed);
                     }
                     snap.frozen_ticks = stall_ticks.load(Ordering::Relaxed);
                     snap.starving_ticks = starve_ticks.load(Ordering::Relaxed);
                     snap.healthy_ticks = healthy_ticks.load(Ordering::Relaxed);
+                    snap.recovered_ticks = recovered_ticks.load(Ordering::Relaxed);
                     let action = policy::decide(&snap);
                     // 日志节流：每个 tick 都 format! + channel 发送会在 UI 线程
                     // 产生持续分配（diag 内部还要再 format! 一次并 join 临时目录
@@ -3122,6 +3142,13 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         policy::Action::Downshift { to_qn } => {
                             abr_last_downshift_ms.store(now_ms, Ordering::Relaxed);
                             starve_ticks.store(0, Ordering::Relaxed);
+                            // 降档同样是全量重开（set_qn）：新源起速期供给低、
+                            // 窗口小，必须重置爬坡宽限起点与双流停滞基准，否则
+                            // 起速期会被当成「停滞/饥饿」反复误判。与下方
+                            // ReopenFrozen 分支处理保持一致。
+                            source_opened_at_ms.store(now_ms, Ordering::Relaxed);
+                            LAST_VIDEO_GROWTH_MS.store(now_ms, Ordering::Relaxed);
+                            LAST_AUDIO_GROWTH_MS.store(now_ms, Ordering::Relaxed);
                             let nq_label = snap
                                 .qualities
                                 .iter()
@@ -3144,6 +3171,10 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                             // 等满 60s 降档冷却才能降回来）
                             LAST_UPSHIFT_MS.store(now_ms, Ordering::Relaxed);
                             healthy_ticks.store(0, Ordering::Relaxed);
+                            // 升档同样全量重开，重置爬坡宽限与停滞基准（同降档）
+                            source_opened_at_ms.store(now_ms, Ordering::Relaxed);
+                            LAST_VIDEO_GROWTH_MS.store(now_ms, Ordering::Relaxed);
+                            LAST_AUDIO_GROWTH_MS.store(now_ms, Ordering::Relaxed);
                             set_notice.call(Some("正在切换画质…".to_string()));
                             crate::diag(format!(
                                 "[policy] 升档 {current_qn} -> {to_qn}（供给 {:.0}Kbps 持续充裕 30s，缓冲 {:.1}s）",
@@ -3223,7 +3254,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         }
                         policy::Action::NotifySlow { clear } => {
                             if clear {
-                                healthy_ticks.store(0, Ordering::Relaxed);
+                                // 清除条件已改为 recovered_ticks，清零它而非
+                                // healthy_ticks（后者归升档逻辑自行维护）
+                                recovered_ticks.store(0, Ordering::Relaxed);
                                 if net_notice_active.swap(false, Ordering::Relaxed) {
                                     set_notice.call(None);
                                     crate::diag("[policy] 供给恢复 → 清除网络提示");
@@ -3263,7 +3296,11 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                             }
                         }
                     }
-                    let value_age = now_ms.saturating_sub(LAST_VALUE_AT.load(Ordering::Relaxed));
+                    // LAST_VALUE_AT 由 Slider 回调以墙钟写入（见下方注释），此处
+                    // 读取必须同用墙钟，不能用策略单调时钟（否则差值错乱、拖拽
+                    // 检测失效）。策略锚点（*_GROWTH_MS / LAST_SEEK_AT / 各冷却）
+                    // 都在本闭包内以单调时钟读写，互不影响。
+                    let value_age = wall_now_ms().saturating_sub(LAST_VALUE_AT.load(Ordering::Relaxed));
                     let dragging = value_age < 1200;
                     let shown_pos = if dragging {
                         LAST_SHOWN_POS.load(Ordering::Relaxed) as f64 / 1000.0
@@ -8004,6 +8041,32 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 墙钟当前时间戳（ms）。当作用域内 `now_ms` 已被（策略用的）`u64` 值遮蔽时，
+/// 用本函数取墙钟，避免 `now_ms()` 被局部变量遮蔽导致编译失败。语义等同
+/// [`now_ms`]，仅用于区分命名。
+fn wall_now_ms() -> u64 {
+    now_ms()
+}
+
+/// 策略子系统专用的单调时钟（ms）。与 [`now_ms`] 的墙钟不同：它基于
+/// `Instant`，不受系统时间跳变（NTP 大幅校时、用户手动改时间、跨夏令时）
+/// 影响。所有用于「间隔测量」的策略锚点（`source_opened_at_ms`、
+/// `*_GROWTH_MS`、`LAST_SEEK_AT`、各冷却时间戳）都必须走这个时钟，否则
+/// 墙钟前跳会把 `stalled_sec` / `since_*` 一并放大，误触发换 host / 重开，
+/// 或让 `seek_lock` 判定错乱。
+///
+/// 基准在进程内首次调用时固定（进程启动附近），返回「自基准起的毫秒」。
+/// 其数值很小（进程运行秒数），但各锚点用 `saturating_sub` 取间隔、且以
+/// `0` 表示「从未」哨兵值，与墙钟语义一致，无需改动判据。
+fn policy_now_ms() -> u64 {
+    use std::sync::OnceLock;
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
 /// 当前 WiFi SSID（网络标识；非 WiFi/无权限返回 None）。
 /// 用户要求"网络名变化 → 自动重新测速评估"：SSID 变化说明网络环境切换
 /// （换 WiFi/热点/恢复），重置 ABR 冷却让画质立即按新网络的实测带宽
@@ -8199,6 +8262,10 @@ static LAST_PROG_VALUE: AtomicU64 = AtomicU64::new(0);
 /// 追赶，期间 position 仍是旧值——锁定显示 seek 目标避免"拖拽跳回"；播放器
 /// 追上目标或超时后解除（超时兜底：seek 失败/慢网络时不会卡死在目标显示）。
 const SEEK_LOCK_MS: u64 = 8000;
+/// 位置冻结判据：相邻两个 500ms tick 之间位置前进超过此值（ms）即视为
+/// "在播"。150ms/tick ≈ 0.3× 速度以下才算冻结——正常播放每 tick 前进
+/// ≈500ms，低倍速（0.5×）也是 250ms，均不会被误判。
+const STALL_MOVE_MS: u64 = 150;
 /// 最近一次 seek 的时间戳（ms）与目标（ms）。seek 后 shown_pos 据此锁定显示。
 static LAST_SEEK_AT: AtomicU64 = AtomicU64::new(0);
 static LAST_SEEK_TARGET: AtomicU64 = AtomicU64::new(0);

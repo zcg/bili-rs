@@ -92,6 +92,11 @@ pub struct StreamSide {
     /// 为基准——新源起速期不算停滞。
     pub stalled_sec: f64,
     /// 在飞预取段数（含桶修正后的真实口径）。
+    ///
+    /// **注意：仅供诊断展示，不参与任何策略判定。** 早期的 `source_idle`
+    /// 判据（在飞=0 或停滞≥8s）已废弃——它会漏掉「慢而仍在产」的弱网，
+    /// 而那恰恰是最该降档的场景。当前「死源」只由双流对照判据
+    /// （`stalled_sec`）判定。修改本字段不会影响任何决策。
     pub in_flight: usize,
 }
 
@@ -124,6 +129,8 @@ pub struct Snapshot {
     pub starving_ticks: u32,
     /// 连续充裕 tick 数（由宿主按 [`is_healthy`] 维护）。
     pub healthy_ticks: u32,
+    /// 连续「供给已恢复」tick 数（由宿主按 [`is_recovered`] 维护）。
+    pub recovered_ticks: u32,
     /// 距上次换 host（或重开，共用锚点）的毫秒数；从未 = u64::MAX。
     pub since_switch_ms: u64,
     /// 距上次降档的毫秒数；从未 = u64::MAX。
@@ -188,6 +195,20 @@ pub fn is_healthy(s: &Snapshot) -> bool {
         && s.since_open_sec >= RAMP_GRACE_SEC
         && s.supply_bps >= HEALTHY_RATIO * s.demand_bps
         && buffer_sec(&s.video, s.demand_bps) >= HEALTHY_BUFFER_SEC
+}
+
+/// 「供给已恢复」判定（宿主据此累计 `recovered_ticks`，仅用于**清除**
+/// 「网络较慢」提示）。
+///
+/// 必须与 [`is_healthy`] 分开：后者是升档专用判据，要求 1.3× 富余 + 12s
+/// 缓冲；而 B 站 CDN 单连接按 ≈1× 码率限速，**稳态 ratio≈1.0 就是健康**。
+/// 若用 `healthy_ticks` 做清除条件，稳态下该计数恒为 0，提示一旦显示就
+/// 再也清不掉（用户可见缺陷）。清除只需要「供给够得上消耗」。
+pub fn is_recovered(s: &Snapshot) -> bool {
+    s.demand_bps > 0.0
+        && s.since_open_sec >= RAMP_GRACE_SEC
+        && s.supply_bps >= s.demand_bps
+        && !is_starving(s)
 }
 
 /// 降档目标：一次跳到「需求 ≤ 供给×0.75（留余量）」的**最高**档，绝不
@@ -320,7 +341,10 @@ pub fn decide(s: &Snapshot) -> Action {
     if is_starving(s) && !s.notice_active {
         return Action::NotifySlow { clear: false };
     }
-    if s.notice_active && s.healthy_ticks >= NOTICE_CLEAR_TICKS && s.supply_bps >= s.demand_bps {
+    // 清除只要求「供给已恢复」，不能复用 healthy_ticks：后者是升档专用
+    // 判据（需 1.3× 富余 + 12s 缓冲），而 CDN 单连接稳态就是 ratio≈1.0
+    // ——用它做清除条件，提示在真实稳态下永远不会消失。
+    if s.notice_active && s.recovered_ticks >= NOTICE_CLEAR_TICKS {
         return Action::NotifySlow { clear: true };
     }
     Action::Hold
@@ -360,6 +384,7 @@ mod tests {
             frozen_ticks: 0,
             starving_ticks: 0,
             healthy_ticks: 0,
+            recovered_ticks: 0,
             since_switch_ms: u64::MAX,
             since_downshift_ms: u64::MAX,
             since_upshift_ms: u64::MAX,
@@ -466,6 +491,40 @@ mod tests {
         // 提示已显示（去重）→ 不再重复
         s.notice_active = true;
         assert_eq!(decide(&s), Action::Hold);
+    }
+
+    #[test]
+    fn notice_clears_at_steady_state_without_13x_surplus() {
+        // 回归：清除提示不能依赖 healthy_ticks。B 站 CDN 单连接稳态就是
+        // ratio≈1.0（供给≈需求），而 is_healthy 要求 1.3× 富余 + 12s 缓冲，
+        // 稳态下 healthy_ticks 恒为 0 —— 若用它做清除条件，提示永不消失。
+        let mut s = base();
+        s.notice_active = true;
+        // 稳态：供给 ≈ 需求（1.0×），缓冲 5s（够播但远不到 12s）
+        s.supply_bps = s.demand_bps;
+        s.video.window_bytes = 1_500_000; // ≈3.7s
+        s.healthy_ticks = 0; // is_healthy 不成立 → 宿主会一直清零
+        s.recovered_ticks = NOTICE_CLEAR_TICKS;
+        assert_eq!(
+            decide(&s),
+            Action::NotifySlow { clear: true },
+            "稳态（ratio≈1.0）下提示必须能被清除"
+        );
+        // 恢复计数不足 → 不清除（防抖）
+        s.recovered_ticks = NOTICE_CLEAR_TICKS - 1;
+        assert_eq!(decide(&s), Action::Hold);
+    }
+
+    #[test]
+    fn is_recovered_requires_supply_at_least_demand() {
+        let mut s = base();
+        s.video.window_bytes = 1_500_000;
+        // 供给略低于需求 → 未恢复
+        s.supply_bps = s.demand_bps * 0.9;
+        assert!(!is_recovered(&s));
+        // 供给达到需求 → 恢复
+        s.supply_bps = s.demand_bps;
+        assert!(is_recovered(&s));
     }
 
     #[test]
