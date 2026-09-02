@@ -2916,15 +2916,25 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     // 无故换源 / 连环降档的根因）。差分仅保留给诊断浮窗观感。
                     let supply_bps = (nd2.video.est_bps + nd2.audio.est_bps) * 8.0;
                     let auto_on = *auto_qn.borrow();
-                    // **clone 整模型而非持锁借用**——500ms 频率下 clone 几十 KB 开销
-                    // 微秒级可忽略；持锁借用会把 guard 延长到 tick 末尾，使同 tick
-                    // 后续任何 detail.lock() 变成非递归锁重入自死锁（2026-09-01
-                    // AppHang 事故）。独立 clone 锁立即释放，零风险。
-                    let detail_now = detail_for_report.borrow().lock().unwrap().clone();
-                    let (current_qn, max_qn, qualities) = detail_now
-                        .as_ref()
-                        .map(|d| (d.current_qn, d.max_available_qn, d.qualities.clone()))
-                        .unwrap_or((80, 80, Vec::new()));
+                    // **只取策略需要的 3 个字段，绝不 clone 整模型**：
+                    // `VideoDetailModel` 含 `related`（20~40 项，每项多个 String）、
+                    // `pages`、`desc` 等大字段，整模型 clone 每 500ms 会在 UI 线程
+                    // 产生上百次堆分配、数百 KB 垃圾——原先"几十 KB 可忽略"的估算
+                    // 不成立。
+                    // 用**块作用域**把 guard 生命周期限制在此处：既避免克隆，又不
+                    // 会把锁延长到 tick 末尾（同 tick 后续 detail.lock() 会非递归
+                    // 锁重入自死锁，2026-09-01 AppHang 事故）。块内不调用任何
+                    // detail.lock()，安全。
+                    let (current_qn, max_qn, qualities) = {
+                        // `borrow()` 的 Ref 与 guard 都要显式绑定：链式调用会产生
+                        // 临时值，在语句结束即释放（E0716）
+                        let cell = detail_for_report.borrow();
+                        let guard = cell.lock().unwrap();
+                        match guard.as_ref() {
+                            Some(d) => (d.current_qn, d.max_available_qn, d.qualities.clone()),
+                            None => (80, 80, Vec::new()),
+                        }
+                    };
                     let demand_bps =
                         policy::qn_demand_bps(current_qn) + policy::AUDIO_DEMAND_BPS;
                     // —— 双流各自的字节增长基准（拆自原合并口径）——
@@ -2939,6 +2949,10 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     static LAST_AUDIO_GROWTH_MS: AtomicU64 = AtomicU64::new(0);
                     // 换 host / 重开共用的动作锚点（since_switch_ms 冷却基准）
                     static LAST_SOURCE_SWITCH_MS: AtomicU64 = AtomicU64::new(0);
+                    // 升档锚点：**独立**于降档锚点。升档若复用降档锚点，会顺带
+                    // 把降档冷却（60s）也重置——升档选错时用户要硬卡 60s 才能降
+                    // 回来。升档自身只需 20s 短保护 + 120s 间隔（见 policy）。
+                    static LAST_UPSHIFT_MS: AtomicU64 = AtomicU64::new(0);
                     if playing {
                         let pv = LAST_VIDEO_DL.swap(nd2.video.downloaded_bytes, Ordering::Relaxed);
                         let pa = LAST_AUDIO_DL.swap(nd2.audio.downloaded_bytes, Ordering::Relaxed);
@@ -2965,7 +2979,12 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         } else {
                             now_ms.saturating_sub(opened_ms) as f64 / 1000.0
                         },
-                        candidate_count: nd2.video.candidate_count.max(nd2.audio.candidate_count),
+                        // **只认视频槽的候选数**：SwitchHost 动作最终只请求
+                        // `request_host_switch(0)`（视频槽）。若用 max(视频,音频)，
+                        // 当视频仅 1 个候选、音频有 3 个时会误判"有得换"——
+                        // 内核对单候选源直接 return，于是每 10s 空转一次并给
+                        // 唯一的（可能健康的）host 记失败分，污染下次开播排序。
+                        candidate_count: nd2.video.candidate_count,
                         supply_bps,
                         demand_bps,
                         current_qn,
@@ -3001,6 +3020,10 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         },
                         since_downshift_ms: {
                             let t = abr_last_downshift_ms.load(Ordering::Relaxed);
+                            if t == 0 { u64::MAX } else { now_ms.saturating_sub(t) }
+                        },
+                        since_upshift_ms: {
+                            let t = LAST_UPSHIFT_MS.load(Ordering::Relaxed);
                             if t == 0 { u64::MAX } else { now_ms.saturating_sub(t) }
                         },
                         since_reopen_ms: {
@@ -3044,27 +3067,46 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     snap.starving_ticks = starve_ticks.load(Ordering::Relaxed);
                     snap.healthy_ticks = healthy_ticks.load(Ordering::Relaxed);
                     let action = policy::decide(&snap);
-                    crate::diag(format!(
-                        "[policy] ratio={:.2} buf={:.1}s vstall={:.0}s astal={:.0}s frozen={} -> {:?}",
-                        if snap.demand_bps > 0.0 {
-                            snap.supply_bps / snap.demand_bps
+                    // 日志节流：每个 tick 都 format! + channel 发送会在 UI 线程
+                    // 产生持续分配（diag 内部还要再 format! 一次并 join 临时目录
+                    // 路径）。Hold 占绝大多数 tick 且无信息量，降为 5s 一次心跳；
+                    // 任何真实动作立即打印，决策链完整可追溯。
+                    {
+                        static HOLD_BEATS: AtomicU32 = AtomicU32::new(0);
+                        let is_hold = matches!(action, policy::Action::Hold);
+                        let emit = if is_hold {
+                            HOLD_BEATS.fetch_add(1, Ordering::Relaxed) % 10 == 0
                         } else {
-                            0.0
-                        },
-                        policy::buffer_sec(&snap.video, snap.demand_bps),
-                        snap.video.stalled_sec,
-                        snap.audio.stalled_sec,
-                        snap.frozen_ticks,
-                        action
-                    ));
+                            HOLD_BEATS.store(0, Ordering::Relaxed);
+                            true
+                        };
+                        if emit {
+                            crate::diag(format!(
+                                "[policy] ratio={:.2} buf={:.1}s vstall={:.0}s astal={:.0}s frozen={} -> {:?}",
+                                if snap.demand_bps > 0.0 {
+                                    snap.supply_bps / snap.demand_bps
+                                } else {
+                                    0.0
+                                },
+                                policy::buffer_sec(&snap.video, snap.demand_bps),
+                                snap.video.stalled_sec,
+                                snap.audio.stalled_sec,
+                                snap.frozen_ticks,
+                                action
+                            ));
+                        }
+                    }
                     match action {
                         policy::Action::Hold => {}
                         policy::Action::SwitchHost { note_host_error } => {
                             LAST_SOURCE_SWITCH_MS.store(now_ms, Ordering::Relaxed);
-                            if note_host_error {
-                                // 反馈闭环：给死/卡 host 记失败分，下次开播的候选
-                                // 排序自动把它沉底（opened_url 带 `#音频` 后缀，剥掉
-                                // 才能对上候选链存的纯视频 url）
+                            // 视频槽（slot 0）请求内核换 host：只换 URI、缓存零丢失，
+                            // 对用户无感知——不置 buffering、不动 PlayState。音频槽
+                            // 正常（双流对照成立）才走到这里，音频不动。
+                            let switched = erika::source::request_host_switch(0);
+                            // 记分放在请求之后、且仅在内核确实受理时：否则槽位缺失等
+                            // 异常情况下会白白给一个健康 host 记失败分。
+                            if note_host_error && switched {
                                 let cur = p
                                     .opened_url()
                                     .map(|s| s.split('#').next().unwrap_or(s).to_string());
@@ -3072,10 +3114,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                     crate::service::video::note_host_error(&url);
                                 }
                             }
-                            // 视频槽（slot 0）请求内核换 host：只换 URI、缓存零丢失，
-                            // 对用户无感知——不置 buffering、不动 PlayState。音频槽
-                            // 正常（双流对照成立）才走到这里，音频不动。
-                            let switched = erika::source::request_host_switch(0);
                             crate::diag(format!(
                                 "[policy] 换 host：视频停滞 {:.0}s / 音频停滞 {:.0}s → 请求内核切换（生效={switched}）@{pos:.1}s",
                                 snap.video.stalled_sec, snap.audio.stalled_sec
@@ -3102,7 +3140,9 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                             set_qn.call(to_qn);
                         }
                         policy::Action::Upshift { to_qn } => {
-                            abr_last_downshift_ms.store(now_ms, Ordering::Relaxed);
+                            // 只记升档锚点：不再重置降档锚点（否则升档选错要
+                            // 等满 60s 降档冷却才能降回来）
+                            LAST_UPSHIFT_MS.store(now_ms, Ordering::Relaxed);
                             healthy_ticks.store(0, Ordering::Relaxed);
                             set_notice.call(Some("正在切换画质…".to_string()));
                             crate::diag(format!(
@@ -3128,15 +3168,23 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                             crate::diag(format!(
                                 "[policy] 位置冻结 20s 且供给≈0 → 重开当前源 @{pos:.1}s"
                             ));
-                            let d = detail_for_report.borrow().lock().unwrap().clone();
-                            if let Some(d) = d {
+                            // 同上：只取重开所需的两个 URL，不 clone 整模型
+                            let dash_urls = {
+                                let cell = detail_for_report.borrow();
+                                let guard = cell.lock().unwrap();
+                                guard.as_ref().and_then(|d| {
+                                    match (&d.dash_video_url, &d.dash_audio_url) {
+                                        (Some(v), Some(a)) => Some((v.clone(), a.clone())),
+                                        _ => None,
+                                    }
+                                })
+                            };
+                            // URL 缺失时 `dash_urls` 为 None：此处根本没调过
+                            // pause_rendering，直接跳过即可（无需 resume 兜底）
+                            if let Some((v, a)) = dash_urls {
                                 p.pause_rendering();
-                                let r = match (&d.dash_video_url, &d.dash_audio_url) {
-                                    (Some(v), Some(a)) => Some(p.open_dash(v, a)),
-                                    _ => None,
-                                };
-                                match r {
-                                    Some(Ok(())) => {
+                                match p.open_dash(&v, &a) {
+                                    Ok(()) => {
                                         // 续播标记：新源 Ready 后 poll 补 play + seek
                                         resume_after_heal.store(true, Ordering::Relaxed);
                                         heal_resume_pos_ms.store(
@@ -3166,11 +3214,10 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                             }
                                         }
                                     }
-                                    Some(Err(e)) => {
+                                    Err(e) => {
                                         crate::diag(format!("[policy] 重开提交失败: {e}"));
                                         p.resume_rendering();
                                     }
-                                    None => p.resume_rendering(),
                                 }
                             }
                         }

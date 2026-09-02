@@ -50,14 +50,28 @@ pub const NOTICE_CLEAR_TICKS: u32 = 10;
 pub const SWITCH_HOST_COOLDOWN_MS: u64 = 10_000;
 /// 降档冷却：降档后新档缓冲爬坡期数据失真，60s 内不再降。
 pub const DOWNSHIFT_COOLDOWN_MS: u64 = 60_000;
-/// 升档额外要求距上次**降档** ≥120s（升降共用一个时间锚点，升档更严）。
+/// 升档后给降档留的**短保护期** 20s。升档=一次全量重开，重开后缓冲从 0
+/// 爬坡，这段时间供给/缓冲读数失真，若允许立即降档会与升档反复乒乓。
+/// 但只需 20s（足够爬坡），不能沿用降档的 60s——升档选错时用户要硬卡
+/// 60s 才能降回来，代价过高。
+pub const UPSHIFT_PROTECT_MS: u64 = 20_000;
+/// 升档额外要求距上次**降档** ≥120s（防降档后很快又升回去的乒乓）。
 pub const UPSHIFT_SINCE_DOWNSHIFT_MS: u64 = 120_000;
+/// 两次升档的最小间隔 120s。升档即重开，连续升档（1080P→1080P60→4K）
+/// 会连着重开多次，必须留足观察窗。
+pub const UPSHIFT_COOLDOWN_MS: u64 = 120_000;
 /// 整流重开冷却：120s——这是最昂贵的动作，冷却必须最长。
 pub const REOPEN_COOLDOWN_MS: u64 = 120_000;
 
 // ---- 信号判定参数 ----
-/// 双流对照：视频流停滞 ≥6s 且音频流 <2s 在涨 → 视频 host 问题（可换）。
-pub const HOST_DEAD_VIDEO_STALLED_SEC: f64 = 6.0;
+/// 双流对照：视频流停滞 ≥9s 且音频流 <2s 在涨 → 视频 host 确实死了。
+/// **必须明显大于内核自发的 `MULTI_HOST_STALL_MS`(6s)**：内核在 6s 就位已
+/// 零缓存丢失地自发换过一轮 host，若客户端阈值同为 6s，同一时刻会再强制
+/// 切一次，把刚换上、尚未验证的下一候选直接跳过（6s 切到 B、6s 又强制切
+/// 到 C）。错开后形成分级：内核先自救；自救成功则字节恢复增长、本判据的
+/// `stalled_sec` 自动归零，客户端永不触发；只有内核自救失败（新 host 也拿
+/// 不到字节）才由客户端在 9s 介入——记失败分 + 再强制换一轮。
+pub const HOST_DEAD_VIDEO_STALLED_SEC: f64 = 9.0;
 /// 双流对照：音频流停滞 <2s 视为「音频还活着」。
 pub const HOST_ALIVE_AUDIO_STALLED_SEC: f64 = 2.0;
 /// 开播/换源/降档后的缓冲爬坡宽限：这段时间内供给低 + 窗口小是正常
@@ -114,6 +128,8 @@ pub struct Snapshot {
     pub since_switch_ms: u64,
     /// 距上次降档的毫秒数；从未 = u64::MAX。
     pub since_downshift_ms: u64,
+    /// 距上次升档的毫秒数；从未 = u64::MAX。
+    pub since_upshift_ms: u64,
     /// 距上次整流重开的毫秒数；从未 = u64::MAX。
     pub since_reopen_ms: u64,
 }
@@ -163,8 +179,13 @@ pub fn is_starving(s: &Snapshot) -> bool {
 }
 
 /// 充裕判定（宿主据此累计 healthy_ticks）：供给 ≥1.3× 需求且缓冲 ≥12s。
+/// `demand_bps > 0` 是必要守卫：需求为 0 时 [`buffer_sec`] 返回 `INFINITY`
+/// （语义是"未就绪"），`INFINITY >= 12s` 恒真会把未就绪误判成"余粮充足"
+/// → 触发升档。虽然当前 `demand_bps` 恒含 `AUDIO_DEMAND_BPS` 不会为 0，
+/// 但该守卫让本函数对输入自洽，不依赖调用方的不变量。
 pub fn is_healthy(s: &Snapshot) -> bool {
-    s.since_open_sec >= RAMP_GRACE_SEC
+    s.demand_bps > 0.0
+        && s.since_open_sec >= RAMP_GRACE_SEC
         && s.supply_bps >= HEALTHY_RATIO * s.demand_bps
         && buffer_sec(&s.video, s.demand_bps) >= HEALTHY_BUFFER_SEC
 }
@@ -173,17 +194,25 @@ pub fn is_healthy(s: &Snapshot) -> bool {
 /// 逐档试探（1080P→720→480→360 四连跳是极差体验）。全部档位都不达标
 /// （供给低于最低档需求）→ 最低可用档保底。
 fn downshift_target(s: &Snapshot) -> Option<u64> {
-    let candidates: Vec<u64> = s
+    // 单次扫描取「低于当前档 + 需求被供给覆盖」的**最高**档，无中间 Vec 分配。
+    let fitting = s
         .qualities
         .iter()
         .map(|(q, _)| *q)
         .filter(|q| *q < s.current_qn && qn_fits(*q, s))
-        .collect();
-    candidates
+        .max();
+    if fitting.is_some() {
+        return fitting;
+    }
+    // 供给低于所有更低档需求 → 保底跳到**更低的**最低档。
+    // 这里必须继续约束 `*q < current_qn`：qualities 未必含当前档以下的档
+    // （如当前 80 而列表仅 [116]），直接取 min 会让「降档」路径返回一个
+    // 更高档 → 需求反而变大，越降越卡。宁可返回 None（交缓冲与换 host 兜底）。
+    s.qualities
         .iter()
-        .copied()
-        .max()
-        .or_else(|| s.qualities.iter().map(|(q, _)| *q).min())
+        .map(|(q, _)| *q)
+        .filter(|q| *q < s.current_qn)
+        .min()
 }
 
 /// 升档目标（沿用既有网络质量分层）：
@@ -264,18 +293,24 @@ pub fn decide(s: &Snapshot) -> Action {
         && is_starving(s)
         && s.starving_ticks >= STARVE_TICKS
         && s.since_downshift_ms >= DOWNSHIFT_COOLDOWN_MS
+        && s.since_upshift_ms >= UPSHIFT_PROTECT_MS
     {
         if let Some(to_qn) = downshift_target(s) {
             return Action::Downshift { to_qn };
         }
-        // 已是最低可用档：交给缓冲与换 host 兜底，计数清零避免空转
-        return Action::Hold;
+        // 已是最低可用档、无档可降：交给缓冲与换 host 兜底。**此处不能
+        // return**——否则会吞掉第 5 步的「网络较慢」提示，而这恰恰是最需要
+        // 告知用户的时刻（已无法再降，只能等缓冲）。继续 fall through 是安全
+        // 的：此时 is_starving 为真 → 与 is_healthy（供给 ≥1.3×）互斥，第 4
+        // 步升档不可能成立，最终落到第 5 步显示提示（notice_active 去重后
+        // 每轮只显示一次）。
     }
-    // —— 4. 升档：充裕持续 30s + 距上次降档 120s + 缓冲余量充足 ——
+    // —— 4. 升档：充裕持续 30s + 距上次升档 120s + 距上次降档 120s ——
     if s.auto_quality
         && is_healthy(s)
         && s.healthy_ticks >= HEALTHY_TICKS
         && s.since_downshift_ms >= UPSHIFT_SINCE_DOWNSHIFT_MS
+        && s.since_upshift_ms >= UPSHIFT_COOLDOWN_MS
     {
         if let Some(to_qn) = upshift_target(s) {
             return Action::Upshift { to_qn };
@@ -327,6 +362,7 @@ mod tests {
             healthy_ticks: 0,
             since_switch_ms: u64::MAX,
             since_downshift_ms: u64::MAX,
+            since_upshift_ms: u64::MAX,
             since_reopen_ms: u64::MAX,
         }
     }
@@ -358,6 +394,92 @@ mod tests {
         s.audio.stalled_sec = 30.0;
         s.starving_ticks = 100;
         assert_eq!(decide(&s), Action::Hold);
+    }
+
+    #[test]
+    fn video_stalled_under_client_threshold_holds_for_kernel_self_heal() {
+        // 内核在 6s 就位已零缓存丢失地自发换过一轮 host；客户端阈值必须明显
+        // 大于 6s（否则同刻双重切换会跳过刚换上、未验证的候选）。7s 属于
+        // 「内核刚自救、等待验证」的区间 → 客户端不应介入。
+        let mut s = base();
+        s.video.stalled_sec = 7.0;
+        s.video.in_flight = 0;
+        s.audio.stalled_sec = 0.5;
+        assert_eq!(s.video.stalled_sec < HOST_DEAD_VIDEO_STALLED_SEC, true);
+        assert_eq!(decide(&s), Action::Hold);
+        // 超过阈值（内核自救失败）才由客户端接管
+        s.video.stalled_sec = HOST_DEAD_VIDEO_STALLED_SEC + 0.1;
+        assert_eq!(
+            decide(&s),
+            Action::SwitchHost { note_host_error: true }
+        );
+    }
+
+    #[test]
+    fn downshift_never_returns_higher_quality() {
+        // qualities 只含比当前档更高的档（当前 80，列表仅 [116]）：保底分支
+        // 若直接取 min 会在**降档**路径返回 116（升档）→ 需求变大、越降越卡。
+        let mut s = base();
+        s.qualities = vec![(116, "1080P60".into())];
+        s.current_qn = 80;
+        s.supply_bps = 100.0 * 1024.0;
+        s.video.window_bytes = 100_000;
+        s.starving_ticks = STARVE_TICKS;
+        assert_eq!(downshift_target(&s), None, "无更低档时必须放弃降档");
+        assert!(
+            !matches!(decide(&s), Action::Downshift { .. }),
+            "无更低档时不应产出降档动作"
+        );
+    }
+
+    #[test]
+    fn upshift_does_not_block_downshift_for_60s() {
+        // 升档选错时，降档只需等升档短保护期（20s），而不是降档冷却（60s）。
+        let mut s = base();
+        s.supply_bps = 100.0 * 1024.0;
+        s.video.window_bytes = 100_000;
+        s.starving_ticks = STARVE_TICKS;
+        s.since_downshift_ms = u64::MAX;
+        // 刚升完档（保护期内）→ 不降
+        s.since_upshift_ms = UPSHIFT_PROTECT_MS - 1;
+        assert!(!matches!(decide(&s), Action::Downshift { .. }));
+        // 过了 20s 保护期即可降档（无需等满 60s 的降档冷却）
+        s.since_upshift_ms = UPSHIFT_PROTECT_MS + 1;
+        assert!(matches!(decide(&s), Action::Downshift { .. }));
+    }
+
+    #[test]
+    fn at_lowest_quality_still_notifies_slow_network() {
+        // 已降到最低档、无档可降时，不能因为"降不了"就静默——必须继续走到
+        // 提示分支告知用户（否则用户只看到转圈、没有任何解释）。
+        let mut s = base();
+        s.qualities = vec![(80, "1080P".into()), (16, "360P".into())];
+        s.current_qn = 16; // 已在最低档
+        s.supply_bps = 100.0 * 1024.0;
+        s.video.window_bytes = 100_000;
+        s.starving_ticks = STARVE_TICKS;
+        assert_eq!(
+            decide(&s),
+            Action::NotifySlow { clear: false },
+            "最低档仍饥饿时应给出网络提示"
+        );
+        // 提示已显示（去重）→ 不再重复
+        s.notice_active = true;
+        assert_eq!(decide(&s), Action::Hold);
+    }
+
+    #[test]
+    fn upshift_requires_gap_since_previous_upshift() {
+        let mut s = base();
+        s.supply_bps = 5.0 * 1024.0 * 1024.0;
+        s.video.window_bytes = 8 * 1024 * 1024;
+        s.healthy_ticks = HEALTHY_TICKS;
+        s.since_downshift_ms = u64::MAX;
+        // 刚升过档 → 120s 内不再升（防 1080P→60→4K 连着重开）
+        s.since_upshift_ms = UPSHIFT_COOLDOWN_MS - 1;
+        assert!(!matches!(decide(&s), Action::Upshift { .. }));
+        s.since_upshift_ms = u64::MAX;
+        assert!(matches!(decide(&s), Action::Upshift { .. }));
     }
 
     #[test]
@@ -428,9 +550,12 @@ mod tests {
     #[test]
     fn upshift_blocked_right_after_downshift() {
         let mut s = base();
-        s.supply_bps = 2.5 * 1024.0 * 1024.0;
+        // 供给需真正满足 is_healthy（≥1.3× 需求），否则本例会因"不够健康"
+        // 而通过，测不到降档锚点这条判据
+        s.supply_bps = 5.0 * 1024.0 * 1024.0;
         s.video.window_bytes = 8 * 1024 * 1024;
         s.healthy_ticks = HEALTHY_TICKS;
+        s.since_upshift_ms = u64::MAX; // 排除升档间隔的干扰
         s.since_downshift_ms = UPSHIFT_SINCE_DOWNSHIFT_MS - 1;
         assert_eq!(decide(&s), Action::Hold);
     }
