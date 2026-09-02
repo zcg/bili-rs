@@ -111,7 +111,16 @@ pub fn up_space_view(
     let (follow_mutation, follow_trigger) = cx.use_mutation::<()>();
     let follow_req = cx.use_state(0u32);
     let followed_override = cx.use_state(None::<bool>);
-    let hover = cx.use_state(None::<usize>);
+    // 投稿 hover 用 bvid（稳定标识）而非全局索引：索引随分页/排序切换/列表
+    // 重排而漂移，按索引缓存的卡片回调会跟着失效（首页同款教训）。
+    let hover = cx.use_state(None::<String>);
+    // 投稿视频卡片事件回调缓存（key = bvid）。此前每次渲染都为每张卡新建三个
+    // 闭包（数百张卡 = 数百次闭包分配 + 事件重挂），是 UP 空间滚动与 hover
+    // 掉帧的主因之一。缓存后跨渲染复用同一 Arc（Callback PartialEq = Arc::ptr_eq）
+    // → 未变化卡片命中 can_skip_update，跳过 diff 与事件重挂。
+    let up_video_handlers = cx.use_ref(Arc::new(Mutex::new(
+        std::collections::HashMap::<String, crate::ui::home::CardHandlers>::new(),
+    )));
     // 投稿排序：0=最新发布 1=最多播放（PiliPlus 同款，右上角切换）
     let up_sort = cx.use_state(0u8);
     // Tab 状态：0=投稿 1=合集 2=动态 3+=extra_tabs
@@ -132,7 +141,50 @@ pub fn up_space_view(
     let coll_more_req = cx.use_state(0u32);
     let coll_more_seq = cx.use_ref(Arc::new(AtomicU64::new(0)));
     let (coll_mutation, coll_trigger) = cx.use_mutation::<()>();
-    let coll_hover = cx.use_state(None::<usize>);
+    // 合集 hover 同样改稳定键（coll-{collection_id}），并缓存卡片回调。
+    let coll_hover = cx.use_state(None::<String>);
+    let up_coll_handlers = cx.use_ref(Arc::new(Mutex::new(
+        std::collections::HashMap::<String, crate::ui::home::CardHandlers>::new(),
+    )));
+    // 投稿视频卡片回调：按 bvid 缓存复用（与首页 home_card_handlers 同源）。
+    // clicked = 打开播放窗口；hover 写入 `hover` 稳定键。
+    let video_handlers = {
+        let cache = up_video_handlers.borrow().clone();
+        let hover_set = hover.1.clone();
+        move |bvid: &str| -> crate::ui::home::CardHandlers {
+            let mut m = cache.lock().unwrap();
+            // 死键清理：投稿列表随分页/排序切换不断累积 bvid，只增不减即泄漏。
+            // 超阈值整体清空（最多重建一屏回调），代价远低于维护 LRU，也避免
+            // 在渲染路径上反复收集活跃键集合（首页那套精细清理是必要的，因为
+            // 首页卡片常驻）。
+            if m.len() > 600 {
+                m.clear();
+            }
+            if let Some(h) = m.get(bvid) {
+                return h.clone();
+            }
+            let id = bvid.to_string();
+            // 每个闭包各 clone 一份 bvid 再移入：直接移入 `id` 会让后续
+            // `entered` 闭包无 `id` 可用（Fn 闭包不能把捕获值按值吃掉）。
+            let id_tap = id.clone();
+            let tapped = Callback::<()>::new(move |()| {
+                crate::player_window::open_player_window(id_tap.clone())
+            });
+            let hset = hover_set.clone();
+            let id_enter = id.clone();
+            let entered = Callback::<PointerEventInfo>::new(move |_| {
+                hset.call(Some(id_enter.clone()))
+            });
+            let hset = hover_set.clone();
+            let exited = Callback::<()>::new(move |()| hset.call(None));
+            let h = (tapped, entered, exited);
+            m.insert(bvid.to_string(), h.clone());
+            h
+        }
+    };
+    // 合集卡片回调缓存（key = `coll-{id}`），以自由函数形式调用，避免闭包被
+    // 推断成非 Fn 而在 FnMut 的 map 闭包里被按值移出（卡 940 编译错误）。
+    let coll_cache = up_coll_handlers.borrow().clone();
     // 动态 Tab
     let dyn_items = cx.use_ref(Arc::new(Mutex::new(Vec::<UpDynamic>::new())));
     let dyn_offset = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
@@ -475,30 +527,44 @@ pub fn up_space_view(
     coll_open_dyn
         .borrow()
         .store(coll_open.0.is_some(), Ordering::Relaxed);
-    let space_data = space.borrow().lock().unwrap().clone();
-    let videos_data = videos.borrow().lock().unwrap().clone();
+    // 渲染数据一律**持锁借用**：UP 空间页含投稿（上限 90）、合集视频、动态
+    // 等多条列表，旧实现每次重渲染把每条列表连同全部 String 深拷贝一遍
+    //（hover / 滚动 / 加载信号都会高频触发重渲染），克隆结果只用于本次构建
+    // Element。guard 存活到渲染函数结束，使用点全是只读借用。
+    // 安全性：渲染期间无其他路径持这些锁反向等待（后台 fetch 只写不读其他锁，
+    // 滚动回调在渲染函数之外执行）；后台线程写回时会被锁短暂阻塞几 ms。
+    let space_ref = space.borrow();
+    let space_guard = space_ref.lock().unwrap();
+    let space_data = space_guard.as_ref();
+    let videos_ref = videos.borrow();
+    let videos_data = videos_ref.lock().unwrap();
     let total_val = *total.borrow().lock().unwrap();
     let is_end_val = is_end.borrow().load(Ordering::Relaxed);
-    let err = error.borrow().lock().unwrap().clone();
+    let err_ref = error.borrow();
+    let err = err_ref.lock().unwrap();
     let loading = matches!(&load_mutation, MutationState::Loading);
     let is_self = crate::service::auth::my_mid_cached() == Some(mid);
     let logged_in = crate::service::auth::is_logged_in();
     let followed_now = followed_override
         .0
-        .unwrap_or_else(|| space_data.as_ref().map(|s| s.is_followed).unwrap_or(false));
+        .unwrap_or_else(|| space_data.map(|s| s.is_followed).unwrap_or(false));
     let follow_loading = matches!(&follow_mutation, MutationState::Loading);
-    let coll_data = collections.borrow().lock().unwrap().clone();
+    let coll_ref = collections.borrow();
+    let coll_guard = coll_ref.lock().unwrap();
+    let coll_data = coll_guard.as_ref();
     let coll_loading = matches!(&coll_mutation, MutationState::Loading);
     let coll_open_item = coll_open.0.clone();
-    let coll_videos_data = coll_videos.borrow().lock().unwrap().clone();
+    let coll_videos_ref = coll_videos.borrow();
+    let coll_videos_data = coll_videos_ref.lock().unwrap();
     let coll_total_val = *coll_total.borrow().lock().unwrap();
     let coll_end_val = coll_end.borrow().load(Ordering::Relaxed);
-    let dyn_data = dyn_items.borrow().lock().unwrap().clone();
+    let dyn_ref = dyn_items.borrow();
+    let dyn_data = dyn_ref.lock().unwrap();
     let dyn_loading = matches!(&dyn_mutation, MutationState::Loading);
     let dyn_has_more_val = dyn_has_more.borrow().load(Ordering::Relaxed);
     let dyn_loaded_val = dyn_loaded.borrow().load(Ordering::Relaxed);
 
-    let on_close = move || {
+    let _on_close = move || {
         UP_WINDOW.with(|slot| {
             if let Some(h) = slot.borrow().as_ref() {
                 h.close();
@@ -508,7 +574,7 @@ pub fn up_space_view(
 
     // ===== 头部：资料 + Tab（固定，不随内容滚动）=====
     // 空间背景图（top_photo）已移除：用户要求不需要背景图，内容上提
-    let profile_row: Element = match &space_data {
+    let profile_row: Element = match space_data.as_ref() {
         Some(s) => {
             let avatar: Element = if s.face.is_empty() {
                 border(Element::Empty)
@@ -691,7 +757,7 @@ pub fn up_space_view(
     // —— 投稿 ——
     let uploads_body: Element = if loading && videos_data.is_empty() {
         center_hint(ProgressRing::indeterminate().width(40.0).height(40.0).into())
-    } else if let Some(e) = &err {
+    } else if let Some(e) = err.as_ref() {
         error_box(e, {
             let set = load_req.1.clone();
             move || set.call(load_req.0 + 1)
@@ -768,20 +834,12 @@ pub fn up_space_view(
         .into();
         let cards: Vec<Element> = videos_data
             .iter()
-            .enumerate()
-            .map(|(i, v)| {
+            .map(|v| {
                 up_video_card(
                     v,
                     cover_h,
-                    hover.0 == Some(i),
-                    {
-                        let set = hover.1.clone();
-                        move || set.call(Some(i))
-                    },
-                    {
-                        let set = hover.1.clone();
-                        move || set.call(None)
-                    },
+                    hover.0.as_deref() == Some(v.bvid.as_str()),
+                    video_handlers(&v.bvid),
                 )
             })
             .collect();
@@ -834,20 +892,12 @@ pub fn up_space_view(
         } else {
             let cards: Vec<Element> = coll_videos_data
                 .iter()
-                .enumerate()
-                .map(|(i, v)| {
+                .map(|v| {
                     up_video_card(
                         v,
                         cover_h,
-                        coll_hover.0 == Some(i),
-                        {
-                            let set = coll_hover.1.clone();
-                            move || set.call(Some(i))
-                        },
-                        {
-                            let set = coll_hover.1.clone();
-                            move || set.call(None)
-                        },
+                        coll_hover.0.as_deref() == Some(v.bvid.as_str()),
+                        video_handlers(&v.bvid),
                     )
                 })
                 .collect();
@@ -862,31 +912,21 @@ pub fn up_space_view(
             .spacing(14.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .into()
-    } else if let Some(list) = &coll_data {
+    } else if let Some(list) = coll_data.as_ref() {
         if list.is_empty() {
             center_hint(caption("TA 还没有创建合集").foreground(TEXT_SECONDARY).into())
         } else {
             let cards: Vec<Element> = list
                 .iter()
-                .enumerate()
-                .map(|(i, c)| {
+                .map(|c| {
                     collection_card(
                         c,
                         cover_h,
-                        coll_hover.0 == Some(i),
-                        {
-                            let set = coll_hover.1.clone();
-                            move || set.call(Some(i))
-                        },
-                        {
-                            let set = coll_hover.1.clone();
-                            move || set.call(None)
-                        },
-                        {
-                            let set_open = coll_open.1.clone();
-                            let c2 = c.clone();
-                            move || set_open.call(Some(c2.clone()))
-                        },
+                        coll_hover.0.as_deref() == Some(&format!("coll-{}", c.id)),
+                        // 直接把 setter（SetState）传进自由函数，由它按 key 缓存
+                        // 逐卡 Callback；这里每次渲染多构造两个 setter clone，开销
+                        // 可忽略（真正的重活是逐卡 Callback 构建，已在缓存里）。
+                        coll_card_handlers(&coll_cache, coll_open.1.clone(), coll_hover.1.clone(), c),
                     )
                 })
                 .collect();
@@ -1088,13 +1128,52 @@ fn load_footer(loading: bool, is_end: bool) -> Element {
 }
 
 /// 合集卡片：封面 16:10 + 名称（2行截断）+ 视频数；点击进入合集
+/// 合集/系列卡片（📁 + 标题 + 数量；点击展开该合集视频列表）。
+///
+/// 同 `up_video_card`：事件回调由调用方按 `coll-{id}` 缓存为稳定 `Callback`，
+/// 并 `.with_key` 按集合 id 复用 native 控件（hover 高亮靠 `hovered` 参数，
+/// 该参数是调用方用稳定键比较得出的 bool，不依赖列表位置）。
+/// 合集卡片回调构造（自由函数版，避免闭包在 FnMut map 中被按值移出）。
+/// 按 `coll-{id}` 缓存：首次遇到某合集时构建四个稳定 `Callback`（tapped 展开
+/// 该合集、enter/exit 写 `coll_hover` 稳定键），之后复用同一 Arc（Callback 的
+/// PartialEq = Arc::ptr_eq）→ 未变化的合集卡命中 `can_skip_update`。`cache` 是
+/// `Arc<Mutex<HashMap>>`，`open_set`/`hover_set` 是两个 hook setter（已 Clone，
+/// 各自被移入对应 `Callback`）。
+fn coll_card_handlers(
+    cache: &Arc<Mutex<std::collections::HashMap<String, crate::ui::home::CardHandlers>>>,
+    // 直接收 `SetState` setter（它有固有的 `.call` 方法，稳定可用）；不要用
+    // 通用 `impl Fn` 参数——`SetState` 不实现 `Fn` trait，写 `impl Fn` 会拒收。
+    open_set: windows_reactor::SetState<Option<UpCollection>>,
+    hover_set: windows_reactor::SetState<Option<String>>,
+    c: &UpCollection,
+) -> crate::ui::home::CardHandlers {
+    let mut m = cache.lock().unwrap();
+    if m.len() > 300 {
+        m.clear();
+    }
+    let key = format!("coll-{}", c.id);
+    if let Some(h) = m.get(&key) {
+        return h.clone();
+    }
+    let cobj = c.clone();
+    // 每张合集卡各 clone 一份 UpCollection 供 tapped 打开（Callback 是 Fn，必须
+    // clone 而非把捕获值按值移入，否则退化为 FnOnce 无法被 reconciler 复用）。
+    let tapped = Callback::<()>::new(move |()| open_set.call(Some(cobj.clone())));
+    let hset = hover_set.clone();
+    let entered_key = key.clone();
+    let entered = Callback::<PointerEventInfo>::new(move |_| hset.call(Some(entered_key.clone())));
+    let hset = hover_set.clone();
+    let exited = Callback::<()>::new(move |()| hset.call(None));
+    let h = (tapped, entered, exited);
+    m.insert(key, h.clone());
+    h
+}
+
 fn collection_card(
     c: &UpCollection,
     cover_h: f64,
     hovered: bool,
-    on_enter: impl Fn() + Clone + 'static,
-    on_exit: impl Fn() + Clone + 'static,
-    on_open: impl Fn() + Clone + 'static,
+    handlers: crate::ui::home::CardHandlers,
 ) -> Element {
     let cover_uri = crate::img_cache::display_uri(&c.cover);
     let cover: Element = grid((
@@ -1164,9 +1243,10 @@ fn collection_card(
     .background(CARD_BG)
     .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
     .border_thickness(Thickness::uniform(1.0))
-    .on_tapped(on_open)
-    .on_pointer_entered(move |_info| on_enter())
-    .on_pointer_exited(on_exit)
+    .on_tapped(handlers.0)
+    .on_pointer_entered(handlers.1)
+    .on_pointer_exited(handlers.2)
+    .with_key(format!("coll-{}", c.id))
     .into()
 }
 
@@ -1398,12 +1478,16 @@ fn dynamic_card(d: &UpDynamic, cover_h: f64) -> Element {
 }
 
 /// UP 主投稿视频卡片（封面 + 时长角标 + 标题 + 播放量/发布时间；点击打开播放）
+///
+/// `handlers` 由调用方按 bvid 缓存为稳定 `Callback`：重渲染时未变化的卡片
+/// 命中 `can_skip_update`，跳过 diff 与事件重挂。`.with_key(v.bvid)` 让
+/// reconciler 按 bvid 复用 native 控件，分页追加/排序重排时不会整片 remount
+/// 重新解码封面（首页 feed_card 同款）。
 fn up_video_card(
     v: &UpVideoItem,
     cover_h: f64,
     hovered: bool,
-    on_enter: impl Fn() + Clone + 'static,
-    on_exit: impl Fn() + Clone + 'static,
+    handlers: crate::ui::home::CardHandlers,
 ) -> Element {
     let white = Color {
         a: 255,
@@ -1485,12 +1569,10 @@ fn up_video_card(
     .background(CARD_BG)
     .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
     .border_thickness(Thickness::uniform(1.0))
-    .on_tapped({
-        let bvid = v.bvid.clone();
-        move || crate::player_window::open_player_window(bvid.clone())
-    })
-    .on_pointer_entered(move |_info| on_enter())
-    .on_pointer_exited(on_exit)
+    .on_tapped(handlers.0)
+    .on_pointer_entered(handlers.1)
+    .on_pointer_exited(handlers.2)
+    .with_key(v.bvid.clone())
     .into()
 }
 
@@ -1604,6 +1686,8 @@ fn dynamic_comments_view(cx: &mut RenderCx, ctype: i64, oid: i64, excerpt: Strin
             let end2 = is_end.clone();
             let t = trig.clone();
             t.fire(move || {
+                // 只借出游标（Option<String>）：翻页每次都会进这里，克隆后
+                // 立即 move 进请求，直接 take 出来即可（游标随后被新值覆盖）
                 let Some(offset) = cur2.lock().unwrap().clone() else {
                     return Ok(());
                 };
@@ -1621,7 +1705,11 @@ fn dynamic_comments_view(cx: &mut RenderCx, ctype: i64, oid: i64, excerpt: Strin
         }
     });
 
-    let items = comments.borrow().lock().unwrap().clone();
+    // 渲染路径持锁借用（不 clone 整表）：动态评论可达数百条（每条 3 个
+    // String），每次重渲染（滚动触底/加载信号都会触发）整表深拷贝一遍
+    // 纯属浪费。guard 存活到本渲染函数结束，使用点全是只读借用。
+    let comments_ref = comments.borrow();
+    let items = comments_ref.lock().unwrap();
     let total_val = *total.borrow().lock().unwrap();
     let is_end_val = is_end.borrow().load(Ordering::Relaxed);
     let loading = matches!(&mutation, MutationState::Loading);
@@ -1712,7 +1800,7 @@ fn dynamic_comments_view(cx: &mut RenderCx, ctype: i64, oid: i64, excerpt: Strin
     let scroller = {
         let set_more = more_req.1.clone();
         let seq_a = more_seq.borrow().clone();
-        let end = is_end.borrow().clone();
+        let _end = is_end.borrow().clone();
         scroller.on_view_changed(move |offset, scrollable| {
             if scrollable > 0.0 && offset + 450.0 >= scrollable {
                 set_more.call(seq_a.fetch_add(1, Ordering::Relaxed) as u32 + 1);

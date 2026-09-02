@@ -1,6 +1,6 @@
 //! 视频服务：首页推荐流分页 + 视频详情
 
-use std::sync::{OnceLock, Mutex};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use bpi_rs::danmaku::danmaku_xml::DanmakuXmlListParams;
@@ -14,6 +14,7 @@ use bpi_rs::video::params::{
     VideoDescParams, VideoHomepageRecommendationsParams, VideoOnlineTotalParams,
     VideoPlayerInfoParams, VideoPlayUrlParams, VideoRelatedParams, VideoViewParams, VideoId,
 };
+use bpi_rs::historytoview::HistoryListParams;
 use bpi_rs::video::{SubtitleParams, VideoCoinParams, VideoFavoriteParams, VideoLikeParams, VideoRelationParams};
 use bpi_rs::ids::{Bvid, Cid, Mid};
 use erika::danmaku::{DanmakuColor, DanmakuItem, DanmakuMode, DanmakuTimeline};
@@ -141,22 +142,159 @@ pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
     out
 }
 
-/// aid → BV 号（bilibili-API-collect 标准算法）
-fn aid_to_bvid(mut aid: u64) -> String {
-    // ⚠️ OR 用 MAX_AID（2^51，单 bit）不是 MASK_CODE（2^51-1，全 1）——
-    // 全 1 OR 任何值 = 全 1 → 所有 aid 生成同一个 bvid → 所有卡片同 key
-    // → reconciler 混乱 → hover 全粘 + 虚拟化完全失效
+/// aid → BV 号（PiliPlus `IdUtils.av2bv` 忠实移植）。
+///
+/// 2023-07 起的新算法：`(MAX_AID|aid) ^ XOR_CODE` 后按 base58 **从低位到
+/// 高位自右向左**填充模板，再做 swap(3,9)、swap(4,7) 位置置换。三要素
+/// 缺一不可——旧实现（老版字母表 fZodR… + 手写乱序 POSITIONS）生成的
+/// 字符串不是合法 bvid（非 BV1 开头、含空格），view 接口根本不会发出，
+/// APP 推荐卡片点开即黑屏。
+fn aid_to_bvid(aid: u64) -> String {
     const XOR_CODE: u64 = 23442827791579;
-    const MAX_AID: u64 = 2251799813685248; // 1 << 51
+    const MAX_AID: u64 = 1 << 51;
     const BASE: u64 = 58;
-    const ALPHABET: &[u8; 58] = b"fZodR9XQDSUm21yCkr6zBqiveYah8bt4xsWpHnJE7jL5VG3guMTKNPAwcF";
-    const POSITIONS: [usize; 6] = [9, 8, 1, 6, 2, 4];
-    let mut bytes = *b"BV1  4 1 7  ";
-    aid = (MAX_AID | aid) ^ XOR_CODE;
-    for (i, pos) in POSITIONS.iter().enumerate() {
-        bytes[*pos] = ALPHABET[(aid / BASE.pow(i as u32) % BASE) as usize];
+    // 新版字母表（2023-07 与 XOR_CODE 同步更换；老版 fZodR… 已失效）
+    const ALPHABET: &[u8; 58] = b"FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf";
+    let mut bytes = *b"BV1000000000"; // B,V,1 + 9 个数字位 = 12 字符
+    let mut tmp = (MAX_AID | aid) ^ XOR_CODE;
+    let mut i = bytes.len() - 1;
+    while tmp > 0 {
+        bytes[i] = ALPHABET[(tmp % BASE) as usize];
+        i -= 1;
+        tmp /= BASE;
     }
+    bytes.swap(3, 9);
+    bytes.swap(4, 7);
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aid_to_bvid_matches_real_pairs() {
+        // 真实对照：aid=2 是 B 站现存最早的视频之一，bvid 经 B 站页面核验
+        assert_eq!(aid_to_bvid(2), "BV1xx411c7mD");
+        // 另一对真实视频（bvid 页面 200 核验 + bv2av 反算一致）
+        assert_eq!(aid_to_bvid(80_433_022), "BV1GJ411x7h7");
+    }
+
+    #[test]
+    fn pcdn_host_detection() {
+        // 官方 mirror → Mirror；区域节点（cn-*）→ Official 非 PCDN
+        assert_eq!(
+            classify_source("https://upos-sz-mirrorali.bilivideo.com/upgcxcode/00/xx/v.m4s?e=1"),
+            SourceClass::Mirror
+        );
+        assert_eq!(
+            classify_source("https://cn-sh-fx-017-012.bilivideo.com/upgcxcode/00/xx/v.m4s"),
+            SourceClass::Official
+        );
+        // 油猴「屏蔽视频pcdn地址」明确屏蔽的两类：mcdn / edge.* 杂牌域名
+        assert_eq!(
+            classify_source(
+                "https://xy221x191x8x123.mcdn.bilivideo.com:4483/upgcxcode/00/xx/v.m4s"
+            ),
+            SourceClass::Pcdn
+        );
+        assert_eq!(
+            classify_source(
+                "https://b-baaa1fw9am30r3c4bcjn1j3j7sxb.edge.mountaintoys.cn:4483/upgcxcode/00/xx/v.m4s"
+            ),
+            SourceClass::Pcdn
+        );
+        // 扩充特征：p2p 节点 / 非标端口 / os=mcdn 参数
+        assert_eq!(
+            classify_source("https://upos-sz-p2pfast.bilivideo.com/upgcxcode/00/xx/v.m4s"),
+            SourceClass::Pcdn
+        );
+        assert_eq!(
+            classify_source("https://182.44.11.5:4483/upgcxcode/00/xx/v.m4s"),
+            SourceClass::Pcdn
+        );
+        assert_eq!(
+            classify_source(
+                "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/00/xx/v.m4s?os=mcdn&e=1"
+            ),
+            SourceClass::Pcdn
+        );
+        // bilibili-accelerator 黑名单：裸 P2P 厂商子域（无 edge. 前缀、标准端口）
+        assert_eq!(
+            classify_source(
+                "https://b-9f3k2.mountaintoys.cn/upgcxcode/00/xx/v.m4s"
+            ),
+            SourceClass::Pcdn
+        );
+        assert_eq!(
+            classify_source("https://cdn7.szbdyd.com/upgcxcode/00/xx/v.m4s"),
+            SourceClass::Pcdn
+        );
+        // 伪装官方 mirror 的 P2P host（bilibili.com 域名但实为 P2P）
+        assert_eq!(
+            classify_source("https://upos-sz-mirror14b.bilivideo.com/upgcxcode/00/xx/v.m4s"),
+            SourceClass::Pcdn
+        );
+        // 302 家宽 P2P 跳转节点
+        assert_eq!(
+            classify_source("https://upos-sz-mirror302b.bilivideo.com/upgcxcode/00/xx/v.m4s"),
+            SourceClass::Pcdn
+        );
+        // 裸 IP host（mcdn 调度，标准端口无端口标注）
+        assert_eq!(
+            classify_source("https://182.44.11.5/upgcxcode/00/xx/v.m4s"),
+            SourceClass::Pcdn
+        );
+        // 正常官方 mirror 不被误伤（域名含 b/数字组合不受 302/后缀规则影响）
+        assert_eq!(
+            classify_source("https://upos-sz-mirror08h.bilivideo.com/upgcxcode/00/xx/v.m4s"),
+            SourceClass::Mirror
+        );
+    }
+
+    #[test]
+    fn tf_direct_uses_official_proxy() {
+        // TF 直链（/v1/resource/）：镜像域名不服务该路径 → 任何模式都走
+        // 官方代理转发（PiliPlus _proxyTf 同款）
+        let tf = "https://182.44.11.5:4483/v1/resource/xx?e=1";
+        let out = finish_video_url_with(tf, Some("upos-sz-mirror08h.bilivideo.com"));
+        assert!(out.starts_with("https://proxy-tf-all-ws.bilivideo.com/?url="));
+        assert!(out.contains("%2Fv1%2Fresource%2F"));
+        // 音频同样走代理
+        let out = finish_audio_url(tf);
+        assert!(out.starts_with("https://proxy-tf-all-ws.bilivideo.com/?url="));
+    }
+
+    #[test]
+    fn replace_mirror_host_rewrites_upgcxcode_and_clears_port() {
+        let out = replace_mirror_host(
+            "https://b-xxx.edge.mountaintoys.cn:4483/upgcxcode/00/xx/v.m4s?e=1&bw=84445",
+            PCDN_FALLBACK_MIRROR,
+        );
+        assert!(out.starts_with(&format!("https://{PCDN_FALLBACK_MIRROR}/upgcxcode/")));
+        assert!(!out.contains(":4483"));
+        assert!(!out.contains("bw="));
+        // TF 直链（/v1/resource/）不可替换：镜像域名不服务该路径，原样返回
+        let tf = "https://182.44.11.5:4483/v1/resource/xx";
+        assert_eq!(replace_mirror_host(tf, PCDN_FALLBACK_MIRROR), strip_bw(tf));
+    }
+
+    #[test]
+    fn pick_audio_url_avoids_pcdn() {
+        // 全候选皆 PCDN：兜底强制替换镜像 host（绝不 PCDN）
+        let all_pcdn = vec![
+            "https://b-xxx.edge.mountaintoys.cn:4483/upgcxcode/00/xx/a.m4s?e=1".to_string(),
+        ];
+        let out = pick_audio_url(&all_pcdn).unwrap();
+        assert!(out.starts_with(&format!("https://{PCDN_FALLBACK_MIRROR}/")));
+        // 有官方 mirror 候选时优先 mirror，且原样保留（音频不走镜像替换）
+        let mixed = vec![
+            "https://b-xxx.edge.mountaintoys.cn:4483/upgcxcode/00/xx/a.m4s".to_string(),
+            "https://upos-sz-mirrorzos.bilivideo.com/upgcxcode/00/xx/a.m4s".to_string(),
+        ];
+        let out = pick_audio_url(&mixed).unwrap();
+        assert!(out.starts_with("https://upos-sz-mirrorzos.bilivideo.com/"));
+    }
 }
 
 /// 分类搜索：按 `kind` 路由到对应 bpi-rs 分类接口，统一映射为 `CategorySearchItem`
@@ -457,29 +595,48 @@ pub fn search_hotwords() -> Result<Vec<(String, u64)>, String> {
 /// 返回 actual_qn 即实际生效档），一次选定不做二次切换。
 pub fn video_detail(bvid: &str, prefer_qn: u64) -> Result<VideoDetailModel, String> {
     let service = Service::get();
-    // **整体超时兜底**（用户反馈：打开播放页黑屏卡很久很久）：
-    // 某一路接口挂起（DNS/连接/CDN 异常）时，detail 不再无限等待——
-    // 最多 12s 出结果（成功或"加载失败"提示），绝不"永远黑屏"。
-    let result = service.block_on(async {
-        tokio::time::timeout(Duration::from_secs(12), async {
-            video_detail_inner(service, bvid, prefer_qn).await
-        })
-        .await
-    });
-    match result {
-        // 成功
-        Ok(Ok(model)) => Ok(model),
-        // 接口失败（网络/风控等）——此前错误路径无日志，"卡住"与"失败"无法区分
-        Ok(Err(e)) => {
-            crate::diag(format!("[detail] 失败 bvid={bvid}: {e}"));
-            Err(e)
-        }
-        // 整体超时
-        Err(_) => {
-            crate::diag(format!("[detail] 整体超时 bvid={bvid}（12s）"));
-            Err("视频信息获取超时，请检查网络后重试".to_string())
+    // **整体超时兜底 + 传输层失败自动重试**（2026-09-01：用户实测 DNS 抖动
+    // / TCP 握手失败常是临时性的，单次直接"加载失败"误报多——bpi-rs 的
+    // reqwest 客户端默认无超时无重试）。最多 3 次尝试，每次 12s 超时，失败/
+    // 超时后 sleep 1s 再试。临时网络抖动通常一次就好，用户感知是"稍等几秒"
+    // 而非"立刻失败"。
+    const MAX_ATTEMPTS: u32 = 3;
+    const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(12);
+    const RETRY_BACKOFF: Duration = Duration::from_secs(1);
+    for attempt in 1..=MAX_ATTEMPTS {
+        let result = service.block_on(async {
+            tokio::time::timeout(ATTEMPT_TIMEOUT, async {
+                video_detail_inner(service, bvid, prefer_qn).await
+            })
+            .await
+        });
+        match result {
+            Ok(Ok(model)) => return Ok(model),
+            Ok(Err(e)) => {
+                crate::diag(format!(
+                    "[detail] 失败 第{}次 bvid={bvid}: {e}",
+                    attempt
+                ));
+                if attempt < MAX_ATTEMPTS {
+                    std::thread::sleep(RETRY_BACKOFF);
+                    continue;
+                }
+                return Err(e);
+            }
+            Err(_) => {
+                crate::diag(format!(
+                    "[detail] 整体超时 第{}次 bvid={bvid}（12s）",
+                    attempt
+                ));
+                if attempt < MAX_ATTEMPTS {
+                    std::thread::sleep(RETRY_BACKOFF);
+                    continue;
+                }
+                return Err("视频信息获取超时，请检查网络后重试".to_string());
+            }
         }
     }
+    unreachable!()
 }
 
 async fn video_detail_inner(
@@ -565,7 +722,14 @@ async fn video_detail_inner(
             // qualities 列表完整返回，画质选择器仍可手动换档。
             async {
                 if let Some(first) = pages.first() {
-                    fetch_play_stream(service, &bvid_ps, first.cid, prefer_qn.max(16)).await
+                    fetch_play_stream(
+                        service,
+                        &bvid_ps,
+                        first.cid,
+                        crate::playback_pref::resolve_request_qn(prefer_qn).max(16),
+                        None,
+                    )
+                    .await
                 } else {
                     Default::default()
                 }
@@ -597,7 +761,27 @@ async fn video_detail_inner(
             .first()
             .map(|(q, _)| *q)
             .unwrap_or(play_stream.actual_qn);
+        // 服务端进度（B站「看到一半」，跨设备续播）：历史接口查本 bvid 的
+        // 最近进度（未登录/无记录/进度 ≤10s → None）。+1 次轻量请求换
+        // 跨设备续播；本地进度与此值取 max 后作为续播位置。
+        let server_progress_secs = async {
+            let params = HistoryListParams::new().with_page_size(20).ok()?;
+            let data = service
+                .client()
+                .historytoview()
+                .history_list(params)
+                .await
+                .ok()?;
+            data.list
+                .into_iter()
+                .find(|i| {
+                    i.history.bvid.as_deref() == Some(view.bvid.as_str()) && i.progress > 10
+                })
+                .map(|i| i.progress as u64)
+        }
+        .await;
         Ok(VideoDetailModel {
+            server_progress_secs,
             bvid: view.bvid.as_str().to_string(),
             aid: aid.get(),
             cid: cid.get(),
@@ -831,14 +1015,18 @@ fn friendly_play_error(e: &bpi_rs::BpiError, prefix: &str) -> String {
 /// （缺失/失败），UI 据此展示提示。
 ///
 /// DASH 视频流选择 avc1（H.264）：按服务端实际生效画质就近取档
-/// （登录=1080P，游客=720P），音频取首个 mp4a 流；两者都套用 CDN host
-/// 替换 + 去 bw 限速。画质列表只在 DASH 模式才返回完整档位
+/// （登录=1080P，游客=720P），音频取首个 mp4a 流；视频套用 CDN host
+/// 替换 + 去 bw 限速，音频走官方直链（PCDN/MCDN 候选强制替换镜像 host，
+/// 绝不 PCDN），同样去 bw。画质列表只在 DASH 模式才返回完整档位
 /// （4K/1080P60/1080P/720P/480P/360P），MP4 模式永远只给两档。
+/// `cdn_override`：镜像自动降级用——Some("default") 时忽略用户镜像偏好按
+/// B站自动分配选路，仅影响本次拉取（None = 用户设置）。
 async fn fetch_play_stream(
     service: &Service,
     bvid: &Bvid,
     cid: u64,
     qn: u64,
+    cdn_override: Option<&str>,
 ) -> (PlayStream, Vec<(u64, String)>) {
     let cid = match Cid::new(cid) {
         Ok(c) => c,
@@ -859,75 +1047,155 @@ async fn fetch_play_stream(
                 .zip(data.accept_description)
                 .collect();
             if let Some(dash) = data.dash {
-                // ===================== 源选择策略（用户定义） =====================
-                // 主源优先级：
-                //   1. 设置选了具体镜像（ali/hw/cos…）→ base_url host 替换为镜像
-                //   2. "default"（B站自动分配）→ 官方 base_url 直链
-                //   3. "backup" → 官方 backup_url 作主源
-                // 自愈链：主源失败 → 备用（alt = 与主源不同的官方直链/备用）。
-                // B 站会把部分流的 base_url 指向 mcdn 节点（直链 403 不可播），
-                // 此时该流必须用其 backup_url——择优时一并规避。
-                let prefer_backup = cdn::current_name() == "backup";
+                // ===================== 源选择策略（绝不 PCDN/MCDN） =====================
+                // 候选 = base_url + 全部 backup_url（剔除 TF 直链 /v1/resource/），
+                // 按源质量分级排序（合并油猴「屏蔽视频pcdn地址」「CDN 优选」
+                // 「bilibili-accelerator」「CDN Switcher」四脚本与 PiliPlus
+                // getCdnUrl 的规则；CDN Switcher 为全量替换型，其镜像替换
+                // 语义已由镜像模式 + PCDN 兜底覆盖）：
+                //   官方 mirror（upos-*/proxy-* + bilivideo/akamaized）>
+                //   官方直链（cn- 区域节点等非 mirror 但非 PCDN）>
+                //   PCDN/MCDN（mcdn / *.edge.* / p2p / 非标端口）——绝不直接使用。
+                // 主源：
+                //   1. 镜像模式（设置选了 ali/hw/08h…）→ host 统一替换为所选镜像；
+                //   2. default / backup 模式 → 保持官方直链；候选全是 PCDN 时才
+                //      强制替换为兜底镜像 host（upgcxcode 路径签名不绑 host，
+                //      mirror 域名对 mcdn 路径同样 200，见 apply_cdn 文档）。
+                // 自愈链：主源失败 → alt（次优候选，同样做绝不 PCDN 后处理）。
+                let active_cdn = cdn_override
+                    .map(cdn::find)
+                    .unwrap_or_else(|| cdn::current());
+                // 镜像熔断（会话级）：所选镜像 host 本会话已在换源中被跳过
+                // ≥3 次（实测 08h 对部分视频/网络持续 Error）→ 本视频改用
+                // 官方选路，不再每个视频都先撞一次死镜像。
+                // **阈值取 3 而非 2**：2 次误杀率偏高——一次瞬时网络抖动 + 一次
+                // seek 后的 open 失败就足以让用户"明明选了镜像却走官方直链"，
+                // 用户会以为镜像设置失效。3 次仍远小于"每个视频都撞一次死镜像"
+                // 的成本。仅本次拉取生效，设置页偏好不变；换源链仍会把该镜像
+                // 排在健康源之后重试（熔断不等于永久拉黑）。
+                let mirror_dead = !active_cdn.host.is_empty()
+                    && host_errors_cell()
+                        .lock()
+                        .unwrap()
+                        .get(active_cdn.host)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 3;
+                if mirror_dead {
+                    crate::diag(format!(
+                        "[play_url] 镜像 {} 本会话已失败多次 → 本视频改用官方选路",
+                        active_cdn.host
+                    ));
+                }
+                // 用户/降级指定的具体镜像（default/backup 时为 None → 走
+                // "官方直链优先 + PCDN 兜底替换" 路径）
+                let mirror_override: Option<&'static str> = (!active_cdn.host.is_empty()
+                    && !mirror_dead)
+                    .then_some(active_cdn.host);
+                let prefer_backup = active_cdn.name == "backup" && cdn_override.is_none();
                 let video_pick = dash
                     .video
                     .iter()
                     .filter(|s| !s.base_url.is_empty())
                     .filter_map(|s| {
-                        let base = (!s.base_url.contains("/v1/resource/"))
-                            .then(|| s.base_url.clone());
-                        let backup = s
-                            .backup_url
-                            .iter()
-                            .find(|u| !u.contains("/v1/resource/"))
-                            .cloned();
-                        // 该流至少有一个可播地址才参与择优；全 mcdn 流由下方兜底处理
-                        (base.is_some() || backup.is_some()).then_some((s, base, backup))
+                        let mut cands: Vec<String> = Vec::new();
+                        if !s.base_url.contains("/v1/resource/") {
+                            cands.push(s.base_url.clone());
+                        }
+                        cands.extend(
+                            s.backup_url
+                                .iter()
+                                .filter(|u| !u.contains("/v1/resource/"))
+                                .cloned(),
+                        );
+                        // 去重 + 截断：B 站对部分视频下发 5~10 条 backup_url，
+                        // 其中不少与 base_url 或彼此完全相同。不去重的后果是
+                        // ranked[1]（自愈备用）可能就等于 ranked[0]（主源），
+                        // 随后被 `filter(|a| a != primary)` 丢掉 → 自愈链塌缩成
+                        // 只剩一跳，主源一挂就"无源可换"（表现为暂停/停止播放）。
+                        // 截断到 4 条：排序只取前 2，再多候选纯属浪费。
+                        let mut seen = std::collections::HashSet::new();
+                        cands.retain(|u| seen.insert(u.clone()));
+                        cands.truncate(4);
+                        // 该流至少有一个可播地址才参与择优；全 TF 流由下方兜底处理
+                        (!cands.is_empty()).then_some((s, cands))
                     })
-                    .max_by_key(|(s, _, _)| {
+                    .max_by_key(|(s, _)| {
                         (
                             s.codecs.starts_with("avc1") && s.id <= stream.actual_qn,
                             s.codecs.starts_with("avc1"),
                             s.id,
                         )
                     });
-                if let Some((_, base, backup)) = video_pick {
-                    let official = base.as_ref().map(|u| strip_bw(u));
-                    let backup_u = backup.map(|u| strip_bw(&u));
-                    // 主源按模式三选一；备用链取与主源不同的那个（官方↔备用互备）
-                    let primary = if prefer_backup {
-                        backup_u.clone().or_else(|| official.clone())
-                    } else {
-                        official
-                            .clone()
-                            .map(|u| apply_cdn(&u))
-                            .or_else(|| backup_u.clone())
-                    };
-                    stream.dash_video = primary;
-                    stream.alt_video_url = if prefer_backup {
-                        official.clone().filter(|u| Some(u.as_str()) != stream.dash_video.as_deref())
-                    } else {
-                        backup_u
-                            .clone()
-                            .filter(|u| Some(u.as_str()) != stream.dash_video.as_deref())
-                            .or_else(|| {
-                                official.filter(|u| {
-                                    Some(u.as_str()) != stream.dash_video.as_deref()
-                                })
-                            })
-                    };
+                if let Some((_, cands)) = video_pick {
+                    // 稳定排序：同类内保持 base 在 backup 前（backup 模式反之），
+                    // backup 之间保持 API 下发顺序（idx 仅用于诊断判定）
+                    let mut ranked: Vec<(SourceClass, u8, usize, String)> = cands
+                        .iter()
+                        .enumerate()
+                        .map(|(i, u)| {
+                            let mut rank = if i == 0 { 0u8 } else { 1u8 };
+                            if prefer_backup {
+                                rank = 1 - rank;
+                            }
+                            (classify_source(u), rank, i, u.clone())
+                        })
+                        .collect();
+                    // 第三级排序键 = 会话级 host 失败分：与播放窗口候选链排序
+                    // （`player_window` 构建 retry_sources 时同样用 host_error_score）
+                    // 保持一致。此前两处口径不同——本处选主源时完全不看失败分，
+                    // 于是"本会话刚失败过一次（未达熔断阈值）的镜像"仍会被选成主源，
+                    // 用户需要再撞一次才知道它不可用。失败分一律为 0 时行为不变。
+                    // **失败分必须先于 base/backup rank（2026-09-02）**：旧键序
+                    // (class, rank, score) 下 base_url（rank 0）无论死过多少次都
+                    // 压过健康 backup（rank 1）——镜像熔断后"改用官方选路"仍选中
+                    // 同一死 host 作主源，Toast 宣称换源而实际没换（用户反馈
+                    // "提示换了官方源还是播不出"的直接根源）。score 提前 → 本会话
+                    // 死过的 host 在同类内沉到健康候选之后，主源真正避开它。
+                    ranked.sort_by_key(|(class, rank, _, u)| {
+                        (*class, host_error_score(u), *rank)
+                    });
+                    let (primary_class, _, primary_idx, primary_raw) = &ranked[0];
+                    if *primary_class == SourceClass::Pcdn {
+                        crate::diag(
+                            "[play_url] 全部候选均为 PCDN/MCDN → 主源强制替换镜像 host",
+                        );
+                    } else if *primary_idx != 0 {
+                        crate::diag(
+                            "[play_url] base_url 为 PCDN/MCDN 节点 → 主源改用官方 backup 直链",
+                        );
+                    }
+                    let primary = finish_video_url_with(primary_raw, mirror_override);
+                    stream.dash_video = Some(primary.clone());
+                    // 完整 URL 落盘：排查镜像 QoS/签名失效类问题（本地日志）
+                    crate::diag(format!("[play_url] 主源: {primary}"));
+                    // 自愈备用：次优候选**原样**（仅 strip_bw，不做镜像重写）。
+                    // 镜像模式下主源已是用户镜像重写，备用再重写等于同一镜像
+                    // 换参数——毫无多样性；B站原配直链才是真正的异源退路。
+                    // 原样 PCDN 候选由播放窗口候选链的"PCDN 垫底"排序兜住。
+                    stream.alt_video_url = ranked
+                        .get(1)
+                        .map(|(_, _, _, u)| strip_bw(u))
+                        .filter(|a| a.as_str() != primary.as_str());
+                    if let Some(alt) = stream.alt_video_url.clone() {
+                        crate::diag(format!("[play_url] 备用: {alt}"));
+                    }
                 }
-                // 全 mcdn 且无可用 backup：兜底取首条 base_url 原样（自愈会重试）
+                // 全 TF 直链流（/v1/resource/，镜像域名不服务该路径）或候选全被
+                // 剔除：兜底取首条 base_url（PCDN 检测会替换镜像 host，TF 直链
+                // 经官方代理转发；播放失败由自愈换源兜底）
                 if stream.dash_video.is_none()
                     && let Some(s) = dash.video.iter().find(|s| !s.base_url.is_empty())
                 {
-                    stream.dash_video = Some(apply_cdn(&s.base_url));
+                    stream.dash_video = Some(finish_video_url(&s.base_url));
                 }
             // 音频流：音质最高优先。URL 选择移植 PiliPlus `VideoUtils.getCdnUrl`：
-            // 候选 = base_url + 全部 backup_url，按"正常 mirror > mcdn upgcxcode
-            // > mcdn TF"择优（pick_audio_url）——避开 mcdn 边缘节点（如
+            // 候选 = base_url + 全部 backup_url，按"正常 mirror > 官方直链 >
+            // PCDN/MCDN"择优（pick_audio_url）——避开 mcdn 边缘节点（如
             // `*.edge.mountaintoys.cn:4483`：HEAD 200 但并发 Range 支持差、偶发
             // 数据异常导致 avformat 解析失败）；音频沿用"官方直链、不替换 CDN
-            // host"策略（与 PiliPlus 音频 disableAudioCDN 一致）。
+            // host"策略（与 PiliPlus 音频 disableAudioCDN 一致），仅当兜底也
+            // 命中 PCDN 时强制替换镜像 host（绝不 PCDN，见 finish_audio_url）。
             let audio_url = dash
                 .audio
                 .iter()
@@ -944,7 +1212,7 @@ async fn fetch_play_stream(
                     dash.audio
                         .iter()
                         .find(|s| !s.base_url.is_empty())
-                        .map(|s| strip_bw(&s.base_url))
+                        .map(|s| finish_audio_url(&s.base_url))
                 });
             if let Some(url) = audio_url {
                 stream.dash_audio = Some(url);
@@ -956,7 +1224,7 @@ async fn fetch_play_stream(
                 .iter()
                 .filter(|s| !s.base_url.is_empty())
                 .flat_map(|s| s.backup_url.iter().cloned())
-                .map(|u| strip_bw(&u))
+                .map(|u| finish_audio_url(&u))
                 .find(|u| Some(u.as_str()) != audio_primary.as_deref());
             // DASH 双流任一缺失：记录原因，供 MP4 兜底仍失败时提示用户
             if stream.dash_video.is_none() || stream.dash_audio.is_none() {
@@ -1001,10 +1269,21 @@ async fn fetch_play_stream(
 /// 切换画质：重新拉取指定 qn 的可播放流（DASH，无 MP4 兜底）。
 /// 服务端按权限降级，返回的 actual_qn 即生效画质。
 pub fn play_stream_for_qn(bvid: &str, cid: u64, qn: u64) -> Result<PlayStream, String> {
+    play_stream_for_qn_with_cdn(bvid, cid, qn, None)
+}
+
+/// 指定 CDN 重拉播放流（镜像自动降级用）：cdn_override=Some("default") 时
+/// 忽略用户镜像偏好按 B站自动分配选路。仅影响本次拉取，不改持久化设置。
+pub fn play_stream_for_qn_with_cdn(
+    bvid: &str,
+    cid: u64,
+    qn: u64,
+    cdn_override: Option<&str>,
+) -> Result<PlayStream, String> {
     let service = Service::get();
     service.block_on(async {
         let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
-        Ok(fetch_play_stream(service, &bvid, cid, qn).await.0)
+        Ok(fetch_play_stream(service, &bvid, cid, qn, cdn_override).await.0)
     })
 }
 
@@ -1046,29 +1325,181 @@ pub fn probe_url(url: &str) -> Result<(), String> {
     })
 }
 
-/// 应用所选 CDN：把 B站直链 host 替换为 mirror 域名（default/backup 不替换）。
-///
-/// 可替换范围：所有 `/upgcxcode/` 直链——**包括 mcdn 节点**
-/// （`edge.mountaintoys.cn` 等）。实测验证：mirror 域名（如
-/// upos-sz-mirrorali.bilivideo.com）对 mcdn 下发的 upgcxcode 路径同样返回
-/// 200 + video/mp4 + Accept-Ranges（签名只覆盖 uparams 白名单，不绑定 host）。
-/// 不替换 mcdn 会导致：切 CDN 形同虚设，永远播官方 mcdn 节点（连接慢、
-/// open 卡数秒、周期性饥饿）。
-///
-/// 同时：清掉原 URL 的非标端口（mcdn 用 :4483，mirror 域名走标准 443），
-/// 并删除 `bw` 带宽限速参数（不在签名校验列表；默认 ~1.1Mbps 限速，
-/// 高画质下周期性饥饿）。
-pub fn apply_cdn(url: &str) -> String {
-    let cdn = cdn::current();
-    if cdn.host.is_empty() {
-        return strip_bw(url);
+/// PCDN/MCDN 兜底镜像：default/backup 模式下候选全是 PCDN 时强制替换的
+/// 目标 host。选 ali——「屏蔽PCDN/CDN 优选」两油猴脚本均以阿里云为默认/
+/// 推荐，「CDN Switcher」中文环境默认同为 ali，实测普遍最快；且 mirror
+/// 域名对 mcdn 的 upgcxcode 路径同样可用。海外用户手动选 aliov/alib
+/// （已在 cdn::CDN_LIST），不按系统地区自动切——兜底仅在极端场景生效，
+/// 不值得为此引入地区检测 API。
+const PCDN_FALLBACK_MIRROR: &str = "upos-sz-mirrorali.bilivideo.com";
+
+/// mcdn TF 直链官方代理（PiliPlus 同款策略）：`/v1/resource/` 直链仅
+/// TF 节点提供、镜像域名不服务该路径，直接 GET 常 403；B站自家代理以
+/// `?url=` 转发，是 TF-only 视频唯一可靠的播放通道。
+const MCDN_TF_PROXY: &str = "proxy-tf-all-ws.bilivideo.com";
+
+/// TF 直链判定（/v1/resource/ 路径，host 为 IP 或 mcdn 域名）
+fn is_tf_direct(url: &str) -> bool {
+    url.contains("/v1/resource/")
+}
+
+/// 把 TF 直链包装为官方代理转发地址（PiliPlus `_proxyTf` 同款）
+fn wrap_tf_proxy(url: &str) -> String {
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("url", url)
+        .finish();
+    format!("https://{MCDN_TF_PROXY}/?{encoded}")
+}
+
+/// 候选源质量分级（绝不 PCDN 选源策略的核心，见 fetch_play_stream）。
+/// Ord 序即优先级：Mirror > Official > Pcdn。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SourceClass {
+    /// 官方 mirror 域名：upos-*/proxy-* + bilivideo/akamaized + /upgcxcode/
+    /// + 非 302（PiliPlus `_mirrorRegex`；Range 支持好、速度稳）
+    Mirror,
+    /// 官方直链：非 mirror 但也非 PCDN（区域节点 cn-*、bcache、302 跳转等）
+    Official,
+    /// PCDN/MCDN 边缘节点——**绝不直接使用**：连接慢、并发 Range 支持差、
+    /// 周期性饥饿；仅替换镜像 host 后可用
+    Pcdn,
+}
+
+/// 候选 URL 分级（参考油猴「屏蔽视频pcdn地址」PCDN_REGEX
+/// `mcdn\.bilivideo|edge\.mountaintoys\.cn` + bilibili-accelerator 的
+/// P2P 后缀/302/裸IP 黑名单 + PiliPlus mirror 正则，并按实测扩充）。
+fn classify_source(url: &str) -> SourceClass {
+    let parsed = url::Url::parse(url).ok();
+    let host = parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if is_pcdn_host(parsed.as_ref(), &host) {
+        return SourceClass::Pcdn;
     }
+    let is_upgcxcode = url.contains("/upgcxcode/");
+    // 正常 mirror：upos-*/proxy-* + bilivideo/akamaized + /upgcxcode/ + 非 302
+    let is_mirror = is_upgcxcode
+        && (host.starts_with("upos-") || host.starts_with("proxy-"))
+        && (host.contains(".bilivideo.") || host.contains(".akamaized."))
+        && !host.contains("302");
+    if is_mirror {
+        SourceClass::Mirror
+    } else {
+        SourceClass::Official
+    }
+}
+
+/// 已知 P2P/PCDN 域名后缀（油猴 bilibili-accelerator 实测清单）。按后缀
+/// 匹配——同一 PCDN 厂商会给每个会话发随机子域（`b-xxx.mountaintoys.cn`），
+/// 不能只盯 `edge.` 前缀。
+const PCDN_HOST_SUFFIXES: &[&str] = &[
+    ".szbdyd.com",      // B站 P2P 调度域名
+    ".mountaintoys.cn", // PCDN 边缘（edge.mountaintoys.cn 及裸子域）
+    ".nexusedgeio.com", // PCDN 边缘
+    ".ahdohpiechei.com", // PCDN 边缘
+];
+/// 伪装成官方 mirror 的 P2P host：域名是 bilivideo.com 但实为 P2P 节点
+/// （bilibili-accelerator 实测；按 host 规则会被误判成正常 Mirror）。
+const PCDN_HOST_EXACT: &[&str] = &["upos-sz-mirror14b.bilivideo.com"];
+
+/// 裸 IP host（mcdn 调度下发的直链常用；upgcxcode 路径可换镜像域名）。
+fn is_bare_ip_host(host: &str) -> bool {
+    let mut parts = host.split('.');
+    parts.clone().count() == 4
+        && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// PCDN/MCDN host 判定（合并三脚本规则：屏蔽PCDN + CDN优选 +
+/// bilibili-accelerator，并按实测扩充）。误伤面已核对：官方 mirror 全部
+/// 走标准 443，域名无 mcdn/edge/p2p/302 字样、不落在 P2P 厂商后缀内。
+/// 1. `mcdn`：B站 P2P 缓存节点（`xy-*.mcdn.bilivideo.com/.cn`、`cache.mcdn`）；
+/// 2. `.edge.` / `edge.` 前缀：PCDN 边缘域名（实测 `*.edge.mountaintoys.cn`）；
+/// 3. 已知 P2P 厂商后缀 + 伪装 mirror 的 P2P host（见上方两个清单）；
+/// 4. `p2p`：P2P 加速节点（`upos-sz-p2pfast.bilivideo.com`）；
+/// 5. `upos-*` 第一段 DNS label 含 `302`：302 跳转到家宽 P2P 节点
+///    （bilibili-accelerator；PiliPlus mirror 正则同样排除 302）；
+/// 6. 裸 IP host、非标端口（PCDN 常用 `:4483`）、`os=mcdn` 参数
+///    （mcdn 调度直链，host 可能伪装成 IP/普通域名）。
+fn is_pcdn_host(parsed: Option<&url::Url>, host: &str) -> bool {
+    if host.contains("mcdn")
+        || host.contains(".edge.")
+        || host.starts_with("edge.")
+        || host.contains("p2p")
+    {
+        return true;
+    }
+    if PCDN_HOST_SUFFIXES.iter().any(|s| host.ends_with(s))
+        || PCDN_HOST_EXACT.contains(&host)
+    {
+        return true;
+    }
+    if host.starts_with("upos-")
+        && host.split('.').next().is_some_and(|label| label.contains("302"))
+    {
+        return true;
+    }
+    if is_bare_ip_host(host) {
+        return true;
+    }
+    if parsed.is_some_and(|u| u.query_pairs().any(|(k, v)| k == "os" && v == "mcdn")) {
+        return true;
+    }
+    parsed.is_some_and(|u| u.port().is_some_and(|p| p != 80 && p != 443))
+}
+
+/// 候选 URL 是否为原始 PCDN/MCDN（未被镜像重写）。pub：播放窗口构建自愈
+/// 候选链时据此把原始 PCDN 候选排到末位垫底。
+/// 会话级 host 失败计分：自愈换源跳过某源（state=Error）时记一次。
+/// 用途有二：① 候选链排序——错误多的 host 垫底（用户镜像死了 → 自动先试
+/// 官方/兜底镜像，不再每个视频都先撞一次死源）；② 镜像熔断——用户所选
+/// 镜像本会话失败 ≥2 次 → 该视频改用官方选路（见 fetch_play_stream）。
+/// 进程级（不持久化）——下次启动给镜像"改过自新"的机会。
+fn host_errors_cell() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    use std::sync::OnceLock;
+    static CELL: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+        OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 记一次 host 失败（url 取 host 计数；进程内累加，封顶防溢出）
+pub fn note_host_error(url: &str) {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    if host.is_empty() {
+        return;
+    }
+    let mut map = host_errors_cell().lock().unwrap();
+    let e = map.entry(host).or_insert(0);
+    *e = e.saturating_add(1).min(99);
+}
+
+/// 候选 URL 的 host 失败分（无记录 = 0）
+pub fn host_error_score(url: &str) -> u32 {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    host_errors_cell().lock().unwrap().get(&host).copied().unwrap_or(0)
+}
+
+pub fn is_pcdn_url(url: &str) -> bool {
+    matches!(classify_source(url), SourceClass::Pcdn)
+}
+
+/// 把 `/upgcxcode/` 直链的 host 替换为指定 mirror 域名（清非标端口 + 去 bw）。
+/// 非 upgcxcode 路径原样返回——mirror 域名只服务 upgcxcode 路径（TF 直链
+/// `/v1/resource/` 不可替换）。
+pub(crate) fn replace_mirror_host(url: &str, mirror_host: &str) -> String {
     if !url.contains("/upgcxcode/") {
         return strip_bw(url);
     }
     match url::Url::parse(url) {
         Ok(mut u) => {
-            if u.set_host(Some(cdn.host)).is_ok() {
+            if u.set_host(Some(mirror_host)).is_ok() {
                 // mirror 域名标准 443；原 mcdn URL 的 :4483 端口必须清掉
                 let _ = u.set_port(None);
                 strip_bw(u.as_str())
@@ -1078,6 +1509,84 @@ pub fn apply_cdn(url: &str) -> String {
         }
         Err(_) => strip_bw(url),
     }
+}
+
+/// 应用所选 CDN：把 B站直链 host 替换为 mirror 域名（default/backup 不替换）。
+///
+/// 可替换范围：所有 `/upgcxcode/` 直链——**包括 mcdn 节点**
+/// （`edge.mountaintoys.cn` 等）。实测验证：mirror 域名（如
+/// upos-sz-mirrorali.bilivideo.com）对 mcdn 下发的 upgcxcode 路径同样返回
+/// 200 + video/mp4 + Accept-Ranges（签名只覆盖 uparams 白名单，不绑定 host）。
+/// 不替换 mcdn 会导致：切 CDN 形同虚设，永远播官方 mcdn 节点（连接慢、
+/// open 卡数秒、周期性饥饿）。
+pub fn apply_cdn(url: &str) -> String {
+    let cdn = cdn::current();
+    if cdn.host.is_empty() {
+        return strip_bw(url);
+    }
+    replace_mirror_host(url, cdn.host)
+}
+
+/// 视频 URL 绝不 PCDN 后处理（主源/TF 兜底共用，读全局用户设置）：
+/// - 镜像模式：host 统一替换为用户所选镜像（apply_cdn）；
+/// - default/backup 模式：保持官方直链；仅当候选本身是 PCDN/MCDN 时强制
+///   替换为兜底镜像（签名不绑 host，见 apply_cdn 文档）——油猴「CDN 优选」
+///   脚本对 mcdn 同样是替换镜像域名，而非使用代理。
+fn finish_video_url(url: &str) -> String {
+    finish_video_url_with(url, None)
+}
+
+/// 带镜像覆盖的版本（镜像自动降级/指定镜像重拉时用）：mirror_host 为
+/// Some 时忽略全局设置，强制替换为该镜像 host。TF 直链任何模式下都走
+/// 官方代理转发（镜像域名不服务 /v1/resource/ 路径）。
+fn finish_video_url_with(url: &str, mirror_host: Option<&str>) -> String {
+    if is_tf_direct(url) {
+        return wrap_tf_proxy(url);
+    }
+    if let Some(host) = mirror_host {
+        return replace_mirror_host(url, host);
+    }
+    let cdn = cdn::current();
+    if !cdn.host.is_empty() {
+        return apply_cdn(url);
+    }
+    if is_pcdn_url(url) {
+        return replace_mirror_host(url, PCDN_FALLBACK_MIRROR);
+    }
+    strip_bw(url)
+}
+
+/// 按所选 CDN 生成多源候选 URL：mirror 域名替换 host（保留 path+签名），
+/// default/backup（host 为空）保持 B站原直链。供 player 构建无缝换 host
+/// 候选列表（与 `apply_cdn` 共用同一替换逻辑，保证字节一致）。
+pub(crate) fn cdn_candidate_url(base: &str, cdn_name: &str) -> String {
+    let cdn = crate::cdn::find(cdn_name);
+    if cdn.host.is_empty() {
+        return base.to_string();
+    }
+    replace_mirror_host(base, cdn.host)
+}
+
+/// 音频 URL 绝不 PCDN 后处理：音频不走用户镜像（官方直链策略），仅当
+/// 候选本身是 PCDN/MCDN 时强制替换为兜底镜像；TF 直链走官方代理转发。
+fn finish_audio_url(url: &str) -> String {
+    if is_tf_direct(url) {
+        return wrap_tf_proxy(url);
+    }
+    if is_pcdn_url(url) {
+        replace_mirror_host(url, PCDN_FALLBACK_MIRROR)
+    } else {
+        strip_bw(url)
+    }
+}
+
+/// 自愈第三跳候选：把 upgcxcode 直链 host 换成 PCDN 兜底镜像。仅当重写后
+/// 与原 URL 不同（原 host 不是兜底镜像、且路径可替换）才返回 Some——
+/// 镜像模式下主源=用户镜像、备用=原始直链，这条提供真正异源的最后一跳
+/// （用户所选镜像整体抽风时仍能落到可用节点）。
+pub fn fallback_mirror_url(url: &str) -> Option<String> {
+    let rewritten = replace_mirror_host(url, PCDN_FALLBACK_MIRROR);
+    (rewritten != strip_bw(url)).then_some(rewritten)
 }
 
 /// 删除 bw 带宽限速查询参数（保留其余参数——签名校验只覆盖 uparams 白名单）
@@ -1106,8 +1615,12 @@ fn strip_bw(url: &str) -> String {
 /// 2. **mcdn upgcxcode 节点**（mcdn 边缘域名/302/bcache + upgcxcode 路径，
 ///    如 `*.edge.mountaintoys.cn:4483`）→ 次选兜底（HEAD 200 但并发 Range
 ///    支持差、偶发数据异常）；
-/// 3. **mcdn TF 节点**（/v\d/resource 或 mcdn.bilivideo 域名）→ 最差兜底；
+/// 3. **mcdn TF 节点**（/v\d/resource 或 mcdn.bilivideo 域名）→ 最差兜底
+///    （经官方代理 proxy-tf-all-ws 转发，直链常 403）；
 /// 4. 全无 → 最后一个候选。
+///
+/// 绝不 PCDN：第 2-4 档命中 PCDN/MCDN（classify_source）时强制替换镜像
+/// host（finish_audio_url）；区域节点 cn-* 等官方直链原样保留。
 ///
 /// 统一 strip_bw（B站下发 URL 默认带 bw 带宽限速参数，如 bw=84445≈84KB/s）。
 ///
@@ -1150,7 +1663,10 @@ fn pick_audio_url(candidates: &[String]) -> Option<String> {
             continue;
         }
     }
-    mcdn_upgcxcode.or(mcdn_tf).or(last).map(|u| strip_bw(&u))
+    mcdn_upgcxcode
+        .or(mcdn_tf)
+        .or(last)
+        .map(|u| finish_audio_url(&u))
 }
 
 /// 查询当前账号对视频的互动状态（点赞/投币/收藏；账号联动，未登录报错）。
@@ -1321,10 +1837,39 @@ pub fn up_followed(fid: u64) -> Result<bool, String> {
     })
 }
 
+/// 测速专用 HTTP client（进程内复用）。
+///
+/// 测速对多个 CDN 串行执行，此前每个 CDN 都新建一个 client——等于每次都
+/// 重建连接池，握手开销（TCP + TLS 各一次 RTT）被算进被测带宽里，低速
+/// CDN 的排名因此失真，整体测速也更慢。复用单例后同 host 的连接可续用。
+static SPEED_TEST_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn speed_test_client() -> &'static reqwest::Client {
+    SPEED_TEST_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(12))
+            // 池化：测速虽然串行，但同一 host 的后续请求（重测、同 CDN
+            // 多流）可复用连接，握手不再计入测量窗口。
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .expect("build speed test client")
+    })
+}
+
 /// 对单个 CDN 测速：下载样本视频流（最多 8MB / 15s），返回 MB/s
 /// 参考 PiliPlus：使用 DASH 视频流（dash baseUrl）测速——dash 走 CDN 优化节点，
 /// 速度更能反映真实 CDN 带宽（MP4 durl 直链会被限速/防盗链影响）
-pub fn cdn_speed_test(cdn: &Cdn) -> Result<f64, String> {
+/// CDN 测速结果：视频流 + 音频流各自的实际下载速度（MB/s）。
+/// 音频流同样是播放关键路径（音频下载停滞 → 音频队列空 → 整个播放等待），
+/// 故必须单独测，不能只看视频流——「视频快但音频被限速」的源同样不可用。
+pub struct CdnSpeedTest {
+    pub video_mbs: f64,
+    pub audio_mbs: f64,
+}
+
+pub fn cdn_speed_test(cdn: &Cdn) -> Result<CdnSpeedTest, String> {
     let service = Service::get();
     service.block_on(async {
         // 1. 拉取样本播放地址（DASH 流，低画质）
@@ -1342,75 +1887,88 @@ pub fn cdn_speed_test(cdn: &Cdn) -> Result<f64, String> {
             .play_url(params)
             .await
             .map_err(|e| e.to_string())?;
-        let base_url = data
-            .dash
-            .and_then(|dash| {
-                dash.video
-                    .into_iter()
-                    .filter(|s| !s.base_url.is_empty())
-                    .map(|s| s.base_url)
-                    .next()
-            })
-            .or_else(|| {
-                data.durl.and_then(|mut d| {
-                    if d.is_empty() {
-                        None
-                    } else {
-                        Some(d.remove(0).url)
-                    }
-                })
-            })
-            .ok_or_else(|| "样本视频无播放地址".to_string())?;
+        let dash = data.dash.ok_or_else(|| "样本视频无 DASH 地址".to_string())?;
+        let video_base = dash
+            .video
+            .into_iter()
+            .filter(|s| !s.base_url.is_empty())
+            .map(|s| s.base_url)
+            .next();
+        let audio_base = dash
+            .audio
+            .into_iter()
+            .filter(|s| !s.base_url.is_empty())
+            .map(|s| s.base_url)
+            .next();
 
         // 2. 应用 CDN host（default/backup 直接测原地址）+ 去掉 bw 带宽限速参数
         //    （bw 不在 uparams 签名校验列表，删除不破坏签名；否则测速被 B站限速）
-        let mut test_url = base_url;
-        if let Ok(mut u) = url::Url::parse(&test_url) {
-            if !cdn.host.is_empty() {
-                let _ = u.set_host(Some(cdn.host));
+        let apply_cdn = |base: &str| -> String {
+            let mut test_url = base.to_string();
+            if let Ok(mut u) = url::Url::parse(&test_url) {
+                if !cdn.host.is_empty() {
+                    let _ = u.set_host(Some(cdn.host));
+                }
+                let filtered: Vec<(String, String)> = u
+                    .query_pairs()
+                    .filter(|(k, _)| k != "bw")
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                u.query_pairs_mut().clear().extend_pairs(filtered);
+                test_url = u.to_string();
             }
-            let filtered: Vec<(String, String)> = u
-                .query_pairs()
-                .filter(|(k, _)| k != "bw")
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
-            u.query_pairs_mut().clear().extend_pairs(filtered);
-            test_url = u.to_string();
-        }
+            test_url
+        };
+        let video_url = video_base.as_deref().map(&apply_cdn);
+        let audio_url = audio_base.as_deref().map(&apply_cdn);
 
-        // 3. 下载测速（Safari UA 对齐 PiliPlus，B站 CDN 对 Chrome UA 有限速）
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(12))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut resp = client
-            .get(&test_url)
-            .header("Referer", "https://www.bilibili.com")
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.2 Safari/605.1.15",
-            )
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(format!("HTTP {status}"));
-        }
-
-        // 测速上限：3MB 足够评估带宽（配合并行测速，整体更快）
-        const MAX_BYTES: u64 = 3 * 1024 * 1024;
-        const MAX_DURATION: Duration = Duration::from_secs(8);
-        let start = Instant::now();
-        let mut downloaded: u64 = 0;
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-            downloaded += chunk.len() as u64;
-            if downloaded >= MAX_BYTES || start.elapsed() >= MAX_DURATION {
-                break;
-            }
-        }
-        let secs = start.elapsed().as_secs_f64().max(0.1);
-        Ok(downloaded as f64 / secs / 1024.0 / 1024.0)
+        // 3. 视频流 + 音频流并行测速（音频也是关键路径，不能只看视频）
+        let (video_mbs, audio_mbs) = tokio::join!(
+            async {
+                match &video_url {
+                    Some(u) => measure_speed(u).await.unwrap_or(0.0),
+                    None => 0.0,
+                }
+            },
+            async {
+                match &audio_url {
+                    Some(u) => measure_speed(u).await.unwrap_or(0.0),
+                    None => 0.0,
+                }
+            },
+        );
+        Ok(CdnSpeedTest { video_mbs, audio_mbs })
     })
+}
+
+/// 下载测速（Safari UA 对齐 PiliPlus，B站 CDN 对 Chrome UA 有限速）。
+async fn measure_speed(test_url: &str) -> Result<f64, String> {
+    let mut resp = speed_test_client()
+        .get(test_url)
+        .header("Referer", "https://www.bilibili.com")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.2 Safari/605.1.15",
+        )
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+
+    // 测速上限：3MB 足够评估带宽（音频流本身小，配合并行测速整体可控）
+    const MAX_BYTES: u64 = 3 * 1024 * 1024;
+    const MAX_DURATION: Duration = Duration::from_secs(6);
+    let start = Instant::now();
+    let mut downloaded: u64 = 0;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        downloaded += chunk.len() as u64;
+        if downloaded >= MAX_BYTES || start.elapsed() >= MAX_DURATION {
+            break;
+        }
+    }
+    let secs = start.elapsed().as_secs_f64().max(0.1);
+    Ok(downloaded as f64 / secs / 1024.0 / 1024.0)
 }

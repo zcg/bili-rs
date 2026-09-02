@@ -19,3 +19,14 @@
 # Windows 系统杂项
 Thumbs.db
 Desktop.ini
+
+# AI 助手工作区（会话索引与记忆，不入库；勿删除该目录）
+.codebuddy/
+
+# 崩溃 / 挂起诊断产物：dump、cdb 输出、调试脚本与其日志
+*.dmp
+cdb_*.txt
+watch_*.ps1
+watch_*.txt
+dbg_dump.py
+dump_stack.py

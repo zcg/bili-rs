@@ -96,16 +96,27 @@ fn normalize_cover_url(url: &str) -> Cow<'_, str> {
 /// 文件路径三处必须一致，否则协议相对封面下载失败、local_uri 永远不命中。
 fn thumbnail_url(url: &str) -> Cow<'_, str> {
     let url = normalize_cover_url(url);
-    let lower = url.to_ascii_lowercase();
     let is_hdslb = url.contains("hdslb.com");
-    let is_bitmap = [".jpg", ".jpeg", ".png", ".webp", ".gif"]
-        .iter()
-        .any(|e| lower.contains(e));
+    let is_bitmap = is_bitmap_url(&url);
     if !is_hdslb || !is_bitmap {
         return url;
     }
     let base = url.split_once('@').map_or(url.as_ref(), |(b, _)| b);
     Cow::Owned(format!("{base}@480w_270h_1c.webp"))
+}
+
+/// 位图 URL 判定（无分配）：任一图片扩展名（大小写不敏感）出现在 URL 中。
+/// 旧实现 `to_ascii_lowercase()` 把整个 URL 拷贝一份小写串再 contains——
+/// 首页/搜索/直播每次重渲染都对每张封面调本函数（hover/FPS/resize 高频
+/// 触发），几十次 String 分配/帧纯属浪费。字节窗口扫描零分配，语义不变。
+fn is_bitmap_url(url: &str) -> bool {
+    const EXTS: [&str; 5] = [".jpg", ".jpeg", ".png", ".webp", ".gif"];
+    let bytes = url.as_bytes();
+    EXTS.iter().any(|e| {
+        let eb = e.as_bytes();
+        bytes.len() >= eb.len()
+            && bytes.windows(eb.len()).any(|w| w.eq_ignore_ascii_case(eb))
+    })
 }
 
 /// 封面 URL 的本地 `file://` URI（缓存已存在时）；否则 None，回落网络 URL。

@@ -69,9 +69,10 @@ pub fn search_ui(
     is_loading: bool,
     // 加载中共享状态：on_view_changed 只首次 mount 注册，须动态读 Arc 防分页连发
     is_loading_shared: Arc<Mutex<bool>>,
-    hotwords: Vec<(String, u64)>,
-    // 搜索历史（空关键词搜索首页展示；点击即搜）
-    history: Vec<String>,
+    // 热搜/搜索历史（空关键词搜索首页展示；点击即搜）。调用方（app.rs
+    // 渲染路径）持锁借用后传切片——搜索页每次重渲染都不再克隆这两张表
+    hotwords: &[(String, u64)],
+    history: &[String],
     // 搜索历史区折叠状态 + 操作回调（折叠/全部清除/删除单条）
     history_collapsed: bool,
     on_toggle_history: impl Fn() + Clone + 'static,
@@ -736,7 +737,13 @@ fn category_row(
         ),
     };
 
-    let item = item.clone();
+    // 点击目标只捕获需要的字段（kind/bvid/room_id/live_status）：旧实现把
+    // 整条 CategorySearchItem（title/desc/areas/styles 等七八个 String）clone
+    // 进 tapped 闭包，列表每次重渲染 × 每行一次深拷贝纯属浪费。
+    let tap_kind = item.kind;
+    let tap_bvid = item.bvid.clone();
+    let tap_room_id = item.room_id;
+    let tap_live_status = item.live_status;
     border(
         hstack((cover, info))
             .spacing(14.0)
@@ -749,14 +756,14 @@ fn category_row(
     .border_thickness(Thickness::uniform(1.0))
     .on_pointer_entered(move |_info| on_enter())
     .on_pointer_exited(on_exit)
-    .on_tapped(move || match item.kind {
+    .on_tapped(move || match tap_kind {
         SearchKind::Video => {
-            if let Some(bvid) = &item.bvid {
+            if let Some(bvid) = &tap_bvid {
                 on_open_bvid(bvid.clone());
             }
         }
         SearchKind::Live => {
-            if item.live_status == 1 && let Some(rid) = item.room_id {
+            if tap_live_status == 1 && let Some(rid) = tap_room_id {
                 on_open_live(rid);
             }
         }

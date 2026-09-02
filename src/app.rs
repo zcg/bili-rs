@@ -197,6 +197,23 @@ pub fn app(cx: &mut RenderCx) -> Element {
     // 首页滚动 offset（虚拟化窗口驱动）：on_view_changed 更新 → 触发重渲染，
     // home_ui 只挂载可见窗口内的卡片。setter 跨渲染稳定，事件回调捕获安全。
     let feed_scroll = cx.use_state(0.0);
+    // 路由切回首页 → 虚拟窗口 offset 归零：ScrollViewer 离开路由后内容区
+    // 被卸载，回来时控件滚动位置已归零（显示最顶部），而 feed_scroll 仍是
+    // 离开前的大值 → 虚拟窗口从中间开始，顶部全是估算 spacer（截图红框的
+    // "大片空白"，刷新复位 offset 才恢复）。归零使窗口与控件状态一致。
+    // shared 槽（滚轮贴顶判断用）一并归零。闭包无参（use_effect 契约），
+    // 从捕获的 state 快照读路由。
+    cx.use_effect(route.0.clone(), {
+        let set_scroll = feed_scroll.1.clone();
+        let offset_sh = feed_offset.borrow().clone();
+        let route_now = route.0.clone();
+        move || {
+            if matches!(route_now, Route::Home) {
+                *offset_sh.lock().unwrap() = 0.0;
+                set_scroll.call(0.0);
+            }
+        }
+    });
 
     // 搜索数据（keyword 驱动；切走再切回保留上次结果）
     let search_keyword = cx.use_state(String::new());
@@ -275,7 +292,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
         std::collections::HashMap::<String, ui::home::CardHandlers>::new(),
     )));
     // 我的页用户信息（后台 nav 接口；登录态变化时自动重拉）
-    let me_acct = cx.use_resource(
+    let _me_acct = cx.use_resource(
         |(logged_in,): (bool,)| -> std::result::Result<Option<LoginUser>, String> {
             if logged_in {
                 service::auth::nav()
@@ -331,12 +348,22 @@ pub fn app(cx: &mut RenderCx) -> Element {
             });
         }
     });
-    let me_hover = cx.use_state(None::<usize>);
+    // 我的页 hover 用 bvid（稳定标识）而非全局索引：索引随分页追加/列表
+    // 刷新而漂移，按索引缓存的卡片回调会跟着失效（首页同款教训）。
+    let me_hover = cx.use_state(None::<String>);
+    // 我的页卡片事件回调缓存（key = bvid），与 home_handlers 同源：历史 /
+    // 收藏视频 / 稍后再看的卡片此前每次渲染都要新建三个闭包（数百张卡 =
+    // 数百次闭包分配 + 事件重挂），是滚动与 hover 掉帧的主因之一。缓存后
+    // 跨渲染复用同一 Arc（Callback 的 PartialEq 是 Arc::ptr_eq）→ 未变化
+    // 卡片命中 can_skip_update，跳过 diff 与事件重挂。
+    let me_handlers = cx.use_ref(Arc::new(Mutex::new(
+        std::collections::HashMap::<String, ui::home::CardHandlers>::new(),
+    )));
     // 历史记录"加载更多"触发计数（点击按钮递增；游标追加下一页）
     let me_history_more = cx.use_state(0u32);
 
     // CDN 测速结果 + 请求开关 + 选择版本
-    let cdn_speeds = cx.use_ref(Arc::new(Mutex::new(Vec::<(String, f64)>::new())));
+    let cdn_speeds = cx.use_ref(Arc::new(Mutex::new(Vec::<(String, f64, f64)>::new())));
     let cdn_test_request = cx.use_state(0u32);
     let cdn_version = cx.use_state(0u32);
     let (cdn_mutation, cdn_trigger) = cx.use_mutation::<()>();
@@ -533,12 +560,17 @@ pub fn app(cx: &mut RenderCx) -> Element {
                         if page == 1 {
                             *g = list;
                         } else {
-                            // 滚动分页追加，按 room_id 去重（分区流跨页可能重复）
-                            for item in &list {
-                                if !g.iter().any(|x| x.room_id == item.room_id) {
-                                    g.push(item.clone());
-                                }
-                            }
+                            // 滚动分页追加，按 room_id 去重（分区流跨页可能重复）。
+                            // 用 HashSet 建一次索引再过滤，而不是对新页每一项
+                            // 遍历整表 `iter().any`——那是 O(已加载 × 新页) 的
+                            // 平方级扫描，分区翻到十几页后每次追加都是上万次比较。
+                            // 同时 `into_iter` 直接搬走元素，省掉原来的逐项 clone。
+                            let known: std::collections::HashSet<_> =
+                                g.iter().map(|x| x.room_id).collect();
+                            g.extend(
+                                list.into_iter()
+                                    .filter(|item| !known.contains(&item.room_id)),
+                            );
                         }
                         drop(g);
                         *has_more.lock().unwrap() = has_more_next;
@@ -770,8 +802,8 @@ pub fn app(cx: &mut RenderCx) -> Element {
             }
             *cur_view.lock().unwrap() = MeView::History;
             let folders2 = folders.clone();
-            let fav_videos2 = fav_videos.clone();
-            let fav_cur2 = fav_cur.clone();
+            let _fav_videos2 = fav_videos.clone();
+            let _fav_cur2 = fav_cur.clone();
             let history2 = history.clone();
             let history_max2 = history_max.clone();
             let toview2 = toview.clone();
@@ -857,17 +889,21 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     if cdn.host.is_empty() {
                         continue;
                     }
-                    if let Ok(mb_s) = service::video::cdn_speed_test(cdn) {
+                    if let Ok(r) = service::video::cdn_speed_test(cdn) {
                         let mut guard = speeds2.lock().unwrap();
-                        if let Some(slot) = guard.iter_mut().find(|(n, _)| *n == cdn.name) {
-                            slot.1 = mb_s;
+                        if let Some(slot) = guard.iter_mut().find(|(n, _, _)| *n == cdn.name) {
+                            slot.1 = r.video_mbs;
+                            slot.2 = r.audio_mbs;
                         } else {
-                            guard.push((cdn.name.to_string(), mb_s));
+                            guard.push((cdn.name.to_string(), r.video_mbs, r.audio_mbs));
                         }
                         drop(guard);
                         std::fs::write(
                             std::env::temp_dir().join("bili-rs-cdn-test.log"),
-                            format!("{} ok {mb_s:.2} MB/s\n", cdn.name),
+                            format!(
+                                "{} ok V={:.2} A={:.2} MB/s\n",
+                                cdn.name, r.video_mbs, r.audio_mbs
+                            ),
                         )
                         .ok();
                     }
@@ -932,7 +968,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
     }
     .to_string();
 
-    let set_route = route.1.clone();
+    let _set_route = route.1.clone();
     // ===== 空间视图 hooks（无条件顶层声明，槽位稳定）=====
     // "我的"页内嵌自己的 UP 主空间（投稿/合集/动态 + 私密 Tab）。非 Me 路由
     // 时 enabled=false：effects 空转、渲染为空——hooks 不能按路由条件调用
@@ -955,26 +991,72 @@ pub fn app(cx: &mut RenderCx) -> Element {
         // 私密 Tab（历史/收藏/稍后）卡片更小更密：列宽 ~220px、3-5 列
         let cols = ((content_w / 220.0).ceil() as usize).clamp(3, 5);
         let cover_h = (content_w - 16.0 * (cols as f64 - 1.0)) / cols as f64 / 1.6;
+        // 我的页卡片回调：按 bvid 缓存复用（与首页 home_card_handlers 同源）。
+        // 点击打开播放窗口 + hover 高亮；捕获的是稳定的 hook setter 与 bvid，
+        // 不依赖列表位置，因此可跨渲染复用同一 Arc。
+        let me_card_handlers = {
+            let cache = me_handlers.borrow().clone();
+            let set_hover = me_hover.1.clone();
+            move |bvid: &str| -> ui::home::CardHandlers {
+                let mut map = cache.lock().unwrap();
+                // 死键清理：历史/稍后再看的 bvid 随翻页不断累积，只增不减
+                // 即为泄漏。用"超阈值整体清空"的粗粒度策略——清空后最多重建
+                // 一屏回调，代价远低于维护 LRU，也避免在渲染路径上反复收集
+                // 活跃键集合（首页那套精细清理是必要的，因为首页卡片常驻）。
+                if map.len() > 600 {
+                    map.clear();
+                }
+                if let Some(h) = map.get(bvid) {
+                    return h.clone();
+                }
+                let id = bvid.to_string();
+                let tapped =
+                    Callback::<()>::new(move |()| player_window::open_player_window(id.clone()));
+                let set = set_hover.clone();
+                let id = bvid.to_string();
+                let entered =
+                    Callback::<PointerEventInfo>::new(move |_| set.call(Some(id.clone())));
+                let set = set_hover.clone();
+                let exited = Callback::<()>::new(move |()| set.call(None));
+                let h = (tapped, entered, exited);
+                map.insert(bvid.to_string(), h.clone());
+                h
+            }
+        };
+        // 渲染路径持锁借用（不 clone 整表）：历史/收藏夹/稍后再看列表可达
+        // 数百条（每条 3-4 个 String），每次 Me 页重渲染（hover / FPS 打点 /
+        // resize 都会触发）把整表连同全部 String 深拷贝一遍纯属浪费。
+        // guard 存活到本块结束，private_tabs 全程只读借用（该函数已按切片
+        // 签名设计，调用方持锁传引用是它的预期用法）。
+        let me_history_ref = me_history.borrow();
+        let me_history_data = me_history_ref.lock().unwrap();
+        let me_history_max_ref = me_history_max.borrow();
+        let me_folders_ref = me_folders.borrow();
+        let me_folders_data = me_folders_ref.lock().unwrap();
+        let me_toview_ref = me_toview.borrow();
+        let me_toview_data = me_toview_ref.lock().unwrap();
+        let me_error_ref = me_error.borrow();
+        let me_error_data = me_error_ref.lock().unwrap();
+        let me_fav_cur_ref = me_fav_cur.borrow();
+        let me_fav_videos_ref = me_fav_videos.borrow();
+        let me_fav_videos_data = me_fav_videos_ref.lock().unwrap();
         ui::me::private_tabs(
-            me_history.borrow().lock().unwrap().clone(),
-            me_history_max.borrow().lock().unwrap().is_some(),
+            &me_history_data,
+            me_history_max_ref.lock().unwrap().is_some(),
             {
                 let set_more = me_history_more.1.clone();
                 move || set_more.call(me_history_more.0 + 1)
             },
-            me_folders.borrow().lock().unwrap().clone(),
-            me_toview.borrow().lock().unwrap().clone(),
-            me_error.borrow().lock().unwrap().clone(),
+            &me_folders_data,
+            &me_toview_data,
+            &me_error_data,
             matches!(&me_mutation, MutationState::Loading),
             me_hover.0,
             {
                 let set = me_hover.1.clone();
-                move |h: Option<usize>| set.call(h)
+                move |h: Option<String>| set.call(h)
             },
-            {
-                // 点击历史/收藏/稍后再看视频 → 打开独立播放窗口
-                move |bvid: String| player_window::open_player_window(bvid)
-            },
+            me_card_handlers,
             {
                 // 点击收藏夹卡片：同夹再点 = 收起；异夹 = 切换展开并加载
                 let cur = me_fav_cur.borrow().clone();
@@ -994,8 +1076,8 @@ pub fn app(cx: &mut RenderCx) -> Element {
             cols,
             cover_h,
             // 收藏夹展开状态：当前展开 media_id + 其视频 + 加载态
-            me_fav_cur.borrow().lock().unwrap().0,
-            me_fav_videos.borrow().lock().unwrap().clone(),
+            me_fav_cur_ref.lock().unwrap().0,
+            &me_fav_videos_data,
             matches!(&me_mutation, MutationState::Loading),
         )
     } else {
@@ -1153,6 +1235,10 @@ pub fn app(cx: &mut RenderCx) -> Element {
             // 渲染路径持锁传引用（hover/加载重渲染不 clone 结果列表）
             let search_items_ref = search_items.borrow();
             let search_items_guard = search_items_ref.lock().unwrap();
+            // 热搜榜 / 搜索历史同样持锁借用（见下方 search_ui 调用处注释）
+            let hot_ref = search_hot.borrow();
+            let hot_guard = hot_ref.lock().unwrap();
+            let history_guard = search_history_cell().lock().unwrap();
             crate::diag(format!(
                 "[render] Search START kw={keyword:?} items={} mut_loading={} err={}",
                 search_items_guard.len(),
@@ -1205,9 +1291,10 @@ pub fn app(cx: &mut RenderCx) -> Element {
                 search_error.borrow().lock().unwrap().clone(),
                 matches!(&search_mutation, MutationState::Loading),
                 search_loading.borrow().clone(),
-                search_hot.borrow().lock().unwrap().clone(),
-                // 搜索历史（空关键词搜索首页展示）
-                search_history_cell().lock().unwrap().clone(),
+                // 热搜/历史持锁借用（不 clone 整表）：两个 20 条 String 表，
+                // 搜索页每次重渲染（hover/滚动/输入都会触发）克隆一遍纯属浪费。
+                &hot_guard,
+                &history_guard,
                 // 历史区折叠状态 + 操作回调（删除/清除后 bump → 重渲染读最新 cell）
                 search_history_collapsed.0,
                 {
@@ -1329,7 +1416,11 @@ pub fn app(cx: &mut RenderCx) -> Element {
                     live_rooms.borrow().lock().unwrap().iter().map(|i| i.room_id).collect();
                 map.retain(|k, _| alive.contains(k));
             }
-            let live_items = live_rooms.borrow().lock().unwrap().clone();
+            // 渲染路径持锁借用（不 clone 整表）：直播列表随分区可达数百条，
+            // 滚动虚拟化窗口每帧 on_scroll 都触发重渲染，旧实现每次把整表
+            // 连同全部 String 深拷贝一遍。guard 存活到本分支结束。
+            let live_rooms_ref = live_rooms.borrow();
+            let live_items = live_rooms_ref.lock().unwrap();
             let live_tabs_snapshot = live_tabs.borrow().lock().unwrap().clone();
             let live_error_snapshot = live_error.borrow().lock().unwrap().clone();
             // 按 room_id 缓存稳定卡片回调（同首页 home_card_handlers）：三个
@@ -1360,7 +1451,7 @@ pub fn app(cx: &mut RenderCx) -> Element {
             grid((ui::live::live_list_ui(
                 cols,
                 cover_height,
-                &live_items,
+                &*live_items,
                 live_error_snapshot,
                 &live_tabs_snapshot,
                 live_cur.0,
@@ -1438,13 +1529,18 @@ pub fn app(cx: &mut RenderCx) -> Element {
             space_el.with_key("page:me").into()
         }
     }
-        Route::Settings => ui::settings::settings_ui(
-            &cdn_speeds.borrow().lock().unwrap().clone(),
+        Route::Settings => {
+            // CDN 测速结果持锁借用（不 clone 整表）：设置页重渲染（切换任意
+            // 偏好都会触发）不再深拷贝测速结果列表
+            let cdn_speeds_ref = cdn_speeds.borrow();
+            let cdn_speeds_guard = cdn_speeds_ref.lock().unwrap();
+            ui::settings::settings_ui(
+            &cdn_speeds_guard,
             matches!(&cdn_mutation, MutationState::Loading),
             {
                 let set_version = cdn_version.1.clone();
-                move |name: String| {
-                    crate::cdn::select(&name);
+                move |names: Vec<String>| {
+                    crate::cdn::select_multi(&names);
                     set_version.call(cdn_version.0 + 1); // 即时反馈选中态
                 }
             },
@@ -1531,7 +1627,8 @@ pub fn app(cx: &mut RenderCx) -> Element {
             },
         )
         .with_key("page:settings")
-        .into(),
+        .into()
+        }
         Route::About => vstack(fragment(vec![ui::settings::about_ui({
             let set_route = route.1.clone();
             move || set_route.call(Route::Settings)
@@ -1597,6 +1694,19 @@ pub fn app(cx: &mut RenderCx) -> Element {
     ))
     .columns([GridLength::STAR])
     .rows([GridLength::Auto, GridLength::STAR])
+    // 内容区透出 Mica：NavigationView 默认模板的 Content 底是半透明
+    // Layer 填充（视觉上灰蒙蒙一层，盖住 title bar / 导航栏的通透背景）。
+    // 覆写为全透明画刷后页面底与导航栏一致；页面卡片自带底色，可读性
+    // 不受影响。挂在根 grid 上对全部页面生效。
+    .resources([(
+        "NavigationViewContentBackground",
+        ResourceValue::SolidColorBrush(Color {
+            a: 0,
+            r: 0,
+            g: 0,
+            b: 0,
+        }),
+    )])
     .into();
     // 首页浮动刷新按钮（仅首页显示，右下角）：点击重置分页回第一页重拉。
     // 叠加在主窗口根 grid（与 FPS 面板同层）——scroll_viewer 上叠放浮动

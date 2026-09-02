@@ -20,60 +20,8 @@ pub struct FeedItem {
 /// APP 推荐流卡片 → FeedItem。app 接口只给 aid（param），本地转 bvid；
 /// 播放量接口不直接给数字，取 0（首页卡显示"0播放"不可接受 → 用
 /// cover_left_text1 文本回填到 reason 位展示）。
-pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
-    let mut out = Vec::new();
-    let Some(items) = payload["data"]["items"].as_array() else {
-        return out;
-    };
-    for it in items {
-        if it["goto"].as_str() != Some("av") {
-            continue;
-        }
-        let aid = it["param"].as_str().and_then(|s| s.parse::<u64>().ok());
-        let Some(aid) = aid else { continue };
-        let player_args = &it["player_args"];
-        out.push(FeedItem {
-            bvid: aid_to_bvid(aid),
-            title: player_args["title"]
-                .as_str()
-                .or_else(|| it["title"].as_str())
-                .unwrap_or_default()
-                .to_string(),
-            cover: it["cover"]
-                .as_str()
-                .or_else(|| player_args["pic"].as_str())
-                .unwrap_or_default()
-                .replacen("http://", "https://", 1),
-            duration_secs: player_args["duration"].as_u64().unwrap_or(0),
-            up_name: it["args"]["up_name"]
-                .as_str()
-                .or_else(|| player_args["author"].as_str())
-                .unwrap_or_default()
-                .to_string(),
-            view: 0,
-            danmaku: player_args["danmaku"].as_u64().unwrap_or(0),
-            reason: it["cover_left_text1"]
-                .as_str()
-                .map(|s| format!("APP·{s}")),
-        });
-    }
-    out
-}
-
-/// aid → BV 号（bilibili-API-collect 标准算法）
-fn aid_to_bvid(mut aid: u64) -> String {
-    const XOR_CODE: u64 = 23442827791579;
-    const MASK_CODE: u64 = 2251799813685247;
-    const BASE: u64 = 58;
-    const ALPHABET: &[u8; 58] = b"fZodR9XQDSUm21yCkr6zBqiveYah8bt4xsWpHnJE7jL5VG3guMTKNPAwcF";
-    const POSITIONS: [usize; 6] = [9, 8, 1, 6, 2, 4];
-    let mut bytes = *b"BV1  4 1 7  ";
-    aid = (MASK_CODE | aid) ^ XOR_CODE;
-    for (i, pos) in POSITIONS.iter().enumerate() {
-        bytes[*pos] = ALPHABET[(aid / BASE.pow(i as u32) % BASE) as usize];
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
-}
+/// 实现在 `service::video::app_feed_items`（含 aid→bvid 转换）——此处仅留
+/// 说明，避免再出现两份解析/转换副本各自漂移（d755288/1ac1d76 教训）。
 
 impl From<RcmdItem> for FeedItem {
     fn from(item: RcmdItem) -> Self {
@@ -144,6 +92,9 @@ pub struct VideoDetailModel {
     pub pages: Vec<PageModel>,
     /// 相关视频
     pub related: Vec<RelatedItem>,
+    /// 服务端进度（B站历史接口的「看到一半」秒数；未登录/无记录 = None）。
+    /// 续播位置 = max(本地进度, 此值)——跨设备续播。
+    pub server_progress_secs: Option<u64>,
     /// 所属合集（仅当视频在合集内时存在；播放页展示合集标题并支持合集内切换）
     pub collection: Option<VideoCollectionModel>,
     /// DASH 视频流地址（avc1 m4s）

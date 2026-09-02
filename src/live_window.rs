@@ -253,6 +253,10 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
     let poll_timer = cx.use_ref::<Option<DispatcherTimer>>(None);
     // 渲染循环句柄（on_rendering 返回，use_ref 持有防 drop）
     let rendering = cx.use_ref::<Option<Rendering>>(None);
+    // resize 去抖 + 离屏执行（与 player_window 同款，防 SizeChanged 内重建交换链
+    // 再入 XAML 布局/合成 → Microsoft.ui.xaml.dll 访问违规）
+    let pending_size = cx.use_ref(None::<(u32, u32)>);
+    let resize_timer = cx.use_ref::<Option<DispatcherTimer>>(None);
     // 断流标记（!is_playing && 非用户暂停 && 已成功 open）
     let disconnected = cx.use_state(false);
     let open_error = cx.use_state(None::<String>);
@@ -885,10 +889,48 @@ fn live_window(cx: &mut RenderCx, room_id: u64) -> Element {
         })
         .on_resize({
             let player = player.clone();
+            let pending = pending_size.clone();
+            let timer_ref = resize_timer.clone();
             move |w, h| {
-                let mut guard = player.borrow_mut();
-                if let Some(p) = guard.as_mut() {
-                    p.resize(w as u32, h as u32);
+                // 记录最新尺寸，实际 swapchain 重建推迟到 0ms 定时器（离开
+                // SizeChanged 调用栈），合并拖拽期间的连续 resize，避免与 XAML
+                // 布局/合成再入触发 Microsoft.ui.xaml.dll 访问违规。
+                *pending.borrow_mut() = Some((w.max(1.0) as u32, h.max(1.0) as u32));
+                if timer_ref.borrow().is_none() {
+                    if let Ok(t) = DispatcherTimer::new_one_shot(
+                        Duration::from_millis(0),
+                        {
+                            let player = player.clone();
+                            let pending = pending.clone();
+                            let timer_ref = timer_ref.clone();
+                            move || {
+                                *timer_ref.borrow_mut() = None;
+                                let Some((pw, ph)) = pending.borrow_mut().take() else {
+                                    return;
+                                };
+                                let mut guard = player.borrow_mut();
+                                if let Some(p) = guard.as_mut() {
+                                    p.resize(pw, ph);
+                                }
+                            }
+                        },
+                    ) {
+                        *timer_ref.borrow_mut() = Some(t);
+                    }
+                }
+            }
+        })
+        .on_unmounted({
+            let rendering = rendering.clone();
+            move |panel| {
+                // 面板销毁前打断渲染循环 + 解绑交换链，杜绝面板释放后 present 命中
+                // 悬垂 ISwapChainPanelNative → Microsoft.ui.xaml.dll 访问违规。
+                crate::diag("[live_window] unmount：停渲染循环 + 解绑交换链");
+                if let Some(r) = rendering.borrow_mut().take() {
+                    drop(r);
+                }
+                if let Err(e) = panel.clear_swap_chain() {
+                    crate::diag(format!("[live_window] clear_swap_chain 失败: {e}"));
                 }
             }
         })

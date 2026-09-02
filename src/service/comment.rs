@@ -252,11 +252,10 @@ fn guest_find_in_replies(
     .and_then(|p| p.with_page(1))
     .and_then(|p| p.with_page_size(20))
     .expect("valid replies params");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("check runtime");
-    match rt.block_on(client.comment().replies(params)) {
+    // 走 Service 统一 runtime：此前此处自建 current-thread runtime，每调用
+    // 新建/销毁一个 runtime（含 IO 驱动与线程栈），且脱离共享连接池——
+    // 风控检测连翻多页时开销被放大。client 与 runtime 无关，可自由搭配。
+    match Service::get().block_on(client.comment().replies(params)) {
         Ok(data) => Ok(data
             .replies
             .unwrap_or_default()
@@ -298,11 +297,8 @@ pub fn check_comment(
             .and_then(|p| p.with_page(page))
             .and_then(|p| p.with_page_size(20))
             .expect("valid replies params");
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("check runtime");
-            let found = rt
+            // 同上：统一走 Service runtime，避免每页新建 runtime。
+            let found = Service::get()
                 .block_on(client.comment().replies(params))
                 .map(|d| {
                     d.replies

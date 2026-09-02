@@ -13,7 +13,7 @@
     <Resource Language="zh-CN" />
   </Resources>
   <Applications>
-    <Application Id="App" Executable="target\debug\bili-rs.exe" EntryPoint="Windows.FullTrustApplication">
+    <Application Id="App" Executable="target\release\bili-rs.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements DisplayName="Bili-rs" Description="Bili-rs" Square150x150Logo="packaging\Assets\Square150x150Logo.png" Square44x44Logo="packaging\Assets\Square44x44Logo.png" BackgroundColor="transparent" />
     </Application>
   </Applications>

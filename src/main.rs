@@ -12,6 +12,7 @@ mod img_cache;
 mod live_window;
 mod model;
 mod playback_pref;
+mod perf_log;
 mod player;
 mod player_window;
 mod qr;
@@ -153,23 +154,68 @@ fn redirect_stderr_to_file() {
     }
 }
 
+/// 异步日志写入器（按路径复用）：调用方只做一次 channel send，真正的
+/// 文件 append 由专用后台线程完成——文件句柄只开一次、循环复用。
+///
+/// **为什么改**：旧版 diag() 每次调用都 OpenOptions+write+close 三个系统调用，
+/// 而调用点是高频 UI 路径——搜索页每次渲染 10+ 条、播放窗 500ms 轮询一条、
+/// 进度条拖拽每次值变化一条。鼠标拖动进度条时 = 每秒几十次「打开/关闭文件」
+/// 的同步 IO 直接插在输入事件处理链路上（跟手性劣化点）。
+/// 改为无界 channel + 常驻写线程后，调用方只剩一次内存拷贝入队。
+/// 代价：进程退出瞬间未刷盘的尾部日志可能丢失（诊断日志可接受）；
+/// panic 钩子里的 diag 在写线程存活时照常落盘，崩溃主证据仍走 panic.log 直写。
+fn async_logger(path: std::path::PathBuf) -> std::sync::mpsc::Sender<String> {
+    static LOGGERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::mpsc::Sender<String>>>,
+    > = std::sync::OnceLock::new();
+    let map = LOGGERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    guard
+        .entry(path.clone())
+        .or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            std::thread::Builder::new()
+                .name("diag-writer".into())
+                .spawn(move || {
+                    use std::io::Write;
+                    // 句柄只开一次（append 模式），channel 关闭或线程退出即止。
+                    // 打开失败则静默丢弃（诊断日志不阻断功能）。
+                    let mut file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .ok();
+                    for line in rx {
+                        if let Some(f) = file.as_mut() {
+                            let _ = writeln!(f, "{line}");
+                            // 逐行 flush：崩溃时已入队日志尽量落盘
+                            let _ = f.flush();
+                        }
+                    }
+                })
+                .ok();
+            tx
+        })
+        .clone()
+}
+
+/// 指定路径的异步诊断日志（供播放窗全屏/控制条诊断 bili-rs-fullscreen.log 等复用）。
+pub fn diag_file(path: std::path::PathBuf, msg: &str) {
+    let tx = async_logger(path);
+    let _ = tx.send(msg.to_string());
+}
+
 /// 诊断日志：追加写 `%TEMP%\bili-rs-diag.log`（毫秒时间戳）。
-/// 直接写文件、不依赖 stderr 重定向——GUI 程序 eprintln 可能因句柄问题丢弃，
-/// 卡死/闪退排查时必须保证日志一定落盘。
+/// 不依赖 stderr 重定向——GUI 程序 eprintln 可能因句柄问题丢弃，卡死/闪退
+/// 排查时必须保证日志一定落盘。写入走后台线程（见 [`async_logger`]），
+/// UI 线程调用方零文件 IO。
 pub fn diag(msg: impl AsRef<str>) {
-    use std::io::Write;
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let path = std::env::temp_dir().join("bili-rs-diag.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = writeln!(f, "[{ms}] {}", msg.as_ref());
-    }
+    let tx = async_logger(std::env::temp_dir().join("bili-rs-diag.log"));
+    let _ = tx.send(format!("[{ms}] {}", msg.as_ref()));
 }
 
 /// 窗口（任务栏/标题栏）图标：build.rs 已把 resources/bilibili.ico 嵌入 exe 资源
@@ -203,18 +249,54 @@ fn main() -> windows_core::Result<()> {
     }));
     // 前瞻缓冲：Erika 默认 read-ahead 2MB（约 1-2 秒播放量）——网络抖动时
     // 预取跟不上消费，周期性饥饿（一顿一顿）。官方/PiliPlus 策略是持续
-    // 下载大缓冲（10-30 秒）再播放。**24MB** ≈ 1080P 45s+ 的缓冲（保持抗
-    // 抖动的余量；原 32MB 稳定持有量大，降 8MB 优化内存——实测弱网预取
-    // 需求 ~1MB/s × 20s 即可建立，24MB 不缩水观感）。
+    // 下载大缓冲（10-30 秒）再播放。**32MB** ≈ 1080P 85s 的缓冲（用户要求
+    // 尽量多缓存、尽量不饥饿：2026-08-29 从 24MB 上调，+8MB 播放常驻内存
+    // 换取网络中断耐受 64s→85s；配合受控缓冲迟滞回填，弱网下按"缓冲-续播"
+    // 节奏完整播完）。
+    // 注意：此变量只作用于**视频流**（diag_slot 0）。DASH 音频流由 Erika
+    // 侧独立限幅（2MB read-ahead + 1MB back，音频码率 ~40-96KB/s，2MB 已
+    // 是 50s+ 缓冲），不再跟随本值——此前音频同用 24MB 纯浪费（省 ~25MB
+    // 播放常驻）。音频可用 ERIKA_HTTP_READAHEAD_BYTES_AUDIO 覆盖。
     // 必须在任何 Erika HttpRangeSource 创建前设置（main 单线程阶段安全）。
     unsafe {
-        std::env::set_var("ERIKA_HTTP_READAHEAD_BYTES", "25165824");
-        // HTTP 预取诊断：B站源下载慢（缓冲建立不起来）排查时开启，写
-        // %TEMP%\erika_http_trace.jsonl（prefetch start/join/timeout 明细）。
-        std::env::set_var("ERIKA_HTTP_TRACE", "1");
-        std::env::set_var(
-            "ERIKA_HTTP_TRACE_FILE",
-            std::env::temp_dir().join("erika_http_trace.jsonl"),
+        std::env::set_var("ERIKA_HTTP_READAHEAD_BYTES", "33554432");
+    }
+    // HTTP 预取诊断：**默认关闭**。此前无条件开启是调试遗留——Erika 的
+    // http_trace_log 在 demux 热路径上每个 cache hit（视频流 ~100 次/秒）
+    // 都会 format JSON + 打开/追加/关闭 trace 文件，且文件无限增长，是
+    // 播放供给线程的实打实 I/O 负担。需要排查 B 站源下载慢（缓冲建立不
+    // 起来）时设 BILI_RS_HTTP_TRACE=1 启动，写 %TEMP%\erika_http_trace.jsonl。
+    if std::env::var_os("BILI_RS_HTTP_TRACE").is_some_and(|v| v != "0") {
+        unsafe {
+            std::env::set_var("ERIKA_HTTP_TRACE", "1");
+            std::env::set_var(
+                "ERIKA_HTTP_TRACE_FILE",
+                std::env::temp_dir().join("erika_http_trace.jsonl"),
+            );
+        }
+    }
+    // 内核深度 trace（可选）：BILI_RS_KERNEL_TRACE=1 启用 Erika 内核
+    // playback trace——worker_loop 各阶段耗时（commands/clock/video/av ms）、
+    // 逐帧 late_by、demux 读包阻塞、seek 预滚等。这是「内核侧卡顿归因」的
+    // 逐级证据（宿主 1s 汇总只能看到内核计数增量）。行前缀
+    // `[erika-playback-trace]` = [perf][KERNEL] 来源标记，写
+    // %TEMP%\bili-rs-erika-trace.log（ERIKA_PLAYBACK_TRACE_FILE 必须显式
+    // 指定：Erika 默认路径是 /tmp，Windows 上会落到不可预期的盘符根目录）。
+    // 默认关：trace::log 每行同步 eprintln+文件 append，逐帧 stage=
+    // video_frame 行在内核 worker 线程上是真实 I/O 开销（可能本身造成卡顿），
+    // 排查内核侧问题时才打开。
+    if std::env::var_os("BILI_RS_KERNEL_TRACE").is_some_and(|v| v != "0") {
+        unsafe {
+            std::env::set_var("ERIKA_PLAYBACK_TRACE", "1");
+            std::env::set_var(
+                "ERIKA_PLAYBACK_TRACE_FILE",
+                std::env::temp_dir().join("bili-rs-erika-trace.log"),
+            );
+        }
+        crate::perf_log::event(
+            crate::perf_log::Source::Client,
+            "kernel-trace",
+            "已启用 Erika 内核深度 trace → %TEMP%\\bili-rs-erika-trace.log",
         );
     }
     // 持久化数据目录（LOCALAPPDATA）：**必须在 Service::init 之前**——

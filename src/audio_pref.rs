@@ -4,7 +4,6 @@
 //! 持久化到应用数据目录。
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
 
 /// B 站音质代号（quality）
 pub const AQ_HIRES: u64 = 30251; // Hi-Res 无损

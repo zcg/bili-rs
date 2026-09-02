@@ -5,6 +5,15 @@ use windows_reactor::*;
 
 use crate::cdn;
 
+/// 测速结果格式化：<1 MB/s 按 KB/s 显示（整数），≥1 MB/s 按 MB/s 显示（1 位小数）。
+fn fmt_speed(mbs: f64) -> String {
+    if mbs < 1.0 {
+        format!("{:.0} KB/s", mbs * 1024.0)
+    } else {
+        format!("{:.1} MB/s", mbs)
+    }
+}
+
 /// 背景材质选项
 #[derive(Clone, Copy, PartialEq)]
 pub enum BackdropOption {
@@ -54,9 +63,9 @@ const SELECTED_BG: Color = Color {
 
 #[allow(clippy::too_many_arguments)]
 pub fn settings_ui(
-    speeds: &[(String, f64)],
+    speeds: &[(String, f64, f64)],
     testing: bool,
-    on_select: impl Fn(String) + Clone + 'static,
+    on_multi_select: impl Fn(Vec<String>) + Clone + 'static,
     on_test: impl Fn() + Clone + 'static,
     backdrop: BackdropOption,
     on_backdrop: impl Fn(BackdropOption) + Clone + 'static,
@@ -75,23 +84,24 @@ pub fn settings_ui(
     feed_mode: u8,
     on_feed_mode: impl Fn(u8) + Clone + 'static,
 ) -> Element {
-    let current = cdn::current_name();
+    let selected_names = cdn::current_names();
 
     let mut rows: Vec<Element> = Vec::with_capacity(cdn::CDN_LIST.len());
     for cdn in cdn::CDN_LIST {
-        let selected = cdn.name == current;
+        // 多选：已选列表包含即选中（最多 MAX_CDN 个）
+        let selected = selected_names.contains(&cdn.name.to_string());
         let speed = speeds
             .iter()
-            .find(|(name, _)| name == cdn.name)
-            .map(|(_, s)| format!("{s:.1} MB/s"))
+            .find(|(name, _, _)| name == cdn.name)
+            .map(|(_, v, a)| format!("视 {} / 音 {}", fmt_speed(*v), fmt_speed(*a)))
             .unwrap_or_else(|| "-".to_string());
         let name = cdn.name.to_string();
-        let on_select = on_select.clone();
+        let on_multi_select = on_multi_select.clone();
         rows.push(
             border(
                 hstack((
-                    // 选中标记
-                    text_block(if selected { "●" } else { "○" })
+                    // 选中标记（多选方框）
+                    text_block(if selected { "☑" } else { "☐" })
                         .foreground(if selected { BILI_PINK() } else { TEXT_SECONDARY })
                         .font_size(14.0),
                     // 名称描述
@@ -113,7 +123,20 @@ pub fn settings_ui(
             .border_brush(if selected { BILI_PINK() } else { CARD_BORDER })
             .border_thickness(Thickness::uniform(1.0))
             .padding(12.0)
-            .on_tapped(move || on_select(name.clone()))
+            .on_tapped({
+                // 切换选中态：点已选→移除；点未选→追加（超 MAX_CDN 则忽略）。
+                // 闭包内克隆，避免捕获可变状态（on_tapped 要求 Fn）。
+                let base = selected_names.clone();
+                move || {
+                    let mut cur = base.clone();
+                    if let Some(pos) = cur.iter().position(|n| n == &name) {
+                        cur.remove(pos);
+                    } else if cur.len() < cdn::MAX_CDN {
+                        cur.push(name.clone());
+                    }
+                    on_multi_select(cur);
+                }
+            })
             .into(),
         );
     }
@@ -135,7 +158,7 @@ pub fn settings_ui(
     sections.push(
         ComboBox::new(qn_labels)
             .selected_index(qn_idx)
-            .header("打开视频优先使用所选画质（片源/权限不足时自动取最接近档）；不会随网络波动自动切换")
+            .header("打开视频优先使用所选画质（片源/权限不足时自动取最接近档）。选「自动」按网速自适应升降档；选固定档位则绝不自动切换，网络不足仅提示")
             .on_selection_changed({
                 // ⚠️ 防重入死循环（同音质下拉）：值相同则忽略
                 let cb = on_prefer_qn.clone();
@@ -435,9 +458,9 @@ pub fn settings_ui(
         .into(),
     );
     // CDN 加速
-    sections.push(section_title("CDN 加速"));
+    sections.push(section_title("CDN 加速（可多选，最多 3 个）"));
     sections.push(
-        caption("部分 CDN 可能失效，如无法播放请尝试切换；测速结果仅供参考（模拟加载视频流）")
+        caption("勾选多个源后播放将按快→慢自动择优，某源变慢/死亡时无缝切换到下一个并循环（缓存零丢失）；测速结果仅供参考（模拟加载视频流）")
             .foreground(TEXT_SECONDARY)
             .wrap()
             .into(),

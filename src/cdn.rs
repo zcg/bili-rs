@@ -49,35 +49,76 @@ fn config_path() -> std::path::PathBuf {
     crate::storage::data_dir().join("cdn.json")
 }
 
-static CURRENT: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
+static CURRENT: OnceLock<std::sync::Mutex<Vec<String>>> = OnceLock::new();
 
-fn current_inner() -> &'static std::sync::Mutex<String> {
-    CURRENT.get_or_init(|| {
-        let saved = std::fs::read_to_string(config_path())
-            .ok()
-            .and_then(|s| s.trim().parse::<String>().ok())
-            .unwrap_or_else(|| "default".to_string());
-        std::sync::Mutex::new(saved)
-    })
+/// 最多同时启用的 CDN 源数量（多源无缝换 host：一家死，自动切下一个）。
+pub const MAX_CDN: usize = 3;
+
+fn load_names() -> Vec<String> {
+    if let Some(s) = std::fs::read_to_string(config_path()).ok() {
+        let s = s.trim();
+        if !s.is_empty() {
+            // 新格式：JSON 数组 ["default","ali","cos"]
+            if let Ok(arr) = serde_json::from_str::<Vec<String>>(s) {
+                let valid: Vec<String> = arr
+                    .into_iter()
+                    .filter(|n| find(n).name == n.as_str())
+                    .collect();
+                if !valid.is_empty() {
+                    return valid;
+                }
+            }
+            // 旧格式：单行字符串（兼容升级前的 cdn.json）
+            if find(s).name == s {
+                return vec![s.to_string()];
+            }
+        }
+    }
+    vec!["default".to_string()]
 }
 
-/// 当前选择的 CDN 名
-pub fn current_name() -> String {
+fn current_inner() -> &'static std::sync::Mutex<Vec<String>> {
+    CURRENT.get_or_init(|| std::sync::Mutex::new(load_names()))
+}
+
+/// 当前选择的 CDN 名列表（最多 `MAX_CDN` 个，按优先级快→慢排序）。
+/// 多源无缝换 host 据此构建候选；空列表退化为 ["default"]。
+pub fn current_names() -> Vec<String> {
     current_inner().lock().unwrap().clone()
 }
 
-/// 当前选择的 CDN
+/// 当前首选 CDN 名（兼容旧调用方：降级/单源回退用）。
+pub fn current_name() -> String {
+    current_names()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "default".to_string())
+}
+
+/// 当前首选 CDN
 pub fn current() -> &'static Cdn {
     find(&current_name())
 }
 
-/// 选择 CDN 并持久化
-pub fn select(name: &str) {
-    if find(name).name == name {
-        *current_inner().lock().unwrap() = name.to_string();
-        let _ = std::fs::create_dir_all(config_path().parent().unwrap());
-        let _ = std::fs::write(config_path(), name);
+/// 选择多个 CDN（最多 `MAX_CDN` 个）并持久化。空列表 → 退化为 ["default"]。
+pub fn select_multi(names: &[String]) {
+    let mut valid: Vec<String> = names
+        .iter()
+        .filter(|n| find(n).name == n.as_str())
+        .take(MAX_CDN)
+        .cloned()
+        .collect();
+    if valid.is_empty() {
+        valid.push("default".to_string());
     }
+    *current_inner().lock().unwrap() = valid.clone();
+    let _ = std::fs::create_dir_all(config_path().parent().unwrap());
+    let _ = std::fs::write(config_path(), serde_json::to_string(&valid).unwrap_or_default());
+}
+
+/// 单选（兼容旧 UI：等价于把唯一选择作为多源列表）。
+pub fn select(name: &str) {
+    select_multi(&[name.to_string()]);
 }
 
 // ---- 背景材质持久化 ----

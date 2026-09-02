@@ -95,6 +95,24 @@ pub fn me_ui(
         return login_prompt(on_login);
     }
 
+    // 卡片事件回调。注意：`me_ui` 当前没有调用方（"我的"页走 `private_tabs`），
+    // 这里就地构建一次性 handlers 只为保持可编译——它不缓存，因此命中不了
+    // `can_skip_update`。若将来重新启用本入口，应改为由 app.rs 注入按 bvid
+    // 缓存的 handlers（同 private_tabs），否则又会退回"每次渲染重建闭包"。
+    // hover 语义在本入口仍是索引（folder_row 在用），video_card 的 hover
+    // 高亮因此不随指针变化——dead code，不做进一步改造。
+    let handlers = {
+        let on_open = on_open.clone();
+        move |bvid: &str| -> crate::ui::home::CardHandlers {
+            let id = bvid.to_string();
+            let open = on_open.clone();
+            let tapped = Callback::<()>::new(move |()| open(id.clone()));
+            let entered = Callback::<PointerEventInfo>::new(move |_| {});
+            let exited = Callback::<()>::new(move |()| {});
+            (tapped, entered, exited)
+        }
+    };
+
     match &view {
         MeView::Overview => {
             overview(acct, on_logout, on_open_settings, on_navigate, on_open_my_space)
@@ -111,7 +129,7 @@ pub fn me_ui(
                     };
                     let meta = format!("🕐 {}", fmt_view_time(h.view_at));
                     video_card(
-                        h.bvid.clone(),
+                        &h.bvid,
                         &h.title,
                         &h.cover,
                         &h.up_name,
@@ -120,15 +138,7 @@ pub fn me_ui(
                         progress_ratio,
                         history_cover_h,
                         hover == Some(i),
-                        on_open.clone(),
-                        {
-                            let set = set_hover.clone();
-                            move || set(Some(i))
-                        },
-                        {
-                            let set = set_hover.clone();
-                            move || set(None)
-                        },
+                        handlers(&h.bvid),
                     )
                 })
                 .collect();
@@ -191,7 +201,7 @@ pub fn me_ui(
                 .map(|(i, v)| {
                     let meta = format!("{}播放", fmt_count(v.view));
                     video_card(
-                        v.bvid.clone(),
+                        &v.bvid,
                         &v.title,
                         &v.cover,
                         &v.up_name,
@@ -200,15 +210,7 @@ pub fn me_ui(
                         None,
                         history_cover_h,
                         hover == Some(i),
-                        on_open.clone(),
-                        {
-                            let set = set_hover.clone();
-                            move || set(Some(i))
-                        },
-                        {
-                            let set = set_hover.clone();
-                            move || set(None)
-                        },
+                        handlers(&v.bvid),
                     )
                 })
                 .collect();
@@ -242,7 +244,7 @@ pub fn me_ui(
                         format!("{}播放", fmt_count(t.view))
                     };
                     video_card(
-                        t.bvid.clone(),
+                        &t.bvid,
                         &t.title,
                         &t.cover,
                         &t.up_name,
@@ -251,15 +253,7 @@ pub fn me_ui(
                         progress_ratio,
                         history_cover_h,
                         hover == Some(i),
-                        on_open.clone(),
-                        {
-                            let set = set_hover.clone();
-                            move || set(Some(i))
-                        },
-                        {
-                            let set = set_hover.clone();
-                            move || set(None)
-                        },
+                        handlers(&t.bvid),
                     )
                 })
                 .collect();
@@ -283,27 +277,34 @@ pub fn me_ui(
 /// 私密 Tab 内容（"我的"页内嵌空间视图的追加 Tab）：历史 / 收藏夹 / 稍后再看。
 /// 纯渲染：数据由 app.rs hooks 管理（进入"我的"页一次性拉取）。
 #[allow(clippy::too_many_arguments)]
+// 三条列表一律传切片（&[...]）而非 Vec：调用方（app.rs 渲染路径）因此可
+// 以持锁借用，避免每次重渲染把整表连同全部 String 深拷贝一遍（hover /
+// 每秒 FPS / resize 都会高频触发 app() 重渲染）。
 pub fn private_tabs(
-    history: Vec<HistoryItemModel>,
+    history: &[HistoryItemModel],
     history_has_more: bool,
     on_load_more: impl Fn() + Clone + 'static,
-    folders: Vec<FavFolderModel>,
-    toview: Vec<ToViewItemModel>,
-    error: Option<String>,
+    folders: &[FavFolderModel],
+    toview: &[ToViewItemModel],
+    error: &Option<String>,
     is_loading: bool,
-    hover: Option<usize>,
-    set_hover: impl Fn(Option<usize>) + Clone + 'static,
-    on_open: impl Fn(String) + Clone + 'static,
+    // hover 用 bvid（稳定标识）而非全局索引：索引随分页追加/列表刷新而漂移，
+    // 缓存的卡片回调也会跟着失效（首页同款教训）。
+    hover: Option<String>,
+    set_hover: impl Fn(Option<String>) + Clone + 'static,
+    // 卡片事件回调按 bvid 缓存（缓存表由 app.rs 持有并跨渲染存活）。
+    // 点击打开播放窗口的逻辑一并收进这里的 `tapped`，因此不再单传 `on_open`。
+    handlers: impl Fn(&str) -> crate::ui::home::CardHandlers + Clone + 'static,
     on_open_folder: impl Fn(u64, String) + Clone + 'static,
     cols: usize,
     cover_h: f64,
     // 收藏夹展开：当前展开的收藏夹 media_id（0=未展开）+ 其视频 + 加载态
     fav_open_id: u64,
-    fav_videos: Vec<FavVideoModel>,
+    fav_videos: &[FavVideoModel],
     fav_loading: bool,
 ) -> Vec<(String, Element)> {
     let err_note = move || -> Element {
-        match &error {
+        match error {
             Some(e) => caption(format!("加载失败：{e}")).foreground(TEXT_SECONDARY).into(),
             None => Element::Empty,
         }
@@ -348,8 +349,7 @@ pub fn private_tabs(
     } else {
         let cards: Vec<Element> = history
             .iter()
-            .enumerate()
-            .map(|(i, h)| {
+            .map(|h| {
                 let progress_ratio = if h.duration_secs > 0 {
                     Some((h.progress_secs as f64 / h.duration_secs as f64).clamp(0.0, 1.0))
                 } else {
@@ -357,7 +357,7 @@ pub fn private_tabs(
                 };
                 let meta = format!("🕐 {}", fmt_view_time(h.view_at));
                 video_card(
-                    h.bvid.clone(),
+                    &h.bvid,
                     &h.title,
                     &h.cover,
                     &h.up_name,
@@ -365,16 +365,8 @@ pub fn private_tabs(
                     &meta,
                     progress_ratio,
                     cover_h,
-                    hover == Some(i),
-                    on_open.clone(),
-                    {
-                        let set = set_hover.clone();
-                        move || set(Some(i))
-                    },
-                    {
-                        let set = set_hover.clone();
-                        move || set(None)
-                    },
+                    hover.as_deref() == Some(h.bvid.as_str()),
+                    handlers(&h.bvid),
                 )
             })
             .collect();
@@ -395,8 +387,12 @@ pub fn private_tabs(
     };
 
     // —— 收藏夹：大卡片（合集卡同款形式，横向排列自动换行）+ 点击展开该夹视频 ——
-    let folder_card = |f: &FavFolderModel, idx: usize, card_cover_h: f64| -> Element {
+    let folder_card = |f: &FavFolderModel, _idx: usize, card_cover_h: f64| -> Element {
         let selected = fav_open_id == f.id;
+        // 收藏夹 hover 用稳定 id 键（fav-{id}），与视频卡 bvid 键不冲突：
+        // 此前这里的 hover 跟的是闭包形参 `idx`（位置索引），在收藏夹列表重排/
+        // 跨页追加后会漂移，导致 hover 高亮错位。
+        let hid = format!("fav-{}", f.id);
         border(
             vstack((
                 // "封面"区：粉色浅底 + 大图标居中（收藏夹无封面字段）
@@ -420,7 +416,7 @@ pub fn private_tabs(
                     .wrap()
                     .max_lines(1)
                     .text_trimming(TextTrimming::CharacterEllipsis)
-                    .foreground(if selected || hover == Some(idx) {
+                    .foreground(if selected || hover.as_deref() == Some(hid.as_str()) {
                         BILI_PINK()
                     } else {
                         TEXT_PRIMARY
@@ -447,7 +443,8 @@ pub fn private_tabs(
         })
         .on_pointer_entered({
             let set = set_hover.clone();
-            move |_info| set(Some(idx))
+            let hid = hid.clone();
+            move |_info| set(Some(hid.clone()))
         })
         .on_pointer_exited({
             let set = set_hover.clone();
@@ -497,13 +494,14 @@ pub fn private_tabs(
             } else if fav_videos.is_empty() {
                 caption("该收藏夹还没有视频").foreground(TEXT_SECONDARY).into()
             } else {
+                // hover 改按 bvid 判断后，"收藏视频用 1000+i、历史用 i" 的索引
+                // 偏移 hack 不再需要——两者共用同一份 bvid 键空间也不冲突。
                 let vcards: Vec<Element> = fav_videos
                     .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
+                    .map(|v| {
                         let meta = format!("{}播放", fmt_count(v.view));
                         video_card(
-                            v.bvid.clone(),
+                            &v.bvid,
                             &v.title,
                             &v.cover,
                             &v.up_name,
@@ -511,16 +509,8 @@ pub fn private_tabs(
                             &meta,
                             None,
                             cover_h,
-                            hover == Some(1000 + i),
-                            on_open.clone(),
-                            {
-                                let set = set_hover.clone();
-                                move || set(Some(1000 + i))
-                            },
-                            {
-                                let set = set_hover.clone();
-                                move || set(None)
-                            },
+                            hover.as_deref() == Some(v.bvid.as_str()),
+                            handlers(&v.bvid),
                         )
                     })
                     .collect();
@@ -560,8 +550,7 @@ pub fn private_tabs(
     } else {
         let cards: Vec<Element> = toview
             .iter()
-            .enumerate()
-            .map(|(i, t)| {
+            .map(|t| {
                 let progress_ratio = if t.duration_secs > 0 {
                     Some((t.progress_secs as f64 / t.duration_secs as f64).clamp(0.0, 1.0))
                 } else {
@@ -573,7 +562,7 @@ pub fn private_tabs(
                     format!("{}播放", fmt_count(t.view))
                 };
                 video_card(
-                    t.bvid.clone(),
+                    &t.bvid,
                     &t.title,
                     &t.cover,
                     &t.up_name,
@@ -581,16 +570,8 @@ pub fn private_tabs(
                     &meta,
                     progress_ratio,
                     cover_h,
-                    hover == Some(i),
-                    on_open.clone(),
-                    {
-                        let set = set_hover.clone();
-                        move || set(Some(i))
-                    },
-                    {
-                        let set = set_hover.clone();
-                        move || set(None)
-                    },
+                    hover.as_deref() == Some(t.bvid.as_str()),
+                    handlers(&t.bvid),
                 )
             })
             .collect();
@@ -923,7 +904,7 @@ const CARD_TEXT_AREA_H: f64 = 104.0;
 /// `progress_ratio` 为封面底部进度条比例（0..=1，None = 不显示进度条）。
 #[allow(clippy::too_many_arguments)]
 fn video_card(
-    bvid: String,
+    bvid: &str,
     title: &str,
     cover: &str,
     up_name: &str,
@@ -932,9 +913,12 @@ fn video_card(
     progress_ratio: Option<f64>,
     cover_h: f64,
     hovered: bool,
-    on_open: impl Fn(String) + Clone + 'static,
-    on_enter: impl Fn() + Clone + 'static,
-    on_exit: impl Fn() + Clone + 'static,
+    // 卡片事件回调（tapped / entered / exited）。由调用方按 bvid 缓存为稳定
+    // `Callback`（`Callback` 的 PartialEq 是 `Arc::ptr_eq`）→ 重渲染时未变化
+    // 的卡片命中 `can_skip_update`，跳过 diff 与事件重挂。此前每张卡每次渲染
+    // 都新建三个闭包（几百张卡 = 几百次闭包分配 + 事件重挂），是历史/稍后再看
+    // 页滚动与 hover 掉帧的主因之一（首页 feed_card 同款做法）。
+    handlers: crate::ui::home::CardHandlers,
 ) -> Element {
     let white = Color {
         a: 255,
@@ -1040,9 +1024,14 @@ fn video_card(
     .background(CARD_BG)
     .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
     .border_thickness(Thickness::uniform(1.0))
-    .on_tapped(move || on_open(bvid.clone()))
-    .on_pointer_entered(move |_info| on_enter())
-    .on_pointer_exited(on_exit)
+    .on_tapped(handlers.0)
+    .on_pointer_entered(handlers.1)
+    .on_pointer_exited(handlers.2)
+    // 稳定 key（bvid）：历史/稍后再看的卡片会因分页追加、删除、网格重排而
+    // 整体平移，positional 匹配会把整片卡片误判成"内容变了"→ unmount/mount
+    // 重新解码封面（滚动时一片闪烁）。keyed 匹配让 reconciler 按 bvid 复用
+    // native 控件，只有真正进出列表的卡片才重新挂载（首页 feed_card 同款）。
+    .with_key(bvid)
     .into()
 }
 
