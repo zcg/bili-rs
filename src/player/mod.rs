@@ -15,6 +15,8 @@ use erika::core::{
 };
 use erika::presenter::{PresenterConfig, PresenterRuntime};
 
+pub mod policy;
+
 /// B站播放地址防盗链所需的请求头。
 /// UA 必须用 Safari：B站 CDN 对 Chrome UA 限速（参考 PiliPlus，
 /// 测速代码同款结论）——Chrome UA 播放会周期性饥饿（一顿一顿）。
@@ -92,6 +94,12 @@ pub struct StreamDiag {
     pub active_idx: usize,
     /// 候选 host 总数（0/1 = 单源模式）。
     pub candidate_count: usize,
+    /// demux 端缓冲窗终点（**未合并**整片预载桶）。策略算「真实缓冲秒」
+    /// 必须用它：`cache_end = max(demux, 桶 covered_until)` 会把桶从 0 顺序
+    /// 预载的进度混进来，seek 后窗口被严重高估 → ABR「余粮充足」误判。
+    pub demux_cache_end: u64,
+    /// 源 host 代数（Erika 每次实际切换 +1）。宿主确认 request_host_switch 生效。
+    pub host_epoch: u64,
 }
 
 impl StreamDiag {
@@ -118,6 +126,8 @@ impl StreamDiag {
             active_host: snap.active_host,
             active_idx: snap.active_idx,
             candidate_count: snap.candidate_count,
+            demux_cache_end: snap.demux_cache_end,
+            host_epoch: snap.host_epoch,
         }
     }
 }

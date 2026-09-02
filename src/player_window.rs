@@ -15,7 +15,7 @@ use crate::model::{
     CommentItem, PageModel, RelatedItem, SubtitleTrackModel, VideoDetailModel, fmt_count,
     fmt_duration, fmt_duration_ms,
 };
-use crate::player::{NetworkDiag, Player};
+use crate::player::{NetworkDiag, Player, policy};
 use crate::service;
 
 #[allow(non_snake_case)]
@@ -258,12 +258,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     // 而不是永远黑屏/显示"播放中"。open effect 每次 open 前重建候选列表并清零游标。
     let retry_sources = cx.use_ref(Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new())));
     let retry_index = cx.use_ref(Arc::new(AtomicUsize::new(0)));
-    // 饥饿换源专用游标：与 self-heal 的 retry_index 解耦。此前两路共用同一
-    // 游标且只增不减——饥饿换源几次就把候选链游标推进到尽头，真·源失败
-    // （state=Error）触发 self-heal 时 `sources.get(idx)` 为 None 直接
-    // `heal_exhausted`，哪怕本应从第一跳重开也错过（"真断流却无源可换"）。
-    // 两路各自维护游标后，互不吃掉对方候选，且同 tick 内不再连续 ++ 跳过候选。
-    let starve_index = cx.use_ref(Arc::new(AtomicUsize::new(0)));
     // 自愈候选耗尽标志：耗尽后 poll 不再每 500ms 重复执行耗尽分支（重复
     // diag + PlayState 打回 Default = 进度/时长 0↔实际值来回闪的"UI 鬼畜"）。
     // 完整重开（open-effect 重新登记候选链）时清零。
@@ -275,39 +269,27 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
     let sb_toast = cx.use_state(None::<(String, std::time::Instant)>);
     let sb_skipped_once = cx.use_ref(Arc::new(Mutex::new(std::collections::HashSet::<String>::new())));
     let sb_manual = cx.use_ref(Arc::new(Mutex::new(None::<(String, f64, f64, String)>)));
-    // 弱网自适应（ABR）状态：连续饥饿/充裕 tick 计数（500ms poll 累计）/
-    // 上次升降档时刻(ms)。"自动"模式（auto_qn，默认开）下：供给速度持续低于
-    // 当前画质需求（×1.15 容差）4s → 自动降一档续播；带宽充裕（≥需求×1.6）
-    // 持续 10s → 自动升一档。调整后 30s 冷却。用户手动选具体档位退出自动。
-    let abr_ticks = cx.use_ref(Arc::new(AtomicU32::new(0)));
+    // 播放源策略状态（决策逻辑在 src/player/policy.rs，这里只存时间锚点
+    // 与 tick 计数器，阈值/判据全部在 policy 模块）：
+    // - abr_last_downshift_ms：上次降档时刻（降档/升档共用的迟滞锚点，
+    //   SSID 网络切换时清零让画质按新网络立即重估）
+    // - stall_ticks / stall_last_pos_ms / stall_last_reopen_ms：位置冻结检测
+    //   与整流重开冷却（冻结 20s 且供给≈0 才重开，120s 冷却）
+    // - starve_ticks / healthy_ticks：饥饿/充裕连续 tick 计数（3s 降档、
+    //   30s 升档、5s 清提示）
     let abr_last_downshift_ms = cx.use_ref(Arc::new(AtomicU64::new(0)));
-    // 卡死保护状态：播放中位置冻结累计 tick / 上次位置(ms) / 上次重开时刻(ms)。
-    // 位置冻结且网络供给≈0 持续 15s → 触发一次重开（重建 demux 与连接：
-    // 网络抖动恢复后立即续播，不必等 Erika 60s body 超时）；重开后 30s 冷却。
     let stall_ticks = cx.use_ref(Arc::new(AtomicU32::new(0)));
     let stall_last_pos_ms = cx.use_ref(Arc::new(AtomicU64::new(u64::MAX)));
     let stall_last_reopen_ms = cx.use_ref(Arc::new(AtomicU64::new(0)));
-    // —— 饥饿暂停（网络不足时明确告知并停播，用户指定行为）——
-    // 一卡一卡 = 供给持续低于解码消费（缓冲饥饿），位置仍在走，卡死保护
-    // 管不到。持续饥饿 3s → 暂停 + 说明原因；供给恢复 5s → 自动清提示。
     let starve_ticks = cx.use_ref(Arc::new(AtomicU32::new(0)));
     // 起播缓冲门槛兜底放行时刻（ms；0 = 未拦截）：刚开播窗口 <1MB 时先
     // preload 再播，8s 内无论攒够与否强制放行（极慢源宁可早播不无限等）
     let start_gate_deadline_ms = cx.use_ref(Arc::new(AtomicU64::new(0)));
     let net_notice_active = cx.use_ref(Arc::new(AtomicBool::new(false)));
     let healthy_ticks = cx.use_ref(Arc::new(AtomicU32::new(0)));
-    // 连续播放时长（tick 计数）：启动/换源后的缓冲爬坡期不判饥饿
-    let playing_run_ticks = cx.use_ref(Arc::new(AtomicU32::new(0)));
-    // ABR 降档专用「累计播放」计数（tick）。与 playing_run_ticks 的关键区别：
-    // **不因卡顿/暂停清零**。慢网下播放会被缓冲耗尽反复打断，连续计数永远
-    // 达不到阈值 → ABR 永不降档 → 持续"放一点卡一下"的死循环（2026-09-01
-    // 用户实测：供给 33~95KB/s < 需求 182KB/s，diag 里一条 [abr] 降档都没有）。
-    // 仅在降档/换源/换视频时清零。
-    let abr_played_ticks = cx.use_ref(Arc::new(AtomicU32::new(0)));
-    // 当前源打开时刻 + 老化轮换标记：源存活 ≥45s 且缓冲收缩 → 抢在它被
-    // CDN 掐死之前主动换源（实测源寿命 13~70s 不定，被动等 Error 必卡顿）
+    // 当前源打开时刻（ms）：缓冲爬坡宽限与双流停滞基准的起点。由 poll 的
+    // 播放 run 起点检测（PREV_PLAYING 翻转）与重开提交点刷新。
     let source_opened_at_ms = cx.use_ref(Arc::new(AtomicU64::new(0)));
-    let age_rotated = cx.use_ref(Arc::new(AtomicBool::new(false)));
     // 最近一次有效播放位置（ms）：每 tick 播放中记录（见下方 pos 采集处）。
     // self-heal 进入 Error 时 Erika 已把 media_time 清零，`p.position()` 返回 0，
     // 若直接用它会把续播目标记成 0 → 换源后从 0 重播（"重新播放/进度归零"根因
@@ -1652,7 +1634,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let last_req = last_handled_play_req.borrow().clone();
             let retry_sources = retry_sources.borrow().clone();
             let retry_index = retry_index.borrow().clone();
-            let starve_index = starve_index.borrow().clone();
             let heal_exhausted = heal_exhausted.borrow().clone();
             let set_notice = switch_notice.1.clone();
             // timer100 的 Opening 分支要写"委托 poll 续播"标志（Ready 后 seek+play）
@@ -1926,7 +1907,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                         )
                     });
                     retry_index.store(0, Ordering::Relaxed);
-                    starve_index.store(0, Ordering::Relaxed);
                     heal_exhausted.store(false, Ordering::Relaxed);
                 }
                 set_ended.call(false);
@@ -2247,7 +2227,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let opened_ref = opened_once.clone();
         let retry_sources = retry_sources.borrow().clone();
         let retry_index = retry_index.borrow().clone();
-        let starve_index = starve_index.borrow().clone();
         let heal_exhausted = heal_exhausted.borrow().clone();
         let req_atomic = play_req_atomic.borrow().clone();
         let set_ever = ever_played.1.clone();
@@ -2270,7 +2249,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         // 不依赖 effect 重建时机——首次进入时 detail 可能还没加载完成）。
         let detail_for_report = detail.clone();
         // 弱网自适应（ABR-lite）与卡死保护状态（见 hooks 区注释）
-        let abr_ticks = abr_ticks.borrow().clone();
         let abr_last_downshift_ms = abr_last_downshift_ms.borrow().clone();
         let auto_qn = auto_qn.clone();
         let stall_ticks = stall_ticks.borrow().clone();
@@ -2279,11 +2257,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
         let starve_ticks = starve_ticks.borrow().clone();
         let net_notice_active = net_notice_active.borrow().clone();
         let healthy_ticks = healthy_ticks.borrow().clone();
-        let playing_run_ticks = playing_run_ticks.borrow().clone();
-        let abr_played_ticks = abr_played_ticks.borrow().clone();
         let start_gate_deadline_ms = start_gate_deadline_ms.borrow().clone();
         let source_opened_at_ms = source_opened_at_ms.borrow().clone();
-        let age_rotated = age_rotated.borrow().clone();
         let set_qn = switch_qn.1.clone();
         let set_notice = switch_notice.1.clone();
         // 空降助手：片段/跳过记录/手动按钮状态/Toast
@@ -2301,7 +2276,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let opened_ref = opened_ref.clone();
             let retry_sources = retry_sources.clone();
             let retry_index = retry_index.clone();
-            let starve_index = starve_index.clone();
             let heal_exhausted = heal_exhausted.clone();
             let req_atomic = req_atomic.clone();
             let preload_pending = preload_pending.clone();
@@ -2314,7 +2288,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let saved_style = saved_style.clone();
             let danmaku_style_ref = danmaku_style_ref.clone();
             let detail_for_report = detail_for_report.clone();
-            let abr_ticks = abr_ticks.clone();
             let abr_last_downshift_ms = abr_last_downshift_ms.clone();
             let auto_qn = auto_qn.clone();
             let stall_ticks = stall_ticks.clone();
@@ -2323,11 +2296,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
             let starve_ticks = starve_ticks.clone();
             let net_notice_active = net_notice_active.clone();
             let healthy_ticks = healthy_ticks.clone();
-            let playing_run_ticks = playing_run_ticks.clone();
-            let abr_played_ticks = abr_played_ticks.clone();
             let start_gate_deadline_ms = start_gate_deadline_ms.clone();
             let source_opened_at_ms = source_opened_at_ms.clone();
-            let age_rotated = age_rotated.clone();
             let set_qn = set_qn.clone();
             let set_notice = set_notice.clone();
             let one_shot_timers = one_shot_timers.clone();
@@ -2644,7 +2614,8 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                             .as_ref()
                             .map(|d| d.current_qn)
                             .unwrap_or(80);
-                        let gate_start_at = (qn_demand_bps(gate_qn) as u64).max(512 * 1024);
+                        let gate_start_at =
+                            (policy::qn_demand_bps(gate_qn) as u64).max(512 * 1024);
                         if gate_window < gate_start_at && !gate_open {
                             if gate_deadline == 0 {
                                 start_gate_deadline_ms
@@ -2696,15 +2667,17 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                     if playing && pos > 0.5 {
                         last_good_pos_ms.store((pos * 1000.0) as u64, Ordering::Relaxed);
                     }
-                    // 新播放 run 第一 tick → 记录源打开时刻（源老化计时起点；
-                    // 暂停/续播会重置连续播放计数，老化以连续播放时长近似）
-                    if playing && playing_run_ticks.load(Ordering::Relaxed) == 0 {
+                    // 新播放 run 起点（上一 tick 非播放 → 本 tick 播放）→ 记录
+                    // 源打开时刻：它是缓冲爬坡宽限（policy RAMP_GRACE_SEC）与
+                    // 双流停滞基准（growth_base）的起点。换画质/重开经 Opening
+                    // 回到播放时同样触发，起速宽限自动重置。
+                    static PREV_PLAYING: AtomicBool = AtomicBool::new(false);
+                    if playing && !PREV_PLAYING.swap(playing, Ordering::Relaxed) {
                         let wall_now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0);
                         source_opened_at_ms.store(wall_now, Ordering::Relaxed);
-                        age_rotated.store(false, Ordering::Relaxed);
                     }
                     // —— 续播纠偏：heal/降档重开期间用户又点了播放 → Erika 的
                     // pending_play 在 Ready 后从 0 自动开播，抢在续播 seek 之前
@@ -2880,7 +2853,6 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                                     ));
                                     *last = Some(ssid);
                                     abr_last_downshift_ms.store(0, Ordering::Relaxed);
-                                    abr_ticks.store(0, Ordering::Relaxed);
                                 }
                             }
                         }
@@ -2924,474 +2896,300 @@ fn player_window(cx: &mut RenderCx, initial_bvid: String) -> Element {
                             sa.downloaded_bytes,
                         ));
                     }
-                    // —— 画质"自动"模式（ABR）：带宽感知动态升降档 ——
-                    // 仅在用户显式选择「自动」（设置页偏好或画质菜单）时生效
-                    //（auto_on）；固定档位绝不自动升降（用户定规）。
-                    // - 饥饿：实测供给（视频+音频源内 est_bps，字节/秒×8 与
-                    //   位/秒需求对齐）持续低于当前画质需求 ×1.15 达 2s →
-                    //   **一次跳到带宽可承载的最高档**（qualities 里需求
-                    //   ≤ 供给的最高档；720P 起步的弱网用户在数秒内直达
-                    //   360P/480P，不再逐档试探死扛）——用户要求"卡顿就降"。
-                    // - 充裕：供给持续 ≥ 需求 ×1.6 达 10s → 自动升一档
-                    //   （逐步试探，升档谨慎防抖动）。
-                    // 任何调整后 10s 防抖（降档方向）；升档额外要求距上次
-                    // 调整 30s（防刚降就升的乒乓）。已到最低/最高可用档不调。
-                    // 手动模式（用户选过具体档）：不干预，尊重手动选择。
+                    // ===================== 播放源策略中枢（单一决策器） =====================
+                    // 2026-09-02 无感化改造（design_playback_source_rework.md）：原先
+                    // ABR / starve / stall 三路交织在本 poll 里——三套阈值互不统辖、
+                    // 缓冲口径用字节（同一阈值在不同画质下对应 2s~40s 余量）、同 tick
+                    // 需防双开标志位。现收敛为 `player::policy::decide`（纯函数，可
+                    // 表驱动单测）：输入观测快照，输出唯一动作，本 tick 最多执行一个。
+                    //
+                    // 职责重划：**内核负责"换 host"**（Erika K1~K4 已做到零缓存丢失
+                    // 的无感切换，宿主用双流对照判据确认有收益后经
+                    // `request_host_switch` 触发）；**客户端只在真失败时整流重开**
+                    // （Error 走上方 self-heal；位置冻结 20s 且供给≈0 走 ReopenFrozen）
+                    // ——重开会丢弃全部缓冲、时钟归零，单次可见停顿 20s 量级，「慢」
+                    // 只降档：降档减少需求让缓冲回填，比重开便宜两个数量级。
                     let nd2 = p.network_diag();
-                    // ABR 与 starve 同 tick 防双开：本 tick 若 ABR 已触发重开（降档
-                    // **或升档**——两者都是 set_qn 重开、都从 0 起步），跳过 starve
-                    // 换源，避免一次 tick 内既 set_qn 重开又 open_dash 重开的竞态
-                    //（观感"重新播放"）。
-                    let mut abr_reopened_this_tick = false;
-                    // **策略判定用源内 est_bps，不用宿主 0.3s 差分**（download_speed_bps）。
-                    // 差分基于「段完成才累加」的 downloaded_bytes：慢网下一个预取段要
-                    // 数秒到十几秒才完成，传输期间它不增长 → 差分恒为 0 → 把「正在
-                    // 缓慢下载」误判成「无供给」，于是饥饿换源 / ABR 连环降档——用户
-                    // 反馈的「无故换源」「自动降级画质」正源于此。
-                    // est_bps 是 Erika 源内 2s 滑动 EMA，跨 poll 平滑累积，才反映真实的
-                    // 供给能力（source.rs 的 est_bps 注释明确警告过宿主差分会误导 ABR）。
-                    // 差分仍保留在 download_speed_bps 供诊断浮窗显示（观感灵敏）。
-                    let supply_bps = nd2.video.est_bps + nd2.audio.est_bps;
+                    // 供给 = 视频+音频源内 est_bps（2s EMA，字节/秒）×8 转 bps。
+                    // **绝不用宿主 0.3s 差分**（download_speed_bps）：差分在预取段
+                    // 传输期间不动，会把"正在缓慢下载"误判成"无供给"（历史事故：
+                    // 无故换源 / 连环降档的根因）。差分仅保留给诊断浮窗观感。
+                    let supply_bps = (nd2.video.est_bps + nd2.audio.est_bps) * 8.0;
                     let auto_on = *auto_qn.borrow();
-                    // ABR poll 每 250ms 一次：只读 current_qn + qualities。**clone
-                    // 整模型而非持锁借用**——250ms 频率下 clone 几十 KB 开销微秒级
-                    // 可忽略，但持锁借用会把 guard 延长到 tick 末尾，使同 tick 后续
-                    // 任何 detail.lock() 变成非递归锁重入自死锁（2026-09-01 事故：
-                    // 进度心跳/stall 重开撞车 → AppHang）。独立 clone 锁立即释放，
-                    // 零风险。clone 出 owned Option，下方 .as_ref() 语义不变。
+                    // **clone 整模型而非持锁借用**——500ms 频率下 clone 几十 KB 开销
+                    // 微秒级可忽略；持锁借用会把 guard 延长到 tick 末尾，使同 tick
+                    // 后续任何 detail.lock() 变成非递归锁重入自死锁（2026-09-01
+                    // AppHang 事故）。独立 clone 锁立即释放，零风险。
                     let detail_now = detail_for_report.borrow().lock().unwrap().clone();
-                    if auto_on && playing && supply_bps > 0.0 {
-                        let demand_bps = detail_now
-                            .as_ref()
-                            .map(|d| qn_demand_bps(d.current_qn))
-                            .unwrap_or(f64::INFINITY);
-                        // 视频缓冲窗（字节）= ABR 判定的核心信号。瞬时 supply
-                        // 单独用会误判：CDN 在缓冲填满后节流，supply≈consumption
-                        // 属健康稳态；切档/换源后爬坡期 supply 又必然偏低——
-                        // 二者都会被当成"饥饿"，导致 1080P→360P 连环降档（实测
-                        // 反馈）。窗大=余粮充足不降；窗收缩到低位+供给不足=真
-                        // 断粮才降。
-                        let v_window =
-                            nd2.video.cache_end.saturating_sub(nd2.video.cache_start);
-                        let since_adjust = now_ms
-                            .saturating_sub(abr_last_downshift_ms.load(Ordering::Relaxed));
-                        // 降档阈值 **0.8×**（曾有 1.15×）：实测 B站 CDN 把单流
-                        // 限速到「≈1×码率」（1080P 给 379KB/s、720P 给 241KB/s，
-                        // 全程贴着需求）——1.15× 在任何档位都达不到，导致每个
-                        // 档位都被判饥饿、一路降到 360P（实测反馈）。供给 ≥0.8×
-                        // 需求时缓冲（demux 队列 40s+）足以吸收波动，不降。
-                        if supply_bps * 8.0 < demand_bps * 0.8 {
-                            // —— 饥饿 → 逐档降级（用户策略）——
-                            // 降档序列：**优先 720P**（画质还行、勉强能看）；720P 仍
-                            // 卡顿才降 480P；360P 一般不用，仅作 480P 也卡死时的
-                            // 保底。不再"一步跳到带宽可承载最高档"（那会直接从
-                            // 1080P 掉到 360P，画质跳变太大）。
-                            let ticks = abr_ticks.fetch_add(1, Ordering::Relaxed) + 1;
-                            // 三重稳定门槛：降档计时达成 + 距上次调整 10s +
-                            // **连续播放 ≥15s**（切档/换源后缓冲爬坡期数据失真，
-                            // 不判）+ **缓冲窗 <8MB**（窗大=余粮充足，绝不降）
-                            if ticks >= 4
-                                && since_adjust >= 10_000
-                                // 用**累计**播放计数（不因卡顿清零）判定，而非
-                                // 连续计数：慢网下播放被缓冲耗尽反复打断，连续
-                                // 计数永远达不到阈值 → ABR 永不降档 → 持续卡顿。
-                                // 12 tick × 500ms = 累计播放 6s 即可降档。
-                                && abr_played_ticks.load(Ordering::Relaxed) >= 12
-                                && v_window < 8 * 1024 * 1024
-                            {
-                                // **一次跳到实测带宽可承载的最高档**（需求 ≤
-                                // 供给×0.75 留余量），绝不逐档试探——每档切换
-                                // = 一次重开，1080P→720→480→360 四连跳（实测
-                                // 反馈）是极差体验。跳到目标档后若仍饥饿，走
-                                // 饥饿换源/受控缓冲；网络转好由升档路径升回。
-                                let next_qn = detail_now.as_ref().and_then(|d| {
-                                    d.qualities
-                                        .iter()
-                                        .map(|(q, _)| *q)
-                                        .filter(|q| {
-                                            *q < d.current_qn
-                                                && qn_demand_bps(*q) <= supply_bps * 8.0 * 0.75
-                                        })
-                                        .max()
-                                        // 全部档位都不达标（供给低于最低档需求×
-                                        // 余量）→ 最低可用档保底
-                                        .or_else(|| d.qualities.iter().map(|(q, _)| *q).min())
-                                });
-                                if let Some(nq) = next_qn {
-                                    crate::diag(format!(
-                                        "[abr] 自动降档 {} -> {}（供给 {:.0}KB/s < 需求 {:.0}KB/s）",
-                                        detail_now.as_ref().map(|d| d.current_qn).unwrap_or(0),
-                                        nq,
-                                        supply_bps / 1024.0,
-                                        demand_bps / 8.0 / 1024.0
-                                    ));
-                                    abr_last_downshift_ms.store(now_ms, Ordering::Relaxed);
-                                    abr_ticks.store(0, Ordering::Relaxed);
-                                    // 降档后新档缓冲爬坡期数据失真 → 累计播放重新计
-                                    abr_played_ticks.store(0, Ordering::Relaxed);
-                                    let nq_label = detail_now
-                                        .as_ref()
-                                        .and_then(|d| d.qualities.iter().find(|(q, _)| *q == nq))
-                                        .map(|(_, l)| l.clone())
-                                        .unwrap_or_else(|| format!("qn={nq}"));
-                                    set_notice.call(Some(format!(
-                                        "网速不足，自动降到「{nq_label}」以保证流畅播放…"
-                                    )));
-                                    // 标记本 tick 已重开（=一次重开），starve
-                                    // 判据据此跳过，避免与换源重开同 tick 双开。
-                                    abr_reopened_this_tick = true;
-                                    set_qn.call(nq);
-                                } else {
-                                    // 已是最低可用档：重置计数，避免每次 poll 空转
-                                    abr_ticks.store(0, Ordering::Relaxed);
-                                }
-                            }
-                        } else if supply_bps * 8.0 > demand_bps * 1.6 {
-                            // —— 带宽充裕 → 升档（网络质量分层，用户策略）——
-                            // **网络质量界定（标准确定）**：
-                            //   好网络 = 实测供给 ≥ 2MB/s（用户标准）→ 优先
-                            //   最高可用档（4K/1080P60/1080P，能流畅就行）。
-                            //   中网络 = 0.48~2MB/s（1080P 实际码率 ~3Mbps，
-                            //   0.48MB/s≈3.8Mbps 是"能流畅 1080P"的物理分界）
-                            //   → 升到 1080P 系列（不试 4K，卡顿少）。
-                            //   差网络 = < 0.48MB/s → 不升档（720P 策略，
-                            //   卡顿走降档到 480P/360P）。
-                            // 实测供给 = 源内 est_bps（持续测速，网络切换后
-                            // 2s 内自动跟上；SSID 变化还会重置冷却立即评估）。
-                            let up_ticks = abr_ticks.fetch_add(1, Ordering::Relaxed) + 1;
-                            // 升档额外要求缓冲窗 >12MB：余粮充足才说明当前网络
-                            // 有真实富余（防止刚降完就升的乒乓）
-                            if up_ticks >= 20
-                                && since_adjust >= 30_000
-                                && v_window > 12 * 1024 * 1024
-                            {
-                                if supply_bps >= 2.0 * 1024.0 * 1024.0 {
-                                    // 好网络（≥2MB/s）：升到最高可用档
-                                    let next_qn = detail_now.as_ref().and_then(|d| {
-                                        d.qualities
-                                            .iter()
-                                            .filter(|(q, _)| {
-                                                *q > d.current_qn && *q <= d.max_available_qn
-                                            })
-                                            .map(|(q, _)| *q)
-                                            .max()
-                                    });
-                                    if let Some(nq) = next_qn {
-                                        crate::diag(format!(
-                                            "[abr] 好网络（{:.0}KB/s ≥ 2MB/s）升最高档 {} -> {}",
-                                            supply_bps / 1024.0,
-                                            detail_now.as_ref().map(|d| d.current_qn).unwrap_or(0),
-                                            nq
-                                        ));
-                                        abr_last_downshift_ms.store(now_ms, Ordering::Relaxed);
-                                        abr_ticks.store(0, Ordering::Relaxed);
-                                        // 升档同样是"重开当前流、从 0 爬坡"，与降档
-                                        // 一样要让 starve 本 tick 让路（否则升档 +
-                                        // 换源双开 → 连续两次重开 = 重新播放观感）。
-                                        abr_reopened_this_tick = true;
-                                        set_notice.call(Some("正在切换画质…".to_string()));
-                                        set_qn.call(nq);
-                                    } else {
-                                        abr_ticks.store(0, Ordering::Relaxed); // 已最高
-                                    }
-                                } else if supply_bps >= 480.0 * 1024.0 {
-                                    // 中网络（0.48~2MB/s）：升到 1080P 系列（≤116）
-                                    let next_qn = detail_now.as_ref().and_then(|d| {
-                                        d.qualities
-                                            .iter()
-                                            .filter(|(q, _)| {
-                                                *q > d.current_qn
-                                                    && *q <= d.max_available_qn
-                                                    && *q <= 116
-                                            })
-                                            .map(|(q, _)| *q)
-                                            .max()
-                                    });
-                                    if let Some(nq) = next_qn {
-                                        crate::diag(format!(
-                                            "[abr] 中网络（{:.0}KB/s）升 1080P 档 {} -> {}",
-                                            supply_bps / 1024.0,
-                                            detail_now.as_ref().map(|d| d.current_qn).unwrap_or(0),
-                                            nq
-                                        ));
-                                        abr_last_downshift_ms.store(now_ms, Ordering::Relaxed);
-                                        abr_ticks.store(0, Ordering::Relaxed);
-                                        abr_reopened_this_tick = true; // 同上升档让路
-                                        set_notice.call(Some("正在切换画质…".to_string()));
-                                        set_qn.call(nq);
-                                    } else {
-                                        abr_ticks.store(0, Ordering::Relaxed); // 已最高/已是 1080P
-                                    }
-                                } else {
-                                    // 差网络：不升档（720P 策略稳定），重置计数
-                                    abr_ticks.store(0, Ordering::Relaxed);
-                                }
-                            }
-                        } else {
-                            abr_ticks.store(0, Ordering::Relaxed);
-                        }
-                    } else {
-                        abr_ticks.store(0, Ordering::Relaxed);
-                    }
-                    // 饥饿判据与卡死重开共用的"下载增长"基准静态量（模块级作用域，
-                    // 供下方 stall 与 starve 两个并列分支共同读取——此前它们声明在
-                    // starve 分支内部，stall 分支看不到 → 编译报错）。
-                    static LAST_STARVE_DL: AtomicU64 = AtomicU64::new(u64::MAX);
-                    static LAST_DL_GROWTH_MS: AtomicU64 = AtomicU64::new(0);
+                    let (current_qn, max_qn, qualities) = detail_now
+                        .as_ref()
+                        .map(|d| (d.current_qn, d.max_available_qn, d.qualities.clone()))
+                        .unwrap_or((80, 80, Vec::new()));
+                    let demand_bps =
+                        policy::qn_demand_bps(current_qn) + policy::AUDIO_DEMAND_BPS;
+                    // —— 双流各自的字节增长基准（拆自原合并口径）——
+                    // 停滞基准取「上次增长时刻」与「本源 open 时刻」的较新者：换
+                    // host / 重开后字节从 0 重新累计，沿用旧基准会把起速期误判成
+                    // 停滞（换源风暴的根因之一）。双流分开看是**双流对照判据**的
+                    // 基础：视频停而音频在涨 = 单 host 问题（换 host 有收益）；
+                    // 双流皆停 = 整体断网（换了也没用）。
+                    static LAST_VIDEO_DL: AtomicU64 = AtomicU64::new(u64::MAX);
+                    static LAST_AUDIO_DL: AtomicU64 = AtomicU64::new(u64::MAX);
+                    static LAST_VIDEO_GROWTH_MS: AtomicU64 = AtomicU64::new(0);
+                    static LAST_AUDIO_GROWTH_MS: AtomicU64 = AtomicU64::new(0);
+                    // 换 host / 重开共用的动作锚点（since_switch_ms 冷却基准）
                     static LAST_SOURCE_SWITCH_MS: AtomicU64 = AtomicU64::new(0);
-                    // —— 卡死保护：播放中位置冻结 + 网络供给≈0 持续 15s → 重开 ——
-                    // 场景：网络瞬断/连接挂起，Erika 要等 60s body 超时才报错；
-                    // 主动重开（重建 demux + 连接）让恢复的网络立即续播。
-                    // seek 锁定期不判（seek 后追赶阶段 pos 本来就冻结）。重开
-                    // 复用 self-heal 的"Ready 后补 play + seek"机制续播当前位置。
-                    let seek_lock =
-                        now_ms.saturating_sub(LAST_SEEK_AT.load(Ordering::Relaxed)) < SEEK_LOCK_MS;
+                    if playing {
+                        let pv = LAST_VIDEO_DL.swap(nd2.video.downloaded_bytes, Ordering::Relaxed);
+                        let pa = LAST_AUDIO_DL.swap(nd2.audio.downloaded_bytes, Ordering::Relaxed);
+                        if pv == u64::MAX || nd2.video.downloaded_bytes > pv {
+                            LAST_VIDEO_GROWTH_MS.store(now_ms, Ordering::Relaxed);
+                        }
+                        if pa == u64::MAX || nd2.audio.downloaded_bytes > pa {
+                            LAST_AUDIO_GROWTH_MS.store(now_ms, Ordering::Relaxed);
+                        }
+                    }
+                    let opened_ms = source_opened_at_ms.load(Ordering::Relaxed);
+                    let video_growth_base =
+                        LAST_VIDEO_GROWTH_MS.load(Ordering::Relaxed).max(opened_ms);
+                    let audio_growth_base =
+                        LAST_AUDIO_GROWTH_MS.load(Ordering::Relaxed).max(opened_ms);
+                    let mut snap = policy::Snapshot {
+                        playing,
+                        seek_locked: false,
+                        auto_quality: auto_on,
+                        notice_active: net_notice_active.load(Ordering::Relaxed),
+                        // 源未打开过（opened_ms==0）→ 视为仍在起速宽限内
+                        since_open_sec: if opened_ms == 0 {
+                            0.0
+                        } else {
+                            now_ms.saturating_sub(opened_ms) as f64 / 1000.0
+                        },
+                        candidate_count: nd2.video.candidate_count.max(nd2.audio.candidate_count),
+                        supply_bps,
+                        demand_bps,
+                        current_qn,
+                        max_qn,
+                        qualities,
+                        video: policy::StreamSide {
+                            // **必须用 demux 窗**（不含整片预载桶）：桶从 0 顺序预载的
+                            // 进度混进 cache_end 会把 seek 后的窗口严重高估，ABR 误判
+                            // "余粮充足"不降档、starve 判不出来
+                            window_bytes: nd2
+                                .video
+                                .demux_cache_end
+                                .saturating_sub(nd2.video.cache_start),
+                            est_bps: nd2.video.est_bps,
+                            stalled_sec: now_ms.saturating_sub(video_growth_base) as f64 / 1000.0,
+                            in_flight: nd2.video.prefetch_in_flight,
+                        },
+                        audio: policy::StreamSide {
+                            window_bytes: nd2
+                                .audio
+                                .demux_cache_end
+                                .saturating_sub(nd2.audio.cache_start),
+                            est_bps: nd2.audio.est_bps,
+                            stalled_sec: now_ms.saturating_sub(audio_growth_base) as f64 / 1000.0,
+                            in_flight: nd2.audio.prefetch_in_flight,
+                        },
+                        frozen_ticks: 0,
+                        starving_ticks: 0,
+                        healthy_ticks: 0,
+                        since_switch_ms: {
+                            let t = LAST_SOURCE_SWITCH_MS.load(Ordering::Relaxed);
+                            if t == 0 { u64::MAX } else { now_ms.saturating_sub(t) }
+                        },
+                        since_downshift_ms: {
+                            let t = abr_last_downshift_ms.load(Ordering::Relaxed);
+                            if t == 0 { u64::MAX } else { now_ms.saturating_sub(t) }
+                        },
+                        since_reopen_ms: {
+                            let t = stall_last_reopen_ms.load(Ordering::Relaxed);
+                            if t == 0 { u64::MAX } else { now_ms.saturating_sub(t) }
+                        },
+                    };
+                    // —— tick 计数器维护（冻结 / 饥饿 / 充裕）——
+                    // seek 锁定期不判：seek 后追赶阶段 pos 本来就冻结、供给爬坡失真。
+                    let seek_lock = now_ms
+                        .saturating_sub(LAST_SEEK_AT.load(Ordering::Relaxed))
+                        < SEEK_LOCK_MS;
+                    snap.seek_locked = seek_lock;
                     if playing && !seek_lock {
+                        // 位置冻结检测（原 stall 判据保留）：连续 tick 位置几乎不动
                         let pos_ms = (pos * 1000.0) as u64;
                         let last_ms = stall_last_pos_ms.load(Ordering::Relaxed);
-                        let stalled = last_ms != u64::MAX && pos_ms.abs_diff(last_ms) <= 150;
-                        if stalled && supply_bps < 10.0 * 1024.0 {
-                            let ticks = stall_ticks.fetch_add(1, Ordering::Relaxed) + 1;
-                            let since_reopen =
-                                now_ms.saturating_sub(stall_last_reopen_ms.load(Ordering::Relaxed));
-                            if ticks >= 30 && since_reopen >= 30_000 {
-                                stall_last_reopen_ms.store(now_ms, Ordering::Relaxed);
-                                stall_ticks.store(0, Ordering::Relaxed);
-                                // 刷新源打开时刻：重开后新源从 0 重新累计下载，避免
-                                // 饥饿判据的 growth_base 沿用旧基准把新源起速期误判
-                                // 成停滞（否则重开后又被饥饿换源，形成转圈循环）。
-                                source_opened_at_ms.store(now_ms, Ordering::Relaxed);
-                                // 同步刷新"下载增长基准"：growth_base 取它与
-                                // source_opened_at_ms 的较新者，只刷前者在当下等价；
-                                // 但那是一层隐式耦合——哪天 .max() 被改成单值读取，
-                                // stall 重开会立刻退化为换源风暴。显式双写更安全。
-                                LAST_DL_GROWTH_MS.store(now_ms, Ordering::Relaxed);
-                                crate::diag(format!(
-                                    "[stall] 播放冻结约 {}s 且供给≈0 → 重开当前源 @{pos:.1}s",
-                                    ticks / 2
-                                ));
-                                // 重开当前源：先 pause_rendering（open 期竞态防护，
-                                // 与 open-effect 同款时序），100ms 后恢复渲染。
-                                let d = detail_for_report.borrow().lock().unwrap().clone();
-                                if let Some(d) = d {
-                                    p.pause_rendering();
-                                    let r = match (&d.dash_video_url, &d.dash_audio_url) {
-                                        (Some(v), Some(a)) => Some(p.open_dash(v, a)),
-                                        _ => None,
-                                    };
-                                    match r {
-                                        Some(Ok(())) => {
-                                            // 续播标记：新源 Ready 后 poll 补 play + seek
-                                            resume_after_heal.store(true, Ordering::Relaxed);
-                                            heal_resume_pos_ms
-                                                .store((pos.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
-                                            let p2 = player.clone();
-                                            let opened2 = opened_ref.clone();
-                                            if let Ok(timer) = DispatcherTimer::new_one_shot(
-                                                Duration::from_millis(100),
-                                                move || {
-                                                    *opened2.borrow_mut() = true;
-                                                    let mut g = p2.borrow_mut();
-                                                    if let Some(pp) = g.as_mut() {
-                                                        pp.resume_rendering();
-                                                    }
-                                                },
-                                            ) {
-                                                let cell = one_shot_timers.borrow().clone();
-                                                let mut v = cell.lock().unwrap();
-                                                v.push((ONE_SHOT_TID.fetch_add(1, Ordering::Relaxed), timer));
-                                                while v.len() > 16 {
-                                                    v.remove(0);
-                                                }
-                                            }
-                                        }
-                                        Some(Err(e)) => {
-                                            crate::diag(format!("[stall] 重开提交失败: {e}"));
-                                            p.resume_rendering();
-                                        }
-                                        None => p.resume_rendering(),
-                                    }
-                                }
-                            }
+                        if last_ms != u64::MAX && pos_ms.abs_diff(last_ms) <= 150 {
+                            stall_ticks.fetch_add(1, Ordering::Relaxed);
                         } else {
                             stall_ticks.store(0, Ordering::Relaxed);
                             stall_last_pos_ms.store(pos_ms, Ordering::Relaxed);
                         }
-                    } else {
-                        stall_ticks.store(0, Ordering::Relaxed);
-                    }
-                    // —— 饥饿处理：供给持续低于画质需求 → 先换源，链尽才停播 ——
-                    // 一卡一卡 = 缓冲饥饿（下载速度跟不上解码消费），位置仍在
-                    // 走，上面的卡死保护（冻结检测）管不到。
-                    // 判定门槛（三个都满足才算真饥饿）：
-                    //   1. 连续播放 ≥10s——启动/换源后的缓冲爬坡期速度低+窗口小
-                    //      是正常填充（修"刚开播 @1.6s 被误暂停"）；
-                    //   2. 视频缓冲窗 <3MB——窗大说明余粮充足，缓冲充满时 CDN
-                    //      节流停发的 supply=0 不是饥饿；
-                    //   3. 供给 < 0.6×画质需求。
-                    // 处置：持续 3s → 链里还有候选就静默换下一跳（Ready 后从
-                    // 当前位置续播）；候选链已尽 → 暂停 + 明确告知（15s 冷却）。
-                    if playing && !seek_lock {
-                        let playing_run = playing_run_ticks.fetch_add(1, Ordering::Relaxed) + 1;
-                        // ABR 累计播放计数：不因卡顿/暂停清零（见定义处注释）
-                        abr_played_ticks.fetch_add(1, Ordering::Relaxed);
-                        let demand_bps = qn_demand_bps(
-                            detail_now.as_ref().map(|d| d.current_qn).unwrap_or(80),
-                        );
-                        let v_window =
-                            nd2.video.cache_end.saturating_sub(nd2.video.cache_start);
-                        // —— 饥饿换源的「有效性确认」+ 冷却（修"无故换源/连续转圈"）——
-                        // 换源成立的前提是「当前源不给数据」。若数据正在缓慢到达，
-                        // 换到别的源同样慢，换源只带来重新 open + 转圈 + 从零爬坡，
-                        // 是纯粹的体验倒退（用户反馈的"无故换源"正来源于此）。
-                        // 因此只在源确实没在产出时才判饥饿：
-                        //   ① 没有任何在飞预取段（prefetch_in_flight == 0）；或
-                        //   ② 有在飞段但累计下载字节已停滞 ≥8s（连接挂死）。
-                        // 慢而连续的下载（字节持续在涨）= 单纯网络慢，交给缓冲与
-                        // ABR 降档吸收，绝不换源。
-                        let total_dl =
-                            nd2.video.downloaded_bytes + nd2.audio.downloaded_bytes;
-                        let prev_dl = LAST_STARVE_DL.swap(total_dl, Ordering::Relaxed);
-                        if prev_dl == u64::MAX || total_dl > prev_dl {
-                            LAST_DL_GROWTH_MS.store(now_ms, Ordering::Relaxed);
-                        }
-                        // 停滞基准取「上次增长时刻」与「本源 open 时刻」的较新者：
-                        // 换源后 downloaded_bytes 从 0 重新累计，沿用旧基准会把
-                        // 换源瞬间误判成停滞（新源还没来得及开始下数据）。
-                        let growth_base = LAST_DL_GROWTH_MS
-                            .load(Ordering::Relaxed)
-                            .max(source_opened_at_ms.load(Ordering::Relaxed));
-                        let stalled = now_ms.saturating_sub(growth_base) >= 8_000;
-                        let source_idle = nd2.video.prefetch_in_flight == 0 || stalled;
-                        // 换源冷却 20s：新源 open + 预取起速需要数秒，若供给还没爬
-                        // 起来就判"新源也慢"继续换，会形成连续换源风暴（一直转圈、
-                        // 反复重播）。冷却期内只缓冲、不换源。
-                        let switch_ready = now_ms
-                            .saturating_sub(LAST_SOURCE_SWITCH_MS.load(Ordering::Relaxed))
-                            >= 20_000;
-                        let starving = playing_run >= 20
-                            && v_window < 3 * 1024 * 1024
-                            && supply_bps * 8.0 < 0.6 * demand_bps
-                            && source_idle
-                            && switch_ready
-                            // 本 tick 已因 ABR 升降档重开过一次，不再叠加换源重开
-                            // （避免一次 tick 内双开 → 从 0 重播的观感）。
-                            && !abr_reopened_this_tick;
-                        if starving {
-                            let ticks = starve_ticks.fetch_add(1, Ordering::Relaxed) + 1;
-                            if ticks >= 6 {
-                                starve_ticks.store(0, Ordering::Relaxed);
-                                // —— 挑下一个候选源（两个约束）——
-                                // ① **跳过正在播的那个源**：候选链 index 0 就是本次
-                                //    open 的主源，重开自己 = 一次纯转圈、零收益
-                                //   （换源的意义是换到**别的**节点）。用
-                                //   `opened_url()` 精确比对而非死认 index 0——自愈
-                                //   可能已经把当前源换成链中间某一跳。
-                                // ② **扫描有界**：至多把链走一遍就停（此前
-                                //    starve_index 无上界，长视频连续饥饿会一路
-                                //    fetch_add 越界，每 tick 白拿一次锁）。
-                                // 比对剥 `#音频` 后缀（DASH opened_url 是
-                                // "视频url#音频url"，候选链存纯视频 url，不剥恒
-                                // 不等 → "跳过当前源"失效，换源会重开自己）。
-                                let current_url = p
-                                    .opened_url()
-                                    .map(|s| s.split('#').next().unwrap_or(s).to_string());
-                                let chain_len = retry_sources.lock().unwrap().len();
-                                let mut next: Option<(String, Option<String>)> = None;
-                                for _ in 0..chain_len {
-                                    let idx = starve_index.fetch_add(1, Ordering::Relaxed);
-                                    let Some(cand) =
-                                        retry_sources.lock().unwrap().get(idx).cloned()
-                                    else {
-                                        break;
-                                    };
-                                    if current_url.as_deref() == Some(cand.0.as_str()) {
-                                        continue;
-                                    }
-                                    next = Some(cand);
-                                    break;
-                                }
-                                if let Some((v, a)) = next {
-                                    // 饥饿换源：复用自愈续播机制（Ready 后补
-                                    // seek+play），对用户只是"缓冲一下"而非暂停
-                                    crate::diag(format!(
-                                        "[starve] 供给 {:.0}KB/s < 需求 {:.0}KB/s 持续 3s → 换源 @{pos:.1}s",
-                                        supply_bps / 1024.0,
-                                        demand_bps / 8.0 / 1024.0
-                                    ));
-                                    resume_after_heal.store(true, Ordering::Relaxed);
-                                    heal_resume_pos_ms
-                                        .store((pos.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
-                                    let r = match &a {
-                                        Some(audio) => p.open_dash(&v, audio),
-                                        None => p.open(&v),
-                                    };
-                                    match r {
-                                        Ok(()) => {
-                                            // **提交成功后才计时**（修"故障源白拿宽限"）：
-                                            // 冷却/爬坡宽限是给"新源起速"用的，open
-                                            // 提交失败说明根本没换成——此时若已刷新，
-                                            // 坏源会额外白拿 20s 冷却 + 8s 停滞宽限
-                                            // 才可能被下一次换源替换掉。
-                                            LAST_SOURCE_SWITCH_MS.store(now_ms, Ordering::Relaxed);
-                                            // 刷新源打开时刻与下载增长基准：新源从 0
-                                            // 重新累计 downloaded_bytes，沿用旧基准会
-                                            // 把新源起速期误判成"停滞≥8s"→ 冷却一过
-                                            // 立刻再换（换源风暴）。刷新后新源有完整
-                                            // 的 8s 爬坡宽限。
-                                            source_opened_at_ms.store(now_ms, Ordering::Relaxed);
-                                            LAST_DL_GROWTH_MS.store(now_ms, Ordering::Relaxed);
-                                        }
-                                        Err(e) => {
-                                            crate::diag(format!("[starve] 换源提交失败: {e}（不进入冷却，下 tick 可立即重试）"));
-                                        }
-                                    }
-                                    set2.call(|mut prev| {
-                                        prev.is_playing = false;
-                                        prev.buffering = true; // 换源中反馈"缓冲中"
-                                        prev
-                                    });
-                                } else {
-                                    // 候选链已尽：**不暂停**（用户定规：缓冲不
-                                    // 足也保持播放态，只显示缓冲——自动暂停会让
-                                    // 用户困惑并反复点播放，与续播逻辑打架）。
-                                    // 内核缓冲耗尽后自然定格末帧等数据，到位自
-                                    // 动续播；冻结 >15s 由卡死保护换源兜底。
-                                    // net_notice_active 兼作提示去重（供给恢复
-                                    // 15s 后由健康检测清除）。
-                                    if !net_notice_active.swap(true, Ordering::Relaxed) {
-                                        crate::diag(format!(
-                                            "[starve] 供给 {:.0}KB/s < 需求 {:.0}KB/s 且候选链已尽 → 缓冲中（不暂停）@{pos:.1}s",
-                                            supply_bps / 1024.0,
-                                            demand_bps / 8.0 / 1024.0
-                                        ));
-                                        set_notice.call(Some(
-                                            "网络较慢，正在缓冲，稍后自动继续播放…可降低画质或更换 CDN 镜像".to_string(),
-                                        ));
-                                    }
-                                    set2.call(|mut prev| {
-                                        prev.buffering = true;
-                                        prev
-                                    });
-                                }
-                            }
+                        // 饥饿 / 充裕 tick 累计（判定标准见 policy 模块注释）
+                        if policy::is_starving(&snap) {
+                            starve_ticks.fetch_add(1, Ordering::Relaxed);
                         } else {
                             starve_ticks.store(0, Ordering::Relaxed);
                         }
-                        // 恢复检测：供给充足持续 5s → 自动清除网络提示
-                        if supply_bps * 8.0 >= demand_bps {
-                            let healthy = healthy_ticks.fetch_add(1, Ordering::Relaxed) + 1;
-                            if healthy >= 10 && net_notice_active.swap(false, Ordering::Relaxed) {
-                                healthy_ticks.store(0, Ordering::Relaxed);
-                                set_notice.call(None);
-                                crate::diag("[starve] 供给恢复 → 清除网络提示");
-                            }
+                        if policy::is_healthy(&snap) {
+                            healthy_ticks.fetch_add(1, Ordering::Relaxed);
                         } else {
                             healthy_ticks.store(0, Ordering::Relaxed);
                         }
                     } else {
+                        stall_ticks.store(0, Ordering::Relaxed);
                         starve_ticks.store(0, Ordering::Relaxed);
-                        playing_run_ticks.store(0, Ordering::Relaxed);
+                        healthy_ticks.store(0, Ordering::Relaxed);
+                    }
+                    snap.frozen_ticks = stall_ticks.load(Ordering::Relaxed);
+                    snap.starving_ticks = starve_ticks.load(Ordering::Relaxed);
+                    snap.healthy_ticks = healthy_ticks.load(Ordering::Relaxed);
+                    let action = policy::decide(&snap);
+                    crate::diag(format!(
+                        "[policy] ratio={:.2} buf={:.1}s vstall={:.0}s astal={:.0}s frozen={} -> {:?}",
+                        if snap.demand_bps > 0.0 {
+                            snap.supply_bps / snap.demand_bps
+                        } else {
+                            0.0
+                        },
+                        policy::buffer_sec(&snap.video, snap.demand_bps),
+                        snap.video.stalled_sec,
+                        snap.audio.stalled_sec,
+                        snap.frozen_ticks,
+                        action
+                    ));
+                    match action {
+                        policy::Action::Hold => {}
+                        policy::Action::SwitchHost { note_host_error } => {
+                            LAST_SOURCE_SWITCH_MS.store(now_ms, Ordering::Relaxed);
+                            if note_host_error {
+                                // 反馈闭环：给死/卡 host 记失败分，下次开播的候选
+                                // 排序自动把它沉底（opened_url 带 `#音频` 后缀，剥掉
+                                // 才能对上候选链存的纯视频 url）
+                                let cur = p
+                                    .opened_url()
+                                    .map(|s| s.split('#').next().unwrap_or(s).to_string());
+                                if let Some(url) = cur {
+                                    crate::service::video::note_host_error(&url);
+                                }
+                            }
+                            // 视频槽（slot 0）请求内核换 host：只换 URI、缓存零丢失，
+                            // 对用户无感知——不置 buffering、不动 PlayState。音频槽
+                            // 正常（双流对照成立）才走到这里，音频不动。
+                            let switched = erika::source::request_host_switch(0);
+                            crate::diag(format!(
+                                "[policy] 换 host：视频停滞 {:.0}s / 音频停滞 {:.0}s → 请求内核切换（生效={switched}）@{pos:.1}s",
+                                snap.video.stalled_sec, snap.audio.stalled_sec
+                            ));
+                        }
+                        policy::Action::Downshift { to_qn } => {
+                            abr_last_downshift_ms.store(now_ms, Ordering::Relaxed);
+                            starve_ticks.store(0, Ordering::Relaxed);
+                            let nq_label = snap
+                                .qualities
+                                .iter()
+                                .find(|(q, _)| *q == to_qn)
+                                .map(|(_, l)| l.clone())
+                                .unwrap_or_else(|| format!("qn={to_qn}"));
+                            set_notice.call(Some(format!(
+                                "网速不足，自动降到「{nq_label}」以保证流畅播放…"
+                            )));
+                            crate::diag(format!(
+                                "[policy] 降档 {current_qn} -> {to_qn}（供给 {:.0}Kbps < 需求 {:.0}Kbps，缓冲 {:.1}s）",
+                                supply_bps / 1000.0,
+                                demand_bps / 1000.0,
+                                policy::buffer_sec(&snap.video, demand_bps)
+                            ));
+                            set_qn.call(to_qn);
+                        }
+                        policy::Action::Upshift { to_qn } => {
+                            abr_last_downshift_ms.store(now_ms, Ordering::Relaxed);
+                            healthy_ticks.store(0, Ordering::Relaxed);
+                            set_notice.call(Some("正在切换画质…".to_string()));
+                            crate::diag(format!(
+                                "[policy] 升档 {current_qn} -> {to_qn}（供给 {:.0}Kbps 持续充裕 30s，缓冲 {:.1}s）",
+                                supply_bps / 1000.0,
+                                policy::buffer_sec(&snap.video, demand_bps)
+                            ));
+                            set_qn.call(to_qn);
+                        }
+                        policy::Action::ReopenFrozen => {
+                            // 整流重开当前源（最昂贵的动作）：网络瞬断/连接挂起时
+                            // Erika 要等 60s body 超时才报 Error，主动重开让恢复的
+                            // 网络立即续播。先 pause_rendering（open 期竞态防护，
+                            // 与 open-effect 同款时序），100ms 后恢复渲染。
+                            stall_last_reopen_ms.store(now_ms, Ordering::Relaxed);
+                            stall_ticks.store(0, Ordering::Relaxed);
+                            // 刷新源打开时刻与双流增长基准：重开后新源从 0 重新
+                            // 累计下载，沿用旧基准会把起速期误判成停滞 → 又被判
+                            // 饥饿 → 转圈循环
+                            source_opened_at_ms.store(now_ms, Ordering::Relaxed);
+                            LAST_VIDEO_GROWTH_MS.store(now_ms, Ordering::Relaxed);
+                            LAST_AUDIO_GROWTH_MS.store(now_ms, Ordering::Relaxed);
+                            crate::diag(format!(
+                                "[policy] 位置冻结 20s 且供给≈0 → 重开当前源 @{pos:.1}s"
+                            ));
+                            let d = detail_for_report.borrow().lock().unwrap().clone();
+                            if let Some(d) = d {
+                                p.pause_rendering();
+                                let r = match (&d.dash_video_url, &d.dash_audio_url) {
+                                    (Some(v), Some(a)) => Some(p.open_dash(v, a)),
+                                    _ => None,
+                                };
+                                match r {
+                                    Some(Ok(())) => {
+                                        // 续播标记：新源 Ready 后 poll 补 play + seek
+                                        resume_after_heal.store(true, Ordering::Relaxed);
+                                        heal_resume_pos_ms.store(
+                                            (pos.max(0.0) * 1000.0) as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                        let p2 = player.clone();
+                                        let opened2 = opened_ref.clone();
+                                        if let Ok(timer) = DispatcherTimer::new_one_shot(
+                                            Duration::from_millis(100),
+                                            move || {
+                                                *opened2.borrow_mut() = true;
+                                                let mut g = p2.borrow_mut();
+                                                if let Some(pp) = g.as_mut() {
+                                                    pp.resume_rendering();
+                                                }
+                                            },
+                                        ) {
+                                            let cell = one_shot_timers.borrow().clone();
+                                            let mut v = cell.lock().unwrap();
+                                            v.push((
+                                                ONE_SHOT_TID.fetch_add(1, Ordering::Relaxed),
+                                                timer,
+                                            ));
+                                            while v.len() > 16 {
+                                                v.remove(0);
+                                            }
+                                        }
+                                    }
+                                    Some(Err(e)) => {
+                                        crate::diag(format!("[policy] 重开提交失败: {e}"));
+                                        p.resume_rendering();
+                                    }
+                                    None => p.resume_rendering(),
+                                }
+                            }
+                        }
+                        policy::Action::NotifySlow { clear } => {
+                            if clear {
+                                healthy_ticks.store(0, Ordering::Relaxed);
+                                if net_notice_active.swap(false, Ordering::Relaxed) {
+                                    set_notice.call(None);
+                                    crate::diag("[policy] 供给恢复 → 清除网络提示");
+                                }
+                            } else if !net_notice_active.swap(true, Ordering::Relaxed) {
+                                // 不暂停（用户定规）：缓冲不足也保持播放态，内核
+                                // 缓冲耗尽后自然定格末帧等数据，到位自动续播
+                                set_notice.call(Some(
+                                    "网络较慢，正在缓冲，稍后自动继续播放…可降低画质或更换 CDN 镜像".to_string(),
+                                ));
+                                crate::diag("[policy] 显示网络较慢提示");
+                            }
+                        }
                     }
                     // —— 进度心跳（每 5s 落盘，PiliPlus 同款节奏）——
                     // 切视频/关窗时已有进度保存，但崩溃/强杀/断电会丢掉整个
@@ -8129,22 +7927,7 @@ fn load_progress(bvid: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-// ---- 画质记忆与码率需求（弱网自适应 ABR-lite）----
-
-/// 按 qn 粗估播放码率需求（bps）。B 站 DASH 实际码率随视频源波动，
-/// 此表用于"供给速度 vs 当前画质需求"的自动降档判定，取典型值即可：
-/// 360P≈0.5 / 480P≈1.0 / 720P≈2.0 / 1080P≈3.0 / 1080P60≈4.0 / 4K≈6.0 Mbps。
-fn qn_demand_bps(qn: u64) -> f64 {
-    match qn {
-        120 | 125 | 126 => 6.0 * 1_000_000.0, // 4K / HDR / 杜比
-        112 | 116 => 4.0 * 1_000_000.0,       // 1080P+ / 1080P60
-        80 | 100 => 3.0 * 1_000_000.0,        // 1080P
-        64 => 2.0 * 1_000_000.0,              // 720P
-        32 => 1.0 * 1_000_000.0,              // 480P
-        16 => 0.5 * 1_000_000.0,              // 360P
-        _ => 1.5 * 1_000_000.0,
-    }
-}
+// ---- 画质记忆（码率需求表已移至 player::policy::qn_demand_bps）----
 
 fn last_qn_path() -> std::path::PathBuf {
     crate::storage::data_dir().join("last_qn.txt")
