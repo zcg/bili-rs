@@ -1,4 +1,4 @@
-//! 「外观」设置窗口：背景材质 / 材质浓度 / 背景透明度 / 边框颜色 / 窗口圆角。
+//! 「外观」设置窗口：背景材质 / 材质浓度 / 背景透明度 / 窗口圆角。
 //!
 //! 做成独立窗口而不是设置页里的一个区块：这里有两个滑块，塞进已经很长的
 //! 设置页只能挤成一条，也放不下拖动时需要的实时预览。
@@ -8,7 +8,7 @@
 
 use windows_reactor::*;
 
-use crate::appearance::{self, Appearance, Corner, Material};
+use crate::prefs::appearance::{self, Appearance, Corner, Material};
 use crate::ui::kit;
 
 const TEXT_PRIMARY: Color = Color {
@@ -65,9 +65,9 @@ impl Component for AppearanceWindow {
 
     fn create(_input: &(), cx: &ComponentContext<Self>) -> Self {
         let tx = cx.sender();
-        appearance::subscribe(move || {
-            let _ = tx.send(AppearanceMsg::Changed);
-        });
+        // 用 `subscribe_checked` 并直接返回 `send` 的结果：本窗口关了之后 sender
+        // 送不出去，这条订阅会被 `notify_subscribers` 清掉，不会永久残留。
+        appearance::subscribe_checked(move || tx.send(AppearanceMsg::Changed));
         Self
     }
 
@@ -95,10 +95,17 @@ impl Component for AppearanceWindow {
         cx.window_visuals(current.apply(WindowVisuals::new().client_size(540.0, 640.0)));
 
         let sender = cx.sender();
-        let mut sections: Vec<View> = Vec::new();
+        // 每行带一个**语义** key，而不是列表下标。行数随材质变化：亚克力两个
+        // 滑块、云母只剩浓度、纯色只剩透明度、无材质一个都没有——用下标当 key
+        // 时，中间少一行会让后面所有行的 key 整体平移，同一把 key 于是指向另一种
+        // 节点（Grid ↔ TextBlock），reactor 对 kind 不匹配只能整行替换重建
+        // （`planner/view.rs` 的 `replace_planned_view`），切换材质那一帧各行就会
+        // 串味 / 重建。语义 key 与行内容一一对应，行出现或消失都不影响其它行的
+        // 身份。
+        let mut sections: Vec<(&'static str, View)> = Vec::new();
 
         // ---- 背景材质：两行三列 ----
-        sections.push(section_title("背景材质"));
+        sections.push(("materials-title", section_title("背景材质")));
         let chips: Vec<View> = Material::ALL
             .iter()
             .map(|material| {
@@ -113,7 +120,7 @@ impl Component for AppearanceWindow {
                 )
             })
             .collect();
-        sections.push(chip_grid(chips, 3));
+        sections.push(("materials", chip_grid(chips, 3)));
 
         // ---- 两个滑块：按材质决定谁有意义 ----
         //
@@ -122,32 +129,30 @@ impl Component for AppearanceWindow {
         // 滑块不是"灰掉"，而是整行不出现——一个对当前材质毫无作用的滑块
         // 留着只会让人以为它该有效果。
         if current.material.uses_intensity() {
-            sections.push(slider_row(
-                "材质浓度",
-                current.intensity_norm(),
-                {
+            sections.push((
+                "intensity",
+                slider_row("材质浓度", current.intensity_norm(), {
                     let sender = sender.clone();
                     move |value| {
                         let _ = sender.send(AppearanceMsg::SetIntensity(value));
                     }
-                },
+                }),
             ));
         }
         if current.material.uses_opacity() {
-            sections.push(slider_row(
-                "背景透明度",
-                current.opacity_norm(),
-                {
+            sections.push((
+                "opacity",
+                slider_row("背景透明度", current.opacity_norm(), {
                     let sender = sender.clone();
                     move |value| {
                         let _ = sender.send(AppearanceMsg::SetOpacity(value));
                     }
-                },
+                }),
             ));
         }
 
         // ---- 窗口圆角 ----
-        sections.push(section_title("窗口圆角"));
+        sections.push(("corners-title", section_title("窗口圆角")));
         let corners: Vec<View> = Corner::ALL
             .iter()
             .map(|corner| {
@@ -158,9 +163,10 @@ impl Component for AppearanceWindow {
                 })
             })
             .collect();
-        sections.push(chip_grid(corners, 3));
+        sections.push(("corners", chip_grid(corners, 3)));
 
-        sections.push(
+        sections.push((
+            "note",
             kit::caption(
                 "材质的浓度与透明度由系统的合成控制器实时调节，改动立即生效并同步到所有已打开的窗口。\
                  云母 / 亚克力的通透效果需要系统开启「透明效果」；窗口圆角只有 4px 与 8px 两档，\
@@ -169,7 +175,7 @@ impl Component for AppearanceWindow {
             .foreground(TEXT_SECONDARY)
             .text_wrapping(TextWrapping::Wrap)
             .into(),
-        );
+        ));
 
         // 整页滚动：必须用 grid STAR 行约束高度，vstack 主轴不拉伸会让
         // ScrollViewer 高度等于内容高度、永远滚不动（设置页同款处理）。
@@ -181,8 +187,7 @@ impl Component for AppearanceWindow {
                     StackPanel::new().spacing(14.0).keyed_children(
                         sections
                             .into_iter()
-                            .enumerate()
-                            .map(|(index, view)| KeyedView::new(index as u64, view)),
+                            .map(|(key, view)| KeyedView::new(key, view)),
                     ),
                 ),
             );
@@ -207,6 +212,15 @@ fn section_title(text: &str) -> View {
 /// 等宽胶囊排布：每行 `per_row` 个，最后一行的空位补 `View::empty()` 占位，
 /// 否则最后一行的胶囊会被拉宽。
 fn chip_grid(chips: Vec<View>, per_row: usize) -> View {
+    // 行内用列下标当 key、末行靠 `View::empty()` 补齐，这套做法只有在"胶囊数
+    // 整除 per_row"时才成立。往 Material / Corner 这类枚举里加一项而忘了同步
+    // per_row，末行就会列下标复用、整格错位——那种 bug 只在某个具体材质下冒出来，
+    // 事后极难定位，所以在入口直接拦。
+    assert_eq!(
+        chips.len() % per_row,
+        0,
+        "chip_grid 要求 per_row 整除胶囊数，否则末行占位与列下标 key 都会失效"
+    );
     let mut rows: Vec<View> = Vec::new();
     for chunk in chips.chunks(per_row) {
         let mut cells: Vec<View> = chunk.to_vec();
@@ -245,7 +259,7 @@ fn chip(label: &str, selected: bool, on_click: impl Fn() + Clone + 'static) -> V
         .corner_radius(8.0)
         .background(if selected { SELECTED_BG } else { CHIP_BG })
         .border_brush(if selected {
-            crate::theme::accent()
+            crate::prefs::theme::accent()
         } else {
             CHIP_BORDER
         })
@@ -256,7 +270,7 @@ fn chip(label: &str, selected: bool, on_click: impl Fn() + Clone + 'static) -> V
             kit::text_block(label.to_string())
                 .font_size(13.0)
                 .foreground(if selected {
-                    crate::theme::accent()
+                    crate::prefs::theme::accent()
                 } else {
                     TEXT_PRIMARY
                 }),

@@ -74,9 +74,18 @@ embed-resource = "2"
 [lints.rust]
 unsafe_op_in_unsafe_fn = "allow"
 
-# release 也带调试符号：崩溃 VEH 才能把调用栈符号化（默认 release 无 PDB，
-# 访问违规栈全是裸地址，无法定位）。split-debuginfo 让 PDB 落旁、不膨胀 exe。
+# release 也带**行号级**调试信息：崩溃 VEH（main.rs::crash_dump）唯一价值是符号化
+# 调用栈，而 debug=false 时 MSVC 照样产出 .pdb —— 只是里面没有文件/行号，
+# bili-rs-crash.txt 抓到的是裸地址，定位不到出错的那一行。
+# 取 "line-tables-only"（= -C debuginfo=1）而非 true（= 2）：符号化只需要
+# 「函数名 + 文件:行号」，不需要变量/类型信息，PDB 与构建耗时开销都小得多。
+# 运行时性能不受影响——该选项只决定产出多少调试信息，不参与优化。
+# **不要加 split-debuginfo**：本平台（x86_64-pc-windows-msvc，实测 rustc 1.98.1）
+# 下 `unpacked` 是编译错误（unstable on this platform），会直接搞挂 release 构建；
+# `packed` 则与默认产物尺寸一致（纯 no-op）——MSVC 的调试信息本来就落在 exe 旁
+# 独立的同名 .pdb 里、从不内联进 exe，所以 exe 体积不受影响，无需该设置。
+# 发布时把 exe 与同名 .pdb 一并留档即可符号化崩溃栈。
 [profile.release]
-debug = false
+debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1

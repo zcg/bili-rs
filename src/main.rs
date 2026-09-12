@@ -4,29 +4,14 @@
 // M0 播放器 surface 验证完成（见 docs/adr/0003），M1 起为应用外壳 + 首页推荐流。
 
 mod app;
-mod appearance;
-mod audio_pref;
-mod cdn;
-mod danmaku_settings;
-mod feed_mode;
-mod img_cache;
-mod live_window;
+mod api;
+mod core;
 mod model;
-mod playback_pref;
-mod perf_log;
-mod player;
-mod player_window;
+mod playback;
+mod prefs;
 mod qr;
-mod service;
-mod sponsorblock;
-mod storage;
-mod subtitle_settings;
-mod theme;
 mod ui;
-mod up_window;
-/// 开窗请求总线：深层回调（卡片点击等）没有 ComponentContext，先入队，
-/// 由组件的周期 tick 在 update 里 drain 并真正 open_window。见模块注释。
-mod window_bus;
+mod window;
 
 use better_mimalloc_rs::{config, MiMalloc, MiMallocConfig};
 
@@ -102,125 +87,6 @@ fn init_allocator() {
     MiMalloc::init_with(&cfg);
 }
 
-/// 内存观测打点：mimalloc 进程级快照写入 diag 日志。
-/// rss = 工作集（真实物理占用），commit = 已提交（含换出/未触碰页）。
-pub fn mem_snapshot(tag: &str) {
-    let i = better_mimalloc_rs::ProcessInfo::get();
-    diag(format!(
-        "[mem:{tag}] rss={:.1}MB peak_rss={:.1}MB commit={:.1}MB peak_commit={:.1}MB",
-        i.current_rss as f64 / 1048576.0,
-        i.peak_rss as f64 / 1048576.0,
-        i.current_commit as f64 / 1048576.0,
-        i.peak_commit as f64 / 1048576.0,
-    ));
-}
-
-/// 周期内存采样（可选）：设环境变量 `BILI_RS_MI_STATS_SECS=<秒>` 开启，
-/// 每 N 秒写一条快照到 diag 日志——用应用一段时间后回看曲线即可验证
-/// 「峰值回落、常驻低位」。不开销任何资源（未设变量时不启动线程）。
-fn start_mem_sampler() {
-    let Some(secs) = std::env::var("BILI_RS_MI_STATS_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
-    else {
-        return;
-    };
-    std::thread::Builder::new()
-        .name("mem-sampler".into())
-        .spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(secs));
-            mem_snapshot("tick");
-        })
-        .ok();
-}
-
-/// 将 stderr 重定向到临时文件（GUI 程序 stderr 不可见，
-/// 崩溃/错误日志统一落盘便于诊断）
-fn redirect_stderr_to_file() {
-    use std::os::windows::io::AsRawHandle;
-    unsafe extern "system" {
-        fn SetStdHandle(n_std_handle: u32, h_handle: *mut std::ffi::c_void) -> i32;
-    }
-    const STD_ERROR_HANDLE: u32 = u32::MAX - 11; // -12 = 0xFFFFFFF4
-    let path = std::env::temp_dir().join("bili-rs-stderr.log");
-    if let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        unsafe {
-            let _ = SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle() as *mut _);
-        }
-        // 句柄必须保持打开（drop 会导致后续 stderr 写入崩溃）
-        std::mem::forget(file);
-    }
-}
-
-/// 异步日志写入器（按路径复用）：调用方只做一次 channel send，真正的
-/// 文件 append 由专用后台线程完成——文件句柄只开一次、循环复用。
-///
-/// **为什么改**：旧版 diag() 每次调用都 OpenOptions+write+close 三个系统调用，
-/// 而调用点是高频 UI 路径——搜索页每次渲染 10+ 条、播放窗 500ms 轮询一条、
-/// 进度条拖拽每次值变化一条。鼠标拖动进度条时 = 每秒几十次「打开/关闭文件」
-/// 的同步 IO 直接插在输入事件处理链路上（跟手性劣化点）。
-/// 改为无界 channel + 常驻写线程后，调用方只剩一次内存拷贝入队。
-/// 代价：进程退出瞬间未刷盘的尾部日志可能丢失（诊断日志可接受）；
-/// panic 钩子里的 diag 在写线程存活时照常落盘，崩溃主证据仍走 panic.log 直写。
-fn async_logger(path: std::path::PathBuf) -> std::sync::mpsc::Sender<String> {
-    static LOGGERS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::mpsc::Sender<String>>>,
-    > = std::sync::OnceLock::new();
-    let map = LOGGERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut guard = map.lock().unwrap();
-    guard
-        .entry(path.clone())
-        .or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<String>();
-            std::thread::Builder::new()
-                .name("diag-writer".into())
-                .spawn(move || {
-                    use std::io::Write;
-                    // 句柄只开一次（append 模式），channel 关闭或线程退出即止。
-                    // 打开失败则静默丢弃（诊断日志不阻断功能）。
-                    let mut file = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&path)
-                        .ok();
-                    for line in rx {
-                        if let Some(f) = file.as_mut() {
-                            let _ = writeln!(f, "{line}");
-                            // 逐行 flush：崩溃时已入队日志尽量落盘
-                            let _ = f.flush();
-                        }
-                    }
-                })
-                .ok();
-            tx
-        })
-        .clone()
-}
-
-/// 指定路径的异步诊断日志（供播放窗全屏/控制条诊断 bili-rs-fullscreen.log 等复用）。
-pub fn diag_file(path: std::path::PathBuf, msg: &str) {
-    let tx = async_logger(path);
-    let _ = tx.send(msg.to_string());
-}
-
-/// 诊断日志：追加写 `%TEMP%\bili-rs-diag.log`（毫秒时间戳）。
-/// 不依赖 stderr 重定向——GUI 程序 eprintln 可能因句柄问题丢弃，卡死/闪退
-/// 排查时必须保证日志一定落盘。写入走后台线程（见 [`async_logger`]），
-/// UI 线程调用方零文件 IO。
-pub fn diag(msg: impl AsRef<str>) {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let tx = async_logger(std::env::temp_dir().join("bili-rs-diag.log"));
-    let _ = tx.send(format!("[{ms}] {}", msg.as_ref()));
-}
-
 /// 窗口（任务栏/标题栏）图标：build.rs 已把 resources/bilibili.ico 嵌入 exe 资源
 /// （那是「exe 文件图标」，资源管理器可见）。WinUI 3 窗口的任务栏/标题栏默认用
 /// 自己的默认图标，需运行时 AppWindow.SetIcon(.ico 路径) 显式设置。
@@ -233,89 +99,6 @@ fn extract_window_icon() -> String {
     path.to_string_lossy().into_owned()
 }
 
-// 崩溃抓取：访问违规（0xc0000005，memcpy 等 UAF）不经过 Rust panic hook，
-// 常规 bili-rs-panic.log 抓不到。这里挂一个 vectored exception handler，在崩溃
-// 瞬间把故障地址 + 符号化调用栈写到 %TEMP%/bili-rs-crash.txt，便于精确定位
-// （需 [profile.release] debug=true 才会带符号）。返回 EXCEPTION_CONTINUE_SEARCH
-// 仍交还 OS 终止，WER 照常写 dump。
-#[cfg(windows)]
-mod crash_dump {
-    use std::ffi::c_void;
-    use std::os::raw::c_int;
-
-    #[repr(C)]
-    struct ExceptionRecord {
-        exception_code: u32,
-        _flags: u32,
-        _record: *mut c_void,
-        exception_address: *mut c_void,
-        _number_parameters: u32,
-        _pad: u32,
-        _parameters: [usize; 15],
-    }
-
-    #[repr(C)]
-    struct ExceptionPointers {
-        exception_record: *mut ExceptionRecord,
-        _context_record: *mut c_void,
-    }
-
-    unsafe extern "system" {
-        fn AddVectoredExceptionHandler(
-            first: u32,
-            handler: extern "system" fn(*mut ExceptionPointers) -> c_int,
-        ) -> *mut c_void;
-    }
-
-    extern "system" fn handler(p: *mut ExceptionPointers) -> c_int {
-        unsafe {
-            if p.is_null() {
-                return 0;
-            }
-            let rec = &*(*p).exception_record;
-            if rec.exception_code != 0xC0000005 {
-                return 0;
-            }
-            let mut out = String::from(
-                "=== bili-rs CRASH: ACCESS_VIOLATION (0xC0000005) ===\n",
-            );
-            out.push_str(&format!("fault_address: {:p}\n", rec.exception_address));
-            out.push_str("stack (deepest = fault site):\n");
-            // backtrace::trace 自行处理符号解析所需的链接，避免直接调 Win32 API 的
-            // 链接问题；VEH 运行在故障线程上下文，回溯栈包含了故障点。
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                backtrace::trace(|frame| {
-                    let addr = frame.ip();
-                    let mut sym_line = String::new();
-                    backtrace::resolve(addr, |sym| {
-                        if let Some(name) = sym.name() {
-                            sym_line.push_str(&format!("  {}", name));
-                            if let (Some(file), Some(line)) = (sym.filename(), sym.lineno()) {
-                                sym_line.push_str(&format!(" ({}:{})", file.display(), line));
-                            }
-                        }
-                    });
-                    let tail = if sym_line.is_empty() {
-                        String::new()
-                    } else {
-                        format!("  =>{sym_line}")
-                    };
-                    out.push_str(&format!("  {:p}{}\n", addr, tail));
-                    true
-                });
-            }));
-            let _ = std::fs::write(std::env::temp_dir().join("bili-rs-crash.txt"), out);
-            0 // EXCEPTION_CONTINUE_SEARCH
-        }
-    }
-
-    pub fn install() {
-        unsafe {
-            AddVectoredExceptionHandler(1, handler);
-        }
-    }
-}
-
 fn main() -> windows_core::Result<()> {
     // 分配器调优：必须最先执行（之后的任何分配才走调优后的行为）
     init_allocator();
@@ -323,19 +106,19 @@ fn main() -> windows_core::Result<()> {
     // 无控制台、SetStdHandle 可能失效导致 eprintln 丢弃）。启动清空，保持文件
     // 只含当前会话；卡死/崩溃排查用，关键路径逐步打点。
     let _ = std::fs::remove_file(std::env::temp_dir().join("bili-rs-diag.log"));
-    diag("main: startup");
-    mem_snapshot("startup");
-    redirect_stderr_to_file();
+    crate::core::diag::diag("main: startup");
+    crate::core::diag::mem_snapshot("startup");
+    crate::core::diag::redirect_stderr_to_file();
     // panic 捕获（GUI 程序 stderr 不可见，写文件诊断）
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture());
         let _ = std::fs::write(std::env::temp_dir().join("bili-rs-panic.log"), &msg);
         eprintln!("{msg}");
-        diag(&msg);
+        crate::core::diag::diag(&msg);
     }));
     // 崩溃抓取（访问违规不经过 panic hook，单独挂 VEH 写 bili-rs-crash.txt）
     #[cfg(windows)]
-    crash_dump::install();
+    crate::core::diag::crash_dump::install();
     // 前瞻缓冲：Erika 默认 read-ahead 2MB（约 1-2 秒播放量）——网络抖动时
     // 预取跟不上消费，周期性饥饿（一顿一顿）。官方/PiliPlus 策略是持续
     // 下载大缓冲（10-30 秒）再播放。**32MB** ≈ 1080P 85s 的缓冲（用户要求
@@ -382,8 +165,8 @@ fn main() -> windows_core::Result<()> {
                 std::env::temp_dir().join("bili-rs-erika-trace.log"),
             );
         }
-        crate::perf_log::event(
-            crate::perf_log::Source::Client,
+        crate::core::diag::event(
+            crate::core::diag::Source::Client,
             "kernel-trace",
             "已启用 Erika 内核深度 trace → %TEMP%\\bili-rs-erika-trace.log",
         );
@@ -391,22 +174,22 @@ fn main() -> windows_core::Result<()> {
     // 持久化数据目录（LOCALAPPDATA）：**必须在 Service::init 之前**——
     // Service 启动即从数据目录读 cookie/access_token 注入客户端；若先 init
     // 后迁移，迁移首启会话会以游客态运行（凭据已迁到新路径但没被读到）。
-    storage::init();
+    crate::core::storage::init();
     // 主题：强调色（设置页可调，先加载后渲染）
-    theme::load_accent();
+    prefs::theme::load_accent();
     // 偏好画质/音质（OnceLock 内存缓存，渲染路径零 I/O）
-    playback_pref::load_from_disk();
-    audio_pref::load_from_disk();
+    prefs::playback::load_from_disk();
+    prefs::audio::load_from_disk();
     // 空降助手（SponsorBlock）设置
-    sponsorblock::load();
+    prefs::sponsorblock::load();
     // 首页推荐模式（web/APP）
-    feed_mode::load();
-    service::Service::init();
+    prefs::feed_mode::load();
+    api::Service::init();
     // 封面图片磁盘缓存：建目录 + 启动清理过期文件（使用过程中保留）
-    img_cache::init();
+    crate::core::image_cache::init();
     // 内存观测：基线快照 + 可选周期采样（BILI_RS_MI_STATS_SECS=<秒>）
-    mem_snapshot("after-init");
-    start_mem_sampler();
+    crate::core::diag::mem_snapshot("after-init");
+    crate::core::diag::start_mem_sampler();
     // 背景材质持久化到磁盘，由根组件在 view 里通过
     // `cx.window_visuals(WindowVisuals::new().backdrop(..))` 声明——新版 reactor
     // 把它从 App 启动参数挪到了「每次发布的窗口声明」，见
