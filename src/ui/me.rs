@@ -11,6 +11,7 @@ use crate::model::{
     FavFolderModel, FavVideoModel, HistoryItemModel, ToViewItemModel, fmt_count, fmt_duration,
 };
 use crate::service::auth::LoginUser;
+use crate::ui::kit;
 
 #[allow(non_snake_case)]
 fn BILI_PINK() -> Color {
@@ -29,7 +30,7 @@ const TEXT_SECONDARY: Color = Color {
     g: 0xA7,
     b: 0xB0,
 };
-/// 卡片背景：全透明（亚克力透出），靠描边界定
+/// 卡片背景：全透明（材质透出），靠描边界定
 const CARD_BG: Color = Color {
     a: 0,
     r: 0xF6,
@@ -62,7 +63,8 @@ pub enum MeView {
 #[allow(clippy::too_many_arguments)]
 pub fn me_ui(
     logged_in: bool,
-    acct: Resource<Option<LoginUser>>,
+    // 登录态由 app.rs 传入已就绪的值（None = 尚未就绪），本组件只负责渲染。
+    acct: Option<LoginUser>,
     view: MeView,
     folders: Vec<FavFolderModel>,
     fav_videos: Vec<FavVideoModel>,
@@ -89,7 +91,7 @@ pub fn me_ui(
     on_navigate: impl Fn(MeView) + Clone + 'static,
     // 点自己头像/身份卡 → 打开自己的 UP 主空间（复用 up_window 组件）
     on_open_my_space: impl Fn() + Clone + 'static,
-) -> Element {
+) -> View {
     // 未登录：任何视图都显示登录引导
     if !logged_in {
         return login_prompt(on_login);
@@ -128,17 +130,20 @@ pub fn me_ui(
                         None
                     };
                     let meta = format!("🕐 {}", fmt_view_time(h.view_at));
-                    video_card(
-                        &h.bvid,
-                        &h.title,
-                        &h.cover,
-                        &h.up_name,
-                        h.duration_secs as u64,
-                        &meta,
-                        progress_ratio,
-                        history_cover_h,
-                        hover == Some(i),
-                        handlers(&h.bvid),
+                    (
+                        h.bvid.clone(),
+                        video_card(
+                            &h.bvid,
+                            &h.title,
+                            &h.cover,
+                            &h.up_name,
+                            h.duration_secs as u64,
+                            &meta,
+                            progress_ratio,
+                            history_cover_h,
+                            hover == Some(i),
+                            handlers(&h.bvid),
+                        ),
                     )
                 })
                 .collect();
@@ -164,27 +169,30 @@ pub fn me_ui(
                 .map(|(i, f)| {
                     let id = f.id;
                     let title = f.title.clone();
-                    folder_row(
-                        &f.title,
-                        f.media_count,
-                        hover == Some(i),
-                        {
-                            let set = set_hover.clone();
-                            move || set(Some(i))
-                        },
-                        {
-                            let set = set_hover.clone();
-                            move || set(None)
-                        },
-                        {
-                            let on = on_open_folder.clone();
-                            move || {
-                                // 闭包实现 Fn：每次调用 clone 局部副本，避免 move 走
-                                // 捕获的 title（否则首次调用后闭包退化为 FnOnce）
-                                let t = title.clone();
-                                on(id, t)
-                            }
-                        },
+                    (
+                        format!("fav-{}", f.id),
+                        folder_row(
+                            &f.title,
+                            f.media_count,
+                            hover == Some(i),
+                            {
+                                let set = set_hover.clone();
+                                move || set(Some(i))
+                            },
+                            {
+                                let set = set_hover.clone();
+                                move || set(None)
+                            },
+                            {
+                                let on = on_open_folder.clone();
+                                move || {
+                                    // 闭包实现 Fn：每次调用 clone 局部副本，避免 move 走
+                                    // 捕获的 title（否则首次调用后闭包退化为 FnOnce）
+                                    let t = title.clone();
+                                    on(id, t)
+                                }
+                            },
+                        ),
                     )
                 })
                 .collect(),
@@ -200,17 +208,20 @@ pub fn me_ui(
                 .enumerate()
                 .map(|(i, v)| {
                     let meta = format!("{}播放", fmt_count(v.view));
-                    video_card(
-                        &v.bvid,
-                        &v.title,
-                        &v.cover,
-                        &v.up_name,
-                        v.duration_secs as u64,
-                        &meta,
-                        None,
-                        history_cover_h,
-                        hover == Some(i),
-                        handlers(&v.bvid),
+                    (
+                        v.bvid.clone(),
+                        video_card(
+                            &v.bvid,
+                            &v.title,
+                            &v.cover,
+                            &v.up_name,
+                            v.duration_secs as u64,
+                            &meta,
+                            None,
+                            history_cover_h,
+                            hover == Some(i),
+                            handlers(&v.bvid),
+                        ),
                     )
                 })
                 .collect();
@@ -243,17 +254,20 @@ pub fn me_ui(
                     } else {
                         format!("{}播放", fmt_count(t.view))
                     };
-                    video_card(
-                        &t.bvid,
-                        &t.title,
-                        &t.cover,
-                        &t.up_name,
-                        t.duration_secs as u64,
-                        &meta,
-                        progress_ratio,
-                        history_cover_h,
-                        hover == Some(i),
-                        handlers(&t.bvid),
+                    (
+                        t.bvid.clone(),
+                        video_card(
+                            &t.bvid,
+                            &t.title,
+                            &t.cover,
+                            &t.up_name,
+                            t.duration_secs as u64,
+                            &meta,
+                            progress_ratio,
+                            history_cover_h,
+                            hover == Some(i),
+                            handlers(&t.bvid),
+                        ),
                     )
                 })
                 .collect();
@@ -302,52 +316,62 @@ pub fn private_tabs(
     fav_open_id: u64,
     fav_videos: &[FavVideoModel],
     fav_loading: bool,
-) -> Vec<(String, Element)> {
-    let err_note = move || -> Element {
+) -> Vec<(String, View)> {
+    let err_note = move || -> View {
         match error {
-            Some(e) => caption(format!("加载失败：{e}")).foreground(TEXT_SECONDARY).into(),
-            None => Element::Empty,
+            Some(e) => kit::caption(format!("加载失败：{e}"))
+                .foreground(TEXT_SECONDARY)
+                .into(),
+            None => View::empty(),
         }
     };
-    let grid_of = |cards: Vec<Element>| -> Element {
+    // 卡片网格：新版 `children()` 只接受静态形状（元组 / 定长数组），动态列表
+    // 一律走 `keyed_children`，key 用调用方给的稳定标识（bvid / fav-{id}）。
+    let grid_of = |cards: Vec<(String, View)>| -> View {
         let rows = cards.len().div_ceil(cols);
-        let children: Vec<Element> = cards
-            .into_iter()
-            .enumerate()
-            .map(|(i, card)| {
-                border(card)
-                    .grid_row((i / cols) as i32)
-                    .grid_column((i % cols) as i32)
-                    .into()
-            })
-            .collect();
-        grid(children)
+        Grid::new()
             .columns(std::iter::repeat_n(GridLength::STAR, cols))
             .rows(std::iter::repeat_n(GridLength::Auto, rows.max(1)))
             .column_spacing(16.0)
             .row_spacing(16.0)
-            .into()
+            .keyed_children(cards.into_iter().enumerate().map(|(i, (key, card))| {
+                KeyedView::new(
+                    key,
+                    // 卡片是 View（上游 if-else 产物，类型不统一）：包一层 border
+                    // 获得 grid 位置修饰（新 reactor 只在具体控件类型上开放修饰）。
+                    Border::new()
+                        .grid_row((i / cols) as i32)
+                        .grid_column((i % cols) as i32)
+                        .content(card),
+                )
+            }))
     };
-    let loading_row = move || -> Element {
+    let loading_row = move || -> View {
         if is_loading {
-            hstack((
-                ProgressRing::indeterminate().width(12.0).height(12.0),
-                caption("加载中…").foreground(TEXT_SECONDARY),
-            ))
-            .spacing(6.0)
-            .into()
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .children((
+                    ProgressRing::new()
+                        .is_active(true)
+                        .is_indeterminate(true)
+                        .width(12.0)
+                        .height(12.0),
+                    kit::caption("加载中…").foreground(TEXT_SECONDARY),
+                ))
         } else {
-            Element::Empty
+            View::empty()
         }
     };
 
     // —— 历史 ——
-    let history_tab: Element = if history.is_empty() {
-        vstack((err_note(), caption("还没有观看记录").foreground(TEXT_SECONDARY)))
-            .spacing(8.0)
-            .into()
+    let history_tab: View = if history.is_empty() {
+        StackPanel::new().spacing(8.0).children((
+            err_note(),
+            kit::caption("还没有观看记录").foreground(TEXT_SECONDARY),
+        ))
     } else {
-        let cards: Vec<Element> = history
+        let cards: Vec<(String, View)> = history
             .iter()
             .map(|h| {
                 let progress_ratio = if h.duration_secs > 0 {
@@ -356,199 +380,201 @@ pub fn private_tabs(
                     None
                 };
                 let meta = format!("🕐 {}", fmt_view_time(h.view_at));
-                video_card(
-                    &h.bvid,
-                    &h.title,
-                    &h.cover,
-                    &h.up_name,
-                    h.duration_secs as u64,
-                    &meta,
-                    progress_ratio,
-                    cover_h,
-                    hover.as_deref() == Some(h.bvid.as_str()),
-                    handlers(&h.bvid),
+                (
+                    h.bvid.clone(),
+                    video_card(
+                        &h.bvid,
+                        &h.title,
+                        &h.cover,
+                        &h.up_name,
+                        h.duration_secs as u64,
+                        &meta,
+                        progress_ratio,
+                        cover_h,
+                        hover.as_deref() == Some(h.bvid.as_str()),
+                        handlers(&h.bvid),
+                    ),
                 )
             })
             .collect();
-        let mut sections = vec![grid_of(cards)];
+        let mut sections: Vec<(String, View)> = vec![("grid".to_string(), grid_of(cards))];
         if history_has_more {
-            sections.push(
-                button("加载更多")
+            sections.push((
+                "load-more".to_string(),
+                // `Button::content()` 返回 `View`：所有属性/事件必须在 content 之前挂
+                Button::new()
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .on_click(on_load_more)
-                    .into(),
-            );
+                    .content("加载更多"),
+            ));
         }
-        sections.push(loading_row());
-        vstack(sections)
+        sections.push(("loading".to_string(), loading_row()));
+        StackPanel::new()
             .spacing(14.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .into()
+            .keyed_children(sections.into_iter().map(|(k, v)| KeyedView::new(k, v)))
     };
 
     // —— 收藏夹：大卡片（合集卡同款形式，横向排列自动换行）+ 点击展开该夹视频 ——
-    let folder_card = |f: &FavFolderModel, _idx: usize, card_cover_h: f64| -> Element {
+    let folder_card = |f: &FavFolderModel, _idx: usize, card_cover_h: f64| -> View {
         let selected = fav_open_id == f.id;
         // 收藏夹 hover 用稳定 id 键（fav-{id}），与视频卡 bvid 键不冲突：
         // 此前这里的 hover 跟的是闭包形参 `idx`（位置索引），在收藏夹列表重排/
         // 跨页追加后会漂移，导致 hover 高亮错位。
         let hid = format!("fav-{}", f.id);
-        border(
-            vstack((
-                // "封面"区：粉色浅底 + 大图标居中（收藏夹无封面字段）
-                border(
-                    text_block("📁")
-                        .font_size(44.0)
-                        .horizontal_alignment(HorizontalAlignment::Center)
-                        .vertical_alignment(VerticalAlignment::Center),
-                )
-                .background(Color {
-                    a: 40,
-                    r: 0xFB,
-                    g: 0x72,
-                    b: 0x99,
-                })
-                .height(card_cover_h)
-                .horizontal_alignment(HorizontalAlignment::Stretch),
-                text_block(&f.title)
-                    .font_size(13.0)
-                    .bold()
-                    .wrap()
-                    .max_lines(1)
-                    .text_trimming(TextTrimming::CharacterEllipsis)
-                    .foreground(if selected || hover.as_deref() == Some(hid.as_str()) {
-                        BILI_PINK()
-                    } else {
-                        TEXT_PRIMARY
-                    }),
-                caption(format!(
-                    "{} 个视频{}",
-                    f.media_count,
-                    if selected { " · 已展开" } else { "" }
-                ))
-                .foreground(TEXT_SECONDARY),
-            ))
-            .spacing(6.0)
-            .padding(10.0),
-        )
-        .corner_radius(10.0)
-        .background(CARD_BG)
-        .border_brush(if selected { BILI_PINK() } else { CARD_BORDER })
-        .border_thickness(Thickness::uniform(if selected { 2.0 } else { 1.0 }))
-        .on_tapped({
-            let on = on_open_folder.clone();
-            let id = f.id;
-            let title = f.title.clone();
-            move || on(id, title.clone())
-        })
-        .on_pointer_entered({
-            let set = set_hover.clone();
-            let hid = hid.clone();
-            move |_info| set(Some(hid.clone()))
-        })
-        .on_pointer_exited({
-            let set = set_hover.clone();
-            move || set(None)
-        })
-        .into()
+        Border::new()
+            .corner_radius(10.0)
+            .background(CARD_BG)
+            .border_brush(if selected { BILI_PINK() } else { CARD_BORDER })
+            .border_thickness(Thickness::uniform(if selected { 2.0 } else { 1.0 }))
+            // 整卡点击 → 展开/收起该收藏夹。用 `on_tapped`（Tapped 路由事件：
+            // 按下与抬起都在同一元素内才算点击），拖动后抬起不触发。
+            .on_tapped({
+                let on = on_open_folder.clone();
+                let id = f.id;
+                let title = f.title.clone();
+                move || on(id, title.clone())
+            })
+            .on_pointer_entered({
+                let set = set_hover.clone();
+                let hid = hid.clone();
+                move |_info: PointerEventInfo| set(Some(hid.clone()))
+            })
+            // `on_pointer_exited` 的载荷是 `PointerEventInfo`：本处只关心"离开"。
+            .on_pointer_exited({
+                let set = set_hover.clone();
+                move |_info: PointerEventInfo| set(None)
+            })
+            .content(
+                // 内边距由 StackPanel 自己承担（`StackPanel::padding`）。
+                StackPanel::new().spacing(6.0).padding(10.0).children((
+                    // "封面"区：粉色浅底 + 大图标居中（收藏夹无封面字段）
+                    Border::new()
+                        .background(Color {
+                            a: 40,
+                            r: 0xFB,
+                            g: 0x72,
+                            b: 0x99,
+                        })
+                        .height(card_cover_h)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .content(
+                            kit::text_block("📁")
+                                .font_size(44.0)
+                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .vertical_alignment(VerticalAlignment::Center),
+                        ),
+                    kit::text_block(&f.title)
+                        .font_size(13.0)
+                        .font_weight(FontWeight::BOLD)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .max_lines(1)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .foreground(if selected || hover.as_deref() == Some(hid.as_str()) {
+                            BILI_PINK()
+                        } else {
+                            TEXT_PRIMARY
+                        }),
+                    kit::caption(format!(
+                        "{} 个视频{}",
+                        f.media_count,
+                        if selected { " · 已展开" } else { "" }
+                    ))
+                    .foreground(TEXT_SECONDARY),
+                )),
+            )
     };
-    let fav_tab: Element = if folders.is_empty() {
-        vstack((err_note(), caption("还没有收藏夹").foreground(TEXT_SECONDARY)))
-            .spacing(8.0)
-            .into()
+    let fav_tab: View = if folders.is_empty() {
+        StackPanel::new().spacing(8.0).children((
+            err_note(),
+            kit::caption("还没有收藏夹").foreground(TEXT_SECONDARY),
+        ))
     } else {
-        let cards: Vec<Element> = folders
+        let cards: Vec<(String, View)> = folders
             .iter()
             .enumerate()
-            .map(|(i, f)| folder_card(f, i, 90.0))
+            .map(|(i, f)| (format!("fav-{}", f.id), folder_card(f, i, 90.0)))
             .collect();
         let rows = cards.len().div_ceil(cols);
-        let placed: Vec<Element> = cards
-            .into_iter()
-            .enumerate()
-            .map(|(i, el)| {
-                border(el)
-                    .grid_row((i / cols) as i32)
-                    .grid_column((i % cols) as i32)
-                    .into()
-            })
-            .collect();
-        let mut sections: Vec<Element> = vec![
-            grid(placed)
+        let mut sections: Vec<(String, View)> = vec![(
+            "folders".to_string(),
+            Grid::new()
                 .columns(std::iter::repeat_n(GridLength::STAR, cols))
                 .rows(std::iter::repeat_n(GridLength::Auto, rows.max(1)))
                 .column_spacing(16.0)
                 .row_spacing(16.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into(),
-        ];
+                .keyed_children(cards.into_iter().enumerate().map(|(i, (key, el))| {
+                    KeyedView::new(
+                        key,
+                        Border::new()
+                            .grid_row((i / cols) as i32)
+                            .grid_column((i % cols) as i32)
+                            .content(el),
+                    )
+                })),
+        )];
         // 展开区：选中收藏夹的视频（懒加载由 app.rs effect 驱动）
         if fav_open_id != 0 {
-            let detail: Element = if fav_loading && fav_videos.is_empty() {
-                hstack((
-                    ProgressRing::indeterminate().width(14.0).height(14.0),
-                    caption("加载收藏夹视频…").foreground(TEXT_SECONDARY),
-                ))
-                .spacing(6.0)
-                .into()
+            let detail: View = if fav_loading && fav_videos.is_empty() {
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .children((
+                        ProgressRing::new()
+                            .is_active(true)
+                            .is_indeterminate(true)
+                            .width(14.0)
+                            .height(14.0),
+                        kit::caption("加载收藏夹视频…").foreground(TEXT_SECONDARY),
+                    ))
             } else if fav_videos.is_empty() {
-                caption("该收藏夹还没有视频").foreground(TEXT_SECONDARY).into()
+                kit::caption("该收藏夹还没有视频")
+                    .foreground(TEXT_SECONDARY)
+                    .into()
             } else {
                 // hover 改按 bvid 判断后，"收藏视频用 1000+i、历史用 i" 的索引
                 // 偏移 hack 不再需要——两者共用同一份 bvid 键空间也不冲突。
-                let vcards: Vec<Element> = fav_videos
+                let vcards: Vec<(String, View)> = fav_videos
                     .iter()
                     .map(|v| {
                         let meta = format!("{}播放", fmt_count(v.view));
-                        video_card(
-                            &v.bvid,
-                            &v.title,
-                            &v.cover,
-                            &v.up_name,
-                            v.duration_secs as u64,
-                            &meta,
-                            None,
-                            cover_h,
-                            hover.as_deref() == Some(v.bvid.as_str()),
-                            handlers(&v.bvid),
+                        (
+                            v.bvid.clone(),
+                            video_card(
+                                &v.bvid,
+                                &v.title,
+                                &v.cover,
+                                &v.up_name,
+                                v.duration_secs as u64,
+                                &meta,
+                                None,
+                                cover_h,
+                                hover.as_deref() == Some(v.bvid.as_str()),
+                                handlers(&v.bvid),
+                            ),
                         )
                     })
                     .collect();
-                let vrows = vcards.len().div_ceil(cols);
-                let vplaced: Vec<Element> = vcards
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, el)| {
-                        border(el)
-                            .grid_row((i / cols) as i32)
-                            .grid_column((i % cols) as i32)
-                            .into()
-                    })
-                    .collect();
-                grid(vplaced)
-                    .columns(std::iter::repeat_n(GridLength::STAR, cols))
-                    .rows(std::iter::repeat_n(GridLength::Auto, vrows.max(1)))
-                    .column_spacing(16.0)
-                    .row_spacing(16.0)
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .into()
+                grid_of(vcards)
             };
-            sections.push(divider_line());
-            sections.push(detail);
+            sections.push(("divider".to_string(), divider_line()));
+            sections.push(("detail".to_string(), detail));
         }
-        vstack(sections)
+        StackPanel::new()
             .spacing(12.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .into()
+            .keyed_children(sections.into_iter().map(|(k, v)| KeyedView::new(k, v)))
     };
 
     // —— 稍后再看 ——
-    let toview_tab: Element = if toview.is_empty() {
-        vstack((err_note(), caption("稍后再看还是空的").foreground(TEXT_SECONDARY)))
-            .spacing(8.0)
-            .into()
+    let toview_tab: View = if toview.is_empty() {
+        StackPanel::new().spacing(8.0).children((
+            err_note(),
+            kit::caption("稍后再看还是空的").foreground(TEXT_SECONDARY),
+        ))
     } else {
-        let cards: Vec<Element> = toview
+        let cards: Vec<(String, View)> = toview
             .iter()
             .map(|t| {
                 let progress_ratio = if t.duration_secs > 0 {
@@ -561,24 +587,27 @@ pub fn private_tabs(
                 } else {
                     format!("{}播放", fmt_count(t.view))
                 };
-                video_card(
-                    &t.bvid,
-                    &t.title,
-                    &t.cover,
-                    &t.up_name,
-                    t.duration_secs as u64,
-                    &meta,
-                    progress_ratio,
-                    cover_h,
-                    hover.as_deref() == Some(t.bvid.as_str()),
-                    handlers(&t.bvid),
+                (
+                    t.bvid.clone(),
+                    video_card(
+                        &t.bvid,
+                        &t.title,
+                        &t.cover,
+                        &t.up_name,
+                        t.duration_secs as u64,
+                        &meta,
+                        progress_ratio,
+                        cover_h,
+                        hover.as_deref() == Some(t.bvid.as_str()),
+                        handlers(&t.bvid),
+                    ),
                 )
             })
             .collect();
-        vstack((grid_of(cards), loading_row()))
+        StackPanel::new()
             .spacing(14.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .into()
+            .children((grid_of(cards), loading_row()))
     };
 
     vec![
@@ -589,52 +618,54 @@ pub fn private_tabs(
 }
 
 /// 未登录引导（居中）
-pub fn login_prompt(on_login: impl Fn() + Clone + 'static) -> Element {
-    vstack((
-        text_block("登录后同步你的收藏、历史与稍后再看")
-            .font_size(16.0)
-            .foreground(TEXT_PRIMARY),
-        button("扫码登录")
-            .background(BILI_PINK())
-            .foreground(Color {
-                a: 255,
-                r: 0xFF,
-                g: 0xFF,
-                b: 0xFF,
-            })
-            .padding(16.0)
-            .on_click(on_login),
-    ))
-    .spacing(12.0)
-    .horizontal_alignment(HorizontalAlignment::Center)
-    .vertical_alignment(VerticalAlignment::Center)
-    .into()
+pub fn login_prompt(on_login: impl Fn() + Clone + 'static) -> View {
+    StackPanel::new()
+        .spacing(12.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((
+            kit::text_block("登录后同步你的收藏、历史与稍后再看")
+                .font_size(16.0)
+                .foreground(TEXT_PRIMARY),
+            // `Button::content()` 返回 `View`：所有属性/事件必须在 content 之前挂
+            Button::new()
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .background(BILI_PINK())
+                .foreground(Color {
+                    a: 255,
+                    r: 0xFF,
+                    g: 0xFF,
+                    b: 0xFF,
+                })
+                .padding(16.0)
+                .on_click(on_login)
+                .content("扫码登录"),
+        ))
 }
 
 /// 概览页：头像 + 身份 + 功能入口卡 + 设置。
 /// 头像/身份卡可点 → 打开自己的 UP 主空间（与别人的空间复用同一组件）。
 fn overview(
-    acct: Resource<Option<LoginUser>>,
+    acct: Option<LoginUser>,
     on_logout: impl Fn() + Clone + 'static,
     on_open_settings: impl Fn() + Clone + 'static,
     on_navigate: impl Fn(MeView) + Clone + 'static,
     on_open_my_space: impl Fn() + Clone + 'static,
-) -> Element {
-    let user = match &acct {
-        Resource::Ready(v) => v.clone(),
-        _ => None,
-    };
-    let avatar: Element = match &user {
-        Some(u) if !u.face.is_empty() => border(
-            Image::new_with_uri(&u.face)
-                .decode_width(96) // 显示 64px，全尺寸解码浪费 100 倍以上
+) -> View {
+    // `Resource<T>` 已移除：app.rs 直接传入已就绪的登录态（未就绪即 None）
+    let user = acct;
+    let avatar: View = match &user {
+        Some(u) if !u.face.is_empty() => Border::new().corner_radius(32.0).content(
+            // 按 96px 宽解码（显示 64px）：全尺寸解码浪费 100 倍以上
+            Image::new()
+                .source(u.face.clone())
+                .unwrap_or_else(|_| Image::new())
+                .decode_width(96)
                 .stretch(Stretch::UniformToFill)
                 .width(64.0)
                 .height(64.0),
-        )
-        .corner_radius(32.0)
-        .into(),
-        _ => border(Element::Empty)
+        ),
+        _ => Border::new()
             .width(64.0)
             .height(64.0)
             .background(Color {
@@ -644,75 +675,76 @@ fn overview(
                 b: 0xB0,
             })
             .corner_radius(32.0)
-            .into(),
+            .content(View::empty()),
     };
 
-    let identity = vstack((
-        hstack((
-            text_block(user.as_ref().map(|u| u.uname.as_str()).unwrap_or("已登录"))
-                .font_size(16.0)
-                .bold()
-                .foreground(TEXT_PRIMARY),
-            caption("进入我的空间 ›").foreground(BILI_PINK()),
-        ))
-        .spacing(8.0),
-        text_block("已通过扫码登录")
-            .font_size(12.0)
-            .foreground(TEXT_SECONDARY),
-        button("退出登录")
-            .foreground(TEXT_SECONDARY)
-            .on_click(on_logout),
-    ))
-    .spacing(6.0)
-    .horizontal_alignment(HorizontalAlignment::Center);
+    let identity = StackPanel::new()
+        .spacing(6.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .children((
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .children((
+                    kit::text_block(user.as_ref().map(|u| u.uname.as_str()).unwrap_or("已登录"))
+                        .font_size(16.0)
+                        .font_weight(FontWeight::BOLD)
+                        .foreground(TEXT_PRIMARY),
+                    kit::caption("进入我的空间 ›").foreground(BILI_PINK()),
+                )),
+            kit::text_block("已通过扫码登录")
+                .font_size(12.0)
+                .foreground(TEXT_SECONDARY),
+            Button::new()
+                .foreground(TEXT_SECONDARY)
+                .on_click(on_logout)
+                .content("退出登录"),
+        ));
 
     // 身份卡（头像 + 昵称）：整卡可点 → 自己的 UP 主空间（PiliPlus 同款交互）
-    let identity_card = border(hstack((avatar, identity)).spacing(16.0))
+    let identity_card = Border::new()
         .corner_radius(12.0)
         .background(CARD_BG)
         .border_brush(CARD_BORDER)
         .border_thickness(Thickness::uniform(1.0))
-        .padding(Thickness {
-            left: 28.0,
-            top: 18.0,
-            right: 28.0,
-            bottom: 18.0,
-        })
-        .on_tapped(on_open_my_space);
+        .padding(Thickness::new(28.0, 18.0, 28.0, 18.0))
+        // 整卡点击 → 自己的 UP 主空间（Tapped：按下与抬起同一元素内才算点击）
+        .on_tapped(move || on_open_my_space())
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(16.0)
+                .children((avatar, identity)),
+        );
 
-    let feature_cards = hstack((
-        feature_card("⏱ 历史记录", "看过的视频", MeView::History, on_navigate.clone()),
-        feature_card("⭐ 收藏", "我的收藏夹", MeView::Favorites, on_navigate.clone()),
-        feature_card("📋 稍后再看", "稍后观看", MeView::ToView, on_navigate),
-    ))
-    .spacing(16.0);
+    let feature_cards = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(16.0)
+        .children((
+            feature_card("⏱ 历史记录", "看过的视频", MeView::History, on_navigate.clone()),
+            feature_card("⭐ 收藏", "我的收藏夹", MeView::Favorites, on_navigate.clone()),
+            feature_card("📋 稍后再看", "稍后观看", MeView::ToView, on_navigate),
+        ));
 
-    vstack((
-        identity_card,
-        feature_cards,
-        border(
-            vstack((
-                text_block("⚙ 设置")
-                    .font_size(14.0)
-                    .bold()
-                    .foreground(TEXT_PRIMARY),
-                caption("CDN 加速 / 播放选项").foreground(TEXT_SECONDARY),
-            ))
-            .spacing(8.0)
-            .horizontal_alignment(HorizontalAlignment::Center),
-        )
-        .corner_radius(10.0)
-        .background(CARD_BG)
-        .border_brush(CARD_BORDER)
-        .border_thickness(Thickness::uniform(1.0))
-        .padding(24.0)
-        .on_tapped(on_open_settings),
-    ))
-    .spacing(16.0)
-    .horizontal_alignment(HorizontalAlignment::Center)
-    .vertical_alignment(VerticalAlignment::Center)
-    .padding(24.0)
-    .into()
+    // 整个"我的"页面 = **一个** UP 空间（自己）视图：资料行 + tab 行 + 内容网格。
+    //
+    // 这里此前还叠了"身份卡 + 功能入口卡 + 设置卡"三块旧版布局，结果是两套页面
+    // 上下拼在一起（用户直接否掉："你就把这两个页面直接拼接在这里面"）。正确做法
+    // 是复用 `UpWindow` 的内嵌模式（`embedded: true`：跳过窗口装饰），由它自己渲染
+    // 资料行（含右上角"退出登录"）与 投稿/合集/动态 等内容 tab，历史/收藏/稍后再看
+    // 作为自己空间特有的 tab 也在它内部渲染 —— 调用方只负责给这一个组件让出空间。
+    // 保留这两个已构建的旧版块只为消化掉 `on_logout` / `on_open_settings` /
+    // `on_navigate` 这几个入参（app.rs 的调用点保持不动）；整页渲染已全部交给
+    // 空间视图（资料行 + tab + 内容），它们不参与布局。
+    let _ = (&identity_card, &feature_cards, &on_open_settings);
+    match user.as_ref() {
+        Some(u) => View::component::<crate::up_window::UpWindow>(crate::up_window::UpInput {
+            mid: u.mid,
+            embedded: true,
+        }),
+        // 未登录：登录引导（点击弹登录窗，密码 / 扫码二选一）
+        None => identity_card,
+    }
 }
 
 /// 概览功能入口卡（点击切换到对应子视图）
@@ -721,95 +753,120 @@ fn feature_card(
     subtitle: &str,
     view: MeView,
     on_navigate: impl Fn(MeView) + Clone + 'static,
-) -> Element {
-    border(
-        vstack((
-            text_block(title).font_size(14.0).bold().foreground(TEXT_PRIMARY),
-            caption(subtitle).foreground(TEXT_SECONDARY),
-        ))
-        .spacing(8.0)
-        .horizontal_alignment(HorizontalAlignment::Center),
-    )
-    .corner_radius(10.0)
-    .background(CARD_BG)
-    .border_brush(CARD_BORDER)
-    .border_thickness(Thickness::uniform(1.0))
-    .padding(24.0)
-    .on_tapped(move || on_navigate(view.clone()))
-    .into()
-}
-
-/// 子页顶部返回栏：‹ 返回按钮 + 标题（历史 / 收藏 / 稍后再看共用）
-fn sub_header(title: &str, on_back: impl Fn() + Clone + 'static) -> Element {
-    hstack((
-        border(
-            text_block("‹")
-                .font_size(20.0)
-                .foreground(TEXT_PRIMARY)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center),
-        )
+) -> View {
+    Border::new()
+        .corner_radius(10.0)
         .background(CARD_BG)
         .border_brush(CARD_BORDER)
         .border_thickness(Thickness::uniform(1.0))
-        .corner_radius(16.0)
-        .width(32.0)
-        .height(32.0)
-        .on_tapped(on_back),
-        text_block(title)
-            .font_size(20.0)
-            .bold()
-            .foreground(TEXT_PRIMARY),
-    ))
-    .spacing(12.0)
-    .horizontal_alignment(HorizontalAlignment::Stretch)
-    .into()
+        .padding(24.0)
+        // 入口卡点击 → 切换子视图（Tapped：按下与抬起同一元素内才算点击）
+        .on_tapped(move || on_navigate(view.clone()))
+        .content(
+            StackPanel::new()
+                .spacing(8.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .children((
+                    kit::text_block(title)
+                        .font_size(14.0)
+                        .font_weight(FontWeight::BOLD)
+                        .foreground(TEXT_PRIMARY),
+                    kit::caption(subtitle).foreground(TEXT_SECONDARY),
+                )),
+        )
+}
+
+/// 子页顶部返回栏：‹ 返回按钮 + 标题（历史 / 收藏 / 稍后再看共用）
+fn sub_header(title: &str, on_back: impl Fn() + Clone + 'static) -> View {
+    StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(12.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .children((
+            Border::new()
+                .background(CARD_BG)
+                .border_brush(CARD_BORDER)
+                .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(16.0)
+                .width(32.0)
+                .height(32.0)
+                // 返回按钮点击（Tapped：按下与抬起同一元素内才算点击）
+                .on_tapped(move || on_back())
+                .content(
+                    kit::text_block("‹")
+                        .font_size(20.0)
+                        .foreground(TEXT_PRIMARY)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center),
+                ),
+            kit::text_block(title)
+                .font_size(20.0)
+                .font_weight(FontWeight::BOLD)
+                .foreground(TEXT_PRIMARY),
+        ))
 }
 
 /// 子页骨架：顶部返回 + 标题 + 列表（scroll_viewer），含加载/空/错误态
 fn sub_page(
     title: &str,
-    rows: Vec<Element>,
+    rows: Vec<(String, View)>,
     empty_text: &str,
     error: Option<String>,
     is_loading: bool,
     on_back: impl Fn() + Clone + 'static,
     on_retry: impl Fn() + Clone + 'static,
-) -> Element {
+) -> View {
     let header = sub_header(title, on_back);
 
     // 加载 / 错误 / 空 / 列表
-    let body: Element = if is_loading && rows.is_empty() {
-        vstack((ProgressRing::indeterminate().width(40.0).height(40.0),))
+    let body: View = if is_loading && rows.is_empty() {
+        Border::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
-            .into()
+            .content(
+                ProgressRing::new()
+                    .is_active(true)
+                    .is_indeterminate(true)
+                    .width(40.0)
+                    .height(40.0),
+            )
     } else if let Some(err) = &error {
-        vstack((
-            text_block("加载失败").font_size(18.0).bold(),
-            text_block(err).foreground(TEXT_SECONDARY).wrap(),
-            button("重试").on_click({
-                let on_retry = on_retry.clone();
-                move || on_retry()
-            }),
-        ))
-        .spacing(12.0)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center)
-        .into()
-    } else if rows.is_empty() {
-        vstack((text_block(empty_text).foreground(TEXT_SECONDARY),))
+        StackPanel::new()
+            .spacing(12.0)
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
-            .into()
+            .children((
+                kit::text_block("加载失败")
+                    .font_size(18.0)
+                    .font_weight(FontWeight::BOLD),
+                kit::text_block(err)
+                    .foreground(TEXT_SECONDARY)
+                    .text_wrapping(TextWrapping::Wrap),
+                Button::new()
+                    .on_click({
+                        let on_retry = on_retry.clone();
+                        move || on_retry()
+                    })
+                    .content("重试"),
+            ))
+    } else if rows.is_empty() {
+        Border::new()
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .content(kit::text_block(empty_text).foreground(TEXT_SECONDARY))
     } else {
-        vstack(rows).spacing(10.0).horizontal_alignment(HorizontalAlignment::Stretch).into()
+        StackPanel::new()
+            .spacing(10.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .keyed_children(rows.into_iter().map(|(k, v)| KeyedView::new(k, v)))
     };
 
-    scroll_viewer(vstack((header, body)).spacing(16.0))
-        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
-        .padding(20.0)
-        .into()
+    // ScrollViewer 没有 padding：整页内边距由外层 Border 提供
+    Border::new().padding(20.0).content(
+        ScrollViewer::new()
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
+            .content(StackPanel::new().spacing(16.0).children((header, body))),
+    )
 }
 
 /// 视频卡片网格页骨架：返回栏 + 卡片网格（等高，首页卡片同款）。
@@ -820,7 +877,7 @@ fn card_page(
     title: &str,
     cols: usize,
     _cover_h: f64,
-    cards: Vec<Element>,
+    cards: Vec<(String, View)>,
     has_more: bool,
     empty_text: &str,
     error: Option<String>,
@@ -828,70 +885,83 @@ fn card_page(
     on_back: impl Fn() + Clone + 'static,
     on_retry: impl Fn() + Clone + 'static,
     on_load_more: impl Fn() + Clone + 'static,
-) -> Element {
+) -> View {
     let header = sub_header(title, on_back);
     // 加载 / 错误 / 空 / 卡片网格
-    let body: Element = if is_loading && cards.is_empty() {
-        vstack((ProgressRing::indeterminate().width(40.0).height(40.0),))
+    let body: View = if is_loading && cards.is_empty() {
+        Border::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
-            .into()
+            .content(
+                ProgressRing::new()
+                    .is_active(true)
+                    .is_indeterminate(true)
+                    .width(40.0)
+                    .height(40.0),
+            )
     } else if let Some(err) = &error {
-        vstack((
-            text_block("加载失败").font_size(18.0).bold(),
-            text_block(err).foreground(TEXT_SECONDARY).wrap(),
-            button("重试").on_click(on_retry),
-        ))
-        .spacing(12.0)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center)
-        .into()
-    } else if cards.is_empty() {
-        vstack((text_block(empty_text).foreground(TEXT_SECONDARY),))
+        StackPanel::new()
+            .spacing(12.0)
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
-            .into()
+            .children((
+                kit::text_block("加载失败")
+                    .font_size(18.0)
+                    .font_weight(FontWeight::BOLD),
+                kit::text_block(err)
+                    .foreground(TEXT_SECONDARY)
+                    .text_wrapping(TextWrapping::Wrap),
+                Button::new().on_click(on_retry).content("重试"),
+            ))
+    } else if cards.is_empty() {
+        Border::new()
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .content(kit::text_block(empty_text).foreground(TEXT_SECONDARY))
     } else {
         // 每个卡片必须显式设置 grid_column/grid_row：WinUI Grid 中未指定位置
         // 的子元素默认全落在 (0,0) 单元格 → 所有卡片重叠（"只剩一个 + 文字
         // 重影"的根因）。按 cols 列逐行排布。
         let rows = cards.len().div_ceil(cols);
-        let grid_children: Vec<Element> = cards
-            .into_iter()
-            .enumerate()
-            .map(|(i, card)| {
-                // 卡片是 Element（上游 if-else 产物，类型不统一）：包一层 border
-                // 获得 grid 位置修饰（新 reactor 只在具体控件类型上开放修饰）。
-                border(card)
-                    .grid_row((i / cols) as i32)
-                    .grid_column((i % cols) as i32)
-                    .into()
-            })
-            .collect();
-        let grid_el = grid(grid_children)
+        let grid_el = Grid::new()
             .columns(std::iter::repeat_n(GridLength::STAR, cols))
             .rows(std::iter::repeat_n(GridLength::Auto, rows.max(1)))
             .column_spacing(16.0)
-            .row_spacing(16.0);
-        let mut sections: Vec<Element> = vec![grid_el.into()];
+            .row_spacing(16.0)
+            .keyed_children(cards.into_iter().enumerate().map(|(i, (key, card))| {
+                // 卡片是 View（上游 if-else 产物，类型不统一）：包一层 border
+                // 获得 grid 位置修饰（新 reactor 只在具体控件类型上开放修饰）。
+                KeyedView::new(
+                    key,
+                    Border::new()
+                        .grid_row((i / cols) as i32)
+                        .grid_column((i % cols) as i32)
+                        .content(card),
+                )
+            }));
+        let mut sections: Vec<(String, View)> = vec![("grid".to_string(), grid_el)];
         if has_more {
-            sections.push(
-                button("加载更多")
+            sections.push((
+                "load-more".to_string(),
+                // `Button::content()` 返回 `View`：所有属性/事件必须在 content 之前挂
+                Button::new()
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .on_click(on_load_more)
-                    .into(),
-            );
+                    .content("加载更多"),
+            ));
         }
-        vstack(sections)
+        StackPanel::new()
             .spacing(16.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .into()
+            .keyed_children(sections.into_iter().map(|(k, v)| KeyedView::new(k, v)))
     };
 
-    scroll_viewer(vstack((header, body)).spacing(16.0))
-        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
-        .padding(20.0)
-        .into()
+    // ScrollViewer 没有 padding：整页内边距由外层 Border 提供
+    Border::new().padding(20.0).content(
+        ScrollViewer::new()
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
+            .content(StackPanel::new().spacing(16.0).children((header, body))),
+    )
 }
 
 /// 文本区固定高度（等高化）：标题(2行) + UP主 + 元信息行 + 间距。固定高度
@@ -919,7 +989,7 @@ fn video_card(
     // 都新建三个闭包（几百张卡 = 几百次闭包分配 + 事件重挂），是历史/稍后再看
     // 页滚动与 hover 掉帧的主因之一（首页 feed_card 同款做法）。
     handlers: crate::ui::home::CardHandlers,
-) -> Element {
+) -> View {
     let white = Color {
         a: 255,
         r: 0xFF,
@@ -928,111 +998,128 @@ fn video_card(
     };
     let duration = fmt_duration(duration_secs);
     let cover_uri = crate::img_cache::display_uri(cover);
+    // 稳定 key（bvid）改由调用方交给 `keyed_children`（新版没有 `.with_key`），
+    // 因此函数体内不再直接使用 bvid。
+    let _ = bvid;
 
     // 封面（grid 叠放：灰底占位 + 图片 + 时长角标 + 底部观看进度条）
-    let cover = grid((
-        // 灰底占位：图片解码完成前显示（避免封面空白闪烁）
-        border(Element::Empty)
-            .background(Color {
-                a: 255,
-                r: 0x1F,
-                g: 0x1F,
-                b: 0x24,
-            })
-            .height(cover_h)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
-        Image::new_with_uri(cover_uri)
-            .decode_width(320)
-            .stretch(Stretch::UniformToFill)
-            .height(cover_h)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
-        // 时长角标（右下角，黑色半透明）
-        border(text_block(&duration).font_size(11.0).foreground(white))
-            .background(Color {
-                a: 150,
-                r: 0,
-                g: 0,
-                b: 0,
-            })
-            .corner_radius(4.0)
-            .padding(4.0)
-            .margin(6.0)
-            .horizontal_alignment(HorizontalAlignment::Right)
-            .vertical_alignment(VerticalAlignment::Bottom),
-    ))
-    .horizontal_alignment(HorizontalAlignment::Stretch);
+    let cover = Grid::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .children((
+            // 灰底占位：图片解码完成前显示（避免封面空白闪烁）
+            Border::new()
+                .background(Color {
+                    a: 255,
+                    r: 0x1F,
+                    g: 0x1F,
+                    b: 0x24,
+                })
+                .height(cover_h)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .content(View::empty()),
+            // `Image::source` 返回 `Result`（URI 校验可能失败）：失败时回退为空
+            // Image，只留灰底占位，不让整张卡片渲染失败。`decode_width` 限制解码
+            // 宽度，避免按原始分辨率解码整张封面。
+            Image::new()
+                .source(cover_uri)
+                .unwrap_or_else(|_| Image::new())
+                .decode_width(320)
+                .stretch(Stretch::UniformToFill)
+                .height(cover_h)
+                .horizontal_alignment(HorizontalAlignment::Stretch),
+            // 时长角标（右下角，黑色半透明）
+            Border::new()
+                .background(Color {
+                    a: 150,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                })
+                .corner_radius(4.0)
+                .padding(4.0)
+                .margin(6.0)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Bottom)
+                .content(kit::text_block(&duration).font_size(11.0).foreground(white)),
+        ));
     // cover 是外层 Grid（具体类型）：match 两分支都保持 Grid——Some 分支
     // 包 border 让外层 cover 获得 grid 位置修饰（新 reactor 只在具体控件
     // 类型上开放 grid_row/grid_column）。
     let cover = match progress_ratio {
-        Some(ratio) => grid((
-            border(cover).grid_column(0).grid_row(0),
-            // 观看进度条（封面底部，粉色填充比例）
-            ProgressBar::new(ratio * 100.0)
-                .range(0.0, 100.0)
-                .height(4.0)
-                .foreground(BILI_PINK())
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .vertical_alignment(VerticalAlignment::Bottom)
-                .grid_column(0)
-                .grid_row(0),
-        ))
-        .columns([GridLength::STAR])
-        .rows([GridLength::STAR]),
+        Some(ratio) => Grid::new()
+            .columns([GridLength::STAR])
+            .rows([GridLength::STAR])
+            .children((
+                Border::new().grid_column(0).grid_row(0).content(cover),
+                // 观看进度条（封面底部，粉色填充比例）
+                Border::new()
+                    .grid_column(0)
+                    .grid_row(0)
+                    .vertical_alignment(VerticalAlignment::Bottom)
+                    .content(
+                        ProgressBar::new()
+                            .minimum(0.0)
+                            .maximum(100.0)
+                            .value(ratio * 100.0)
+                            .foreground(BILI_PINK())
+                            .height(4.0)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .vertical_alignment(VerticalAlignment::Bottom),
+                    ),
+            )),
         None => cover,
     };
-    let cover = border(cover).corner_radius(8.0);
+    let cover = Border::new().corner_radius(8.0).content(cover);
 
-    // 文本区：固定高度（等高化，根治文字重叠）。标题(2行截断) + UP主 + 元信息
-    let text_rows: Vec<Element> = vec![
-        text_block(title)
-            .font_size(15.0)
-            .bold()
-            .wrap()
-            .max_lines(2)
-            .text_trimming(TextTrimming::CharacterEllipsis)
-            .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY })
-            .into(),
-        text_block(up_name)
-            .font_size(13.0)
-            .foreground(TEXT_SECONDARY)
-            .wrap()
-            .max_lines(1)
-            .text_trimming(TextTrimming::CharacterEllipsis)
-            .into(),
-        text_block(meta)
-            .font_size(12.0)
-            .foreground(BILI_PINK())
-            .wrap()
-            .max_lines(1)
-            .text_trimming(TextTrimming::CharacterEllipsis)
-            .into(),
-    ];
-    border(
-        vstack((
-            cover,
-            vstack(text_rows)
-                .spacing(4.0)
-                .height(CARD_TEXT_AREA_H)
-                .vertical_alignment(VerticalAlignment::Top)
-                .horizontal_alignment(HorizontalAlignment::Stretch),
-        ))
-        .spacing(10.0)
-        .padding(12.0),
-    )
-    .corner_radius(10.0)
-    .background(CARD_BG)
-    .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
-    .border_thickness(Thickness::uniform(1.0))
-    .on_tapped(handlers.0)
-    .on_pointer_entered(handlers.1)
-    .on_pointer_exited(handlers.2)
-    // 稳定 key（bvid）：历史/稍后再看的卡片会因分页追加、删除、网格重排而
-    // 整体平移，positional 匹配会把整片卡片误判成"内容变了"→ unmount/mount
-    // 重新解码封面（滚动时一片闪烁）。keyed 匹配让 reconciler 按 bvid 复用
-    // native 控件，只有真正进出列表的卡片才重新挂载（首页 feed_card 同款）。
-    .with_key(bvid)
-    .into()
+    let (tapped, entered, exited) = handlers;
+    Border::new()
+        .corner_radius(10.0)
+        .background(CARD_BG)
+        .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
+        .border_thickness(Thickness::uniform(1.0))
+        // 卡片点击 → 打开详情。用 `on_tapped`（Tapped 路由事件：按下与抬起都在
+        // 同一元素内才算点击），在卡片上拖动后抬起不触发。`tapped` / `entered` /
+        // `exited` 是按 bvid 缓存的同一个 `Callback`（Clone 只加一次 Arc 引用），
+        // 直接透传即可命中 `can_skip_update`；只有 `exited` 需要适配载荷（app.rs
+        // 约定收 `Callback<()>`，而 `on_pointer_exited` 的载荷是 `PointerEventInfo`）。
+        .on_tapped(tapped)
+        .on_pointer_entered(entered)
+        .on_pointer_exited(move |_info: PointerEventInfo| {
+            exited.call(());
+        })
+        .content(
+            // 卡片内边距由 StackPanel 自己承担（`StackPanel::padding`）
+            StackPanel::new().spacing(10.0).padding(12.0).children((
+                cover,
+                // 文本区：固定高度（等高化，根治文字重叠）。标题(2行截断) + UP主 + 元信息
+                StackPanel::new()
+                    .spacing(4.0)
+                    .height(CARD_TEXT_AREA_H)
+                    .vertical_alignment(VerticalAlignment::Top)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .children((
+                        kit::text_block(title)
+                            .font_size(15.0)
+                            .font_weight(FontWeight::BOLD)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .max_lines(2)
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
+                        kit::text_block(up_name)
+                            .font_size(13.0)
+                            .foreground(TEXT_SECONDARY)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .max_lines(1)
+                            .text_trimming(TextTrimming::CharacterEllipsis),
+                        kit::text_block(meta)
+                            .font_size(12.0)
+                            .foreground(BILI_PINK())
+                            .text_wrapping(TextWrapping::Wrap)
+                            .max_lines(1)
+                            .text_trimming(TextTrimming::CharacterEllipsis),
+                    )),
+            )),
+        )
 }
 
 /// 观看时间：今天/昨天显示"HH:MM"，更早显示"MM-DD HH:MM"（跨年带年份）。
@@ -1082,54 +1169,60 @@ fn folder_row(
     on_enter: impl Fn() + Clone + 'static,
     on_exit: impl Fn() + Clone + 'static,
     on_open: impl Fn() + Clone + 'static,
-) -> Element {
-    border(
-        hstack((
-            border(
-                text_block("📁")
-                    .font_size(24.0)
-                    .horizontal_alignment(HorizontalAlignment::Center)
-                    .vertical_alignment(VerticalAlignment::Center),
-            )
-            .background(Color {
-                a: 40,
-                r: 0xFB,
-                g: 0x72,
-                b: 0x99,
-            })
-            .corner_radius(8.0)
-            .width(48.0)
-            .height(48.0),
-            vstack((
-                text_block(title)
-                    .font_size(15.0)
-                    .bold()
-                    .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
-                text_block(format!("{count} 个视频"))
-                    .font_size(12.0)
-                    .foreground(TEXT_SECONDARY),
-            ))
-            .spacing(6.0)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
-        ))
-        .spacing(14.0)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .padding(12.0),
-    )
-    .corner_radius(10.0)
-    .background(CARD_BG)
-    .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
-    .border_thickness(Thickness::uniform(1.0))
-    .on_tapped(on_open)
-    .on_pointer_entered(move |_info| on_enter())
-    .on_pointer_exited(on_exit)
-    .into()
+) -> View {
+    Border::new()
+        .corner_radius(10.0)
+        .background(CARD_BG)
+        .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
+        .border_thickness(Thickness::uniform(1.0))
+        // 整行点击 → 进入该收藏夹的视频列表（Tapped：按下与抬起同一元素内才算点击）
+        .on_tapped(move || on_open())
+        .on_pointer_entered(move |_info: PointerEventInfo| on_enter())
+        // `on_pointer_exited` 的载荷是 `PointerEventInfo`：本处只关心"离开"。
+        .on_pointer_exited(move |_info: PointerEventInfo| on_exit())
+        .content(
+            // 行内边距由 StackPanel 自己承担（`StackPanel::padding`）
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(14.0)
+                .padding(12.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((
+                    Border::new()
+                        .background(Color {
+                            a: 40,
+                            r: 0xFB,
+                            g: 0x72,
+                            b: 0x99,
+                        })
+                        .corner_radius(8.0)
+                        .width(48.0)
+                        .height(48.0)
+                        .content(
+                            kit::text_block("📁")
+                                .font_size(24.0)
+                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .vertical_alignment(VerticalAlignment::Center),
+                        ),
+                    StackPanel::new()
+                        .spacing(6.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .children((
+                            kit::text_block(title)
+                                .font_size(15.0)
+                                .font_weight(FontWeight::BOLD)
+                                .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
+                            kit::text_block(format!("{count} 个视频"))
+                                .font_size(12.0)
+                                .foreground(TEXT_SECONDARY),
+                        )),
+                )),
+        )
 }
 
-
 /// 细分隔线（收藏展开区与卡片网格之间）
-fn divider_line() -> Element {
-    border(Element::Empty)
+fn divider_line() -> View {
+    Border::new()
         .height(1.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .background(Color {
@@ -1138,5 +1231,5 @@ fn divider_line() -> Element {
             g: 0xFF,
             b: 0xFF,
         })
-        .into()
+        .content(View::empty())
 }

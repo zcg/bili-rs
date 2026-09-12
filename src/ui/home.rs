@@ -12,6 +12,7 @@ use std::time::Duration;
 use windows_reactor::*;
 
 use crate::model::{FeedItem, fmt_count, fmt_duration};
+use crate::ui::kit;
 
 /// B站品牌粉
 #[allow(non_snake_case)]
@@ -31,7 +32,7 @@ const TEXT_SECONDARY: Color = Color {
     g: 0xA7,
     b: 0xB0,
 };
-/// 卡片背景：完全透明（亚克力透出，"卡片"靠浅色文字 + 描边界定）
+/// 卡片背景：完全透明（材质透出，"卡片"靠浅色文字 + 描边界定）
 const CARD_BG: Color = Color {
     a: 0,
     r: 0xF6,
@@ -71,9 +72,9 @@ pub static VIRTUAL_VISIBLE: std::sync::atomic::AtomicUsize = std::sync::atomic::
 /// `break_at` 是"上次看到这里"分隔标记的全局索引（刷新后新内容条数）；
 /// `break_time` 是该次刷新发生的时间（显示在分隔线中间）。
 ///
-/// `is_loading` 是 app.rs 持有的共享状态（Arc<Mutex>）：reactor 的
-/// on_view_changed 事件只在 ScrollViewer 首次 mount 时注册一次，闭包须每次
-/// 读取共享值，否则捕获 bool 快照会导致分页判断失效。
+/// `viewer` 是 app.rs 持有的 `ElementRef<ScrollViewer>`：滚动观察（偏移/内容高/
+/// 视口高）+ 触底分页都由它承载，注册在 `Root` 的 `use_effect` 里，本函数只负责
+/// 把 ref 绑到 ScrollViewer 上。
 ///
 /// `hover` 是当前 hover 的卡片 bvid（Option<String>，非全局索引——索引随列表
 /// 刷新/滑窗变化会失效，bvid 稳定）。`handlers` 按 bvid 返回稳定的卡片事件
@@ -88,17 +89,19 @@ pub fn home_ui(
     error: Option<String>,
     load_more: impl Fn() + Clone + 'static,
     on_refresh: impl Fn() + Clone + 'static,
-    // 下拉刷新（RefreshContainer）：共享槽位存 deferral，app 异步刷新完成后 complete()
+    // 下拉刷新的 deferral 槽：`RefreshContainer` 手势触发时把事件自带的 deferral
+    // 存进来（系统据此保持"刷新中"指示器），app 异步拉完数据后在
+    // `RootMsg::FeedDone` 里取出 `complete()` 收回指示器。
     pull_deferral: Arc<Mutex<Option<RefreshDeferral>>>,
-    is_loading: Arc<Mutex<bool>>,
-    // 当前滚动 offset（on_view_changed 写入、on_pointer_wheel 判断"贴顶"）。
-    // 事件回调只首次 mount 注册，须读共享 Arc 而非捕获快照。
-    offset_shared: Arc<Mutex<f64>>,
-    // 虚拟化：当前滚动 offset（state 值，驱动虚拟窗口）与滚动回调（更新 state
-    // 触发重渲染）。on_view_changed 只在 ScrollViewer mount 时注册一次，回调须
-    // 捕获稳定 setter（use_state 的 setter 跨渲染稳定）。
+    // 滚动观察锚点：ScrollViewer 的 ElementRef 由 app.rs 持有，并在 `Root::view`
+    // 的 `use_effect` 里注册 `observe_scroll_offsets`（本函数是纯渲染函数、无
+    // hooks）。观察回调把 `ScrollOffsets`（偏移 + 内容高 + 视口高）投给 `Root`，
+    // 由 `Root::update` 同时驱动两件事：更新虚拟窗口 offset（`scroll_offset`）与
+    // 触底分页（`vertical + viewport >= extent - 预取边距` 时拉下一页）。
+    viewer: &ElementRef<ScrollViewer>,
+    // 虚拟化：当前滚动 offset（`Root` 的 state，由滚动观察写入）驱动虚拟窗口，
+    // 只挂载该范围内的卡片，其余用占位 spacer 撑高。
     scroll_offset: f64,
-    on_scroll: impl Fn(f64) + Clone + 'static,
     // 视口高度估算（DIP）：虚拟窗口 = [offset - viewport, offset + 2*viewport]，
     // 只挂载该范围内的卡片，其余用占位 spacer 撑高（缩放/滚动帧率个位数根因）。
     viewport_h: f64,
@@ -106,41 +109,51 @@ pub fn home_ui(
     pull_visible: bool,
     hover: Option<String>,
     handlers: impl Fn(&str) -> CardHandlers + Clone + 'static,
-) -> Element {
+) -> View {
 
     // 首屏加载
     if items.is_empty() && error.is_none() {
-        return vstack((
-            ProgressRing::indeterminate().width(48.0).height(48.0),
-            text_block("正在加载推荐…").foreground(TEXT_SECONDARY),
-        ))
-        .spacing(12.0)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center)
-        .into();
+        return StackPanel::new()
+            .spacing(12.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((
+                ProgressRing::new()
+                    .is_active(true)
+                    .is_indeterminate(true)
+                    .width(48.0)
+                    .height(48.0),
+                kit::text_block("正在加载推荐…").foreground(TEXT_SECONDARY),
+            ));
     }
 
     // 首屏失败
     if items.is_empty() && let Some(err) = &error {
-        return vstack((
-            text_block("加载失败").font_size(18.0).bold(),
-            text_block(err).foreground(TEXT_SECONDARY).wrap(),
-            button("重新加载").on_click({
-                let load_more = load_more.clone();
-                move || load_more()
-            }),
-        ))
-        .spacing(12.0)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center)
-        .into();
+        return StackPanel::new()
+            .spacing(12.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((
+                kit::text_block("加载失败")
+                    .font_size(18.0)
+                    .font_weight(FontWeight::BOLD),
+                kit::text_block(err.as_str())
+                    .foreground(TEXT_SECONDARY)
+                    .text_wrapping(TextWrapping::Wrap),
+                Button::new()
+                    .on_click({
+                        let load_more = load_more.clone();
+                        move || load_more()
+                    })
+                    .content("重新加载"),
+            ));
     }
 
     // 瀑布流（Masonry）虚拟化：新内容置顶 + 时间轴分隔标记 + 旧内容续尾。
     // 只挂载可见窗口内的卡片，上下用估算 spacer 撑高——卡片从全量 60-90 张
     // 降到 1~3 屏（缩放时 WinUI 布局只碰可见十几张，根治斜角缩放个位数帧率）。
     // 未刷新（break_at 为 None）时整块一个瀑布；分隔标记越界则忽略。
-    let content: Element = match break_at.filter(|b| *b < items.len()) {
+    let content: View = match break_at.filter(|b| *b < items.len()) {
         Some(b) => {
             let (new_part, old_part) = items.split_at(b);
             // 新内容瀑布（区顶 = 滚动内容顶部）
@@ -165,10 +178,10 @@ pub fn home_ui(
                 scroll_offset - old_top,
                 viewport_h,
             );
-            vstack((new_el, break_el, old_el))
+            StackPanel::new()
                 .spacing(CARD_SPACING)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into()
+                .children((new_el, break_el, old_el))
         }
         None => virtual_masonry(
             cols,
@@ -183,65 +196,53 @@ pub fn home_ui(
     };
 
     // 下拉刷新浮窗构造在下方 sv 之后（grid 叠放、悬浮于内容上方）。
-    // 无限滚动：接近底部加载下一页。加载中（is_loading）忽略防连发。
-    // is_loading 用共享 Arc<Mutex> 动态读取：on_view_changed 事件只在
-    // ScrollViewer 首次 mount 注册一次，闭包若捕获 bool 快照会永久拦截分页。
-    // 刷新不监听滚轮（滚轮只负责上下平滑浏览）；刷新仅两种方式：
-    // 1. RefreshContainer 手势下拉  2. 主窗口右下角浮动刷新按钮。
-    // （追加）3. 滚轮贴顶向上滚（on_pointer_wheel，鼠标用户可触发）。
+    // 无限滚动（触底分页）由 `viewer` 的滚动观察到驱动，判定与发请求都在
+    // `Root::update` 的 `FeedScroll` 分支里（见 `Root::observe_home_scroll`）。
+    // 刷新不监听滚轮（滚轮只负责上下平滑浏览）；刷新有两种方式：
+    // 1. 分隔卡点击 / 右下角浮动刷新按钮  2. 滚轮贴顶向上滚（待 reactor 暴露
+    //    `PointerWheelChanged` 后接回，见下方注释）。
     //
-    // on_pointer_wheel 挂在内容 vstack 上而非 ScrollViewer：ScrollViewer 处理
-    // 滚轮滚动时会标记路由事件 Handled，普通注册（handledEventsToo=false）在
-    // ScrollViewer 层收不到；内容层在冒泡路径中先于 ScrollViewer，可正常收到。
-    // 透明背景确保整个内容区命中指针测试（否则空白处事件穿透，滚轮收不到）。
-    let inner = vstack((content,))
-        .spacing(0.0)
+    // 内容层 wrapper 用 Grid 而非 StackPanel：Grid 有 background，可铺一块全透明
+    // 背景让整个内容区命中指针测试（空白处不再穿透）。
+    //
+    // 滚轮贴顶向上滚 → 刷新（鼠标用户没有触摸屏，下拉手势不可用）。事件挂在内容
+    // 层而不是 ScrollViewer：ScrollViewer 滚动时会把手柄标记为 Handled，普通注册
+    // （handledEventsToo = false）在它那一层收不到；内容层在冒泡路径中先于它。
+    let inner = Grid::new()
         .background(Color {
             a: 0,
             r: 0,
             g: 0,
             b: 0,
         })
-        .on_pointer_wheel({
-            let on_refresh = on_refresh.clone();
-            let loading = is_loading.clone();
-            let offset_sh = offset_shared.clone();
+        .on_pointer_wheel_changed({
+            // 贴顶判定用本次渲染的虚拟窗口偏移（滚动观察每帧回写）。
+            let at_top = scroll_offset <= 0.5;
+            let refresh = on_refresh.clone();
             move |info: PointerEventInfo| {
-                // 贴顶（offset≈0）且滚轮向上滚（下拉方向）→ 触发下拉刷新
-                let loading_now = *loading.lock().unwrap();
-                if loading_now {
-                    return;
-                }
-                let offset = *offset_sh.lock().unwrap();
-                if offset <= 0.5 && info.mouse_wheel_delta > 0 {
-                    on_refresh();
-                }
-            }
-        });
-    let sv = scroll_viewer(inner)
-        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
-        .padding(16.0)
-        .on_view_changed({
-            let load_more = load_more.clone();
-            let loading = is_loading.clone();
-            let offset_sh = offset_shared.clone();
-            let on_scroll = on_scroll.clone();
-            move |offset, scrollable| {
-                // 写回共享 offset：on_pointer_wheel 需要判断"贴顶"触发下拉刷新，
-                // 而 ViewChanged 是唯一能拿到 offset 的地方
-                *offset_sh.lock().unwrap() = offset;
-                // 触发重渲染：虚拟窗口（可见卡片范围）随滚动位置移动
-                on_scroll(offset);
-                if *loading.lock().unwrap() {
-                    return;
-                }
-                if offset > 0.0 && scrollable > 0.0 && offset + 800.0 >= scrollable {
-                    load_more();
+                if at_top && info.mouse_wheel_delta < 0 {
+                    refresh();
                 }
             }
         })
+        .children((content,));
+    let sv = ScrollViewer::new()
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
+        // 滚动观察锚点：`Root` 侧用同一个 `ElementRef` 注册
+        // `observe_scroll_offsets`，拿到偏移 / 内容高 / 视口高。
+        .element_ref(viewer)
+        // ScrollViewer 自身没有 padding，内边距由内层 Border 承担（视觉与滚动条
+        // 位置一致）。
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .vertical_alignment(VerticalAlignment::Stretch);
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .grid_column(0)
+        .grid_row(0)
+        .content(
+            Border::new()
+                .padding(Thickness::uniform(16.0))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .content(inner),
+        );
 
     // 悬浮刷新浮窗：不占位、悬浮于内容上方（grid 叠放同 cell）。平时
     // opacity=0 + is_hit_test_visible(false) → 完全隐形且指针穿透（不挡滚轮
@@ -249,72 +250,71 @@ pub fn home_ui(
     // 刷新完成（app.rs 置 pull_visible=false）淡出收回。只在触发刷新时出现。
     // ProgressRing::indeterminate 是常驻动画（每帧合成），常态 pull_visible=false
     // 也空转——改为仅刷新时挂载（否则 Empty），杜绝背景动画消耗 GPU。
-    let pull_content: Element = if pull_visible {
-        hstack((
-            ProgressRing::indeterminate()
-                .width(20.0)
-                .height(20.0)
-                .foreground(BILI_PINK()),
-            text_block("正在刷新…")
-                .font_size(13.0)
-                .foreground(TEXT_SECONDARY),
-        ))
-        .spacing(10.0)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center)
-        .into()
+    let pull_content: View = if pull_visible {
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(10.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((
+                ProgressRing::new()
+                    .is_active(true)
+                    .is_indeterminate(true)
+                    .width(20.0)
+                    .height(20.0)
+                    .foreground(BILI_PINK()),
+                kit::text_block("正在刷新…")
+                    .font_size(13.0)
+                    .foreground(TEXT_SECONDARY),
+            ))
     } else {
-        Element::Empty
+        View::empty()
     };
-    let pull_floating = border(pull_content)
-    .background(Color {
-        a: 200,
-        r: 0x16,
-        g: 0x16,
-        b: 0x1C,
-    })
-    .corner_radius(20.0)
-    .height(40.0)
-    .margin(Thickness {
-        left: 0.0,
-        top: 16.0,
-        right: 0.0,
-        bottom: 0.0,
-    })
-    .opacity(if pull_visible { 1.0 } else { 0.0 })
-    .with_opacity_transition(Duration::from_millis(180))
-    .hit_test_visible(false)
-    .horizontal_alignment(HorizontalAlignment::Center)
-    .vertical_alignment(VerticalAlignment::Top);
+    let pull_floating = Border::new()
+        .background(Color {
+            a: 200,
+            r: 0x16,
+            g: 0x16,
+            b: 0x1C,
+        })
+        .corner_radius(20.0)
+        .height(40.0)
+        .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
+        .opacity(if pull_visible { 1.0 } else { 0.0 })
+        .opacity_transition(Duration::from_millis(180))
+        // 未显示时整块浮窗不参与命中测试：否则它悬在内容区顶部中央，会挡住
+        // 底下的卡片点击 / 滚轮。
+        .is_hit_test_visible(pull_visible)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Top)
+        .grid_column(0)
+        .grid_row(0)
+        .content(pull_content);
 
-    // 真·下拉刷新（RefreshContainer，Windows App SDK 原生手势）：手势下拉触发
-    // 回调——先存 deferral 保持"刷新中"指示器，再触发 on_refresh()；app 异步
-    // 拉完数据后 complete() 收回指示器。保留原有滚轮贴顶刷新（鼠标无触摸屏）。
-    let pull_scroll = RefreshContainer::new(sv)
+    // 真·下拉刷新（`RefreshContainer`，Windows App SDK 原生手势）：手势下拉触发
+    // `RefreshRequested`，回调把事件自带的 deferral 存槽（系统据此保持"刷新中"
+    // 指示器）并触发 `on_refresh()`；app 异步拉完数据后在 `RootMsg::FeedDone` 里
+    // `deferral.complete()` 收回指示器（未 complete 直接 drop 也会释放）。
+    // 鼠标用户的刷新入口：分隔卡点击 / 主窗口右下角浮动按钮 / 内容区滚轮贴顶。
+    let pull_scroll = RefreshContainer::new()
         .pull_direction(RefreshPullDirection::TopToBottom)
         .on_refresh_requested({
-            let on_refresh = on_refresh.clone();
-            let deferral = pull_deferral.clone();
-            move |req: RefreshRequest| {
-                if let Some(d) = req.deferral() {
-                    *deferral.lock().unwrap() = Some(d);
-                }
-                on_refresh();
+            let slot = pull_deferral.clone();
+            let refresh = on_refresh.clone();
+            move |deferral: RefreshDeferral| {
+                *slot.lock().unwrap() = Some(deferral);
+                refresh();
             }
         })
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .vertical_alignment(VerticalAlignment::Stretch);
+        .content(sv);
 
     // 浮窗叠放在滚动区之上（同 grid cell）：内容照常滚动，浮窗悬浮固定不随动。
-    grid((
-        pull_scroll.grid_column(0).grid_row(0),
-        pull_floating.grid_column(0).grid_row(0),
-    ))
-    .columns([GridLength::STAR])
-    .rows([GridLength::STAR])
-    .horizontal_alignment(HorizontalAlignment::Stretch)
-    .vertical_alignment(VerticalAlignment::Stretch)
-    .into()
+    Grid::new()
+        .columns([GridLength::Star(1.0)])
+        .rows([GridLength::Star(1.0)])
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .children((pull_scroll, pull_floating))
 }
 
 /// 瀑布流（Masonry）虚拟化布局：每张卡插入当前"最矮"的列（估算高度），
@@ -383,11 +383,11 @@ fn visible_range(cum: &[f64], top: f64, bottom: f64) -> (usize, usize) {
 }
 
 /// 占位 spacer（虚拟化撑高用）：固定高度空白 Border，布局成本极低。
-fn spacer(h: f64) -> Element {
-    border(Element::Empty)
+fn spacer(h: f64) -> View {
+    Border::new()
         .height(h)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .into()
+        .content(View::empty())
 }
 
 /// 瀑布流虚拟化渲染：返回 (虚拟瀑布 Element, 估算总高)。只挂载
@@ -404,12 +404,12 @@ fn virtual_masonry<F>(
     hover: Option<String>,
     offset: f64,
     viewport_h: f64,
-) -> (Element, f64)
+) -> (View, f64)
 where
     F: Fn(&str) -> CardHandlers + Clone + 'static,
 {
     if items.is_empty() {
-        return (Element::Empty, 0.0);
+        return (View::empty(), 0.0);
     }
     let layout = build_masonry_layout(cols, cover_height, items);
     // 可见窗口：视口上下各扩展 0.25 屏 buffer（掩盖估算高度误差导致的边缘
@@ -418,17 +418,20 @@ where
     let top = (offset - viewport_h * 0.25).max(0.0);
     let bottom = offset + 1.25 * viewport_h;
     let mut visible = 0usize;
-    let mut col_elems: Vec<Element> = Vec::with_capacity(cols);
+    // ⚠️ 迁移：新版 `children()` 只接受静态形状（() / 元组 / 定长数组），Vec 与
+    // 迭代器一律走 `keyed_children((key, view))`。key 仍取稳定标识（列号 / bvid），
+    // 不用列表索引——索引随虚拟窗口平移而失效。
+    let mut col_elems: Vec<(String, View)> = Vec::with_capacity(cols);
     for c in 0..cols {
         let cum = &layout.col_cum[c];
         let idxs = &layout.col_indices[c];
         let (start, end) = visible_range(cum, top, bottom);
         visible += end.saturating_sub(start);
-        let mut children: Vec<Element> = Vec::new();
+        let mut children: Vec<(String, View)> = Vec::new();
         // 顶部占位：该列可见区之前的累积估算高度
         let top_h = if start > 0 { cum[start - 1] } else { 0.0 };
         if top_h > 0.5 {
-            children.push(spacer(top_h).with_key(format!("col{c}_top")));
+            children.push((format!("col{c}_top"), spacer(top_h)));
         }
         // 可见卡片（真实布局堆叠，卡间 spacing 精确、无错位）
         for &i in &idxs[start..end] {
@@ -436,7 +439,10 @@ where
             let hovered = hover.as_deref() == Some(item.bvid.as_str());
             // 稳定的卡片事件回调（同 bvid 跨渲染复用同一 Arc，can_skip_update 命中）
             let (tapped, entered, exited) = handlers(&item.bvid);
-            children.push(feed_card(item, cover_height, hovered, tapped, entered, exited));
+            children.push((
+                item.bvid.clone(),
+                feed_card(item, cover_height, hovered, tapped, entered, exited),
+            ));
         }
         // 底部占位：使该列底对齐估算总高（后面还有卡时才有）
         let bottom_h = if end == 0 {
@@ -447,23 +453,24 @@ where
             0.0 // 已到列底
         };
         if bottom_h > 0.5 {
-            children.push(spacer(bottom_h).with_key(format!("col{c}_bottom")));
+            children.push((format!("col{c}_bottom"), spacer(bottom_h)));
         }
-        col_elems.push(
-            vstack(children)
+        col_elems.push((
+            format!("col{c}"),
+            StackPanel::new()
                 .spacing(CARD_SPACING)
                 .grid_column(c as i32)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into(),
-        );
+                .keyed_children(children),
+        ));
     }
     // STAR 列宽：卡片随窗口等比缩放（用户否决固定列宽，缩放中卡片应实时跟随
     // 窗口拉伸）。列宽 = 视口/列数，窗口变化时由 WinUI 自动重排（虚拟化后只
     // 涉及可见的十几张卡）。
-    let grid_el: Element = grid(col_elems)
-        .columns(std::iter::repeat_n(GridLength::STAR, cols))
+    let grid_el: View = Grid::new()
+        .columns(std::iter::repeat_n(GridLength::Star(1.0), cols))
         .column_spacing(16.0)
-        .into();
+        .keyed_children(col_elems);
     // 累加（break_at 时 new/old 两段各调用一次，store 会被后段覆盖为 0）
     VIRTUAL_VISIBLE.fetch_add(visible, std::sync::atomic::Ordering::Relaxed);
     (grid_el, layout.total)
@@ -478,10 +485,10 @@ fn estimate_card_height(_item: &FeedItem, cover_height: f64) -> f64 {
 
 /// "上次看到这里"横向分隔线：左右细线横跨全宽 + 中间文字 + 刷新时间，
 /// 提示"上方是新的、下方是旧的"，点击刷新（回到最新）。
-fn break_marker(break_time: Option<String>, on_refresh: impl Fn() + Clone + 'static) -> Element {
+fn break_marker(break_time: Option<String>, on_refresh: impl Fn() + Clone + 'static) -> View {
     // 左右细横线（1px，Stretch 撑满各自列）
     let line = || {
-        border(Element::Empty)
+        Border::new()
             .height(1.0)
             .background(Color {
                 a: 120,
@@ -491,36 +498,47 @@ fn break_marker(break_time: Option<String>, on_refresh: impl Fn() + Clone + 'sta
             })
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Center)
+            .content(View::empty())
     };
     // 中间：文字 + 刷新时间
-    let mut label_items: Vec<Element> = vec![
-        text_block("上次看到这里")
+    let mut label_items: Vec<(String, View)> = vec![(
+        "label".to_string(),
+        kit::text_block("上次看到这里")
             .font_size(13.0)
             .foreground(TEXT_SECONDARY)
             .into(),
-    ];
+    )];
     if let Some(t) = break_time {
-        label_items.push(
-            text_block(t)
+        label_items.push((
+            "time".to_string(),
+            kit::text_block(t)
                 .font_size(12.0)
                 .foreground(TEXT_SECONDARY)
                 .into(),
-        );
+        ));
     }
-    let label = hstack(label_items)
+    let label = StackPanel::new()
+        .orientation(Orientation::Horizontal)
         .spacing(8.0)
         .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center);
-    grid((
-        line().grid_column(0),
-        label.grid_column(1),
-        line().grid_column(2),
-    ))
-    .columns([GridLength::STAR, GridLength::Auto, GridLength::STAR])
-    .vertical_alignment(VerticalAlignment::Center)
-    .horizontal_alignment(HorizontalAlignment::Stretch)
-    .on_tapped(on_refresh)
-    .into()
+        .vertical_alignment(VerticalAlignment::Center)
+        .grid_column(1)
+        .keyed_children(label_items);
+    let grid = Grid::new()
+        .columns([
+            GridLength::Star(1.0),
+            GridLength::Auto,
+            GridLength::Star(1.0),
+        ])
+        .vertical_alignment(VerticalAlignment::Center)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .children((line(), label, line()));
+    // 分隔卡点击 → 刷新（Tapped 语义：按下与抬起在同一元素内才算点击，拖动
+    // 后抬起不触发）。
+    Border::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .on_tapped(move || on_refresh())
+        .content(grid)
 }
 
 /// 单张视频卡片（点击打开详情；hover 显示播放浮层 + 变粉反馈）。
@@ -533,7 +551,7 @@ fn feed_card(
     tapped: Callback<()>,
     entered: Callback<PointerEventInfo>,
     exited: Callback<()>,
-) -> Element {
+) -> View {
     let duration = fmt_duration(item.duration_secs);
     let white = Color {
         a: 255,
@@ -544,121 +562,137 @@ fn feed_card(
 
     // 封面（grid 叠放：灰底占位 + 图片 + 时长角标 + 播放浮层）
     // 优先读本地磁盘缓存（首次渲染后由 ensure_cached 落盘），避免重复走网络。
+    // `Image::new().source(uri)` 返回 `Result`（URI 校验）；`decode_width` 限制解码
+    // 宽度，避免按原始分辨率解码整张封面。
     let cover_uri = crate::img_cache::display_uri(&item.cover);
-    let cover: Element = grid((
-        // 灰底占位（PiliPlus placeholder 借鉴）：图片异步解码完成前显示灰底，
-        // 避免封面空白闪烁；Image 解码后 UniformToFill 盖满。
-        border(Element::Empty)
-            .background(Color {
-                a: 255,
-                r: 0x1F,
-                g: 0x1F,
-                b: 0x24,
-            })
-            .height(cover_height)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
-        Image::new_with_uri(cover_uri)
+    let cover_image: View = match Image::new().source(cover_uri) {
+        Ok(img) => img
             .decode_width(320)
             .stretch(Stretch::UniformToFill)
             .height(cover_height)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
-        // 时长角标（封面右下角，黑色半透明）
-        border(
-            text_block(&duration)
-                .font_size(11.0)
-                .foreground(white),
-        )
-        .background(Color {
-            a: 150,
-            r: 0,
-            g: 0,
-            b: 0,
-        })
-        .corner_radius(4.0)
-        .padding(4.0)
-        .margin(6.0)
-        .horizontal_alignment(HorizontalAlignment::Right)
-        .vertical_alignment(VerticalAlignment::Bottom),
-        // 播放浮层（hover 显示：粉色圆环 + 白三角，居中）
-        // ⚠️ 用条件渲染而非 opacity 切换——opacity+transition 在虚拟化
-        // 滚动时视觉状态不跟着重渲染走（所有卡都显示 hover 态的根因）
-        if hovered {
-            border(
-                text_block("▶")
-                    .font_size(16.0)
-                    .foreground(white)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .into(),
+        Err(_) => View::empty(),
+    };
+    let cover: View = Grid::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .children((
+            // 灰底占位（PiliPlus placeholder 借鉴）：图片异步解码完成前显示灰底，
+            // 避免封面空白闪烁；Image 解码后 UniformToFill 盖满。
+            Border::new()
+                .background(Color {
+                    a: 255,
+                    r: 0x1F,
+                    g: 0x1F,
+                    b: 0x24,
+                })
+                .height(cover_height)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .content(View::empty()),
+            cover_image,
+            // 时长角标（封面右下角，黑色半透明）
+            Border::new()
+                .background(Color {
+                    a: 150,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                })
+                .corner_radius(4.0)
+                .padding(4.0)
+                .margin(6.0)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Bottom)
+                .content(
+                    kit::text_block(duration.as_str())
+                        .font_size(11.0)
+                        .foreground(white),
+                ),
+            // 播放浮层（hover 显示：粉色圆环 + 白三角，居中）
+            // ⚠️ 用条件渲染而非 opacity 切换——opacity+transition 在虚拟化
+            // 滚动时视觉状态不跟着重渲染走（所有卡都显示 hover 态的根因）
+            if hovered {
+                Border::new()
+                    .background(Color {
+                        a: 110,
+                        r: 0xFB,
+                        g: 0x72,
+                        b: 0x99,
+                    })
+                    .border_brush(BILI_PINK())
+                    .border_thickness(Thickness::uniform(2.0))
+                    .corner_radius(24.0)
+                    .width(48.0)
+                    .height(48.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
-                    .vertical_alignment(VerticalAlignment::Center),
-            )
-            .background(Color {
-                a: 110,
-                r: 0xFB,
-                g: 0x72,
-                b: 0x99,
-            })
-            .border_brush(BILI_PINK())
-            .border_thickness(Thickness::uniform(2.0))
-            .corner_radius(24.0)
-            .width(48.0)
-            .height(48.0)
-            .horizontal_alignment(HorizontalAlignment::Center)
-            .vertical_alignment(VerticalAlignment::Center)
-            .into()
-        } else {
-            Element::Empty
-        }
-    ))
-    .horizontal_alignment(HorizontalAlignment::Stretch)
-    .into();
-    let cover = border(cover).corner_radius(8.0);
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(
+                        kit::text_block("▶")
+                            .font_size(16.0)
+                            .foreground(white)
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    )
+            } else {
+                View::empty()
+            },
+        ));
+    let cover = Border::new().corner_radius(8.0).content(cover);
 
-    border(
-        vstack((
-            cover,
-            // 文本区：固定高容器（PiliPlus 等高化，mainAxisExtent 等价）。
-            // 高度 TEXT_AREA_HEIGHT 确定 → 卡片总高 = cover + spacing + 该值，
-            // 与 estimate_card_height 精确一致，虚拟化零误差、缩放中不抖动。
-            // 推荐/分区理由徽标已移除（首页全是推荐，冗余占位——用户要求紧凑）
-            vstack((
-                // 播放量
-                caption(format!("{}播放", fmt_count(item.view)))
-                    .foreground(TEXT_SECONDARY)
-                    .font_size(12.0),
-                // 标题（hover 变粉提示可点；max_lines(2) 截断到 2 行 + 省略号）
-                text_block(&item.title)
-                    .font_size(15.0)
-                    .bold()
-                    .wrap()
-                    .max_lines(2)
-                    .text_trimming(TextTrimming::CharacterEllipsis)
-                    .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
-                // UP主
-                text_block(&item.up_name)
-                    .font_size(13.0)
-                    .foreground(TEXT_SECONDARY)
-                    .wrap(),
-            ))
-            .spacing(8.0)
-            .height(TEXT_AREA_HEIGHT)
-            .vertical_alignment(VerticalAlignment::Top),
-        ))
-        .spacing(CARD_SPACING)
-        .padding(12.0),
-    )
-    .corner_radius(8.0)
-    .background(CARD_BG)
-    // hover 效果只改标题色（border 固定色不做条件切换——reconciler
-    // 对同 key 元素的 brush 更新在虚拟化滚动时不可靠）
-    .border_brush(CARD_BORDER)
-    .border_thickness(Thickness::uniform(1.0))
-    .on_tapped(tapped)
-    .on_pointer_entered(entered)
-    .on_pointer_exited(exited)
+    Border::new()
+        .corner_radius(8.0)
+        .background(CARD_BG)
+        // hover 效果只改标题色（border 固定色不做条件切换——reconciler
+        // 对同 key 元素的 brush 更新在虚拟化滚动时不可靠）
+        .border_brush(CARD_BORDER)
+        .border_thickness(Thickness::uniform(1.0))
+        // 卡片点击 → 打开详情（Tapped：按下/抬起同一元素内才算点击）
+        .on_tapped(tapped)
+        .on_pointer_entered(entered)
+        // `on_pointer_exited` 的载荷是 `PointerEventInfo`，而 `CardHandlers` 的第三个
+        // 回调按 app.rs 约定收 `Callback<()>`（只关心"离开了"）——派发时由本闭包
+        // 丢掉坐标。`entered` 直接透传（载荷类型一致），保持同一份稳定 Callback。
+        .on_pointer_exited(move |_info: PointerEventInfo| {
+            exited.call(());
+        })
+        .content(
+            // 卡片内边距：新版 StackPanel 没有 `padding`，用一层 Border 承担。
+            Border::new().padding(12.0).content(
+                StackPanel::new().spacing(CARD_SPACING).children((
+                    cover,
+                    // 文本区：固定高容器（PiliPlus 等高化，mainAxisExtent 等价）。
+                    // 高度 TEXT_AREA_HEIGHT 确定 → 卡片总高 = cover + spacing + 该值，
+                    // 与 estimate_card_height 精确一致，虚拟化零误差、缩放中不抖动。
+                    // 推荐/分区理由徽标已移除（首页全是推荐，冗余占位——用户要求紧凑）
+                    StackPanel::new()
+                        .spacing(8.0)
+                        .height(TEXT_AREA_HEIGHT)
+                        .vertical_alignment(VerticalAlignment::Top)
+                        .children((
+                            // 播放量
+                            kit::caption(format!("{}播放", fmt_count(item.view)))
+                                .foreground(TEXT_SECONDARY)
+                                .font_size(12.0),
+                            // 标题（hover 变粉提示可点；max_lines(2) 截断到 2 行 + 省略号）
+                            kit::text_block(item.title.as_str())
+                                .font_size(15.0)
+                                .font_weight(FontWeight::BOLD)
+                                .text_wrapping(TextWrapping::Wrap)
+                                .max_lines(2)
+                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
+                            // UP主
+                            kit::text_block(item.up_name.as_str())
+                                .font_size(13.0)
+                                .foreground(TEXT_SECONDARY)
+                                .text_wrapping(TextWrapping::Wrap),
+                        )),
+                )),
+            ),
+        )
     // 稳定 key（bvid）：滚动时虚拟窗口平移、顶部 spacer 出现/消失会让每列
     // children 整体平移一位，positional 匹配错位 → 所有卡片 cover 被
     // unmount/mount 重新解码 → 封面统一闪烁。bvid key 让 reconciler 走
     // keyed 匹配，卡片 native 控件按 key 复用，只有进出窗口边缘的卡才挂载。
-    .with_key(item.bvid.clone())
-    .into()
+    // （新版 `with_key` 已移除 → 该 key 由 virtual_masonry 的 keyed_children 提供）
 }
-

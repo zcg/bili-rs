@@ -4,6 +4,7 @@
 // M0 播放器 surface 验证完成（见 docs/adr/0003），M1 起为应用外壳 + 首页推荐流。
 
 mod app;
+mod appearance;
 mod audio_pref;
 mod cdn;
 mod danmaku_settings;
@@ -23,9 +24,11 @@ mod subtitle_settings;
 mod theme;
 mod ui;
 mod up_window;
+/// 开窗请求总线：深层回调（卡片点击等）没有 ComponentContext，先入队，
+/// 由组件的周期 tick 在 update 里 drain 并真正 open_window。见模块注释。
+mod window_bus;
 
 use better_mimalloc_rs::{config, MiMalloc, MiMallocConfig};
-use windows_reactor::*;
 
 /// 全局内存分配器：mimalloc v3.5.0（替代默认 Windows 堆）。
 /// 所有 Rust 分配（Vec/String/JSON/图片解码缓冲…）与经过系统 malloc 的
@@ -230,6 +233,89 @@ fn extract_window_icon() -> String {
     path.to_string_lossy().into_owned()
 }
 
+// 崩溃抓取：访问违规（0xc0000005，memcpy 等 UAF）不经过 Rust panic hook，
+// 常规 bili-rs-panic.log 抓不到。这里挂一个 vectored exception handler，在崩溃
+// 瞬间把故障地址 + 符号化调用栈写到 %TEMP%/bili-rs-crash.txt，便于精确定位
+// （需 [profile.release] debug=true 才会带符号）。返回 EXCEPTION_CONTINUE_SEARCH
+// 仍交还 OS 终止，WER 照常写 dump。
+#[cfg(windows)]
+mod crash_dump {
+    use std::ffi::c_void;
+    use std::os::raw::c_int;
+
+    #[repr(C)]
+    struct ExceptionRecord {
+        exception_code: u32,
+        _flags: u32,
+        _record: *mut c_void,
+        exception_address: *mut c_void,
+        _number_parameters: u32,
+        _pad: u32,
+        _parameters: [usize; 15],
+    }
+
+    #[repr(C)]
+    struct ExceptionPointers {
+        exception_record: *mut ExceptionRecord,
+        _context_record: *mut c_void,
+    }
+
+    unsafe extern "system" {
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            handler: extern "system" fn(*mut ExceptionPointers) -> c_int,
+        ) -> *mut c_void;
+    }
+
+    extern "system" fn handler(p: *mut ExceptionPointers) -> c_int {
+        unsafe {
+            if p.is_null() {
+                return 0;
+            }
+            let rec = &*(*p).exception_record;
+            if rec.exception_code != 0xC0000005 {
+                return 0;
+            }
+            let mut out = String::from(
+                "=== bili-rs CRASH: ACCESS_VIOLATION (0xC0000005) ===\n",
+            );
+            out.push_str(&format!("fault_address: {:p}\n", rec.exception_address));
+            out.push_str("stack (deepest = fault site):\n");
+            // backtrace::trace 自行处理符号解析所需的链接，避免直接调 Win32 API 的
+            // 链接问题；VEH 运行在故障线程上下文，回溯栈包含了故障点。
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                backtrace::trace(|frame| {
+                    let addr = frame.ip();
+                    let mut sym_line = String::new();
+                    backtrace::resolve(addr, |sym| {
+                        if let Some(name) = sym.name() {
+                            sym_line.push_str(&format!("  {}", name));
+                            if let (Some(file), Some(line)) = (sym.filename(), sym.lineno()) {
+                                sym_line.push_str(&format!(" ({}:{})", file.display(), line));
+                            }
+                        }
+                    });
+                    let tail = if sym_line.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  =>{sym_line}")
+                    };
+                    out.push_str(&format!("  {:p}{}\n", addr, tail));
+                    true
+                });
+            }));
+            let _ = std::fs::write(std::env::temp_dir().join("bili-rs-crash.txt"), out);
+            0 // EXCEPTION_CONTINUE_SEARCH
+        }
+    }
+
+    pub fn install() {
+        unsafe {
+            AddVectoredExceptionHandler(1, handler);
+        }
+    }
+}
+
 fn main() -> windows_core::Result<()> {
     // 分配器调优：必须最先执行（之后的任何分配才走调优后的行为）
     init_allocator();
@@ -247,6 +333,9 @@ fn main() -> windows_core::Result<()> {
         eprintln!("{msg}");
         diag(&msg);
     }));
+    // 崩溃抓取（访问违规不经过 panic hook，单独挂 VEH 写 bili-rs-crash.txt）
+    #[cfg(windows)]
+    crash_dump::install();
     // 前瞻缓冲：Erika 默认 read-ahead 2MB（约 1-2 秒播放量）——网络抖动时
     // 预取跟不上消费，周期性饥饿（一顿一顿）。官方/PiliPlus 策略是持续
     // 下载大缓冲（10-30 秒）再播放。**32MB** ≈ 1080P 85s 的缓冲（用户要求
@@ -318,27 +407,9 @@ fn main() -> windows_core::Result<()> {
     // 内存观测：基线快照 + 可选周期采样（BILI_RS_MI_STATS_SECS=<秒>）
     mem_snapshot("after-init");
     start_mem_sampler();
-    // 背景材质：启动即应用设置页保存的选择（持久化）
-    let saved = crate::cdn::backdrop_name();
-    let mut app = App::new()
-        .title("Bili-rs")
-        // 窗口图标（任务栏/标题栏）：解出内嵌的官方图标到 %TEMP% 后交给 reactor
-        .icon(extract_window_icon())
-        // 初始尺寸 = 显示器工作区 70%（reactor 自动居中，维持屏幕长宽比）
-        .inner_size_ratio(0.7, 0.7);
-    match saved.as_str() {
-        "mica_alt" => {
-            app = app.backdrop(Backdrop::MicaAlt);
-        }
-        "acrylic" => {
-            app = app.backdrop(Backdrop::Acrylic);
-        }
-        "none" => {
-            // 不设置 backdrop（无背景材质）
-        }
-        _ => {
-            app = app.backdrop(Backdrop::Acrylic);
-        }
-    }
-    app.render(app::app)
+    // 背景材质持久化到磁盘，由根组件在 view 里通过
+    // `cx.window_visuals(WindowVisuals::new().backdrop(..))` 声明——新版 reactor
+    // 把它从 App 启动参数挪到了「每次发布的窗口声明」，见
+    // `app.rs::Root::view` 里的 `visuals_from_saved()`。
+    crate::app::run()
 }

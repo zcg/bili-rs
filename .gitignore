@@ -30,3 +30,6 @@ watch_*.ps1
 watch_*.txt
 dbg_dump.py
 dump_stack.py
+
+# 临时验证产物（截图/stderr/调试脚本）；保留但不入库
+/.scratch/

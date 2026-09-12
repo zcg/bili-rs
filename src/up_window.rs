@@ -1,23 +1,48 @@
-//! UP 主空间视图（PiliPlus 同款布局 + Tab：投稿 / 合集 / 动态 [+ 私密 Tab]）。
+//! UP 主空间视图（PiliPlus 同款布局 + Tab：投稿 / 合集 / 动态）。
 //!
-//! 两种挂载方式：
-//! 1. 独立窗口（`open_up_window`，点击播放页 UP 主头像/名字时打开）
-//! 2. 主窗口"我的"页内嵌（app.rs 顶层无条件调用 `up_space_view`，enabled 控制）
+//! 自己看自己（`is_self`：内嵌在"我的"页 / 打开自己的空间）时**额外追加**
+//! 历史 / 收藏 / 稍后 三个 Tab（索引 [`TAB_HISTORY`] / [`TAB_FOLDERS`] /
+//! [`TAB_TOVIEW`]）：内容直接复用 [`crate::ui::me::private_tabs`]（同一套卡片
+//! 渲染，不另起一套），数据由 [`UpWindow`] 自己经 `crate::service::fav::*` 拉取
+//! （不依赖 app.rs 的共享槽）。看别人的空间时仍只有 投稿 / 合集 / 动态。
 //!
-//! ⚠️ reactor 的 hooks 槽位按组件内全局调用顺序索引——本函数的所有 hooks
-//! 必须无条件声明（app.rs 嵌入时也必须每次渲染都调用本函数，enabled=false
-//! 时 effects 空转、渲染返回空，绝不能按路由条件跳过调用）。
+//! 独立窗口由组件 [`UpWindow`]（`impl Component`，`Input = u64` = mid）承载；
+//! 开窗入口 [`open_up_window`] 只把请求投入 [`crate::window_bus`]，由根组件的
+//! tick drain 后 `cx.open_window(View::component::<UpWindow>(mid))`。
 //!
 //! 动态评论：视频动态 → 播放器评论区；图文/文字动态 → 独立评论窗口
-//! （`open_dynamic_comments`，只读浏览 + 无限滚动）。
+//! （[`open_dynamic_comments`] → 组件 [`DynamicCommentsWindow`]，只读浏览 +
+//! 显式「加载更多」分页）。
+//!
+//! ⚠️ 迁移说明（windows-reactor 新版模型）：
+//! - 旧版 `up_space_view(cx: &mut RenderCx, mid, extra_tabs, enabled, logout_slot)`
+//!   里的 hooks 状态全部搬到 `struct UpWindow` 字段；渲染逻辑保留在自由函数
+//!   [`up_space_view`] 中（`UpWindow::view` 调用它）。
+//! - 旧版「两种挂载方式」中，主窗口"我的"页内嵌（`enabled` / `extra_tabs` /
+//!   `logout_slot`）依赖调用方 app.rs 传入 hooks 状态与插槽元素；该内嵌入口已整体
+//!   移除（"我的"页改为走开窗总线打开本组件），空间视图只由独立窗口组件
+//!   [`UpWindow`] 承载，内嵌参数随之取消（独立窗口本就不传 extra_tabs、
+//!   enabled=true、logout_slot=None，故独立窗口行为不变）。
+//! - 无限滚动：滚动触底（提前 450px）自动加载下一页已恢复，由
+//!   [`ElementRef`]`<ScrollViewer>` + `observe_scroll_offsets` 在 `use_effect` 中
+//!   注册观察实现（见 [`up_space_view`] 的注册注释）；[`load_footer`] 的
+//!   「加载更多」按钮保留为显式兜底入口。
 
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows_reactor::*;
 
+use crate::model::{CommentItem, FavFolderModel, FavVideoModel, HistoryItemModel, ToViewItemModel};
 use crate::service::up::{UpCollection, UpDynamic, UpSpaceModel, UpVideoItem};
+use crate::ui::kit;
+
+/// 打开播放窗口：直接投递开窗总线请求（`crate::player_window::open_player_window`
+/// 本身就是 `WindowRequest::Player` 的入队包装；此处直接入队，语义等价且不耦合
+/// 播放器组件尚未就绪的导出符号）。
+fn request_player(bvid: String) {
+    crate::window_bus::request(crate::window_bus::WindowRequest::Player { bvid });
+}
 
 #[allow(non_snake_case)]
 fn BILI_PINK() -> Color {
@@ -48,536 +73,845 @@ const CARD_BORDER: Color = Color {
     b: 0xFF,
 };
 
-thread_local! {
-    static UP_WINDOW: RefCell<Option<WindowHandle>> = const { RefCell::new(None) };
-    static DYN_CMT_WINDOW: RefCell<Option<WindowHandle>> = const { RefCell::new(None) };
-}
+// ===== 自己空间专属 Tab（历史 / 收藏 / 稍后）的编号 =====
+// 既有 Tab 用 0/1/2（投稿/合集/动态），3 留空不用，新增的从 4 起编号，避免与
+// 任何历史版本（旧版 extra_tabs 私密 Tab）冲突。
+/// 观看历史（内容由 [`crate::ui::me::private_tabs`] 渲染）
+const TAB_HISTORY: u8 = 4;
+/// 收藏夹列表
+const TAB_FOLDERS: u8 = 5;
+/// 稍后再看
+const TAB_TOVIEW: u8 = 6;
 
-/// 打开 UP 主空间独立窗口（mid == 自己 → 标题"我的空间"且不显示关注按钮）
+/// 打开 UP 主空间独立窗口（mid == 自己 → 标题"我的空间"且不显示关注按钮）。
+///
+/// ⚠️ 迁移：旧版用 `ReactorWindow` + thread_local `WindowHandle` 并「关闭已有窗口」
+/// 实现单窗口约束；新版 reactor 删除了 `ReactorWindow` / `WindowHandle`，开窗只能由
+/// 持有 `ComponentContext` 的组件调 `open_window`。这里改为把请求投入
+/// [`crate::window_bus`]，由根组件 tick drain 后
+/// `cx.open_window(View::component::<UpWindow>(mid))`。
+/// **原「单窗口约束 / 关闭已有窗口」逻辑随之删除**（开/关窗由开窗总线与各窗口
+/// `cx.window().request_close()` 决定，跨窗口不再共享句柄）。
 pub fn open_up_window(mid: u64) {
     crate::diag(format!("[up_window] open_up_window mid={mid}"));
-    UP_WINDOW.with(|slot| {
-        if let Some(h) = slot.borrow().as_ref() {
-            h.close();
-        }
-    });
-    let is_self = crate::service::auth::my_mid_cached() == Some(mid);
-    let saved = crate::cdn::backdrop_name();
-    let mut window = ReactorWindow::new()
-        .title(if is_self { "我的空间" } else { "UP 主空间" })
-        .inner_size(1120.0, 720.0);
-    match saved.as_str() {
-        "mica_alt" => {
-            window = window.backdrop(Backdrop::MicaAlt);
-        }
-        "acrylic" => {
-            window = window.backdrop(Backdrop::Acrylic);
-        }
-        "none" => {}
-        _ => {
-            window = window.backdrop(Backdrop::Acrylic);
-        }
-    }
-    match window.render(move |cx| up_space_view(cx, mid, Vec::new(), true, None)) {
-        Ok(h) => UP_WINDOW.with(|slot| *slot.borrow_mut() = Some(h)),
-        Err(e) => eprintln!("[up_window] 打开 UP 空间窗口失败: {e}"),
-    }
+    crate::window_bus::request(crate::window_bus::WindowRequest::Up { mid });
 }
 
-/// UP 空间视图组件。`extra_tabs`：追加的私密 Tab（"我的"页传 历史记录/收藏/
-/// 稍后再看），内容与数据由调用方管理。`enabled=false`：hooks 照常声明但
-/// effects 空转、渲染返回空（app.rs 嵌入模式的路由开关）。
-pub fn up_space_view(
-    cx: &mut RenderCx,
+/// 打开动态评论窗口（图文/文字动态的评论区；视频动态直接走播放器）。
+/// `ctype`: 11=图片动态 17=文字动态（B 站评论 type）；`oid`: dynamic_id。
+///
+/// ⚠️ 迁移：同 [`open_up_window`]，改为投入 [`crate::window_bus`]；原「单窗口约束 /
+/// 关闭已有窗口」逻辑删除。
+pub fn open_dynamic_comments(ctype: i64, oid: i64, excerpt: String) {
+    crate::window_bus::request(crate::window_bus::WindowRequest::DynamicComments {
+        ctype,
+        oid,
+        excerpt,
+    });
+}
+
+// ===================== UP 主空间组件 =====================
+
+/// UP 主空间窗口组件：原 `up_space_view` 里的全部 hook 状态集中在此。
+pub struct UpWindow {
+    /// 空间 mid（组件 Input 的镜像；`update` 拿不到 Input，靠它发请求/判 is_self）
     mid: u64,
-    extra_tabs: Vec<(String, Element)>,
-    enabled: bool,
-    // 嵌入"我的"页时的退出登录按钮（独立窗口传 None）
-    logout_slot: Option<Element>,
-) -> Element {
-    // ===================== hooks（固定序列，全部无条件） =====================
-    let space = cx.use_ref(Arc::new(Mutex::new(None::<UpSpaceModel>)));
-    let videos = cx.use_ref(Arc::new(Mutex::new(Vec::<UpVideoItem>::new())));
-    let error = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
-    let page = cx.use_ref(Arc::new(Mutex::new(1u32)));
-    let total = cx.use_ref(Arc::new(Mutex::new(0u64)));
-    let is_end = cx.use_ref(Arc::new(AtomicBool::new(false)));
-    let load_req = cx.use_state(1u32);
-    // 无限滚动触底计数：on_view_changed 闭包只在首次挂载注册一次，捕获的
-    // use_state 快照会让第二次 set 相同值不触发——用 Arc 原子计数动态取新值
-    let more_req = cx.use_state(0u32);
-    let more_seq = cx.use_ref(Arc::new(AtomicU64::new(0)));
-    let (load_mutation, load_trigger) = cx.use_mutation::<()>();
-    let (follow_mutation, follow_trigger) = cx.use_mutation::<()>();
-    let follow_req = cx.use_state(0u32);
-    let followed_override = cx.use_state(None::<bool>);
+    /// 内嵌模式：本视图被渲染在**别人的窗口里**（"我的"页面直接复用这套空间布局）。
+    /// 此时跳过窗口装饰（标题 / 客户区尺寸 / 背景）——那些是宿主窗口的事，内嵌时
+    /// 去改会把主窗口标题改掉。尺寸事件照旧订阅（布局列数仍要跟随宿主窗口宽度）。
+    embedded: bool,
+    // —— 空间信息 ——
+    space: Arc<Mutex<Option<UpSpaceModel>>>,
+    error: Arc<Mutex<Option<String>>>,
+    // —— 投稿列表 ——
+    videos: Arc<Mutex<Vec<UpVideoItem>>>,
+    page: Arc<Mutex<u32>>,
+    total: Arc<Mutex<u64>>,
+    is_end: Arc<AtomicBool>,
+    up_loading: bool,
+    /// 投稿排序：0=最新发布 1=最多播放（PiliPlus 同款，右上角切换）
+    up_sort: u8,
     // 投稿 hover 用 bvid（稳定标识）而非全局索引：索引随分页/排序切换/列表
     // 重排而漂移，按索引缓存的卡片回调会跟着失效（首页同款教训）。
-    let hover = cx.use_state(None::<String>);
+    hover: Option<String>,
     // 投稿视频卡片事件回调缓存（key = bvid）。此前每次渲染都为每张卡新建三个
     // 闭包（数百张卡 = 数百次闭包分配 + 事件重挂），是 UP 空间滚动与 hover
     // 掉帧的主因之一。缓存后跨渲染复用同一 Arc（Callback PartialEq = Arc::ptr_eq）
     // → 未变化卡片命中 can_skip_update，跳过 diff 与事件重挂。
-    let up_video_handlers = cx.use_ref(Arc::new(Mutex::new(
-        std::collections::HashMap::<String, crate::ui::home::CardHandlers>::new(),
-    )));
-    // 投稿排序：0=最新发布 1=最多播放（PiliPlus 同款，右上角切换）
-    let up_sort = cx.use_state(0u8);
-    // Tab 状态：0=投稿 1=合集 2=动态 3+=extra_tabs
-    let tab = cx.use_state(0u8);
-    // Tab/合集展开的动态镜像：on_view_changed 只在首次挂载注册一次，
-    // 捕获 use_state 快照会让切 Tab 后滚动仍走旧 Tab 分支（无限滚动失效）
-    let tab_dyn = cx.use_ref(Arc::new(AtomicU8::new(0)));
-    let coll_open_dyn = cx.use_ref(Arc::new(AtomicBool::new(false)));
-    // 合集 Tab
-    let collections = cx.use_ref(Arc::new(Mutex::new(None::<Vec<UpCollection>>)));
-    let coll_loaded = cx.use_ref(Arc::new(AtomicBool::new(false)));
-    let coll_req = cx.use_state(0u32);
-    let coll_open = cx.use_state(None::<UpCollection>);
-    let coll_videos = cx.use_ref(Arc::new(Mutex::new(Vec::<UpVideoItem>::new())));
-    let coll_page = cx.use_ref(Arc::new(Mutex::new(1u32)));
-    let coll_total = cx.use_ref(Arc::new(Mutex::new(0u64)));
-    let coll_end = cx.use_ref(Arc::new(AtomicBool::new(false)));
-    let coll_more_req = cx.use_state(0u32);
-    let coll_more_seq = cx.use_ref(Arc::new(AtomicU64::new(0)));
-    let (coll_mutation, coll_trigger) = cx.use_mutation::<()>();
+    up_video_handlers: Arc<Mutex<std::collections::HashMap<String, crate::ui::home::CardHandlers>>>,
+    // —— 关注 / 取关 ——
+    follow_loading: bool,
+    followed_override: Option<bool>,
+    // —— 合集 Tab ——
+    collections: Arc<Mutex<Option<Vec<UpCollection>>>>,
+    coll_loaded: Arc<AtomicBool>,
+    coll_loading: bool,
+    coll_open: Option<UpCollection>,
+    coll_videos: Arc<Mutex<Vec<UpVideoItem>>>,
+    coll_page: Arc<Mutex<u32>>,
+    coll_total: Arc<Mutex<u64>>,
+    coll_end: Arc<AtomicBool>,
     // 合集 hover 同样改稳定键（coll-{collection_id}），并缓存卡片回调。
-    let coll_hover = cx.use_state(None::<String>);
-    let up_coll_handlers = cx.use_ref(Arc::new(Mutex::new(
-        std::collections::HashMap::<String, crate::ui::home::CardHandlers>::new(),
-    )));
-    // 投稿视频卡片回调：按 bvid 缓存复用（与首页 home_card_handlers 同源）。
-    // clicked = 打开播放窗口；hover 写入 `hover` 稳定键。
-    let video_handlers = {
-        let cache = up_video_handlers.borrow().clone();
-        let hover_set = hover.1.clone();
-        move |bvid: &str| -> crate::ui::home::CardHandlers {
-            let mut m = cache.lock().unwrap();
-            // 死键清理：投稿列表随分页/排序切换不断累积 bvid，只增不减即泄漏。
-            // 超阈值整体清空（最多重建一屏回调），代价远低于维护 LRU，也避免
-            // 在渲染路径上反复收集活跃键集合（首页那套精细清理是必要的，因为
-            // 首页卡片常驻）。
-            if m.len() > 600 {
-                m.clear();
-            }
-            if let Some(h) = m.get(bvid) {
-                return h.clone();
-            }
-            let id = bvid.to_string();
-            // 每个闭包各 clone 一份 bvid 再移入：直接移入 `id` 会让后续
-            // `entered` 闭包无 `id` 可用（Fn 闭包不能把捕获值按值吃掉）。
-            let id_tap = id.clone();
-            let tapped = Callback::<()>::new(move |()| {
-                crate::player_window::open_player_window(id_tap.clone())
-            });
-            let hset = hover_set.clone();
-            let id_enter = id.clone();
-            let entered = Callback::<PointerEventInfo>::new(move |_| {
-                hset.call(Some(id_enter.clone()))
-            });
-            let hset = hover_set.clone();
-            let exited = Callback::<()>::new(move |()| hset.call(None));
-            let h = (tapped, entered, exited);
-            m.insert(bvid.to_string(), h.clone());
-            h
-        }
-    };
-    // 合集卡片回调缓存（key = `coll-{id}`），以自由函数形式调用，避免闭包被
-    // 推断成非 Fn 而在 FnMut 的 map 闭包里被按值移出（卡 940 编译错误）。
-    let coll_cache = up_coll_handlers.borrow().clone();
-    // 动态 Tab
-    let dyn_items = cx.use_ref(Arc::new(Mutex::new(Vec::<UpDynamic>::new())));
-    let dyn_offset = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
-    let dyn_has_more = cx.use_ref(Arc::new(AtomicBool::new(false)));
-    let dyn_loaded = cx.use_ref(Arc::new(AtomicBool::new(false)));
-    let dyn_more_req = cx.use_state(0u32);
-    let dyn_more_seq = cx.use_ref(Arc::new(AtomicU64::new(0)));
-    let (dyn_mutation, dyn_trigger) = cx.use_mutation::<()>();
+    coll_hover: Option<String>,
+    up_coll_handlers: Arc<Mutex<std::collections::HashMap<String, crate::ui::home::CardHandlers>>>,
+    // —— 动态 Tab ——
+    dyn_items: Arc<Mutex<Vec<UpDynamic>>>,
+    dyn_offset: Arc<Mutex<Option<String>>>,
+    dyn_has_more: Arc<AtomicBool>,
+    dyn_loaded: Arc<AtomicBool>,
+    dyn_loading: bool,
+    // —— 自己空间专属 Tab：历史 / 收藏 / 稍后（仅 is_self 时出现）——
+    // 数据由本组件自己拉（`spawn_me_load`），不依赖 app.rs 的共享槽。
+    /// 云历史列表（`service::fav::history_list`）
+    me_history: Arc<Mutex<Vec<HistoryItemModel>>>,
+    /// 历史分页游标（`cursor.max`；None = 已到底）
+    me_history_max: Arc<Mutex<Option<u64>>>,
+    /// 收藏夹列表（`service::fav::fav_folders`）
+    me_folders: Arc<Mutex<Vec<FavFolderModel>>>,
+    /// 稍后再看列表（`service::fav::toview_list`）
+    me_toview: Arc<Mutex<Vec<ToViewItemModel>>>,
+    /// 三套数据的错误聚合（三套独立拉取，单套失败不阻塞其余）
+    me_error: Arc<Mutex<Option<String>>>,
+    /// 三套数据（或历史下一页）加载中
+    me_loading: bool,
+    /// 三套数据已完成过一次加载（空态文案据此区分"还没有…"与"上滑加载"）
+    me_loaded: bool,
+    /// 收藏 Tab 里展开的收藏夹 media_id（0 = 未展开；再点同一夹即收起）
+    fav_open_id: u64,
+    /// 展开的收藏夹内视频（`service::fav::fav_folder_videos`）
+    fav_videos: Arc<Mutex<Vec<FavVideoModel>>>,
+    /// 收藏夹内视频加载中
+    fav_loading: bool,
+    /// Tab 状态：0=投稿 1=合集 2=动态 4=历史 5=收藏 6=稍后（[`TAB_HISTORY`] 等）
+    tab: u8,
+    /// 窗口客户区尺寸（原 `use_inner_size`）：列数随宽度自适应。
+    /// 新版无 `use_inner_size`，改为 `cx.on_window_size` 事件 + 初始默认值。
+    window_size: (f64, f64),
+    /// 内容区 `ScrollViewer` 的引用（跨渲染稳定，`ElementRef` 由 reactor 在控件
+    /// 挂载时发布绑定）：`up_space_view` 的 `use_effect` 用它注册
+    /// `observe_scroll_offsets`，滚动触底（提前 450px）时按当前 Tab 发
+    /// `UpMsg::LoadMore*` 入队（旧版 `on_view_changed` 的等价物）。
+    viewer: ElementRef<ScrollViewer>,
+}
 
-    let inner_size = cx.use_inner_size();
-    let cols = (((inner_size.width - 40.0) / 260.0).ceil() as usize).clamp(2, 4);
-    let col_w = (inner_size.width - 40.0 - 16.0 * (cols as f64 - 1.0)) / cols as f64;
-    let cover_h = col_w / 1.6;
+/// UP 主空间组件消息（需 `Send`：`spawn_background` 要求）。
+#[derive(Clone)]
+pub enum UpMsg {
+    /// 外观已变更：重绘一次，`view()` 自己重新读外观。
+    AppearanceChanged,
+    /// 重试（空间信息 + 投稿首页）
+    Retry,
+    /// 空间信息加载完成
+    SpaceLoaded(Result<UpSpaceModel, String>),
+    /// 投稿第一页加载完成（携带该次排序，防过期结果覆盖新排序）
+    UpFirstLoaded(u8, Result<crate::service::up::UpVideoPage, String>),
+    /// 投稿加载更多完成（携带该次排序）
+    UpMoreLoaded(u8, Result<crate::service::up::UpVideoPage, String>),
+    /// 切换投稿排序（0=最新发布 1=最多播放）
+    SetSort(u8),
+    /// 投稿卡 hover
+    SetHover(Option<String>),
+    /// 关注 / 取关（携带点击时的 followed_override 快照，成功回写与旧逻辑一致）
+    ToggleFollow,
+    Followed(Result<(), String>, Option<bool>),
+    /// 退出登录（自己的空间右上角按钮；内嵌在"我的"页时也走这里）
+    Logout,
+    /// 切换 Tab（0=投稿 1=合集 2=动态）
+    SetTab(u8),
+    /// 合集列表加载完成
+    CollectionsLoaded(Result<Vec<UpCollection>, String>),
+    /// 打开某合集（重置并拉其视频首页）
+    OpenCollection(UpCollection),
+    /// 返回合集列表
+    CloseCollection,
+    /// 合集内视频第一页完成（携带集合 id，防过期结果）
+    CollFirstLoaded(u64, Result<crate::service::up::UpVideoPage, String>),
+    /// 合集内视频加载更多完成（携带集合 id）
+    CollMoreLoaded(u64, Result<crate::service::up::UpVideoPage, String>),
+    /// 合集卡 hover
+    SetCollHover(Option<String>),
+    /// 投稿「加载更多」（滚动触底自动触发，或点底部兜底按钮）
+    LoadMoreUp,
+    /// 合集内视频「加载更多」（滚动触底自动触发，或点底部兜底按钮）
+    LoadMoreColl,
+    /// 动态「加载更多」（滚动触底自动触发，或点底部兜底按钮）
+    LoadMoreDyn,
+    /// 动态第一页加载完成
+    DynFirstLoaded(Result<(Vec<UpDynamic>, Option<String>, bool), String>),
+    /// 动态加载更多完成
+    DynMoreLoaded(Result<(Vec<UpDynamic>, Option<String>, bool), String>),
+    // —— 自己空间专属 Tab（历史 / 收藏 / 稍后）——
+    /// 历史 / 收藏夹 / 稍后再看三套数据首次加载完成（回填到对应 `Arc<Mutex<..>>`）
+    MeLoaded(MeBatch),
+    /// 历史「加载更多」完成（游标分页；携带新的下一页游标）
+    MeHistoryMoreLoaded(Result<(Vec<HistoryItemModel>, Option<u64>), String>),
+    /// 历史「加载更多」（滚动触底自动触发，或点底部兜底按钮）
+    LoadMoreMeHistory,
+    /// 点收藏夹卡：展开该夹（同夹再点 = 收起，见 `fav_open_id`）
+    ToggleFavFolder(u64),
+    /// 收藏夹内视频加载完成（携带 media_id，防过期结果覆盖新展开的夹）
+    FavVideosLoaded(u64, Result<Vec<FavVideoModel>, String>),
+    /// 窗口尺寸变化（列数自适应）
+    Resized(f64, f64),
+}
 
-    // ===================== effects =====================
-    // 空间信息（load_req 递增触发重试）
-    cx.use_effect((enabled, load_req.0), {
-        let space = space.borrow().clone();
-        let err = error.borrow().clone();
-        let trig = load_trigger.clone();
-        move || {
-            if !enabled {
-                return;
-            }
-            let space2 = space.clone();
-            let err2 = err.clone();
-            let trig2 = trig.clone();
-            trig2.fire(move || match crate::service::up::up_space(mid) {
-                Ok(s) => {
-                    *space2.lock().unwrap() = Some(s);
-                    Ok(())
+/// 「我的」三套私密数据（历史 / 收藏夹 / 稍后再看）的一次性拉取结果。
+///
+/// 三套各自独立 `Result`：单套失败只写 [`UpWindow::me_error`] 的对应片段，
+/// 不阻塞其余两套（与 app.rs `spawn_me_load` 的容错语义一致）。
+#[derive(Clone)]
+pub struct MeBatch {
+    history: Result<(Vec<HistoryItemModel>, Option<u64>), String>,
+    folders: Result<Vec<FavFolderModel>, String>,
+    toview: Result<Vec<ToViewItemModel>, String>,
+}
+
+impl UpWindow {
+    /// 空间信息（后台线程）
+    fn spawn_space(&self, cx: &ComponentContext<Self>) {
+        let mid = self.mid;
+        cx.spawn_background(move |_cancel| UpMsg::SpaceLoaded(crate::service::up::up_space(mid)));
+    }
+
+    /// 投稿第一页（排序切换 / 初始 / 重试；后台线程）
+    fn spawn_up_first(&self, cx: &ComponentContext<Self>) {
+        let mid = self.mid;
+        let order = self.up_sort;
+        cx.spawn_background(move |_cancel| {
+            UpMsg::UpFirstLoaded(order, crate::service::up::up_videos_ordered(mid, 1, order))
+        });
+    }
+
+    /// 投稿加载更多（下一页；后台线程）
+    fn spawn_up_more(&self, cx: &ComponentContext<Self>) {
+        let mid = self.mid;
+        let order = self.up_sort;
+        let page = *self.page.lock().unwrap();
+        cx.spawn_background(move |_cancel| {
+            UpMsg::UpMoreLoaded(
+                order,
+                crate::service::up::up_videos_ordered(mid, page + 1, order),
+            )
+        });
+    }
+
+    /// 合集列表（首次切到合集 Tab；后台线程）
+    fn spawn_collections(&self, cx: &ComponentContext<Self>) {
+        let mid = self.mid;
+        cx.spawn_background(move |_cancel| {
+            UpMsg::CollectionsLoaded(crate::service::up::up_collections(mid))
+        });
+    }
+
+    /// 合集内视频第一页（打开某合集；后台线程）
+    fn spawn_coll_first(&self, cx: &ComponentContext<Self>, coll: UpCollection) {
+        let mid = self.mid;
+        let id = coll.id;
+        cx.spawn_background(move |_cancel| {
+            UpMsg::CollFirstLoaded(id, crate::service::up::up_collection_videos(mid, &coll, 1))
+        });
+    }
+
+    /// 合集内视频加载更多（后台线程）
+    fn spawn_coll_more(&self, cx: &ComponentContext<Self>) {
+        let Some(coll) = self.coll_open.clone() else {
+            return;
+        };
+        let mid = self.mid;
+        let id = coll.id;
+        let page = *self.coll_page.lock().unwrap();
+        cx.spawn_background(move |_cancel| {
+            UpMsg::CollMoreLoaded(
+                id,
+                crate::service::up::up_collection_videos(mid, &coll, page + 1),
+            )
+        });
+    }
+
+    /// 动态第一页（切到动态 Tab；后台线程）
+    fn spawn_dyn_first(&self, cx: &ComponentContext<Self>) {
+        let mid = self.mid;
+        cx.spawn_background(move |_cancel| {
+            UpMsg::DynFirstLoaded(crate::service::up::up_dynamics(mid, None))
+        });
+    }
+
+    /// 动态加载更多（游标 offset；后台线程）
+    fn spawn_dyn_more(&self, cx: &ComponentContext<Self>) {
+        let mid = self.mid;
+        let offset = self.dyn_offset.lock().unwrap().clone();
+        cx.spawn_background(move |_cancel| {
+            UpMsg::DynMoreLoaded(crate::service::up::up_dynamics(mid, offset))
+        });
+    }
+
+    /// 历史 / 收藏夹 / 稍后再看三套数据（自己空间专属 Tab；后台线程）。
+    ///
+    /// 调用方式照抄 app.rs 的 `spawn_me_load`：`service::fav::history_list` /
+    /// `fav_folders` / `toview_list` 三套各自独立拉取，单套失败不阻塞其余；差别只在
+    /// 结果不写 app.rs 的共享槽，而是打包进 [`MeBatch`] 由 [`UpMsg::MeLoaded`] 回填
+    /// 到本组件的字段（本组件自给自足）。
+    fn spawn_me_load(&self, cx: &ComponentContext<Self>) {
+        let space_mid = self.mid;
+        cx.spawn_background(move |_cancel| {
+            let history = crate::service::fav::history_list(None);
+            // 收藏夹：mid 取登录用户（nav 缓存未命中时退回本空间 mid —— 只有
+            // `is_self` 才会走到这里，两者等价），不使用 app.rs 的 me_* 槽。
+            let folders = (|| -> Result<Vec<FavFolderModel>, String> {
+                let mid = crate::service::auth::my_mid_cached().unwrap_or(space_mid);
+                if mid == 0 {
+                    return Err("未获取到登录用户信息".to_string());
                 }
-                Err(e) => {
-                    *err2.lock().unwrap() = Some(e.clone());
-                    Err(e)
+                crate::service::fav::fav_folders(mid)
+            })();
+            let toview = crate::service::fav::toview_list();
+            UpMsg::MeLoaded(MeBatch {
+                history,
+                folders,
+                toview,
+            })
+        });
+    }
+
+    /// 历史「加载更多」（游标分页下一页；后台线程）
+    fn spawn_me_history_more(&self, cx: &ComponentContext<Self>) {
+        let max = *self.me_history_max.lock().unwrap();
+        cx.spawn_background(move |_cancel| {
+            UpMsg::MeHistoryMoreLoaded(crate::service::fav::history_list(max))
+        });
+    }
+
+    /// 收藏夹内视频（展开某夹；后台线程）
+    fn spawn_fav_videos(&self, cx: &ComponentContext<Self>, media_id: u64) {
+        cx.spawn_background(move |_cancel| {
+            UpMsg::FavVideosLoaded(media_id, crate::service::fav::fav_folder_videos(media_id))
+        });
+    }
+}
+
+/// UP 空间组件的入参。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UpInput {
+    pub mid: u64,
+    /// `true` = 内嵌渲染（"我的"页面），跳过窗口装饰。见 [`UpWindow::embedded`]。
+    pub embedded: bool,
+}
+
+impl From<u64> for UpInput {
+    fn from(mid: u64) -> Self {
+        Self {
+            mid,
+            embedded: false,
+        }
+    }
+}
+
+impl Component for UpWindow {
+    type Input = UpInput;
+    type Message = UpMsg;
+
+    fn create(input: &UpInput, cx: &ComponentContext<Self>) -> Self {
+        // 外观变更广播：设置页改完，靠这条消息把独立空间窗口叫醒重绘。
+        // 内嵌在"我的"页时由主窗口统一重绘，多订阅一份没有副作用。
+        let appearance_tx = cx.sender();
+        crate::appearance::subscribe(move || {
+            let _ = appearance_tx.send(UpMsg::AppearanceChanged);
+        });
+        // 自己看自己（"我的"页内嵌复用 / 打开自己的空间）→ 追加 历史/收藏/稍后
+        // 三个 Tab，并由本组件自己拉这三套数据。
+        let is_self = crate::service::auth::my_mid_cached() == Some(input.mid);
+        let win = Self {
+            mid: input.mid,
+            embedded: input.embedded,
+            space: Arc::new(Mutex::new(None)),
+            error: Arc::new(Mutex::new(None)),
+            videos: Arc::new(Mutex::new(Vec::new())),
+            page: Arc::new(Mutex::new(1)),
+            total: Arc::new(Mutex::new(0)),
+            is_end: Arc::new(AtomicBool::new(false)),
+            up_loading: true,
+            up_sort: 0,
+            hover: None,
+            up_video_handlers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            follow_loading: false,
+            followed_override: None,
+            collections: Arc::new(Mutex::new(None)),
+            coll_loaded: Arc::new(AtomicBool::new(false)),
+            coll_loading: false,
+            coll_open: None,
+            coll_videos: Arc::new(Mutex::new(Vec::new())),
+            coll_page: Arc::new(Mutex::new(1)),
+            coll_total: Arc::new(Mutex::new(0)),
+            coll_end: Arc::new(AtomicBool::new(false)),
+            coll_hover: None,
+            up_coll_handlers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            dyn_items: Arc::new(Mutex::new(Vec::new())),
+            dyn_offset: Arc::new(Mutex::new(None)),
+            dyn_has_more: Arc::new(AtomicBool::new(false)),
+            dyn_loaded: Arc::new(AtomicBool::new(false)),
+            dyn_loading: false,
+            me_history: Arc::new(Mutex::new(Vec::new())),
+            me_history_max: Arc::new(Mutex::new(None)),
+            me_folders: Arc::new(Mutex::new(Vec::new())),
+            me_toview: Arc::new(Mutex::new(Vec::new())),
+            me_error: Arc::new(Mutex::new(None)),
+            me_loading: is_self,
+            me_loaded: false,
+            fav_open_id: 0,
+            fav_videos: Arc::new(Mutex::new(Vec::new())),
+            fav_loading: false,
+            // 内嵌（"我的"页）且是自己 → 默认落在「历史」（用户参考图：打开就是历史）；
+            // 独立窗口保持默认「投稿」（0）。
+            tab: if is_self && input.embedded {
+                TAB_HISTORY
+            } else {
+                0
+            },
+            // 独立窗口固定 1120×720（与 window_visuals 一致）；resize 事件到达后更新
+            window_size: (1120.0, 720.0),
+            viewer: ElementRef::new(),
+        };
+        // 初始加载（原 up_space_view 的 load_req / 投稿首页两个 effect 等价物）
+        win.spawn_space(cx);
+        win.spawn_up_first(cx);
+        // 私密三套数据：只有自己空间有这三个 Tab（别人的空间不显示、也不必拉）
+        if is_self {
+            win.spawn_me_load(cx);
+        }
+        win
+    }
+
+    fn update(&mut self, m: UpMsg, cx: &ComponentContext<Self>) {
+        match m {
+            UpMsg::AppearanceChanged => {}
+            // 空间信息
+            UpMsg::SpaceLoaded(Ok(s)) => *self.space.lock().unwrap() = Some(s),
+            UpMsg::SpaceLoaded(Err(e)) => *self.error.lock().unwrap() = Some(e),
+            // 投稿第一页
+            UpMsg::UpFirstLoaded(order, Ok(p)) => {
+                if order != self.up_sort {
+                    return; // 已切排序：丢弃过期结果
                 }
-            });
-        }
-    });
-
-    // 投稿第一页（排序切换 / 初始 / 重试）
-    cx.use_effect((enabled, up_sort.0, load_req.0), {
-        let videos = videos.borrow().clone();
-        let page = page.borrow().clone();
-        let total = total.borrow().clone();
-        let is_end = is_end.borrow().clone();
-        let err = error.borrow().clone();
-        let order = up_sort.0;
-        let trig = load_trigger.clone();
-        move || {
-            if !enabled {
-                return;
+                let first_len = p.items.len();
+                *self.videos.lock().unwrap() = p.items;
+                *self.total.lock().unwrap() = p.total;
+                *self.page.lock().unwrap() = 1;
+                let done = first_len == 0 || first_len < 30;
+                self.is_end.store(done, Ordering::Relaxed);
+                *self.error.lock().unwrap() = None;
+                self.up_loading = false;
             }
-            let videos2 = videos.clone();
-            let page2 = page.clone();
-            let total2 = total.clone();
-            let end2 = is_end.clone();
-            let err2 = err.clone();
-            let trig2 = trig.clone();
-            trig2.fire(move || {
-                *page2.lock().unwrap() = 1;
-                match crate::service::up::up_videos_ordered(mid, 1, order) {
-                    Ok(p) => {
-                        let first_len = p.items.len();
-                        *videos2.lock().unwrap() = p.items;
-                        *total2.lock().unwrap() = p.total;
-                        let done = first_len == 0 || first_len < 30;
-                        end2.store(done, Ordering::Relaxed);
-                        *err2.lock().unwrap() = None;
-                        Ok(())
-                    }
-                    Err(e) => {
-                        *err2.lock().unwrap() = Some(e.clone());
-                        Err(e)
-                    }
-                }
-            });
-        }
-    });
-
-    // 投稿加载更多（滚到底；deps 含 up_sort——切排序时点击处理器已把
-    // more_req 归零，此处守卫返回不会误拉旧排序页）
-    cx.use_effect((enabled, more_req.0, up_sort.0), {
-        let videos = videos.borrow().clone();
-        let page = page.borrow().clone();
-        let total = total.borrow().clone();
-        let is_end = is_end.borrow().clone();
-        let err = error.borrow().clone();
-        let order = up_sort.0;
-        let trig = load_trigger.clone();
-        move || {
-            if !enabled {
-                return;
+            UpMsg::UpFirstLoaded(_, Err(e)) => {
+                *self.error.lock().unwrap() = Some(e);
+                self.up_loading = false;
             }
-            if more_req.0 == 0 || is_end.load(Ordering::Relaxed) {
-                return;
-            }
-            let videos2 = videos.clone();
-            let page2 = page.clone();
-            let total2 = total.clone();
-            let end2 = is_end.clone();
-            let err2 = err.clone();
-            let trig2 = trig.clone();
-            trig2.fire(move || {
-                let cur = *page2.lock().unwrap();
-                match crate::service::up::up_videos_ordered(mid, cur + 1, order) {
-                    Ok(p) => {
-                        let got = p.items.len();
-                        let mut list = videos2.lock().unwrap();
-                        list.extend(p.items);
-                        *page2.lock().unwrap() = cur + 1;
-                        if p.total > 0 {
-                            *total2.lock().unwrap() = p.total;
-                        }
-                        let done = got == 0
-                            || (*total2.lock().unwrap() > 0
-                                && list.len() as u64 >= *total2.lock().unwrap());
-                        end2.store(done, Ordering::Relaxed);
-                        *err2.lock().unwrap() = None;
-                        Ok(())
-                    }
-                    Err(e) => {
-                        *err2.lock().unwrap() = Some(e.clone());
-                        Err(e)
-                    }
-                }
-            });
-        }
-    });
-
-    // 关注/取关
-    cx.use_effect((enabled, follow_req.0), {
-        let space = space.borrow().clone();
-        let followed_now = followed_override.0;
-        let trig = follow_trigger.clone();
-        move || {
-            if !enabled {
-                return;
-            }
-            if follow_req.0 == 0 {
-                return;
-            }
-            let Some(s) = space.lock().unwrap().clone() else {
-                return;
-            };
-            let current = followed_now.unwrap_or(s.is_followed);
-            let target = !current;
-            let t = trig.clone();
-            t.fire(move || crate::service::video::follow_up(mid, target));
-        }
-    });
-    cx.use_effect((enabled, follow_mutation.clone()), {
-        let followed_now = followed_override.0;
-        let set_followed = followed_override.1.clone();
-        let fm = follow_mutation.clone();
-        move || {
-            if !enabled {
-                return;
-            }
-            if matches!(&fm, MutationState::Success(_)) {
-                set_followed.call(Some(!followed_now.unwrap_or(false)));
-            }
-        }
-    });
-
-    // 合集列表：首次切到合集 Tab 时拉取
-    cx.use_effect(
-        (enabled, tab.0, coll_req.0),
-        {
-            let collections = collections.borrow().clone();
-            let coll_loaded = coll_loaded.borrow().clone();
-            let trig = coll_trigger.clone();
-            move || {
-                if !enabled {
+            // 投稿加载更多（追加）
+            UpMsg::UpMoreLoaded(order, Ok(p)) => {
+                if order != self.up_sort {
                     return;
                 }
-                if tab.0 != 1 || coll_loaded.load(Ordering::Relaxed) {
-                    return;
+                let got = p.items.len();
+                let mut list = self.videos.lock().unwrap();
+                list.extend(p.items);
+                let mut page = self.page.lock().unwrap();
+                *page += 1;
+                if p.total > 0 {
+                    *self.total.lock().unwrap() = p.total;
                 }
-                let cols2 = collections.clone();
-                let loaded2 = coll_loaded.clone();
-                let t = trig.clone();
-                t.fire(move || match crate::service::up::up_collections(mid) {
-                    Ok(list) => {
-                        *cols2.lock().unwrap() = Some(list);
-                        loaded2.store(true, Ordering::Relaxed);
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                });
+                let total = *self.total.lock().unwrap();
+                let done = got == 0 || (total > 0 && list.len() as u64 >= total);
+                self.is_end.store(done, Ordering::Relaxed);
+                *self.error.lock().unwrap() = None;
+                self.up_loading = false;
             }
-        },
-    );
-
-    // 合集内视频第一页：打开某合集时重置并拉取
-    cx.use_effect(
-        (enabled, coll_open.0.clone()),
-        {
-            let coll_videos = coll_videos.borrow().clone();
-            let coll_page = coll_page.borrow().clone();
-            let coll_total = coll_total.borrow().clone();
-            let coll_end = coll_end.borrow().clone();
-            let coll_open_snap = coll_open.0.clone();
-            let trig = coll_trigger.clone();
-            move || {
-                if !enabled {
+            UpMsg::UpMoreLoaded(_, Err(e)) => {
+                *self.error.lock().unwrap() = Some(e);
+                self.up_loading = false;
+            }
+            // 切换排序：重置投稿列表并拉首页（原 sort_chip 点击 + 首页 effect）
+            UpMsg::SetSort(idx) => {
+                if self.up_sort == idx {
                     return;
                 }
-                let Some(c) = coll_open_snap.clone() else {
+                *self.videos.lock().unwrap() = Vec::new();
+                *self.page.lock().unwrap() = 1;
+                *self.total.lock().unwrap() = 0;
+                self.is_end.store(false, Ordering::Relaxed);
+                self.up_sort = idx;
+                self.up_loading = true;
+                self.spawn_up_first(cx);
+            }
+            UpMsg::SetHover(h) => self.hover = h,
+            UpMsg::SetCollHover(h) => self.coll_hover = h,
+            // 退出登录：清 cookie / access_token / my_mid 缓存。主窗口 Root 的周期
+            // tick 会重渲染并读到未登录态 → "我的"页面自动回到登录引导（登录按钮）。
+            UpMsg::Logout => {
+                // 本组件随即不再"看自己"：历史/收藏/稍后三个 Tab 会消失，落回投稿
+                // （否则独立窗口会停在索引 4/5/6 上，内容区空白）。
+                self.tab = 0;
+                match crate::service::auth::logout() {
+                    Ok(()) => crate::diag("[up] 已退出登录"),
+                    Err(e) => crate::diag(format!("[up] 退出登录失败: {e}")),
+                }
+            }
+            // 关注 / 取关（原 follow_req + follow_mutation 两个 effect 合并）
+            UpMsg::ToggleFollow => {
+                let Some(s) = self.space.lock().unwrap().clone() else {
                     return;
                 };
-                *coll_videos.lock().unwrap() = Vec::new();
-                *coll_page.lock().unwrap() = 1;
-                *coll_total.lock().unwrap() = 0;
-                coll_end.store(false, Ordering::Relaxed);
-                let vids2 = coll_videos.clone();
-                let page2 = coll_page.clone();
-                let total2 = coll_total.clone();
-                let end2 = coll_end.clone();
-                let t = trig.clone();
-                t.fire(move || match crate::service::up::up_collection_videos(mid, &c, 1) {
-                    Ok(p) => {
-                        let first_len = p.items.len();
-                        *vids2.lock().unwrap() = p.items;
-                        *total2.lock().unwrap() = p.total;
-                        *page2.lock().unwrap() = 1;
-                        let done = first_len == 0 || first_len < 30;
-                        end2.store(done, Ordering::Relaxed);
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
+                let followed_now = self.followed_override;
+                let current = followed_now.unwrap_or(s.is_followed);
+                let target = !current;
+                self.follow_loading = true;
+                let mid = self.mid;
+                cx.spawn_background(move |_cancel| {
+                    UpMsg::Followed(crate::service::video::follow_up(mid, target), followed_now)
                 });
             }
-        },
-    );
-
-    // 合集内视频加载更多（滚到底）
-    cx.use_effect((enabled, coll_more_req.0), {
-        let coll_videos = coll_videos.borrow().clone();
-        let coll_page = coll_page.borrow().clone();
-        let coll_total = coll_total.borrow().clone();
-        let coll_end = coll_end.borrow().clone();
-        let coll_open_snap = coll_open.0.clone();
-        let trig = coll_trigger.clone();
-        move || {
-            if !enabled {
-                return;
+            UpMsg::Followed(res, followed_now) => {
+                self.follow_loading = false;
+                if res.is_ok() {
+                    // 与旧 follow_mutation effect 完全一致的回写表达式（含 None 分支）
+                    self.followed_override = Some(!followed_now.unwrap_or(false));
+                }
             }
-            if coll_more_req.0 == 0 || coll_end.load(Ordering::Relaxed) {
-                return;
+            // 切换 Tab
+            UpMsg::SetTab(idx) => {
+                self.tab = idx;
+                // 合集列表：首次切到合集 Tab 时拉取
+                if idx == 1 && !self.coll_loaded.load(Ordering::Relaxed) && !self.coll_loading {
+                    self.coll_loading = true;
+                    self.spawn_collections(cx);
+                }
+                // 动态：切到动态 Tab 拉第一页
+                if idx == 2 && !self.dyn_loaded.load(Ordering::Relaxed) && !self.dyn_loading {
+                    self.dyn_loading = true;
+                    self.spawn_dyn_first(cx);
+                }
+                // 历史 / 收藏 / 稍后：create 时 is_self 已预拉；这里兜底（例如
+                // create 时 nav 缓存尚未就绪，切到这些 Tab 才补拉一次）。
+                if idx >= TAB_HISTORY && !self.me_loaded && !self.me_loading {
+                    self.me_loading = true;
+                    self.spawn_me_load(cx);
+                }
             }
-            let Some(c) = coll_open_snap.clone() else {
-                return;
-            };
-            let vids2 = coll_videos.clone();
-            let page2 = coll_page.clone();
-            let total2 = coll_total.clone();
-            let end2 = coll_end.clone();
-            let t = trig.clone();
-            t.fire(move || {
-                let cur = *page2.lock().unwrap();
-                match crate::service::up::up_collection_videos(mid, &c, cur + 1) {
-                    Ok(p) => {
-                        let got = p.items.len();
-                        let mut list = vids2.lock().unwrap();
-                        list.extend(p.items);
-                        *page2.lock().unwrap() = cur + 1;
-                        if p.total > 0 {
-                            *total2.lock().unwrap() = p.total;
-                        }
-                        let done = got == 0
-                            || (*total2.lock().unwrap() > 0
-                                && list.len() as u64 >= *total2.lock().unwrap());
-                        end2.store(done, Ordering::Relaxed);
-                        Ok(())
+            // 历史 / 收藏夹 / 稍后再看：三套结果一次回填（单套失败只记错误）
+            UpMsg::MeLoaded(b) => {
+                self.me_loading = false;
+                self.me_loaded = true;
+                let mut errs: Vec<String> = Vec::new();
+                match b.history {
+                    Ok((list, next)) => {
+                        *self.me_history.lock().unwrap() = list;
+                        *self.me_history_max.lock().unwrap() = next;
                     }
-                    Err(e) => Err(e),
+                    Err(e) => errs.push(format!("历史: {e}")),
                 }
-            });
-        }
-    });
-
-    // 动态：切到动态 Tab 拉第一页；滚到底拉下一页（游标 offset）
-    cx.use_effect(
-        (enabled, tab.0, dyn_more_req.0),
-        {
-            let dyn_items = dyn_items.borrow().clone();
-            let dyn_offset = dyn_offset.borrow().clone();
-            let dyn_has_more = dyn_has_more.borrow().clone();
-            let dyn_loaded = dyn_loaded.borrow().clone();
-            let trig = dyn_trigger.clone();
-            move || {
-                if !enabled {
-                    return;
+                match b.folders {
+                    Ok(list) => *self.me_folders.lock().unwrap() = list,
+                    Err(e) => errs.push(format!("收藏: {e}")),
                 }
-                if tab.0 != 2 {
-                    return;
+                match b.toview {
+                    Ok(list) => *self.me_toview.lock().unwrap() = list,
+                    Err(e) => errs.push(format!("稍后再看: {e}")),
                 }
-                let first = !dyn_loaded.load(Ordering::Relaxed);
-                if !first && !dyn_has_more.load(Ordering::Relaxed) {
-                    return;
-                }
-                if !first && dyn_more_req.0 == 0 {
-                    return;
-                }
-                let offset = if first {
+                *self.me_error.lock().unwrap() = if errs.is_empty() {
                     None
                 } else {
-                    dyn_offset.lock().unwrap().clone()
+                    Some(errs.join("；"))
                 };
-                let items2 = dyn_items.clone();
-                let offset2 = dyn_offset.clone();
-                let more2 = dyn_has_more.clone();
-                let loaded2 = dyn_loaded.clone();
-                let t = trig.clone();
-                t.fire(move || match crate::service::up::up_dynamics(mid, offset) {
-                    Ok((items, next, has_more)) => {
-                        let mut list = items2.lock().unwrap();
-                        let known: std::collections::HashSet<String> =
-                            list.iter().map(|d| d.id.clone()).collect();
-                        list.extend(items.into_iter().filter(|d| !known.contains(&d.id)));
-                        *offset2.lock().unwrap() = next;
-                        more2.store(has_more, Ordering::Relaxed);
-                        loaded2.store(true, Ordering::Relaxed);
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                });
             }
-        },
-    );
-
-    // ===================== 渲染 =====================
-    // 嵌入模式：非"我的"页时渲染空（hooks 已无条件声明，槽位稳定不闪退）
-    if !enabled {
-        return Element::Empty;
+            // 历史「加载更多」：游标追加（不重置已有列表）
+            UpMsg::LoadMoreMeHistory => {
+                let has_more = self.me_history_max.lock().unwrap().is_some();
+                if self.me_loading || !has_more {
+                    return;
+                }
+                self.me_loading = true;
+                self.spawn_me_history_more(cx);
+            }
+            UpMsg::MeHistoryMoreLoaded(Ok((list, next))) => {
+                self.me_history.lock().unwrap().extend(list);
+                // 游标是否延续由服务层按"原始页满页"裁决（list 可能因 archive
+                // 过滤为空，但满页时仍有下一页）——不能按 list.is_empty() 判到底。
+                *self.me_history_max.lock().unwrap() = next;
+                self.me_loading = false;
+            }
+            UpMsg::MeHistoryMoreLoaded(Err(e)) => {
+                self.me_loading = false;
+                *self.me_error.lock().unwrap() = Some(format!("历史: {e}"));
+            }
+            // 收藏夹展开 / 收起（同 app.rs：同夹再点 = 收起，异夹 = 切换并拉取）
+            UpMsg::ToggleFavFolder(id) => {
+                if self.fav_open_id == id {
+                    self.fav_open_id = 0;
+                    *self.fav_videos.lock().unwrap() = Vec::new();
+                    self.fav_loading = false;
+                } else {
+                    self.fav_open_id = id;
+                    *self.fav_videos.lock().unwrap() = Vec::new();
+                    self.fav_loading = true;
+                    self.spawn_fav_videos(cx, id);
+                }
+            }
+            UpMsg::FavVideosLoaded(id, Ok(list)) => {
+                if self.fav_open_id != id {
+                    return; // 已收起 / 已切到别的夹：丢弃过期结果
+                }
+                *self.fav_videos.lock().unwrap() = list;
+                self.fav_loading = false;
+            }
+            UpMsg::FavVideosLoaded(id, Err(e)) => {
+                if self.fav_open_id != id {
+                    return;
+                }
+                self.fav_loading = false;
+                *self.me_error.lock().unwrap() = Some(format!("收藏夹: {e}"));
+            }
+            // 合集列表
+            UpMsg::CollectionsLoaded(Ok(list)) => {
+                *self.collections.lock().unwrap() = Some(list);
+                self.coll_loaded.store(true, Ordering::Relaxed);
+                self.coll_loading = false;
+            }
+            UpMsg::CollectionsLoaded(Err(_)) => self.coll_loading = false,
+            // 打开合集：重置并拉其视频首页
+            UpMsg::OpenCollection(c) => {
+                *self.coll_videos.lock().unwrap() = Vec::new();
+                *self.coll_page.lock().unwrap() = 1;
+                *self.coll_total.lock().unwrap() = 0;
+                self.coll_end.store(false, Ordering::Relaxed);
+                self.coll_loading = true;
+                self.coll_open = Some(c.clone());
+                self.spawn_coll_first(cx, c);
+            }
+            UpMsg::CloseCollection => self.coll_open = None,
+            // 合集内视频第一页
+            UpMsg::CollFirstLoaded(id, Ok(p)) => {
+                if self.coll_open.as_ref().map(|c| c.id) != Some(id) {
+                    return;
+                }
+                let first_len = p.items.len();
+                *self.coll_videos.lock().unwrap() = p.items;
+                *self.coll_total.lock().unwrap() = p.total;
+                *self.coll_page.lock().unwrap() = 1;
+                let done = first_len == 0 || first_len < 30;
+                self.coll_end.store(done, Ordering::Relaxed);
+                self.coll_loading = false;
+            }
+            UpMsg::CollFirstLoaded(_, Err(_)) => self.coll_loading = false,
+            // 合集内视频加载更多
+            UpMsg::CollMoreLoaded(id, Ok(p)) => {
+                if self.coll_open.as_ref().map(|c| c.id) != Some(id) {
+                    return;
+                }
+                let got = p.items.len();
+                let mut list = self.coll_videos.lock().unwrap();
+                list.extend(p.items);
+                let mut page = self.coll_page.lock().unwrap();
+                *page += 1;
+                if p.total > 0 {
+                    *self.coll_total.lock().unwrap() = p.total;
+                }
+                let total = *self.coll_total.lock().unwrap();
+                let done = got == 0 || (total > 0 && list.len() as u64 >= total);
+                self.coll_end.store(done, Ordering::Relaxed);
+                self.coll_loading = false;
+            }
+            UpMsg::CollMoreLoaded(_, Err(_)) => self.coll_loading = false,
+            // 动态
+            UpMsg::DynFirstLoaded(Ok((items, next, has_more))) => {
+                *self.dyn_items.lock().unwrap() = items;
+                *self.dyn_offset.lock().unwrap() = next;
+                self.dyn_has_more.store(has_more, Ordering::Relaxed);
+                self.dyn_loaded.store(true, Ordering::Relaxed);
+                self.dyn_loading = false;
+            }
+            UpMsg::DynFirstLoaded(Err(_)) => self.dyn_loading = false,
+            UpMsg::DynMoreLoaded(Ok((items, next, has_more))) => {
+                {
+                    let mut list = self.dyn_items.lock().unwrap();
+                    let known: std::collections::HashSet<String> =
+                        list.iter().map(|d| d.id.clone()).collect();
+                    list.extend(items.into_iter().filter(|d| !known.contains(&d.id)));
+                }
+                *self.dyn_offset.lock().unwrap() = next;
+                self.dyn_has_more.store(has_more, Ordering::Relaxed);
+                self.dyn_loading = false;
+            }
+            UpMsg::DynMoreLoaded(Err(_)) => self.dyn_loading = false,
+            // 加载更多（滚动触底自动触发 + 底部「加载更多」按钮两条入口共用）
+            UpMsg::LoadMoreUp => {
+                if self.up_loading || self.is_end.load(Ordering::Relaxed) {
+                    return;
+                }
+                self.up_loading = true;
+                self.spawn_up_more(cx);
+            }
+            UpMsg::LoadMoreColl => {
+                if self.coll_loading || self.coll_end.load(Ordering::Relaxed) {
+                    return;
+                }
+                self.coll_loading = true;
+                self.spawn_coll_more(cx);
+            }
+            UpMsg::LoadMoreDyn => {
+                if self.dyn_loading {
+                    return;
+                }
+                if !self.dyn_has_more.load(Ordering::Relaxed) {
+                    return;
+                }
+                self.dyn_loading = true;
+                self.spawn_dyn_more(cx);
+            }
+            // 重试：空间信息 + 投稿首页（当前排序）；停在历史/收藏/稍后 Tab 上时
+            // 一并重拉这三套数据（这三个 Tab 的底部错误提示走的就是这条兜底）。
+            UpMsg::Retry => {
+                self.up_loading = true;
+                self.spawn_space(cx);
+                self.spawn_up_first(cx);
+                if self.tab >= TAB_HISTORY && !self.me_loading {
+                    self.me_loading = true;
+                    self.spawn_me_load(cx);
+                }
+            }
+            UpMsg::Resized(w, h) => self.window_size = (w, h),
+        }
     }
-    // 同步动态镜像（滚动 handler 每帧动态读）
-    tab_dyn.borrow().store(tab.0, Ordering::Relaxed);
-    coll_open_dyn
-        .borrow()
-        .store(coll_open.0.is_some(), Ordering::Relaxed);
-    // 渲染数据一律**持锁借用**：UP 空间页含投稿（上限 90）、合集视频、动态
-    // 等多条列表，旧实现每次重渲染把每条列表连同全部 String 深拷贝一遍
-    //（hover / 滚动 / 加载信号都会高频触发重渲染），克隆结果只用于本次构建
-    // Element。guard 存活到渲染函数结束，使用点全是只读借用。
-    // 安全性：渲染期间无其他路径持这些锁反向等待（后台 fetch 只写不读其他锁，
-    // 滚动回调在渲染函数之外执行）；后台线程写回时会被锁短暂阻塞几 ms。
-    let space_ref = space.borrow();
-    let space_guard = space_ref.lock().unwrap();
-    let space_data = space_guard.as_ref();
-    let videos_ref = videos.borrow();
-    let videos_data = videos_ref.lock().unwrap();
-    let total_val = *total.borrow().lock().unwrap();
-    let is_end_val = is_end.borrow().load(Ordering::Relaxed);
-    let err_ref = error.borrow();
-    let err = err_ref.lock().unwrap();
-    let loading = matches!(&load_mutation, MutationState::Loading);
-    let is_self = crate::service::auth::my_mid_cached() == Some(mid);
-    let logged_in = crate::service::auth::is_logged_in();
-    let followed_now = followed_override
-        .0
-        .unwrap_or_else(|| space_data.map(|s| s.is_followed).unwrap_or(false));
-    let follow_loading = matches!(&follow_mutation, MutationState::Loading);
-    let coll_ref = collections.borrow();
-    let coll_guard = coll_ref.lock().unwrap();
-    let coll_data = coll_guard.as_ref();
-    let coll_loading = matches!(&coll_mutation, MutationState::Loading);
-    let coll_open_item = coll_open.0.clone();
-    let coll_videos_ref = coll_videos.borrow();
-    let coll_videos_data = coll_videos_ref.lock().unwrap();
-    let coll_total_val = *coll_total.borrow().lock().unwrap();
-    let coll_end_val = coll_end.borrow().load(Ordering::Relaxed);
-    let dyn_ref = dyn_items.borrow();
-    let dyn_data = dyn_ref.lock().unwrap();
-    let dyn_loading = matches!(&dyn_mutation, MutationState::Loading);
-    let dyn_has_more_val = dyn_has_more.borrow().load(Ordering::Relaxed);
-    let dyn_loaded_val = dyn_loaded.borrow().load(Ordering::Relaxed);
 
-    let _on_close = move || {
-        UP_WINDOW.with(|slot| {
-            if let Some(h) = slot.borrow().as_ref() {
-                h.close();
-            }
+    fn view(&self, _input: &UpInput, cx: &mut ViewContext<Self>) -> View {
+        up_space_view(self, cx)
+    }
+}
+
+/// UP 主空间渲染（纯渲染 + 事件入队；状态由 [`UpWindow`] 持有）。
+///
+/// ⚠️ 迁移：原签名 `up_space_view(cx: &mut RenderCx, mid, extra_tabs, enabled,
+/// logout_slot) -> Element`。`RenderCx` / `Element` 已删除，`mid` 由 `win.mid`
+/// 取代；内嵌参数（`extra_tabs` / `enabled` / `logout_slot`）随"我的"页内嵌入口
+/// 一并移除（见模块头注释）。
+pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
+    // 窗口装饰：标题 / 尺寸 / 背景（每个组件 view 每次发布只声明一次）。
+    // 内嵌模式（"我的"页面复用本视图）跳过——那些属于宿主窗口，内嵌时改会把
+    // 主窗口标题/尺寸改掉。
+    let is_self = crate::service::auth::my_mid_cached() == Some(win.mid);
+    let logged_in = crate::service::auth::is_logged_in();
+    if !win.embedded {
+        cx.window_title(if is_self { "我的空间" } else { "UP 主空间" });
+        cx.window_visuals(
+            crate::appearance::get().apply(WindowVisuals::new().client_size(1120.0, 720.0)),
+        );
+    }
+    // 内嵌在"我的"页且**未登录** → 整页退掉，只留一个"登录"按钮（点击弹登录窗）。
+    // 这正是用户要的语义："退出登录之后整个界面就应该变成只有一个登录按钮"。
+    // 不这样早退的话，组件里缓存的空间资料（头像/昵称/粉丝数）会继续显示，
+    // 只有右上角按钮变了 —— 那就是"退不干净"。
+    if win.embedded && !logged_in {
+        return center_hint(
+            StackPanel::new()
+                .spacing(16.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    kit::text_block("登录后查看你的历史记录 · 收藏 · 稍后再看 · 投稿")
+                        .font_size(15.0)
+                        .foreground(TEXT_PRIMARY)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .text_wrapping(TextWrapping::Wrap),
+                    kit::caption("支持密码登录与扫码登录")
+                        .foreground(TEXT_SECONDARY)
+                        .horizontal_alignment(HorizontalAlignment::Center),
+                    Button::new()
+                        .background(BILI_PINK())
+                        .foreground(Color {
+                            a: 255,
+                            r: 0xFF,
+                            g: 0xFF,
+                            b: 0xFF,
+                        })
+                        .padding(Thickness::xy(36.0, 12.0))
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .on_click(|| {
+                            // 登录弹窗归主窗口 Root 所有 → 经开窗总线投递意图
+                            crate::window_bus::request(crate::window_bus::WindowRequest::OpenLogin);
+                        })
+                        .content("登录"),
+                ))
+                .into(),
+        );
+    }
+    // 原 `use_inner_size`：新版无此 hook → 用窗口尺寸事件 + 组件内默认值。
+    //
+    // **只有独立窗口才订阅**：reactor 对同一窗口的 `on_window_size` 只允许注册一次，
+    // 内嵌到"我的"页时宿主（Root）已经订阅过，再注册会被判
+    // `DuplicateWindowSizeObservation` 并**直接终止进程**（实测崩溃点）。
+    // 内嵌时列数按组件默认宽度计算（1120 → 4 列），足够稳定。
+    if !win.embedded {
+        let sender = cx.sender();
+        cx.on_window_size(move |size: WindowSize| {
+            let _ = sender.send(UpMsg::Resized(size.width, size.height));
         });
-    };
+    }
+
+    let sender = cx.sender();
+
+    // 列宽随窗口宽度连续自适应（原 use_inner_size 计算，数值不变）
+    let width = win.window_size.0;
+    let cols = (((width - 40.0) / 260.0).ceil() as usize).clamp(2, 4);
+    let col_w = (width - 40.0 - 16.0 * (cols as f64 - 1.0)) / cols as f64;
+    let cover_h = col_w / 1.6;
+
+    // 渲染数据一律**持锁借用**：guard 存活到渲染函数结束，使用点全是只读借用。
+    // 安全性：update 在 UI 线程串行执行、后台线程只返回消息不持锁，渲染期间无
+    // 反向等待。
+    let space_guard = win.space.lock().unwrap();
+    let space_data = space_guard.as_ref();
+    let videos_data = win.videos.lock().unwrap();
+    let total_val = *win.total.lock().unwrap();
+    let is_end_val = win.is_end.load(Ordering::Relaxed);
+    let err = win.error.lock().unwrap();
+    let loading = win.up_loading;
+    let logged_in = crate::service::auth::is_logged_in();
+    let followed_now = win
+        .followed_override
+        .unwrap_or_else(|| space_data.map(|s| s.is_followed).unwrap_or(false));
+    let coll_guard = win.collections.lock().unwrap();
+    let coll_data = coll_guard.as_ref();
+    let coll_loading = win.coll_loading;
+    let coll_open_item = win.coll_open.clone();
+    let coll_videos_data = win.coll_videos.lock().unwrap();
+    let coll_total_val = *win.coll_total.lock().unwrap();
+    let coll_end_val = win.coll_end.load(Ordering::Relaxed);
+    let dyn_data = win.dyn_items.lock().unwrap();
+    let dyn_loading = win.dyn_loading;
+    let dyn_has_more_val = win.dyn_has_more.load(Ordering::Relaxed);
+    let dyn_loaded_val = win.dyn_loaded.load(Ordering::Relaxed);
+    // 自己空间专属 Tab（历史 / 收藏 / 稍后）的数据：同样持锁借用（只为
+    // `is_self` 时才构建内容，但守卫统一在此声明，保证借用点集中可见）。
+    let me_history_data = win.me_history.lock().unwrap();
+    let me_history_more = win.me_history_max.lock().unwrap().is_some();
+    let me_folders_data = win.me_folders.lock().unwrap();
+    let me_toview_data = win.me_toview.lock().unwrap();
+    let me_err = win.me_error.lock().unwrap();
+    let me_fav_videos = win.fav_videos.lock().unwrap();
+    let me_loading = win.me_loading;
+    // 当前私密 Tab 的首次加载（列表还空 + 无错误 + 请求在飞）→ 先渲染转圈，
+    // 而不是让 `private_tabs` 的空态文案抢在数据到达前显示。
+    let me_first_load = me_loading
+        && me_err.is_none()
+        && match win.tab {
+            TAB_HISTORY => me_history_data.is_empty(),
+            TAB_FOLDERS => me_folders_data.is_empty(),
+            _ => me_toview_data.is_empty(),
+        };
 
     // ===== 头部：资料 + Tab（固定，不随内容滚动）=====
     // 空间背景图（top_photo）已移除：用户要求不需要背景图，内容上提
-    let profile_row: Element = match space_data.as_ref() {
+    let profile_row: View = match space_data.as_ref() {
         Some(s) => {
-            let avatar: Element = if s.face.is_empty() {
-                border(Element::Empty)
+            let avatar: View = if s.face.is_empty() {
+                Border::new()
                     .width(72.0)
                     .height(72.0)
                     .background(Color {
@@ -587,122 +921,729 @@ pub fn up_space_view(
                         b: 0xB0,
                     })
                     .corner_radius(36.0)
-                    .into()
+                    .content(View::empty())
             } else {
-                border(
-                    Image::new_with_uri(&s.face)
+                // `Image::new_with_uri` 在新版并入 `Image::new().source(u)`（返回
+                // `Result`：URI 校验失败时退化为空白，圆形底仍在）；`decode_width(144)`
+                // 限制解码宽度（显示 72px，留 2x 余量），避免按原始分辨率整图解码。
+                Border::new().corner_radius(36.0).content(
+                    Image::new()
+                        .source(s.face.clone())
+                        .unwrap_or_else(|_| Image::new())
                         .decode_width(144)
                         .stretch(Stretch::UniformToFill)
                         .width(72.0)
                         .height(72.0),
                 )
-                .corner_radius(36.0)
-                .into()
             };
-            let identity = vstack((
-                hstack((
-                    text_block(&s.name)
-                        .font_size(20.0)
-                        .bold()
-                        .foreground(TEXT_PRIMARY),
-                    text_block(format!("Lv.{}", s.level))
-                        .font_size(12.0)
-                        .foreground(BILI_PINK())
-                        .vertical_alignment(VerticalAlignment::Bottom),
-                ))
-                .spacing(8.0),
-                caption(format!("UID: {}", s.mid)).foreground(TEXT_SECONDARY),
-                text_block(if s.sign.is_empty() {
-                    "这位 UP 主很神秘…"
+            let identity: View = StackPanel::new()
+                .spacing(6.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(8.0)
+                        .children((
+                            kit::text_block(&s.name)
+                                .font_size(20.0)
+                                .font_weight(FontWeight::BOLD)
+                                .foreground(TEXT_PRIMARY),
+                            kit::text_block(format!("Lv.{}", s.level))
+                                .font_size(12.0)
+                                .foreground(BILI_PINK())
+                                .vertical_alignment(VerticalAlignment::Bottom),
+                        )),
+                    kit::caption(format!("UID: {}", s.mid)).foreground(TEXT_SECONDARY),
+                    // 旧 `.wrap()` 在新版改名为 `.text_wrapping(TextWrapping::Wrap)`
+                    // （能力等价）；`max_lines(2)` 与字符省略号按原样保留。
+                    kit::text_block(if s.sign.is_empty() {
+                        "这位 UP 主很神秘…"
+                    } else {
+                        &s.sign
+                    })
+                    .font_size(13.0)
+                    .foreground(TEXT_SECONDARY)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .max_lines(2)
+                    .text_trimming(TextTrimming::CharacterEllipsis),
+                ));
+            let stat = |num: u64, label: &str| -> View {
+                StackPanel::new()
+                    .spacing(2.0)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .children((
+                        kit::text_block(crate::model::fmt_count(num))
+                            .font_size(16.0)
+                            .font_weight(FontWeight::BOLD)
+                            .foreground(TEXT_PRIMARY)
+                            .horizontal_alignment(HorizontalAlignment::Center),
+                        kit::caption(label).foreground(TEXT_SECONDARY),
+                    ))
+            };
+            // 自己的空间（或内嵌在"我的"页里 —— 那种情况必然是自己）→ 右上角放
+            // 登录/登出闭环按钮：未登录显示"登录"（点击 → 主窗口弹登录对话框，
+            // 密码/扫码），已登录显示"退出登录"（清 cookie，主窗口 tick 会重渲染
+            // 回登录引导）。两条分支在同一个位置，不会同时出现。
+            let right: View = if is_self || win.embedded {
+                let (label, logged) = if logged_in {
+                    ("退出登录", true)
                 } else {
-                    &s.sign
-                })
-                .font_size(13.0)
-                .foreground(TEXT_SECONDARY)
-                .wrap()
-                .max_lines(2)
-                .text_trimming(TextTrimming::CharacterEllipsis),
-            ))
-            .spacing(6.0)
-            .horizontal_alignment(HorizontalAlignment::Stretch);
-            let stat = |num: u64, label: &str| -> Element {
-                vstack((
-                    text_block(crate::model::fmt_count(num))
-                        .font_size(16.0)
-                        .bold()
-                        .foreground(TEXT_PRIMARY)
-                        .horizontal_alignment(HorizontalAlignment::Center),
-                    caption(label).foreground(TEXT_SECONDARY),
-                ))
-                .spacing(2.0)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .into()
-            };
-            let right: Element = if is_self {
-                border(caption(if logged_in { "这是你本人" } else { "" }).foreground(TEXT_SECONDARY))
+                    ("登录", false)
+                };
+                StackPanel::new()
+                    .spacing(6.0)
+                    .horizontal_alignment(HorizontalAlignment::Right)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .into()
+                    .children((
+                        Button::new()
+                            .style(ButtonStyle::Subtle)
+                            .foreground(TEXT_SECONDARY)
+                            .on_click({
+                                let s = sender.clone();
+                                move || {
+                                    if logged {
+                                        let _ = s.send(UpMsg::Logout);
+                                    } else {
+                                        // 登录弹窗归主窗口所有 → 走开窗总线投递意图
+                                        crate::window_bus::request(
+                                            crate::window_bus::WindowRequest::OpenLogin,
+                                        );
+                                    }
+                                }
+                            })
+                            .content(label),
+                    ))
             } else {
-                let label = if follow_loading {
+                let label = if win.follow_loading {
                     "…".to_string()
                 } else if followed_now {
                     "已关注".to_string()
                 } else {
                     "+ 关注".to_string()
                 };
-                let mut btn = button(label)
+                // 新版 `Button` 有 `background` / `foreground`：未关注态用强调色实心
+                // 按钮（BILI_PINK 底 + 白字，即旧 `background(BILI_PINK())
+                // .foreground(white)`）；已关注态沿用 `ButtonStyle::Subtle`
+                // （等价旧 `.subtle()`）+ 主文本色前景。
+                let mut btn = Button::new()
+                    .is_enabled(logged_in && !win.follow_loading)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .vertical_alignment(VerticalAlignment::Bottom)
-                    .enabled(logged_in && !follow_loading);
-                if followed_now {
-                    btn = btn.subtle();
+                    .vertical_alignment(VerticalAlignment::Bottom);
+                btn = if followed_now {
+                    btn.style(ButtonStyle::Subtle).foreground(TEXT_PRIMARY)
                 } else {
-                    btn = btn.background(BILI_PINK()).foreground(Color {
+                    btn.background(BILI_PINK()).foreground(Color {
                         a: 255,
                         r: 0xFF,
                         g: 0xFF,
                         b: 0xFF,
-                    });
-                }
+                    })
+                };
                 btn.on_click({
-                    let set_req = follow_req.1.clone();
-                    move || set_req.call(follow_req.0 + 1)
+                    let s = sender.clone();
+                    move || {
+                        let _ = s.send(UpMsg::ToggleFollow);
+                    }
                 })
-                .into()
+                .content(label)
             };
-            let right_col: Element = vstack((
-                hstack((stat(s.follower, "粉丝"), stat(s.following, "关注")))
-                    .spacing(28.0)
-                    .horizontal_alignment(HorizontalAlignment::Center),
-                if is_self {
-                    // 自己的空间：退出登录按钮（嵌入"我的"页时由调用方传入）
-                    logout_slot.unwrap_or(Element::Empty)
-                } else {
-                    right
-                },
-            ))
-            .spacing(10.0)
-            .into();
-            grid((
-                border(avatar).grid_column(0),
-                identity.grid_column(1),
-                border(right_col).grid_column(2),
-            ))
-            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-            .column_spacing(14.0)
-            .into()
+            let right_col: View = StackPanel::new()
+                .spacing(10.0)
+                .children((
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(28.0)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .children((stat(s.follower, "粉丝"), stat(s.following, "关注"))),
+                    // 自己的空间：右上角放**登录 / 退出登录**闭环按钮（未登录显示
+                    // "登录"，已登录显示"退出登录"，同一个位置互斥）。
+                    // 旧代码这里是 `if is_self { View::empty() } else { right }` ——
+                    // 自己空间直接不渲染这一格，于是内嵌进"我的"页时按钮根本不出现。
+                    right,
+                ));
+            Grid::new()
+                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                .column_spacing(14.0)
+                .children((
+                    Border::new().grid_column(0).content(avatar),
+                    Border::new().grid_column(1).content(identity),
+                    Border::new().grid_column(2).content(right_col),
+                ))
         }
-        None => caption("正在加载 UP 主信息…").foreground(TEXT_SECONDARY).into(),
+        None => kit::caption("正在加载 UP 主信息…")
+            .foreground(TEXT_SECONDARY)
+            .into(),
     };
 
     // ===== Tab 栏：下划线风格（PiliPlus 同款），均分宽度 =====
-    let tab_chip = |label: String, idx: u8, selected: bool| -> Element {
-        let col: Element = vstack((
-            text_block(label)
+    // 自己看自己 → **历史排最左**（默认也落在历史，见 `create` 的初始 tab），
+    // 后面依次 投稿 / 合集 / 动态 / 收藏 / 稍后；别人的空间保持 投稿 / 合集 / 动态 三枚。
+    let mut tab_specs: Vec<(&str, u8)> = Vec::new();
+    if is_self {
+        tab_specs.push(("历史", TAB_HISTORY));
+    }
+    tab_specs.push(("投稿", 0));
+    tab_specs.push(("合集", 1));
+    tab_specs.push(("动态", 2));
+    if is_self {
+        tab_specs.push(("收藏", TAB_FOLDERS));
+        tab_specs.push(("稍后", TAB_TOVIEW));
+    }
+    let placed_tabs: Vec<(String, View)> = tab_specs
+        .into_iter()
+        .enumerate()
+        .map(|(i, (label, idx))| {
+            (
+                format!("tab-{idx}"),
+                Border::new()
+                    .grid_column(i as i32)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .content(tab_chip(label.to_string(), idx, win.tab == idx, &sender)),
+            )
+        })
+        .collect();
+    let tab_bar: View = Grid::new()
+        .columns(std::iter::repeat_n(GridLength::STAR, placed_tabs.len()))
+        .keyed_children(placed_tabs);
+
+    // ===== Tab 内容 =====
+    // —— 投稿 ——
+    let uploads_body: View = if loading && videos_data.is_empty() {
+        center_hint(
+            ProgressRing::new()
+                .is_active(true)
+                .is_indeterminate(true)
+                .width(40.0)
+                .height(40.0)
+                .into(),
+        )
+    } else if let Some(e) = err.as_ref() {
+        error_box(e, {
+            let s = sender.clone();
+            move || {
+                let _ = s.send(UpMsg::Retry);
+            }
+        })
+    } else if videos_data.is_empty() {
+        center_hint(kit::caption("TA 还没有投稿视频").foreground(TEXT_SECONDARY).into())
+    } else {
+        let sort_chip = |label: &str, idx: u8| -> View {
+            let s = sender.clone();
+            Border::new()
+                .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
+                .corner_radius(6.0)
+                .background(if win.up_sort == idx {
+                    Color {
+                        a: 40,
+                        r: 0xFB,
+                        g: 0x72,
+                        b: 0x99,
+                    }
+                } else {
+                    Color {
+                        a: 0,
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                    }
+                })
+                // `on_tapped`（Tapped 路由事件）：按下与抬起都在本元素内才算点击，
+                // 拖动后抬起不触发（旧版同款语义）。
+                .on_tapped(move || {
+                    let _ = s.send(UpMsg::SetSort(idx));
+                })
+                .content(
+                    kit::text_block(label)
+                        .font_size(12.5)
+                        .foreground(if win.up_sort == idx {
+                            BILI_PINK()
+                        } else {
+                            TEXT_SECONDARY
+                        }),
+                )
+        };
+        let section: View = Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .children((
+                kit::text_block(if total_val > 0 {
+                    format!("共{}视频", crate::model::fmt_count(total_val))
+                } else {
+                    "投稿".to_string()
+                })
+                .font_size(15.0)
+                .font_weight(FontWeight::BOLD)
+                .foreground(TEXT_PRIMARY)
+                .vertical_alignment(VerticalAlignment::Center)
+                .grid_column(0),
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .grid_column(1)
+                    .children((sort_chip("最新发布", 0), sort_chip("最多播放", 1))),
+            ));
+        let cards: Vec<(String, View)> = videos_data
+            .iter()
+            .map(|v| {
+                (
+                    v.bvid.clone(),
+                    up_video_card(
+                        v,
+                        cover_h,
+                        win.hover.as_deref() == Some(v.bvid.as_str()),
+                        up_video_handlers(&win.up_video_handlers, &sender, &v.bvid),
+                    ),
+                )
+            })
+            .collect();
+        let grid_el = card_grid(cards, cols);
+        let footer = load_footer(loading, is_end_val, {
+            let s = sender.clone();
+            move || {
+                let _ = s.send(UpMsg::LoadMoreUp);
+            }
+        });
+        StackPanel::new()
+            .spacing(14.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .children((section, grid_el, footer))
+    };
+
+    // —— 合集 ——
+    let collections_body: View = if let Some(opened) = &coll_open_item {
+        let back = Border::new()
+            .background(CARD_BG)
+            .border_brush(CARD_BORDER)
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(6.0)
+            .padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
+            .on_tapped({
+                let s = sender.clone();
+                move || {
+                    let _ = s.send(UpMsg::CloseCollection);
+                }
+            })
+            .content(
+                kit::text_block("‹ 返回合集列表")
+                    .font_size(13.0)
+                    .foreground(TEXT_PRIMARY),
+            );
+        let title: View = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(12.0)
+            .children((
+                back,
+                kit::text_block(format!(
+                    "{} · {} 个视频",
+                    opened.name,
+                    crate::model::fmt_count(coll_total_val.max(opened.total))
+                ))
+                .font_size(16.0)
+                .font_weight(FontWeight::BOLD)
+                .foreground(TEXT_PRIMARY),
+            ));
+        let body: View = if coll_loading && coll_videos_data.is_empty() {
+            center_hint(
+                ProgressRing::new()
+                    .is_active(true)
+                    .is_indeterminate(true)
+                    .width(40.0)
+                    .height(40.0)
+                    .into(),
+            )
+        } else if coll_videos_data.is_empty() {
+            center_hint(kit::caption("合集中暂无视频").foreground(TEXT_SECONDARY).into())
+        } else {
+            let cards: Vec<(String, View)> = coll_videos_data
+                .iter()
+                .map(|v| {
+                    (
+                        v.bvid.clone(),
+                        up_video_card(
+                            v,
+                            cover_h,
+                            win.coll_hover.as_deref() == Some(v.bvid.as_str()),
+                            up_video_handlers(&win.up_video_handlers, &sender, &v.bvid),
+                        ),
+                    )
+                })
+                .collect();
+            let grid_el = card_grid(cards, cols);
+            let footer = load_footer(coll_loading, coll_end_val, {
+                let s = sender.clone();
+                move || {
+                    let _ = s.send(UpMsg::LoadMoreColl);
+                }
+            });
+            StackPanel::new()
+                .spacing(14.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((grid_el, footer))
+        };
+        StackPanel::new()
+            .spacing(14.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .children((title, body))
+    } else if let Some(list) = coll_data.as_ref() {
+        if list.is_empty() {
+            center_hint(kit::caption("TA 还没有创建合集").foreground(TEXT_SECONDARY).into())
+        } else {
+            let cards: Vec<(String, View)> = list
+                .iter()
+                .map(|c| {
+                    (
+                        format!("coll-{}", c.id),
+                        collection_card(
+                            c,
+                            cover_h,
+                            win.coll_hover.as_deref() == Some(format!("coll-{}", c.id).as_str()),
+                            // 逐卡回调按 `coll-{id}` 缓存（跨渲染复用同一 Arc）。
+                            coll_card_handlers(&win.up_coll_handlers, &sender, c),
+                        ),
+                    )
+                })
+                .collect();
+            let grid_el = card_grid(cards, cols);
+            StackPanel::new()
+                .spacing(14.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((grid_el,))
+        }
+    } else if coll_loading {
+        center_hint(
+            ProgressRing::new()
+                .is_active(true)
+                .is_indeterminate(true)
+                .width(40.0)
+                .height(40.0)
+                .into(),
+        )
+    } else {
+        center_hint(kit::caption("上滑加载合集…").foreground(TEXT_SECONDARY).into())
+    };
+
+    // —— 动态（PiliPlus 同款多列网格）——
+    let dynamics_body: View = if !dyn_loaded_val && dyn_loading {
+        center_hint(
+            ProgressRing::new()
+                .is_active(true)
+                .is_indeterminate(true)
+                .width(40.0)
+                .height(40.0)
+                .into(),
+        )
+    } else if dyn_data.is_empty() {
+        center_hint(
+            kit::caption(if dyn_loaded_val {
+                "TA 还没有发布动态"
+            } else {
+                "上滑加载动态…"
+            })
+            .foreground(TEXT_SECONDARY)
+            .into(),
+        )
+    } else {
+        let cards: Vec<(String, View)> = dyn_data
+            .iter()
+            .map(|d| (d.id.clone(), dynamic_card(d, cover_h)))
+            .collect();
+        let grid_el = card_grid(cards, cols);
+        let footer = load_footer(dyn_loading, !dyn_has_more_val && dyn_loaded_val, {
+            let s = sender.clone();
+            move || {
+                let _ = s.send(UpMsg::LoadMoreDyn);
+            }
+        });
+        StackPanel::new()
+            .spacing(14.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .children((grid_el, footer))
+    };
+
+    // —— 历史 / 收藏 / 稍后（仅自己空间；渲染整段复用 me.rs 的 private_tabs）——
+    //
+    // `private_tabs` 就是 app.rs "我的"页那三个私密 Tab 的现有渲染函数（历史卡片网格
+    // + 进度条 + `fmt_view_time` 时间戳、收藏夹卡 folder_card + 展开区、稍后再看卡片），
+    // 这里**不重复实现卡片**，只把本组件自己拉到的数据与回调喂进去。它返回的
+    // `[历史, 收藏, 稍后]` 三项顺序固定，按当前 tab 取对应那一项渲染。
+    //
+    // 高度约束：返回的元素是普通 StackPanel/Grid（行高 Auto），与投稿/合集/动态
+    // 各 Tab 完全同构，坐落在同一个 `ScrollViewer`（`win.viewer`）里，不新起
+    // 不受约束的容器。
+    let me_body: View = if is_self && win.tab >= TAB_HISTORY && me_first_load {
+        // 首次加载：对应 Tab 的列表还是空的 → 先给居中转圈，避免把"还没有观看
+        // 记录"这种空态误显示在数据到达前（`private_tabs` 的空态文案假定数据已到）。
+        center_hint(
+            ProgressRing::new()
+                .is_active(true)
+                .is_indeterminate(true)
+                .width(40.0)
+                .height(40.0)
+                .into(),
+        )
+    } else if is_self && win.tab >= TAB_HISTORY {
+        // 卡片点击 → 打开播放窗口；hover 键与投稿 Tab 共用 bvid 键空间（同一时刻
+        // 只渲染一个 Tab，共用 `win.hover` / `UpMsg::SetHover` 不会互相干扰）。
+        let handlers = {
+            let cache = win.up_video_handlers.clone();
+            let s = sender.clone();
+            move |bvid: &str| up_video_handlers(&cache, &s, bvid)
+        };
+        let set_hover = {
+            let s = sender.clone();
+            move |h: Option<String>| {
+                let _ = s.send(UpMsg::SetHover(h));
+            }
+        };
+        let on_load_more = {
+            let s = sender.clone();
+            move || {
+                let _ = s.send(UpMsg::LoadMoreMeHistory);
+            }
+        };
+        let on_open_folder = {
+            let s = sender.clone();
+            move |id: u64, _title: String| {
+                let _ = s.send(UpMsg::ToggleFavFolder(id));
+            }
+        };
+        let tabs = crate::ui::me::private_tabs(
+            &me_history_data,
+            me_history_more,
+            on_load_more,
+            &me_folders_data,
+            &me_toview_data,
+            &me_err,
+            me_loading,
+            win.hover.clone(),
+            set_hover,
+            handlers,
+            on_open_folder,
+            cols,
+            cover_h,
+            win.fav_open_id,
+            &me_fav_videos,
+            win.fav_loading,
+        );
+        // private_tabs 的返回顺序固定为 [历史, 收藏, 稍后]，按当前 tab 取对应项。
+        tabs.into_iter()
+            .nth((win.tab - TAB_HISTORY) as usize)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| kit::caption("暂无内容").foreground(TEXT_SECONDARY).into())
+    } else {
+        View::empty()
+    };
+
+    // 退出登录后本组件不再是"自己的空间"（my_mid 缓存被清空）：历史/收藏/稍后
+    // 三个 Tab 连同其数据一并失效，回落到投稿；否则窗口会停在已不再显示的 Tab 上，
+    // 内容区空白。另一条路径（别的窗口退出登录）由下面的 `is_self` 回落兜住。
+    let tab_content: View = if is_self && (TAB_HISTORY..=TAB_TOVIEW).contains(&win.tab) {
+        me_body
+    } else {
+        match win.tab {
+            1 => collections_body,
+            2 => dynamics_body,
+            _ => uploads_body,
+        }
+    };
+
+    // ===== 根布局：头部固定（Auto 行）+ 内容区滚动（STAR 行）=====
+    let divider: View = Border::new()
+        .height(1.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .background(Color {
+            a: 28,
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+        })
+        .content(View::empty());
+    // 头部内边距由 `StackPanel::padding` 承担（旧 `vstack((..)).padding(20,14,20,14)`），
+    // 不再额外套一层 Border。
+    let head_inner: View = StackPanel::new()
+        .spacing(14.0)
+        .padding(Thickness::new(20.0, 14.0, 20.0, 14.0))
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .children((profile_row, divider, tab_bar));
+    let header: View = StackPanel::new()
+        .spacing(0.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .children((head_inner,));
+    // 内容区内边距同样由 `StackPanel::padding` 承担（旧
+    // `vstack((tab_content,)).padding(20,0,20,20)`）。
+    let list_content: View = StackPanel::new()
+        .padding(Thickness::new(20.0, 0.0, 20.0, 20.0))
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .children((tab_content,));
+
+    // 内容区滚动 + 无限滚动：恢复旧版「滚到底（提前 450px）按 Tab 触发下一页」。
+    // 旧版用 `ScrollViewer::on_view_changed`；新版改为 `ElementRef<ScrollViewer>` +
+    // `observe_scroll_offsets`，观察在 `use_effect(key, dep, setup)` 里注册（返回的
+    // `ElementObservation` 交给 cleanup 持有，卸载即退订）。
+    // dep 携带当前 Tab 与该 Tab 的闸门值：任一变化就重挂观察，闭包因此始终读到最新
+    // 状态——旧版是靠 `tab_dyn` / `coll_open_dyn` 等 Arc 镜像动态读来绕开"回调只注册
+    // 一次"的限制，新版依赖机制天然解决，那些 Arc 镜像不再需要。
+    let scroller = ScrollViewer::new()
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
+        .element_ref(&win.viewer)
+        .content(list_content);
+    {
+        let viewer = win.viewer.clone();
+        let sender = sender.clone();
+        let tab = win.tab;
+        let coll_open = coll_open_item.is_some();
+        let end = is_end_val;
+        let coll_end = coll_end_val;
+        let dyn_has_more = dyn_has_more_val;
+        // 历史 Tab 的翻页闸门：还有下一页且当前没有在飞请求（同一观察同时服务
+        // 6 个 Tab，各自按 tab 分支取自己的闸门）。
+        let me_more = is_self && me_history_more;
+        cx.use_effect(
+            "up-scroll-paging",
+            (
+                tab,
+                coll_open,
+                end,
+                coll_end,
+                dyn_has_more,
+                loading,
+                coll_loading,
+                dyn_loading,
+                me_more,
+                me_loading,
+            ),
+            move || {
+                let observation = viewer.observe_scroll_offsets(move |offsets: ScrollOffsets| {
+                    // 旧判据 `offset + 450 >= scrollable`（`scrollable` 是
+                    // ScrollableHeight = extent - viewport）的等价写法：
+                    // ScrollOffsets 给的是 extent_height / viewport_height。
+                    let scrollable = offsets.extent_height - offsets.viewport_height;
+                    if scrollable <= 0.0 || offsets.vertical + 450.0 < scrollable {
+                        return;
+                    }
+                    let msg = match tab {
+                        0 if !end => UpMsg::LoadMoreUp,
+                        1 if coll_open && !coll_end => UpMsg::LoadMoreColl,
+                        2 if dyn_has_more => UpMsg::LoadMoreDyn,
+                        TAB_HISTORY if me_more => UpMsg::LoadMoreMeHistory,
+                        _ => return,
+                    };
+                    let _ = sender.send(msg);
+                });
+                Some(Box::new(move || drop(observation)))
+            },
+        );
+    }
+
+    Grid::new()
+        .rows([GridLength::Auto, GridLength::STAR])
+        .columns([GridLength::STAR])
+        .children((
+            Border::new().grid_row(0).grid_column(0).content(header),
+            Border::new()
+                .grid_row(1)
+                .grid_column(0)
+                .content(scroller),
+        ))
+}
+
+// ===================== 小组件 =====================
+
+/// 居中提示容器（加载/空态）
+fn center_hint(inner: View) -> View {
+    StackPanel::new()
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((inner,))
+}
+
+/// 错误框（错误信息 + 重试）
+fn error_box(e: &str, on_retry: impl Fn() + 'static) -> View {
+    StackPanel::new()
+        .spacing(12.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((
+            kit::text_block("加载失败")
+                .font_size(18.0)
+                .font_weight(FontWeight::BOLD),
+            kit::text_block(e)
+                .foreground(TEXT_SECONDARY)
+                .text_wrapping(TextWrapping::Wrap),
+            Button::new().on_click(on_retry).content("重试"),
+        ))
+}
+
+/// 卡片网格：按 cols 列排布（显式 grid_row/grid_column，防全部重叠）。
+///
+/// ⚠️ 迁移：新版 `children()` 只接受静态形状，动态集合一律 `keyed_children`；
+/// 卡片自带稳定 key（bvid / `coll-{id}` / 动态 id），由调用方以 `(key, View)`
+/// 传入，reconciler 按 key 复用 native 控件（分页追加/排序重排时不再整片
+/// remount 重新解码封面）。
+fn card_grid(cards: Vec<(String, View)>, cols: usize) -> View {
+    let rows = cards.len().div_ceil(cols);
+    let placed = cards.into_iter().enumerate().map(|(i, (key, card))| {
+        (
+            key,
+            Border::new()
+                .grid_row((i / cols) as i32)
+                .grid_column((i % cols) as i32)
+                .content(card),
+        )
+    });
+    Grid::new()
+        .columns(std::iter::repeat_n(GridLength::STAR, cols))
+        .rows(std::iter::repeat_n(GridLength::Auto, rows.max(1)))
+        .column_spacing(16.0)
+        .row_spacing(16.0)
+        .keyed_children(placed)
+}
+
+/// 列表底部状态行（加载中 / 已到底 / 手动「加载更多」；保持存在防布局跳变）。
+///
+/// 翻页主路径是滚动触底自动加载（见 [`up_space_view`] 的 `observe_scroll_offsets`
+/// 注册）与 [`dynamic_comments_view`] 的同款注册；此处的按钮是显式兜底入口
+/// （内容不足一屏、无滚动条时仍可翻页），`on_more` 由调用方以对应 Tab 的
+/// `UpMsg::LoadMore*` / `DynCmtMsg::LoadMore` 入队。
+fn load_footer(loading: bool, is_end: bool, on_more: impl Fn() + Clone + 'static) -> View {
+    let inner: View = if loading {
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(6.0)
+            .children((
+                ProgressRing::new()
+                    .is_active(true)
+                    .is_indeterminate(true)
+                    .width(12.0)
+                    .height(12.0),
+                kit::caption("加载中…").foreground(TEXT_SECONDARY),
+            ))
+            .into()
+    } else if is_end {
+        kit::caption("· 已到底 ·").foreground(TEXT_SECONDARY).into()
+    } else {
+        Button::new()
+            .on_click(move || on_more())
+            .content("加载更多")
+    };
+    Border::new()
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .padding(4.0)
+        .content(inner)
+}
+
+/// Tab 胶囊（下划线风格，均分宽度）
+fn tab_chip(label: String, idx: u8, selected: bool, sender: &LocalSender<UpMsg>) -> View {
+    let s = sender.clone();
+    let col: View = StackPanel::new()
+        .spacing(4.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .children((
+            kit::text_block(label)
                 .font_size(14.0)
                 .foreground(if selected { BILI_PINK() } else { TEXT_SECONDARY })
                 .horizontal_alignment(HorizontalAlignment::Center),
-            border(Element::Empty)
+            Border::new()
                 .height(2.0)
                 .corner_radius(1.0)
                 .width(36.0)
@@ -716,435 +1657,68 @@ pub fn up_space_view(
                         g: 0,
                         b: 0,
                     }
-                }),
-        ))
-        .spacing(4.0)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .into();
-        border(col)
-            .vertical_alignment(VerticalAlignment::Stretch)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .on_tapped({
-                let set_tab = tab.1.clone();
-                move || set_tab.call(idx)
-            })
-            .into()
-    };
-    let mut tab_chips: Vec<Element> = vec![
-        tab_chip("投稿".to_string(), 0, tab.0 == 0),
-        tab_chip("合集".to_string(), 1, tab.0 == 1),
-        tab_chip("动态".to_string(), 2, tab.0 == 2),
-    ];
-    for (i, (label, _)) in extra_tabs.iter().enumerate() {
-        tab_chips.push(tab_chip(label.clone(), (3 + i) as u8, tab.0 == (3 + i) as u8));
-    }
-    let n_tabs = tab_chips.len();
-    let placed_tabs: Vec<Element> = tab_chips
-        .drain(..)
-        .enumerate()
-        .map(|(i, el)| {
-            border(el)
-                .grid_column(i as i32)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into()
-        })
-        .collect();
-    let tab_bar: Element = grid(placed_tabs)
-        .columns(std::iter::repeat_n(GridLength::STAR, n_tabs))
-        .into();
-
-    // ===== Tab 内容 =====
-    // —— 投稿 ——
-    let uploads_body: Element = if loading && videos_data.is_empty() {
-        center_hint(ProgressRing::indeterminate().width(40.0).height(40.0).into())
-    } else if let Some(e) = err.as_ref() {
-        error_box(e, {
-            let set = load_req.1.clone();
-            move || set.call(load_req.0 + 1)
-        })
-    } else if videos_data.is_empty() {
-        center_hint(caption("TA 还没有投稿视频").foreground(TEXT_SECONDARY).into())
-    } else {
-        let sort_chip = |label: &str, idx: u8| -> Element {
-            border(
-                text_block(label)
-                    .font_size(12.5)
-                    .foreground(if up_sort.0 == idx { BILI_PINK() } else { TEXT_SECONDARY }),
-            )
-            .padding(Thickness {
-                left: 8.0,
-                top: 4.0,
-                right: 8.0,
-                bottom: 4.0,
-            })
-            .corner_radius(6.0)
-            .background(if up_sort.0 == idx {
-                Color {
-                    a: 40,
-                    r: 0xFB,
-                    g: 0x72,
-                    b: 0x99,
-                }
-            } else {
-                Color {
-                    a: 0,
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                }
-            })
-            .on_tapped({
-                let set_sort = up_sort.1.clone();
-                let videos_reset = videos.borrow().clone();
-                let page_reset = page.borrow().clone();
-                let total_reset = total.borrow().clone();
-                let end_reset = is_end.borrow().clone();
-                let set_more = more_req.1.clone();
-                move || {
-                    if up_sort.0 == idx {
-                        return;
-                    }
-                    *videos_reset.lock().unwrap() = Vec::new();
-                    *page_reset.lock().unwrap() = 1;
-                    *total_reset.lock().unwrap() = 0;
-                    end_reset.store(false, Ordering::Relaxed);
-                    set_more.call(0);
-                    set_sort.call(idx);
-                }
-            })
-            .into()
-        };
-        let section: Element = grid((
-            text_block(if total_val > 0 {
-                format!("共{}视频", crate::model::fmt_count(total_val))
-            } else {
-                "投稿".to_string()
-            })
-            .font_size(15.0)
-            .bold()
-            .foreground(TEXT_PRIMARY)
-            .vertical_alignment(VerticalAlignment::Center)
-            .grid_column(0),
-            hstack((sort_chip("最新发布", 0), sort_chip("最多播放", 1)))
-                .spacing(6.0)
-                .horizontal_alignment(HorizontalAlignment::Right)
-                .grid_column(1),
-        ))
-        .columns([GridLength::STAR, GridLength::Auto])
-        .into();
-        let cards: Vec<Element> = videos_data
-            .iter()
-            .map(|v| {
-                up_video_card(
-                    v,
-                    cover_h,
-                    hover.0.as_deref() == Some(v.bvid.as_str()),
-                    video_handlers(&v.bvid),
-                )
-            })
-            .collect();
-        let grid_el = card_grid(cards, cols);
-        let footer = load_footer(loading, is_end_val);
-        vstack((section, grid_el, footer))
-            .spacing(14.0)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .into()
-    };
-
-    // —— 合集 ——
-    let collections_body: Element = if let Some(opened) = &coll_open_item {
-        let back = border(
-            text_block("‹ 返回合集列表")
-                .font_size(13.0)
-                .foreground(TEXT_PRIMARY),
-        )
-        .background(CARD_BG)
-        .border_brush(CARD_BORDER)
-        .border_thickness(Thickness::uniform(1.0))
-        .corner_radius(6.0)
-        .padding(Thickness {
-            left: 10.0,
-            top: 6.0,
-            right: 10.0,
-            bottom: 6.0,
-        })
-        .on_tapped({
-            let set_open = coll_open.1.clone();
-            move || set_open.call(None)
-        });
-        let title: Element = hstack((
-            back,
-            text_block(format!(
-                "{} · {} 个视频",
-                opened.name,
-                crate::model::fmt_count(coll_total_val.max(opened.total))
-            ))
-            .font_size(16.0)
-            .bold()
-            .foreground(TEXT_PRIMARY),
-        ))
-        .spacing(12.0)
-        .into();
-        let body: Element = if coll_loading && coll_videos_data.is_empty() {
-            center_hint(ProgressRing::indeterminate().width(40.0).height(40.0).into())
-        } else if coll_videos_data.is_empty() {
-            center_hint(caption("合集中暂无视频").foreground(TEXT_SECONDARY).into())
-        } else {
-            let cards: Vec<Element> = coll_videos_data
-                .iter()
-                .map(|v| {
-                    up_video_card(
-                        v,
-                        cover_h,
-                        coll_hover.0.as_deref() == Some(v.bvid.as_str()),
-                        video_handlers(&v.bvid),
-                    )
                 })
-                .collect();
-            let grid_el = card_grid(cards, cols);
-            let footer = load_footer(coll_loading, coll_end_val);
-            vstack((grid_el, footer))
-                .spacing(14.0)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into()
-        };
-        vstack((title, body))
-            .spacing(14.0)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .into()
-    } else if let Some(list) = coll_data.as_ref() {
-        if list.is_empty() {
-            center_hint(caption("TA 还没有创建合集").foreground(TEXT_SECONDARY).into())
-        } else {
-            let cards: Vec<Element> = list
-                .iter()
-                .map(|c| {
-                    collection_card(
-                        c,
-                        cover_h,
-                        coll_hover.0.as_deref() == Some(&format!("coll-{}", c.id)),
-                        // 直接把 setter（SetState）传进自由函数，由它按 key 缓存
-                        // 逐卡 Callback；这里每次渲染多构造两个 setter clone，开销
-                        // 可忽略（真正的重活是逐卡 Callback 构建，已在缓存里）。
-                        coll_card_handlers(&coll_cache, coll_open.1.clone(), coll_hover.1.clone(), c),
-                    )
-                })
-                .collect();
-            let grid_el = card_grid(cards, cols);
-            vstack((grid_el,))
-                .spacing(14.0)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into()
-        }
-    } else if coll_loading {
-        center_hint(ProgressRing::indeterminate().width(40.0).height(40.0).into())
-    } else {
-        center_hint(caption("上滑加载合集…").foreground(TEXT_SECONDARY).into())
-    };
-
-    // —— 动态（PiliPlus 同款多列网格）——
-    let dynamics_body: Element = if !dyn_loaded_val && dyn_loading {
-        center_hint(ProgressRing::indeterminate().width(40.0).height(40.0).into())
-    } else if dyn_data.is_empty() {
-        center_hint(
-            caption(if dyn_loaded_val {
-                "TA 还没有发布动态"
-            } else {
-                "上滑加载动态…"
-            })
-            .foreground(TEXT_SECONDARY)
-            .into(),
-        )
-    } else {
-        let mut cards: Vec<Element> = dyn_data
-            .iter()
-            .map(|d| dynamic_card(d, cover_h))
-            .collect();
-        cards.push(load_footer(dyn_loading, !dyn_has_more_val && dyn_loaded_val));
-        card_grid(cards, cols)
-    };
-
-    let tab_content: Element = match tab.0 {
-        1 => collections_body,
-        2 => dynamics_body,
-        n if n >= 3 => extra_tabs
-            .get((n - 3) as usize)
-            .map(|(_, el)| el.clone())
-            .unwrap_or(Element::Empty),
-        _ => uploads_body,
-    };
-
-    // ===== 根布局：头部固定（Auto 行）+ 内容区滚动（STAR 行）=====
-    let divider: Element = border(Element::Empty)
-        .height(1.0)
+                .content(View::empty()),
+        ));
+    Border::new()
+        .vertical_alignment(VerticalAlignment::Stretch)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .background(Color {
-            a: 28,
-            r: 0xFF,
-            g: 0xFF,
-            b: 0xFF,
+        // `on_tapped`（Tapped 路由事件）：按下与抬起都在本元素内才算点击，
+        // 拖动后抬起不触发（旧版同款语义）。
+        .on_tapped(move || {
+            let _ = s.send(UpMsg::SetTab(idx));
         })
-        .into();
-    let head_inner: Element = vstack((profile_row, divider, tab_bar))
-        .spacing(14.0)
-        .padding(Thickness {
-            left: 20.0,
-            top: 14.0,
-            right: 20.0,
-            bottom: 14.0,
-        })
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .into();
-    let header: Element = vstack((head_inner,))
-        .spacing(0.0)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .into();
-    let list_content: Element = vstack((tab_content,))
-        .padding(Thickness {
-            left: 20.0,
-            top: 0.0,
-            right: 20.0,
-            bottom: 20.0,
-        })
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .into();
-
-    // 无限滚动：滚到底（提前 450px）→ 按 Tab 触发对应加载
-    // ⚠️ on_view_changed 闭包只在首次挂载注册一次：计数/标记全部 Arc 动态读
-    let scroller =
-        scroll_viewer(list_content).vertical_scroll_bar_visibility(ScrollBarVisibility::Visible);
-    let scroller = {
-        let set_more = more_req.1.clone();
-        let more_seq_a = more_seq.borrow().clone();
-        let end = is_end.borrow().clone();
-        let set_coll_more = coll_more_req.1.clone();
-        let coll_more_seq_a = coll_more_seq.borrow().clone();
-        let coll_end = coll_end.borrow().clone();
-        let coll_open_dyn_a = coll_open_dyn.borrow().clone();
-        let set_dyn_more = dyn_more_req.1.clone();
-        let dyn_more_seq_a = dyn_more_seq.borrow().clone();
-        let dyn_has_more = dyn_has_more.borrow().clone();
-        // ⚠️ on_view_changed 只在首次挂载注册：tab 用 Arc 镜像动态读，
-        // 快照会让切 Tab 后滚动仍走旧 Tab 分支（无限滚动失效根因）
-        let tab_dyn_a = tab_dyn.borrow().clone();
-        scroller.on_view_changed(move |offset, scrollable| {
-            if scrollable <= 0.0 || offset + 450.0 < scrollable {
-                return;
-            }
-            match tab_dyn_a.load(Ordering::Relaxed) {
-                0 => {
-                    if !end.load(Ordering::Relaxed) {
-                        set_more.call(more_seq_a.fetch_add(1, Ordering::Relaxed) as u32 + 1);
-                    }
-                }
-                1 => {
-                    if coll_open_dyn_a.load(Ordering::Relaxed)
-                        && !coll_end.load(Ordering::Relaxed)
-                    {
-                        set_coll_more
-                            .call(coll_more_seq_a.fetch_add(1, Ordering::Relaxed) as u32 + 1);
-                    }
-                }
-                _ => {
-                    if dyn_has_more.load(Ordering::Relaxed) {
-                        set_dyn_more
-                            .call(dyn_more_seq_a.fetch_add(1, Ordering::Relaxed) as u32 + 1);
-                    }
-                }
-            }
-        })
-    };
-    grid((
-        border(header).grid_row(0).grid_column(0),
-        border(scroller).grid_row(1).grid_column(0),
-    ))
-    .rows([GridLength::Auto, GridLength::STAR])
-    .columns([GridLength::STAR])
-    .into()
+        .content(col)
 }
 
-// ===================== 小组件 =====================
-
-/// 居中提示容器（加载/空态）
-fn center_hint(inner: Element) -> Element {
-    vstack((inner,))
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center)
-        .into()
-}
-
-/// 错误框（错误信息 + 重试）
-fn error_box(e: &str, on_retry: impl Fn() + 'static) -> Element {
-    vstack((
-        text_block("加载失败").font_size(18.0).bold(),
-        text_block(e).foreground(TEXT_SECONDARY).wrap(),
-        button("重试").on_click(on_retry),
-    ))
-    .spacing(12.0)
-    .horizontal_alignment(HorizontalAlignment::Center)
-    .vertical_alignment(VerticalAlignment::Center)
-    .into()
-}
-
-/// 卡片网格：按 cols 列排布（显式 grid_row/grid_column，防全部重叠）
-fn card_grid(cards: Vec<Element>, cols: usize) -> Element {
-    let rows = cards.len().div_ceil(cols);
-    let children: Vec<Element> = cards
-        .into_iter()
-        .enumerate()
-        .map(|(i, card)| {
-            border(card)
-                .grid_row((i / cols) as i32)
-                .grid_column((i % cols) as i32)
-                .into()
-        })
-        .collect();
-    grid(children)
-        .columns(std::iter::repeat_n(GridLength::STAR, cols))
-        .rows(std::iter::repeat_n(GridLength::Auto, rows.max(1)))
-        .column_spacing(16.0)
-        .row_spacing(16.0)
-        .into()
-}
-
-/// 列表底部状态行（加载中 / 已到底；保持存在防布局跳变）
-fn load_footer(loading: bool, is_end: bool) -> Element {
-    let inner: Element = if loading {
-        hstack((
-            ProgressRing::indeterminate().width(12.0).height(12.0),
-            caption("加载中…").foreground(TEXT_SECONDARY),
-        ))
-        .spacing(6.0)
-        .into()
-    } else if is_end {
-        caption("· 已到底 ·").foreground(TEXT_SECONDARY).into()
-    } else {
-        caption("下滑自动加载").foreground(TEXT_SECONDARY).into()
-    };
-    border(inner)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .padding(4.0)
-        .into()
-}
-
-/// 合集卡片：封面 16:10 + 名称（2行截断）+ 视频数；点击进入合集
-/// 合集/系列卡片（📁 + 标题 + 数量；点击展开该合集视频列表）。
+/// 投稿视频卡片回调构造（按 bvid 缓存复用）。
 ///
-/// 同 `up_video_card`：事件回调由调用方按 `coll-{id}` 缓存为稳定 `Callback`，
-/// 并 `.with_key` 按集合 id 复用 native 控件（hover 高亮靠 `hovered` 参数，
-/// 该参数是调用方用稳定键比较得出的 bool，不依赖列表位置）。
-/// 合集卡片回调构造（自由函数版，避免闭包在 FnMut map 中被按值移出）。
-/// 按 `coll-{id}` 缓存：首次遇到某合集时构建四个稳定 `Callback`（tapped 展开
-/// 该合集、enter/exit 写 `coll_hover` 稳定键），之后复用同一 Arc（Callback 的
-/// PartialEq = Arc::ptr_eq）→ 未变化的合集卡命中 `can_skip_update`。`cache` 是
-/// `Arc<Mutex<HashMap>>`，`open_set`/`hover_set` 是两个 hook setter（已 Clone，
-/// 各自被移入对应 `Callback`）。
+/// 首次遇到某 bvid 时构建三个稳定 `Callback`（tapped 打开播放窗口、enter/exit
+/// 写 `hover`），之后复用同一 Arc（Callback 的 PartialEq = Arc::ptr_eq）→ 未变化
+/// 的卡片命中 `can_skip_update`。`cache` 是 `Arc<Mutex<HashMap>>`；hover 变更改由
+/// `sender.send(UpMsg::SetHover(..))` 排队（原 SetState setter）。
+fn up_video_handlers(
+    cache: &Arc<Mutex<std::collections::HashMap<String, crate::ui::home::CardHandlers>>>,
+    sender: &LocalSender<UpMsg>,
+    bvid: &str,
+) -> crate::ui::home::CardHandlers {
+    let mut m = cache.lock().unwrap();
+    // 死键清理：投稿列表随分页/排序切换不断累积 bvid，只增不减即泄漏。超阈值
+    // 整体清空（最多重建一屏回调），代价远低于维护 LRU，也避免在渲染路径上反复
+    // 收集活跃键集合（首页那套精细清理是必要的，因为首页卡片常驻）。
+    if m.len() > 600 {
+        m.clear();
+    }
+    if let Some(h) = m.get(bvid) {
+        return h.clone();
+    }
+    let id = bvid.to_string();
+    // 每个闭包各 clone 一份 bvid 再移入：直接移入 `id` 会让后续 `entered` 闭包
+    // 无 `id` 可用（Fn 闭包不能把捕获值按值吃掉）。
+    let id_tap = id.clone();
+    let tapped = Callback::<()>::new(move |()| request_player(id_tap.clone()));
+    let hset = sender.clone();
+    let id_enter = id.clone();
+    let entered = Callback::<PointerEventInfo>::new(move |_| {
+        let _ = hset.send(UpMsg::SetHover(Some(id_enter.clone())));
+    });
+    let hset = sender.clone();
+    let exited = Callback::<()>::new(move |()| {
+        let _ = hset.send(UpMsg::SetHover(None));
+    });
+    let h = (tapped, entered, exited);
+    m.insert(bvid.to_string(), h.clone());
+    h
+}
+
+/// 合集卡片回调构造（按 `coll-{id}` 缓存复用）。
+///
+/// 首次遇到某合集时构建三个稳定 `Callback`（tapped 展开该合集、enter/exit 写
+/// `coll_hover` 稳定键），之后复用同一 Arc（Callback 的 PartialEq = Arc::ptr_eq）
+/// → 未变化的合集卡命中 `can_skip_update`。
 fn coll_card_handlers(
     cache: &Arc<Mutex<std::collections::HashMap<String, crate::ui::home::CardHandlers>>>,
-    // 直接收 `SetState` setter（它有固有的 `.call` 方法，稳定可用）；不要用
-    // 通用 `impl Fn` 参数——`SetState` 不实现 `Fn` trait，写 `impl Fn` 会拒收。
-    open_set: windows_reactor::SetState<Option<UpCollection>>,
-    hover_set: windows_reactor::SetState<Option<String>>,
+    sender: &LocalSender<UpMsg>,
     c: &UpCollection,
 ) -> crate::ui::home::CardHandlers {
     let mut m = cache.lock().unwrap();
@@ -1155,104 +1729,232 @@ fn coll_card_handlers(
     if let Some(h) = m.get(&key) {
         return h.clone();
     }
+    // Callback 是 Fn，必须 clone 而非把捕获值按值移入（否则退化为 FnOnce）。
+    let s1 = sender.clone();
     let cobj = c.clone();
-    // 每张合集卡各 clone 一份 UpCollection 供 tapped 打开（Callback 是 Fn，必须
-    // clone 而非把捕获值按值移入，否则退化为 FnOnce 无法被 reconciler 复用）。
-    let tapped = Callback::<()>::new(move |()| open_set.call(Some(cobj.clone())));
-    let hset = hover_set.clone();
-    let entered_key = key.clone();
-    let entered = Callback::<PointerEventInfo>::new(move |_| hset.call(Some(entered_key.clone())));
-    let hset = hover_set.clone();
-    let exited = Callback::<()>::new(move |()| hset.call(None));
+    let tapped = Callback::<()>::new(move |()| {
+        let _ = s1.send(UpMsg::OpenCollection(cobj.clone()));
+    });
+    let s2 = sender.clone();
+    let key2 = key.clone();
+    let entered = Callback::<PointerEventInfo>::new(move |_| {
+        let _ = s2.send(UpMsg::SetCollHover(Some(key2.clone())));
+    });
+    let s3 = sender.clone();
+    let exited = Callback::<()>::new(move |()| {
+        let _ = s3.send(UpMsg::SetCollHover(None));
+    });
     let h = (tapped, entered, exited);
     m.insert(key, h.clone());
     h
 }
 
+/// 合集/系列卡片（📁 封面 + 名称（2行截断）+ 视频数；点击展开该合集视频列表）。
+///
+/// 事件回调由调用方按 `coll-{id}` 缓存为稳定 `Callback`；hover 高亮靠 `hovered`
+/// 参数（调用方用稳定键比较得出，不依赖列表位置）；稳定 key 由 `card_grid` 的
+/// `keyed_children` 提供（新版无 `.with_key`）。
 fn collection_card(
     c: &UpCollection,
     cover_h: f64,
     hovered: bool,
     handlers: crate::ui::home::CardHandlers,
-) -> Element {
+) -> View {
     let cover_uri = crate::img_cache::display_uri(&c.cover);
-    let cover: Element = grid((
-        border(Element::Empty)
-            .background(Color {
-                a: 255,
-                r: 0x1F,
-                g: 0x1F,
-                b: 0x24,
-            })
-            .height(cover_h)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
-        Image::new_with_uri(cover_uri)
-            .decode_width(320)
-            .stretch(Stretch::UniformToFill)
-            .height(cover_h)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
-        border(
-            caption(format!("{} 个", crate::model::fmt_count(c.total)))
-                .foreground(Color {
+    let cover: View = Grid::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .children((
+            Border::new()
+                .background(Color {
                     a: 255,
-                    r: 0xFF,
-                    g: 0xFF,
-                    b: 0xFF,
-                }),
+                    r: 0x1F,
+                    g: 0x1F,
+                    b: 0x24,
+                })
+                .height(cover_h)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .content(View::empty()),
+            // `source` 返回 Result（URI 校验）：失败退化为灰底占位；`decode_width(320)`
+            // 限制解码宽度（卡片宽约 260px），避免按原始分辨率整图解码。
+            Image::new()
+                .source(cover_uri)
+                .unwrap_or_else(|_| Image::new())
+                .decode_width(320)
+                .stretch(Stretch::UniformToFill)
+                .height(cover_h)
+                .horizontal_alignment(HorizontalAlignment::Stretch),
+            Border::new()
+                .background(Color {
+                    a: 150,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                })
+                .corner_radius(4.0)
+                .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
+                .margin(6.0)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Bottom)
+                .content(
+                    kit::caption(format!("{} 个", crate::model::fmt_count(c.total))).foreground(
+                        Color {
+                            a: 255,
+                            r: 0xFF,
+                            g: 0xFF,
+                            b: 0xFF,
+                        },
+                    ),
+                ),
+        ));
+    let (tapped, entered, exited) = handlers;
+    Border::new()
+        .corner_radius(10.0)
+        .background(CARD_BG)
+        .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
+        .border_thickness(Thickness::uniform(1.0))
+        // `on_tapped`（Tapped 路由事件）承接缓存的 `Callback<()>`。
+        // `on_pointer_exited` 的载荷是 `PointerEventInfo`，而缓存的 handler 第三项是
+        // `Callback<()>`（形状与首页共用的 `CardHandlers` 一致），故用一个转发闭包
+        // 转成无参调用——该闭包每次渲染重建，这一项因此不参与 `can_skip_update`。
+        .on_tapped(move || {
+            tapped.call(());
+        })
+        .on_pointer_entered(entered)
+        .on_pointer_exited(move |_info: PointerEventInfo| {
+            exited.call(());
+        })
+        .content(
+            // 卡片内边距由 `StackPanel::padding` 承担（旧
+            // `vstack((..)).spacing(8.0).padding(12.0)`），不再额外套一层 Border。
+            StackPanel::new().spacing(8.0).padding(12.0).children((
+                Border::new().corner_radius(8.0).content(cover),
+                kit::text_block(&c.name)
+                    .font_size(14.0)
+                    .font_weight(FontWeight::BOLD)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .max_lines(2)
+                    .text_trimming(TextTrimming::CharacterEllipsis)
+                    .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
+                kit::caption(format!(
+                    "{} · {}个视频",
+                    if c.is_season { "合集" } else { "系列" },
+                    crate::model::fmt_count(c.total)
+                ))
+                .foreground(TEXT_SECONDARY),
+            )),
         )
-        .background(Color {
-            a: 150,
-            r: 0,
-            g: 0,
-            b: 0,
+}
+
+/// UP 主投稿视频卡片（封面 + 时长角标 + 标题 + 播放量/发布时间；点击打开播放）。
+///
+/// `handlers` 由调用方按 bvid 缓存为稳定 `Callback`：重渲染时未变化的卡片命中
+/// `can_skip_update`，跳过 diff 与事件重挂。稳定 key（bvid）由 `card_grid` 的
+/// `keyed_children` 提供（新版无 `.with_key`）。
+fn up_video_card(
+    v: &UpVideoItem,
+    cover_h: f64,
+    hovered: bool,
+    handlers: crate::ui::home::CardHandlers,
+) -> View {
+    let white = Color {
+        a: 255,
+        r: 0xFF,
+        g: 0xFF,
+        b: 0xFF,
+    };
+    let cover_uri = crate::img_cache::display_uri(&v.cover);
+    let cover: View = Grid::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .children((
+            Border::new()
+                .background(Color {
+                    a: 255,
+                    r: 0x1F,
+                    g: 0x1F,
+                    b: 0x24,
+                })
+                .height(cover_h)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .content(View::empty()),
+            Image::new()
+                .source(cover_uri)
+                .unwrap_or_else(|_| Image::new())
+                .decode_width(320)
+                .stretch(Stretch::UniformToFill)
+                .height(cover_h)
+                .horizontal_alignment(HorizontalAlignment::Stretch),
+            // 时长角标（右下角，黑色半透明）
+            Border::new()
+                .background(Color {
+                    a: 150,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                })
+                .corner_radius(4.0)
+                .padding(4.0)
+                .margin(6.0)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Bottom)
+                .content(kit::text_block(&v.length).font_size(11.0).foreground(white)),
+        ));
+    let cover = Border::new().corner_radius(8.0).content(cover);
+    let meta = if v.created > 0 {
+        format!(
+            "{}播放 · {}",
+            crate::model::fmt_count(v.play),
+            fmt_pub_relative(v.created)
+        )
+    } else {
+        format!("{}播放", crate::model::fmt_count(v.play))
+    };
+    let (tapped, entered, exited) = handlers;
+    Border::new()
+        .corner_radius(10.0)
+        .background(CARD_BG)
+        .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
+        .border_thickness(Thickness::uniform(1.0))
+        // `on_tapped`（Tapped 路由事件）承接缓存的 `Callback<()>`；`on_pointer_exited`
+        // 带 `PointerEventInfo` 载荷，用转发闭包转成无参调用（同 `collection_card`）。
+        .on_tapped(move || {
+            tapped.call(());
         })
-        .corner_radius(4.0)
-        .padding(Thickness {
-            left: 6.0,
-            top: 3.0,
-            right: 6.0,
-            bottom: 3.0,
+        .on_pointer_entered(entered)
+        .on_pointer_exited(move |_info: PointerEventInfo| {
+            exited.call(());
         })
-        .margin(6.0)
-        .horizontal_alignment(HorizontalAlignment::Right)
-        .vertical_alignment(VerticalAlignment::Bottom),
-    ))
-    .horizontal_alignment(HorizontalAlignment::Stretch)
-    .into();
-    border(
-        vstack((
-            border(cover).corner_radius(8.0),
-            text_block(&c.name)
-                .font_size(14.0)
-                .bold()
-                .wrap()
-                .max_lines(2)
-                .text_trimming(TextTrimming::CharacterEllipsis)
-                .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
-            caption(format!(
-                "{} · {}个视频",
-                if c.is_season { "合集" } else { "系列" },
-                crate::model::fmt_count(c.total)
-            ))
-            .foreground(TEXT_SECONDARY),
-        ))
-        .spacing(8.0)
-        .padding(12.0),
-    )
-    .corner_radius(10.0)
-    .background(CARD_BG)
-    .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
-    .border_thickness(Thickness::uniform(1.0))
-    .on_tapped(handlers.0)
-    .on_pointer_entered(handlers.1)
-    .on_pointer_exited(handlers.2)
-    .with_key(format!("coll-{}", c.id))
-    .into()
+        .content(
+            // 内边距由 `StackPanel::padding` 承担（旧 `vstack((..)).padding(12.0)`）。
+            StackPanel::new().spacing(10.0).padding(12.0).children((
+                cover,
+                // 文本区：固定高容器（等高化）
+                StackPanel::new()
+                    .spacing(6.0)
+                    .height(76.0)
+                    .vertical_alignment(VerticalAlignment::Top)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .children((
+                        kit::text_block(&v.title)
+                            .font_size(15.0)
+                            .font_weight(FontWeight::BOLD)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .max_lines(2)
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
+                        kit::text_block(meta)
+                            .font_size(12.0)
+                            .foreground(TEXT_SECONDARY)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .max_lines(1)
+                            .text_trimming(TextTrimming::CharacterEllipsis),
+                    )),
+            )),
+        )
 }
 
 /// 动态卡片（PiliPlus 同款网格卡片）：头部（头像+昵称+时间·动作）→ 大封面
 /// （时长/播放/弹幕叠加）→ 正文 → 配图 → 转发摘要 → 操作行（评论可点）。
-fn dynamic_card(d: &UpDynamic, cover_h: f64) -> Element {
+fn dynamic_card(d: &UpDynamic, cover_h: f64) -> View {
     let white = Color {
         a: 255,
         r: 0xFF,
@@ -1265,315 +1967,245 @@ fn dynamic_card(d: &UpDynamic, cover_h: f64) -> Element {
         "转发" => "转发了动态",
         _ => "发布了动态",
     };
-    let mut rows: Vec<Element> = vec![
-        hstack((
-            border(
-                Image::new_with_uri(crate::img_cache::display_uri(&d.avatar))
-                    .decode_width(72)
-                    .stretch(Stretch::UniformToFill)
-                    .width(36.0)
-                    .height(36.0),
-            )
-            .corner_radius(18.0),
-            vstack((
-                text_block(&d.uname)
-                    .font_size(13.0)
-                    .bold()
-                    .foreground(TEXT_PRIMARY),
-                caption(format!("{} {action}", d.pub_time)).foreground(TEXT_SECONDARY),
+    // ⚠️ 迁移：旧 `vstack(Vec<Element>)`（动态行数）→ keyed_children（顺序固定，
+    // key 用行名）；stable key（动态 id）由 card_grid 提供。
+    let mut rows: Vec<(String, View)> = vec![(
+        "head".to_string(),
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .children((
+                Border::new().corner_radius(18.0).content(
+                    Image::new()
+                        .source(crate::img_cache::display_uri(&d.avatar))
+                        .unwrap_or_else(|_| Image::new())
+                        // 头像显示 36px：只解码 72px（2x 余量），避免整图解码
+                        .decode_width(72)
+                        .stretch(Stretch::UniformToFill)
+                        .width(36.0)
+                        .height(36.0),
+                ),
+                StackPanel::new().spacing(1.0).children((
+                    kit::text_block(&d.uname)
+                        .font_size(13.0)
+                        .font_weight(FontWeight::BOLD)
+                        .foreground(TEXT_PRIMARY),
+                    kit::caption(format!("{} {action}", d.pub_time)).foreground(TEXT_SECONDARY),
+                )),
             ))
-            .spacing(1.0),
-        ))
-        .spacing(8.0)
-        .into(),
-    ];
+            .into(),
+    )];
     if !d.text.is_empty() {
-        rows.push(
-            text_block(&d.text)
+        rows.push((
+            "text".to_string(),
+            kit::text_block(&d.text)
                 .font_size(13.5)
-                .wrap()
+                .text_wrapping(TextWrapping::Wrap)
                 .max_lines(3)
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .foreground(TEXT_PRIMARY)
                 .into(),
-        );
+        ));
     }
     // 视频动态：大封面 + 信息条 + 标题（点击播放）
     if let Some(v) = &d.video {
         let cover_uri = crate::img_cache::display_uri(&v.cover);
-        let cover: Element = grid((
-            border(Element::Empty)
-                .background(Color {
-                    a: 255,
-                    r: 0x1F,
-                    g: 0x1F,
-                    b: 0x24,
-                })
-                .horizontal_alignment(HorizontalAlignment::Stretch),
-            Image::new_with_uri(cover_uri)
-                .decode_width(640)
-                .stretch(Stretch::UniformToFill)
-                .horizontal_alignment(HorizontalAlignment::Stretch),
-            border(
-                text_block(format!(
-                    "{}  {}播放  {}弹幕",
-                    v.length,
-                    crate::model::fmt_count(v.play),
-                    crate::model::fmt_count(v.danmaku)
-                ))
-                .font_size(11.0)
-                .foreground(white),
-            )
-            .background(Color {
-                a: 140,
-                r: 0,
-                g: 0,
-                b: 0,
-            })
-            .corner_radius(4.0)
-            .padding(Thickness {
-                left: 6.0,
-                top: 3.0,
-                right: 6.0,
-                bottom: 3.0,
-            })
-            .margin(8.0)
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .vertical_alignment(VerticalAlignment::Bottom),
-            text_block("▶")
-                .font_size(18.0)
-                .foreground(white)
-                .margin(10.0)
-                .horizontal_alignment(HorizontalAlignment::Right)
-                .vertical_alignment(VerticalAlignment::Bottom),
-        ))
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .into();
-        rows.push(
-            border(border(cover).corner_radius(8.0))
+        let cover: View = Grid::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .children((
+                Border::new()
+                    .background(Color {
+                        a: 255,
+                        r: 0x1F,
+                        g: 0x1F,
+                        b: 0x24,
+                    })
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .content(View::empty()),
+                Image::new()
+                    .source(cover_uri)
+                    .unwrap_or_else(|_| Image::new())
+                    // 大封面占满卡片宽（约 260px）：只解码 640px，避免整图解码
+                    .decode_width(640)
+                    .stretch(Stretch::UniformToFill)
+                    .horizontal_alignment(HorizontalAlignment::Stretch),
+                Border::new()
+                    .background(Color {
+                        a: 140,
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                    })
+                    .corner_radius(4.0)
+                    .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
+                    .margin(8.0)
+                    .horizontal_alignment(HorizontalAlignment::Left)
+                    .vertical_alignment(VerticalAlignment::Bottom)
+                    .content(
+                        kit::text_block(format!(
+                            "{}  {}播放  {}弹幕",
+                            v.length,
+                            crate::model::fmt_count(v.play),
+                            crate::model::fmt_count(v.danmaku)
+                        ))
+                        .font_size(11.0)
+                        .foreground(white),
+                    ),
+                kit::text_block("▶")
+                    .font_size(18.0)
+                    .foreground(white)
+                    .margin(10.0)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .vertical_alignment(VerticalAlignment::Bottom),
+            ));
+        rows.push((
+            "cover".to_string(),
+            Border::new()
                 .height(cover_h)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into(),
-        );
-        rows.push(
-            text_block(&v.title)
+                .content(Border::new().corner_radius(8.0).content(cover)),
+        ));
+        rows.push((
+            "title".to_string(),
+            kit::text_block(&v.title)
                 .font_size(13.5)
-                .bold()
-                .wrap()
+                .font_weight(FontWeight::BOLD)
+                .text_wrapping(TextWrapping::Wrap)
                 .max_lines(2)
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .foreground(TEXT_PRIMARY)
                 .into(),
-        );
+        ));
     }
     // 配图（最多 3 张等宽一行，固定高度防塌缩）
     if !d.images.is_empty() {
-        let mut imgs: Vec<Element> = d
+        let imgs: Vec<(String, View)> = d
             .images
             .iter()
-            .map(|u| {
-                border(
-                    Image::new_with_uri(crate::img_cache::display_uri(u))
-                        .decode_width(360)
-                        .stretch(Stretch::UniformToFill)
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .vertical_alignment(VerticalAlignment::Stretch),
-                )
-                .corner_radius(6.0)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into()
-            })
-            .collect();
-        let n = imgs.len().max(1);
-        let placed: Vec<Element> = imgs
-            .drain(..)
             .enumerate()
-            .map(|(i, el)| {
-                border(el)
-                    .grid_column(i as i32)
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .into()
+            .map(|(i, u)| {
+                (
+                    format!("img-{i}"),
+                    Border::new()
+                        .grid_column(i as i32)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .content(
+                            Border::new()
+                                .corner_radius(6.0)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                .content(
+                                    Image::new()
+                                        .source(crate::img_cache::display_uri(u))
+                                        .unwrap_or_else(|_| Image::new())
+                                        // 配图等高 150px、列宽约 86px：只解码 360px
+                                        .decode_width(360)
+                                        .stretch(Stretch::UniformToFill)
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .vertical_alignment(VerticalAlignment::Stretch),
+                                ),
+                        ),
+                )
             })
             .collect();
-        let img_grid: Element = grid(placed)
+        let n = d.images.len().max(1);
+        let img_grid: View = Grid::new()
             .columns(std::iter::repeat_n(GridLength::STAR, n))
             .column_spacing(6.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .into();
-        rows.push(border(img_grid).height(150.0).into());
+            .keyed_children(imgs);
+        rows.push((
+            "images".to_string(),
+            Border::new().height(150.0).content(img_grid),
+        ));
     }
     // 转发摘要（引用块）
     if let Some(orig) = &d.orig_text {
-        rows.push(
-            border(
-                text_block(orig)
-                    .font_size(12.5)
-                    .wrap()
-                    .selectable()
-                    .foreground(TEXT_SECONDARY),
-            )
-            .background(Color {
-                a: 24,
-                r: 0xFF,
-                g: 0xFF,
-                b: 0xFF,
-            })
-            .corner_radius(6.0)
-            .padding(10.0)
-            .into(),
-        );
+        rows.push((
+            "orig".to_string(),
+            Border::new()
+                .background(Color {
+                    a: 24,
+                    r: 0xFF,
+                    g: 0xFF,
+                    b: 0xFF,
+                })
+                .corner_radius(6.0)
+                .padding(10.0)
+                // 旧 `.selectable()` 在新版是 `is_text_selection_enabled(true)`。
+                .content(
+                    kit::text_block(orig)
+                        .font_size(12.5)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .is_text_selection_enabled(true)
+                        .foreground(TEXT_SECONDARY),
+                ),
+        ));
     }
     // 操作行：转发 / 评论（可点） / 点赞（均分三列）
-    let action_item = |icon: &str, label: &str| -> Element {
-        hstack((
-            text_block(icon).font_size(13.0).foreground(TEXT_SECONDARY),
-            caption(label).foreground(TEXT_SECONDARY),
-        ))
-        .spacing(4.0)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .into()
+    let action_item = |icon: &str, label: &str| -> View {
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(4.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .children((
+                kit::text_block(icon).font_size(13.0).foreground(TEXT_SECONDARY),
+                kit::caption(label).foreground(TEXT_SECONDARY),
+            ))
     };
-    let comment_action: Element = border(action_item(
-        "💬",
-        &crate::model::fmt_count(d.comment),
-    ))
-    .on_tapped({
-        // 评论入口：视频动态 → 播放器评论区；图文/文字 → 动态评论窗口
-        let vid = d.video.as_ref().map(|v| v.bvid.clone());
-        let ctype = match d.kind {
-            "图文" => 11i64,
-            _ => 17i64,
-        };
-        let oid = d.id.parse::<i64>().unwrap_or(0);
-        let excerpt = d.text.chars().take(24).collect::<String>();
-        move || match &vid {
-            Some(bvid) => crate::player_window::open_player_window(bvid.clone()),
-            None => open_dynamic_comments(ctype, oid, excerpt.clone()),
-        }
-    })
-    .into();
-    let mut actions: Vec<Element> = vec![
-        border(action_item("↗", "转发"))
-            .grid_column(0)
-            .into(),
-        border(comment_action).grid_column(1).into(),
-        border(action_item("👍", &crate::model::fmt_count(d.like)))
-            .grid_column(2)
-            .into(),
+    // 评论入口：视频动态 → 播放器评论区；图文/文字 → 动态评论窗口
+    let comment_action: View = Border::new()
+        .grid_column(1)
+        // `on_tapped`（Tapped 路由事件），同旧版 `on_tapped`。
+        .on_tapped({
+            let vid = d.video.as_ref().map(|v| v.bvid.clone());
+            let ctype = match d.kind {
+                "图文" => 11i64,
+                _ => 17i64,
+            };
+            let oid = d.id.parse::<i64>().unwrap_or(0);
+            let excerpt = d.text.chars().take(24).collect::<String>();
+            move || match &vid {
+                Some(bvid) => request_player(bvid.clone()),
+                None => open_dynamic_comments(ctype, oid, excerpt.clone()),
+            }
+        })
+        .content(action_item("💬", &crate::model::fmt_count(d.comment)));
+    let actions: Vec<(String, View)> = vec![
+        (
+            "share".to_string(),
+            Border::new()
+                .grid_column(0)
+                .content(action_item("↗", "转发")),
+        ),
+        ("comment".to_string(), comment_action),
+        (
+            "like".to_string(),
+            Border::new()
+                .grid_column(2)
+                .content(action_item("👍", &crate::model::fmt_count(d.like))),
+        ),
     ];
-    let _ = &mut actions;
-    rows.push(
-        grid(actions)
+    rows.push((
+        "actions".to_string(),
+        Grid::new()
             .columns([GridLength::STAR, GridLength::STAR, GridLength::STAR])
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .into(),
-    );
-    border(vstack(rows).spacing(8.0).padding(14.0))
+            .keyed_children(actions),
+    ));
+    Border::new()
         .corner_radius(10.0)
         .background(CARD_BG)
         .border_brush(CARD_BORDER)
         .border_thickness(Thickness::uniform(1.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .into()
-}
-
-/// UP 主投稿视频卡片（封面 + 时长角标 + 标题 + 播放量/发布时间；点击打开播放）
-///
-/// `handlers` 由调用方按 bvid 缓存为稳定 `Callback`：重渲染时未变化的卡片
-/// 命中 `can_skip_update`，跳过 diff 与事件重挂。`.with_key(v.bvid)` 让
-/// reconciler 按 bvid 复用 native 控件，分页追加/排序重排时不会整片 remount
-/// 重新解码封面（首页 feed_card 同款）。
-fn up_video_card(
-    v: &UpVideoItem,
-    cover_h: f64,
-    hovered: bool,
-    handlers: crate::ui::home::CardHandlers,
-) -> Element {
-    let white = Color {
-        a: 255,
-        r: 0xFF,
-        g: 0xFF,
-        b: 0xFF,
-    };
-    let cover_uri = crate::img_cache::display_uri(&v.cover);
-    let cover: Element = grid((
-        border(Element::Empty)
-            .background(Color {
-                a: 255,
-                r: 0x1F,
-                g: 0x1F,
-                b: 0x24,
-            })
-            .height(cover_h)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
-        Image::new_with_uri(cover_uri)
-            .decode_width(320)
-            .stretch(Stretch::UniformToFill)
-            .height(cover_h)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
-        border(text_block(&v.length).font_size(11.0).foreground(white))
-            .background(Color {
-                a: 150,
-                r: 0,
-                g: 0,
-                b: 0,
-            })
-            .corner_radius(4.0)
-            .padding(4.0)
-            .margin(6.0)
-            .horizontal_alignment(HorizontalAlignment::Right)
-            .vertical_alignment(VerticalAlignment::Bottom),
-    ))
-    .horizontal_alignment(HorizontalAlignment::Stretch)
-    .into();
-    let cover = border(cover).corner_radius(8.0);
-    let meta = if v.created > 0 {
-        format!(
-            "{}播放 · {}",
-            crate::model::fmt_count(v.play),
-            fmt_pub_relative(v.created)
+        .content(
+            // 卡片内边距由 `StackPanel::padding` 承担（旧
+            // `vstack(rows).spacing(8.0).padding(14.0)`）。
+            StackPanel::new()
+                .spacing(8.0)
+                .padding(14.0)
+                .keyed_children(rows),
         )
-    } else {
-        format!("{}播放", crate::model::fmt_count(v.play))
-    };
-    let text_rows: Vec<Element> = vec![
-        text_block(&v.title)
-            .font_size(15.0)
-            .bold()
-            .wrap()
-            .max_lines(2)
-            .text_trimming(TextTrimming::CharacterEllipsis)
-            .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY })
-            .into(),
-        text_block(meta)
-            .font_size(12.0)
-            .foreground(TEXT_SECONDARY)
-            .wrap()
-            .max_lines(1)
-            .text_trimming(TextTrimming::CharacterEllipsis)
-            .into(),
-    ];
-    border(
-        vstack((
-            cover,
-            vstack(text_rows)
-                .spacing(6.0)
-                .height(76.0)
-                .vertical_alignment(VerticalAlignment::Top)
-                .horizontal_alignment(HorizontalAlignment::Stretch),
-        ))
-        .spacing(10.0)
-        .padding(12.0),
-    )
-    .corner_radius(10.0)
-    .background(CARD_BG)
-    .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
-    .border_thickness(Thickness::uniform(1.0))
-    .on_tapped(handlers.0)
-    .on_pointer_entered(handlers.1)
-    .on_pointer_exited(handlers.2)
-    .with_key(v.bvid.clone())
-    .into()
 }
 
 /// 发布时间相对化：刚刚 / N分钟前 / N小时前 / N天前 / YYYY-MM-DD（完整年月日）
@@ -1608,208 +2240,309 @@ fn fmt_pub_relative(secs: u64) -> String {
 
 // ===================== 动态评论窗口 =====================
 
-/// 打开动态评论窗口（图文/文字动态的评论区；视频动态直接走播放器）。
-/// `ctype`: 11=图片动态 17=文字动态（B 站评论 type）；`oid`: dynamic_id。
-pub fn open_dynamic_comments(ctype: i64, oid: i64, excerpt: String) {
-    DYN_CMT_WINDOW.with(|slot| {
-        if let Some(h) = slot.borrow().as_ref() {
-            h.close();
-        }
-    });
-    let saved = crate::cdn::backdrop_name();
-    let mut window = ReactorWindow::new()
-        .title(format!(
-            "动态评论 · {}…",
-            excerpt.chars().take(12).collect::<String>()
-        ))
-        .inner_size(560.0, 720.0);
-    match saved.as_str() {
-        "mica_alt" => window = window.backdrop(Backdrop::MicaAlt),
-        "acrylic" => window = window.backdrop(Backdrop::Acrylic),
-        _ => window = window.backdrop(Backdrop::Acrylic),
+/// 动态评论窗口组件输入（`Clone + PartialEq + 'static`）。
+#[derive(Clone, PartialEq)]
+pub struct DynamicCommentsInput {
+    /// 11=图片动态 17=文字动态（B 站评论 type）
+    pub ctype: i64,
+    /// dynamic_id
+    pub oid: i64,
+    /// 动态正文摘要（窗口标题 + 头部提示）
+    pub excerpt: String,
+}
+
+/// 一次评论分页结果（后台线程搬回 UI 线程的最小集合）。
+#[derive(Clone)]
+struct CommentBatch {
+    items: Vec<CommentItem>,
+    total: u64,
+    next: Option<String>,
+    is_end: bool,
+}
+
+/// 动态评论窗口组件：原 `dynamic_comments_view` 里的 hook 状态集中在此。
+pub struct DynamicCommentsWindow {
+    input: DynamicCommentsInput,
+    comments: Arc<Mutex<Vec<CommentItem>>>,
+    cursor: Arc<Mutex<Option<String>>>,
+    is_end: Arc<AtomicBool>,
+    total: Arc<Mutex<u64>>,
+    loading: bool,
+    /// 已成功加载过第一页（决定空态文案是"还没有评论"还是提示加载）
+    loaded: bool,
+    /// 评论列表 `ScrollViewer` 的引用（同 `UpWindow::viewer`）：`view` 的
+    /// `use_effect` 用它注册 `observe_scroll_offsets`，滚动触底（提前 450px）
+    /// 发 `DynCmtMsg::LoadMore`（旧版 `on_view_changed` 的等价物）。
+    viewer: ElementRef<ScrollViewer>,
+}
+
+/// 动态评论组件消息（需 `Send`：`spawn_background` 要求）。
+#[derive(Clone)]
+pub enum DynCmtMsg {
+    /// 外观已变更：重绘一次，`view()` 自己重新读外观。
+    AppearanceChanged,
+    /// 第一页加载完成
+    FirstLoaded(Result<CommentBatch, String>),
+    /// 下一页加载完成
+    MoreLoaded(Result<CommentBatch, String>),
+    /// 「加载更多」（滚动触底自动触发，或点底部兜底按钮）
+    LoadMore,
+}
+
+impl DynamicCommentsWindow {
+    /// 拉第一页（游标 None；后台线程）
+    fn spawn_first(&self, cx: &ComponentContext<Self>) {
+        let ctype = self.input.ctype;
+        let oid = self.input.oid;
+        cx.spawn_background(move |_cancel| {
+            DynCmtMsg::FirstLoaded(fetch_comments(ctype, oid, None))
+        });
     }
-    let excerpt2 = excerpt.clone();
-    let ex3 = excerpt2.clone();
-    match window.render(move |cx| dynamic_comments_view(cx, ctype, oid, ex3.clone())) {
-        Ok(h) => DYN_CMT_WINDOW.with(|slot| *slot.borrow_mut() = Some(h)),
-        Err(e) => eprintln!("[dyn-cmt] 打开动态评论窗口失败: {e}"),
+
+    /// 拉下一页（游标 offset；后台线程）
+    fn spawn_more(&self, cx: &ComponentContext<Self>) {
+        let ctype = self.input.ctype;
+        let oid = self.input.oid;
+        let offset = self.cursor.lock().unwrap().clone();
+        cx.spawn_background(move |_cancel| {
+            DynCmtMsg::MoreLoaded(fetch_comments(ctype, oid, offset))
+        });
     }
 }
 
-/// 动态评论列表组件：游标分页 + 无限滚动（只读浏览，不发评）。
-fn dynamic_comments_view(cx: &mut RenderCx, ctype: i64, oid: i64, excerpt: String) -> Element {
-    let comments = cx.use_ref(Arc::new(Mutex::new(Vec::<crate::model::CommentItem>::new())));
-    let cursor = cx.use_ref(Arc::new(Mutex::new(None::<String>)));
-    let is_end = cx.use_ref(Arc::new(AtomicBool::new(false)));
-    let total = cx.use_ref(Arc::new(Mutex::new(0u64)));
-    let load_req = cx.use_state(1u32);
-    let more_req = cx.use_state(0u32);
-    let more_seq = cx.use_ref(Arc::new(AtomicU64::new(0)));
-    let (mutation, trigger) = cx.use_mutation::<()>();
-
-    cx.use_effect((load_req.0,), {
-        let comments = comments.borrow().clone();
-        let cursor = cursor.borrow().clone();
-        let is_end = is_end.borrow().clone();
-        let total = total.borrow().clone();
-        let trig = trigger.clone();
-        move || {
-            let c2 = comments.clone();
-            let cur2 = cursor.clone();
-            let end2 = is_end.clone();
-            let total2 = total.clone();
-            let t = trig.clone();
-            t.fire(move || match crate::service::comment::list_typed(ctype, oid, true, None) {
-                Ok(p) => {
-                    let n = p.items.len();
-                    *c2.lock().unwrap() = p.items;
-                    *total2.lock().unwrap() = p.total;
-                    *cur2.lock().unwrap() = p.next_offset;
-                    end2.store(p.is_end || n == 0, Ordering::Relaxed);
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            });
+/// 拉取一页评论并整理为 [`CommentBatch`]。
+fn fetch_comments(ctype: i64, oid: i64, offset: Option<String>) -> Result<CommentBatch, String> {
+    match crate::service::comment::list_typed(ctype, oid, true, offset) {
+        Ok(p) => {
+            let is_end = p.is_end || p.items.is_empty();
+            Ok(CommentBatch {
+                items: p.items,
+                total: p.total,
+                next: p.next_offset,
+                is_end,
+            })
         }
-    });
-    cx.use_effect((more_req.0,), {
-        let comments = comments.borrow().clone();
-        let cursor = cursor.borrow().clone();
-        let is_end = is_end.borrow().clone();
-        let trig = trigger.clone();
-        move || {
-            if more_req.0 == 0 || is_end.load(Ordering::Relaxed) {
-                return;
+        Err(e) => Err(e),
+    }
+}
+
+impl Component for DynamicCommentsWindow {
+    type Input = DynamicCommentsInput;
+    type Message = DynCmtMsg;
+
+    fn create(input: &DynamicCommentsInput, cx: &ComponentContext<Self>) -> Self {
+        // 外观变更广播：设置页改完，靠这条消息把本窗口叫醒重绘。
+        let appearance_tx = cx.sender();
+        crate::appearance::subscribe(move || {
+            let _ = appearance_tx.send(DynCmtMsg::AppearanceChanged);
+        });
+        let win = Self {
+            input: input.clone(),
+            comments: Arc::new(Mutex::new(Vec::new())),
+            cursor: Arc::new(Mutex::new(None)),
+            is_end: Arc::new(AtomicBool::new(false)),
+            total: Arc::new(Mutex::new(0)),
+            loading: true,
+            loaded: false,
+            viewer: ElementRef::new(),
+        };
+        // 初始第一页（原 load_req effect）
+        win.spawn_first(cx);
+        win
+    }
+
+    fn update(&mut self, m: DynCmtMsg, cx: &ComponentContext<Self>) {
+        match m {
+            DynCmtMsg::AppearanceChanged => {}
+            DynCmtMsg::FirstLoaded(Ok(b)) => {
+                *self.comments.lock().unwrap() = b.items;
+                *self.total.lock().unwrap() = b.total;
+                *self.cursor.lock().unwrap() = b.next;
+                self.is_end.store(b.is_end, Ordering::Relaxed);
+                self.loading = false;
+                self.loaded = true;
             }
-            let c2 = comments.clone();
-            let cur2 = cursor.clone();
-            let end2 = is_end.clone();
-            let t = trig.clone();
-            t.fire(move || {
-                // 只借出游标（Option<String>）：翻页每次都会进这里，克隆后
-                // 立即 move 进请求，直接 take 出来即可（游标随后被新值覆盖）
-                let Some(offset) = cur2.lock().unwrap().clone() else {
-                    return Ok(());
-                };
-                match crate::service::comment::list_typed(ctype, oid, true, Some(offset)) {
-                    Ok(p) => {
-                        let n = p.items.len();
-                        c2.lock().unwrap().extend(p.items);
-                        *cur2.lock().unwrap() = p.next_offset;
-                        end2.store(p.is_end || n == 0, Ordering::Relaxed);
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
+            DynCmtMsg::FirstLoaded(Err(_)) => {
+                self.loading = false;
+                self.loaded = true;
+            }
+            DynCmtMsg::MoreLoaded(Ok(b)) => {
+                self.comments.lock().unwrap().extend(b.items);
+                *self.cursor.lock().unwrap() = b.next;
+                self.is_end.store(b.is_end, Ordering::Relaxed);
+                self.loading = false;
+            }
+            DynCmtMsg::MoreLoaded(Err(_)) => self.loading = false,
+            DynCmtMsg::LoadMore => {
+                if self.loading || self.is_end.load(Ordering::Relaxed) {
+                    return;
+                }
+                self.loading = true;
+                self.spawn_more(cx);
+            }
+        }
+    }
+
+    fn view(&self, _input: &DynamicCommentsInput, cx: &mut ViewContext<Self>) -> View {
+        dynamic_comments_view(self, cx)
+    }
+}
+
+/// 动态评论列表渲染（纯渲染 + 事件入队；状态由 [`DynamicCommentsWindow`] 持有）。
+///
+/// ⚠️ 迁移：原 `fn dynamic_comments_view(cx: &mut RenderCx, ctype, oid, excerpt)` 的
+/// hook 状态搬到组件；滚动触底分页由 `ElementRef<ScrollViewer>` +
+/// `observe_scroll_offsets` 重建（见本函数末尾的 `use_effect`）。
+fn dynamic_comments_view(
+    win: &DynamicCommentsWindow,
+    cx: &mut ViewContext<DynamicCommentsWindow>,
+) -> View {
+    cx.window_title(format!(
+        "动态评论 · {}…",
+        win.input.excerpt.chars().take(12).collect::<String>()
+    ));
+    cx.window_visuals(
+        crate::appearance::get().apply(WindowVisuals::new().client_size(560.0, 720.0)),
+    );
+
+    let sender = cx.sender();
+
+    // 渲染路径持锁借用（不 clone 整表）
+    let items = win.comments.lock().unwrap();
+    let total_val = *win.total.lock().unwrap();
+    let is_end_val = win.is_end.load(Ordering::Relaxed);
+    let loading = win.loading;
+
+    let header: View = StackPanel::new()
+        .spacing(4.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .children((
+            kit::text_block(format!("评论 · {}", crate::model::fmt_count(total_val)))
+                .font_size(15.0)
+                .font_weight(FontWeight::BOLD)
+                .foreground(TEXT_PRIMARY),
+            kit::caption(format!("动态：{}…", win.input.excerpt)).foreground(TEXT_SECONDARY),
+        ));
+
+    let body: View = if loading && items.is_empty() {
+        StackPanel::new()
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((ProgressRing::new()
+                .is_active(true)
+                .is_indeterminate(true)
+                .width(36.0)
+                .height(36.0),))
+    } else if items.is_empty() {
+        StackPanel::new()
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((kit::caption("还没有评论").foreground(TEXT_SECONDARY),))
+    } else {
+        let rows: Vec<(String, View)> = items
+            .iter()
+            .map(|c| (c.rpid.to_string(), comment_row(c)))
+            .collect();
+        let list = StackPanel::new()
+            .spacing(0.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .keyed_children(rows);
+        let footer = load_footer(loading, is_end_val, {
+            let s = sender.clone();
+            move || {
+                let _ = s.send(DynCmtMsg::LoadMore);
+            }
+        });
+        StackPanel::new()
+            .spacing(8.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .children((list, footer))
+    };
+
+    // 滚动触底（提前 450px）自动加载下一页：旧版 `scroller.on_view_changed` 的
+    // 等价实现。`observe_scroll_offsets` 的观察注册进 `use_effect`；dep 带
+    // `is_end` / `loading`，任一变化即重挂观察（重挂时回调会先按当前偏移判一次，
+    // 内容不足一屏时会自然续拉下一页）。
+    let scroller = ScrollViewer::new()
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
+        .element_ref(&win.viewer)
+        .content(
+            StackPanel::new()
+                .spacing(12.0)
+                .children((header, body)),
+        );
+    {
+        let viewer = win.viewer.clone();
+        let sender = sender.clone();
+        cx.use_effect("dyn-cmt-scroll-paging", (is_end_val, loading), move || {
+            let observation = viewer.observe_scroll_offsets(move |offsets: ScrollOffsets| {
+                // 旧判据 `scrollable > 0.0 && offset + 450 >= scrollable`
+                // （`scrollable` = extent - viewport）的等价写法。
+                let scrollable = offsets.extent_height - offsets.viewport_height;
+                if scrollable > 0.0 && offsets.vertical + 450.0 >= scrollable {
+                    let _ = sender.send(DynCmtMsg::LoadMore);
                 }
             });
-        }
-    });
+            Some(Box::new(move || drop(observation)))
+        });
+    }
 
-    // 渲染路径持锁借用（不 clone 整表）：动态评论可达数百条（每条 3 个
-    // String），每次重渲染（滚动触底/加载信号都会触发）整表深拷贝一遍
-    // 纯属浪费。guard 存活到本渲染函数结束，使用点全是只读借用。
-    let comments_ref = comments.borrow();
-    let items = comments_ref.lock().unwrap();
-    let total_val = *total.borrow().lock().unwrap();
-    let is_end_val = is_end.borrow().load(Ordering::Relaxed);
-    let loading = matches!(&mutation, MutationState::Loading);
+    // 外层内边距：新版 `Grid` 没有 `padding`（`Border` / `StackPanel` 才有），
+    // 故由外层 Border 承担（旧实现是 `grid(..).padding(16.0)`）。
+    Border::new().padding(16.0).content(
+        Grid::new()
+            .rows([GridLength::STAR])
+            .columns([GridLength::STAR])
+            .children((scroller,)),
+    )
+}
 
-    let header = vstack((
-        text_block(format!("评论 · {}", crate::model::fmt_count(total_val)))
-            .font_size(15.0)
-            .bold()
-            .foreground(TEXT_PRIMARY),
-        caption(format!("动态：{excerpt}…")).foreground(TEXT_SECONDARY),
-    ))
-    .spacing(4.0)
-    .horizontal_alignment(HorizontalAlignment::Stretch);
-
-    let body: Element = if loading && items.is_empty() {
-        vstack((ProgressRing::indeterminate().width(36.0).height(36.0),))
-            .horizontal_alignment(HorizontalAlignment::Center)
-            .vertical_alignment(VerticalAlignment::Center)
-            .into()
-    } else if items.is_empty() {
-        vstack((caption("还没有评论").foreground(TEXT_SECONDARY),))
-            .horizontal_alignment(HorizontalAlignment::Center)
-            .vertical_alignment(VerticalAlignment::Center)
-            .into()
-    } else {
-        let rows: Vec<Element> = items
-            .iter()
-            .map(|c| {
-                border(
-                    grid((
-                        Image::new_with_uri(&c.avatar)
-                            .decode_width(72)
-                            .stretch(Stretch::UniformToFill)
-                            .width(32.0)
-                            .height(32.0),
-                        vstack((
-                            hstack((
-                                text_block(&c.uname)
-                                    .font_size(12.0)
-                                    .bold()
-                                    .foreground(TEXT_PRIMARY),
-                                caption(fmt_pub_relative(c.ctime.max(0) as u64))
-                                    .foreground(TEXT_SECONDARY),
-                            ))
-                            .spacing(8.0),
-                            text_block(&c.message)
+/// 单条一级评论行（头像 + 昵称·时间 + 正文 + 点赞）。
+fn comment_row(c: &CommentItem) -> View {
+    Border::new()
+        .padding(Thickness::new(0.0, 8.0, 0.0, 8.0))
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .content(
+            Grid::new()
+                .columns([GridLength::Auto, GridLength::STAR])
+                .column_spacing(8.0)
+                .children((
+                    Image::new()
+                        .source(crate::img_cache::display_uri(&c.avatar))
+                        .unwrap_or_else(|_| Image::new())
+                        // 头像显示 32px：只解码 72px（2x 余量），避免整图解码
+                        .decode_width(72)
+                        .stretch(Stretch::UniformToFill)
+                        .width(32.0)
+                        .height(32.0),
+                    StackPanel::new()
+                        .spacing(3.0)
+                        .grid_column(1)
+                        .children((
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(8.0)
+                                .children((
+                                    kit::text_block(&c.uname)
+                                        .font_size(12.0)
+                                        .font_weight(FontWeight::BOLD)
+                                        .foreground(TEXT_PRIMARY),
+                                    kit::caption(fmt_pub_relative(c.ctime.max(0) as u64))
+                                        .foreground(TEXT_SECONDARY),
+                                )),
+                            // 旧 `.selectable()` → 新版 `is_text_selection_enabled(true)`。
+                            kit::text_block(&c.message)
                                 .font_size(13.0)
-                                .wrap()
-                                .selectable()
+                                .text_wrapping(TextWrapping::Wrap)
+                                .is_text_selection_enabled(true)
                                 .foreground(TEXT_PRIMARY),
-                            caption(format!(
+                            kit::caption(format!(
                                 "👍 {}",
                                 crate::model::fmt_count(c.like.max(0) as u64)
                             ))
                             .foreground(TEXT_SECONDARY),
-                        ))
-                        .spacing(3.0)
-                        .grid_column(1),
-                    ))
-                    .columns([GridLength::Auto, GridLength::STAR])
-                    .column_spacing(8.0),
-                )
-                .padding(Thickness {
-                    left: 0.0,
-                    top: 8.0,
-                    right: 0.0,
-                    bottom: 8.0,
-                })
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into()
-            })
-            .collect();
-        let mut sections: Vec<Element> = vec![
-            vstack(rows)
-                .spacing(0.0)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into(),
-        ];
-        sections.push(load_footer(loading, is_end_val));
-        vstack(sections)
-            .spacing(8.0)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .into()
-    };
-
-    let scroller = scroll_viewer(vstack((header, body)).spacing(12.0))
-        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible);
-    let scroller = {
-        let set_more = more_req.1.clone();
-        let seq_a = more_seq.borrow().clone();
-        let _end = is_end.borrow().clone();
-        scroller.on_view_changed(move |offset, scrollable| {
-            if scrollable > 0.0 && offset + 450.0 >= scrollable {
-                set_more.call(seq_a.fetch_add(1, Ordering::Relaxed) as u32 + 1);
-            }
-        })
-    };
-    grid((border(scroller).grid_row(0).grid_column(0),))
-        .rows([GridLength::STAR])
-        .columns([GridLength::STAR])
-        .padding(16.0)
-        .into()
+                        )),
+                )),
+        )
 }
+

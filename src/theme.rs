@@ -2,14 +2,18 @@
 //!
 //! - 强调色：预设色板 + 选色盘（WinUI ColorPicker）。存 ARGB u32；
 //!   各处 `accent()` 动态读取（编译期常量无法动态，BILI_PINK 全部替换为本色）。
-//! - 字体：FontFamily 属性可继承——app.rs 把字体设到 NavigationView 一处，
-//!   全窗口文本跟随（未覆盖显式设置过 FontFamily 的控件，本项目没有）。
+//! - 字体：旧版靠 `set_default_font_family` 全局生效（FontFamily 可继承）。
+//!   新版 reactor 删掉了该入口、`TextBlock` 也不再暴露 `font_family`，
+//!   以 UI 库为准，字体设置只持久化、不再运行时强制应用（见 [`set_font`]）。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use windows_reactor::Color;
+use windows_reactor::{
+    ChildrenControl, Color, ColorPicker, Component, ComponentContext, FontWeight,
+    HorizontalAlignment, LayoutControl, StackPanel, Thickness, View, ViewContext, WindowVisuals,
+};
 
 /// 默认强调色：B 站粉
 pub const DEFAULT_ACCENT: u32 = 0xFF_FB72_99;
@@ -85,7 +89,9 @@ pub fn font() -> String {
 pub fn set_font(name: &str) {
     *font_cell().lock().unwrap() = name.to_string();
     let _ = std::fs::write(font_path(), name);
-    windows_reactor::set_default_font_family(name);
+    // 新版 reactor 删掉了 `set_default_font_family`，且 `TextBlock` 不再暴露
+    // `font_family` 属性（全库只有 `Button::resource_overrides` 能改字体资源）。
+    // 以 UI 库为准：这里只持久化 + 更新内存缓存，运行时不再强制应用。
 }
 
 /// 启动时读取持久化字体
@@ -108,7 +114,7 @@ pub fn load_font() {
         return;
     }
     let _ = std::fs::remove_file(&ok_marker);
-    windows_reactor::set_default_font_family(&name);
+    // 运行时应用字体的入口已随新版 reactor 移除（见 [`set_font`] 注释）。
     *font_cell().lock().unwrap() = name.clone();
     // 宽限期存活 → 写标记；期间崩溃则下次启动走上面的保护
     std::thread::spawn(move || {
@@ -119,67 +125,83 @@ pub fn load_font() {
 
 // ===================== 选色盘弹窗 =====================
 
-thread_local! {
-    static COLOR_PICKER_WINDOW: std::cell::RefCell<Option<windows_reactor::WindowHandle>> =
-        const { std::cell::RefCell::new(None) };
+/// 选色盘窗口（独立小窗；拖动即时生效——`on_color_changed` 直接写强调色）。
+///
+/// 新版 reactor 删掉了 `ReactorWindow` / `WindowHandle`：开窗只能由持有
+/// `ComponentContext` 的组件调 `open_window`。而触发点是设置页里的深层按钮
+/// 回调（没有 context），所以走 `crate::window_bus` 入队，由窗口组件的
+/// 周期 tick 在 `update` 里 drain 并真正开窗。
+pub struct ColorPickerWindow {
+    argb: u32,
 }
 
-/// 打开选色盘弹窗（独立小窗；拖动即时生效——on_color_changed 直接写强调色）
-pub fn open_color_picker_window(initial_argb: u32) {
-    COLOR_PICKER_WINDOW.with(|slot| {
-        if let Some(h) = slot.borrow().as_ref() {
-            h.close();
+pub enum ColorPickerMsg {
+    /// 外观已变更：重绘一次，`view()` 自己重新读外观。
+    AppearanceChanged,
+    /// 拖动/输入导致的颜色变化
+    Changed(Color),
+}
+
+impl Component for ColorPickerWindow {
+    type Input = u32;
+    type Message = ColorPickerMsg;
+
+    fn create(input: &u32, cx: &ComponentContext<Self>) -> Self {
+        // 外观变更广播：设置页改完，靠这条消息把选色盘窗口叫醒重绘。
+        let appearance_tx = cx.sender();
+        crate::appearance::subscribe(move || {
+            let _ = appearance_tx.send(ColorPickerMsg::AppearanceChanged);
+        });
+        Self { argb: *input }
+    }
+
+    fn update(&mut self, m: ColorPickerMsg, _cx: &ComponentContext<Self>) {
+        match m {
+            ColorPickerMsg::AppearanceChanged => {}
+            ColorPickerMsg::Changed(c) => {
+                set_accent(
+                    ((c.a as u32) << 24) | ((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32,
+                );
+            }
         }
-    });
-    let saved = crate::cdn::backdrop_name();
-    let mut window = windows_reactor::ReactorWindow::new()
-        .title("自定义主题色")
-        .inner_size(440.0, 560.0);
-    window = match saved.as_str() {
-        "mica_alt" => window.backdrop(windows_reactor::Backdrop::MicaAlt),
-        "none" => window,
-        _ => window.backdrop(windows_reactor::Backdrop::Acrylic),
-    };
-    match window.render(move |cx| color_picker_view(cx, initial_argb)) {
-        Ok(h) => COLOR_PICKER_WINDOW.with(|slot| *slot.borrow_mut() = Some(h)),
-        Err(e) => eprintln!("[color-picker] 打开失败: {e}"),
+    }
+
+    fn view(&self, _input: &u32, cx: &mut ViewContext<Self>) -> View {
+        use crate::ui::kit;
+        cx.window_title("自定义主题色");
+        cx.window_visuals(
+            crate::appearance::get().apply(WindowVisuals::new().client_size(440.0, 560.0)),
+        );
+        let text_primary = Color::rgb(0xEF, 0xEF, 0xF3);
+        let initial = Color::argb(
+            ((self.argb >> 24) & 0xFF) as u8,
+            ((self.argb >> 16) & 0xFF) as u8,
+            ((self.argb >> 8) & 0xFF) as u8,
+            (self.argb & 0xFF) as u8,
+        );
+        StackPanel::new()
+            .spacing(12.0)
+            .margin(Thickness::uniform(16.0))
+            .children((
+                kit::text_block("选择主题色")
+                    .font_size(16.0)
+                    .font_weight(FontWeight::BOLD)
+                    .foreground(text_primary),
+                ColorPicker::new()
+                    .color(initial)
+                    .is_hex_input_visible(true)
+                    .is_color_slider_visible(true)
+                    .on_color_changed(cx.callback(ColorPickerMsg::Changed))
+                    .horizontal_alignment(HorizontalAlignment::Stretch),
+            ))
     }
 }
 
-fn color_picker_view(_cx: &mut windows_reactor::RenderCx, initial_argb: u32) -> windows_reactor::Element {
-    use windows_reactor::*;
-    let text_primary = Color {
-        a: 255,
-        r: 0xEF,
-        g: 0xEF,
-        b: 0xF3,
-    };
-    vstack((
-        text_block("选择主题色")
-            .font_size(16.0)
-            .bold()
-            .foreground(text_primary),
-        ColorPicker::new(ColorArgb {
-            a: ((initial_argb >> 24) & 0xFF) as u8,
-            r: ((initial_argb >> 16) & 0xFF) as u8,
-            g: ((initial_argb >> 8) & 0xFF) as u8,
-            b: (initial_argb & 0xFF) as u8,
-        })
-        .hex_input_visible(true)
-        .color_slider_visible(true)
-        .on_color_changed(move |(a, r, g, b): (u8, u8, u8, u8)| {
-            set_accent(((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32);
-        })
-        .horizontal_alignment(HorizontalAlignment::Stretch),
-    ))
-    .spacing(12.0)
-    .padding(Thickness {
-        left: 16.0,
-        top: 16.0,
-        right: 16.0,
-        bottom: 16.0,
-    })
-    .into()
+/// 请求打开选色盘窗口（可从任意回调调用）。
+pub fn open_color_picker_window(initial_argb: u32) {
+    crate::window_bus::request(crate::window_bus::WindowRequest::ColorPicker {
+        argb: initial_argb,
+    });
 }
 
 /// 系统已安装字体族（DirectWrite 枚举，按本地化名取中文/英文名，排序去重）。

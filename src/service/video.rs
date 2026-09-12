@@ -985,12 +985,19 @@ pub fn danmaku_timeline(cid: u64) -> Result<DanmakuTimeline, String> {
 /// 语义优先分级：登录 → 大会员 → 风控 → 权限 → 网络，末位兜底业务码。
 /// 区分这些场景才能给用户可操作的提示（如"切换网络"或"登录后播放"）。
 fn friendly_play_error(e: &bpi_rs::BpiError, prefix: &str) -> String {
+    // 已知的风控/限流业务码兜底：bpi-rs 的语义分类不一定覆盖这些码，不识别的话
+    // 用户只会看到"接口错误 (code=87008)"这种**没法照着操作**的提示。
+    //   87008 / 85008：风控拦流（请求过于频繁、账号异常），换 CDN 无用
+    //   -352：风控校验失败   -412：请求被拦截
+    let code = e.code();
+    let known_risk_control = matches!(code, Some(87008) | Some(85008) | Some(-352) | Some(-412));
     let detail = match e.semantic_error() {
         Some("requires_login") => "需要登录后播放",
         Some("requires_vip") => "该画质/视频需要大会员",
         Some("risk_control") => "触发风控限流，请稍后重试或切换网络",
         Some("permission_denied") => "无权播放该视频",
         Some(sem) => return format!("{prefix}：{sem} (code={})", e.code().unwrap_or_default()),
+        None if known_risk_control => "触发风控限流（换线路也无效），请等 1~2 分钟再试或切换网络",
         None => {
             if e.category() == ErrorCategory::Network {
                 "网络异常，请检查网络连接"

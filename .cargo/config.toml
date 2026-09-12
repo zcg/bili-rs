@@ -16,3 +16,15 @@ CLANG_PATH = { value = "D:/Applications/Scoop/apps/llvm/current/bin/clang.exe", 
 # 其他工具链。
 CXXFLAGS_x86_64_pc_windows_msvc = { value = "/MT", force = true }
 CFLAGS_x86_64_pc_windows_msvc = { value = "/MT", force = true }
+
+# 注意：这里**不要**再设 `[profile.dev] codegen-backend`。
+#
+# 历史上全局 config（D:\Rust\cargo\config.toml）曾把 dev profile 钉成
+# `codegen-backend = "cranelift"`，实测它会让 Erika bundled 的 SoundTouch C++
+# 静态库在最终链接时报一片 `undefined symbol: ?getSetting@SoundTouch@...`
+# （同一份源码换 LLVM 后端 `cargo build -p erika` 立刻通过）。该全局设置现已移除，
+# dev profile 回到默认的 LLVM 后端，链接正常。
+#
+# 另注：`codegen-backend` 属于 Cargo **unstable** 键，写在项目 config 里会让
+# stable 工具链直接拒绝加载配置（`feature codegen-backend is required`），
+# 所以本项目不设它 —— 默认 LLVM 就是我们要的。

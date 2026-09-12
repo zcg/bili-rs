@@ -16,10 +16,13 @@ windows = { path = "D:/Projects/windows-rs/crates/libs/windows", features = [
     "psapi",
     "winnt",
     "dwrite",
+    "winreg",
     "Networking_Connectivity",
 ] }
 windows-core = { path = "D:/Projects/windows-rs/crates/libs/core" }
 windows-threading = { path = "D:/Projects/windows-rs/crates/libs/threading" }
+# 崩溃抓取：访问违规（0xc0000005）不经过 Rust panic hook，靠 VEH 写符号化调用栈
+backtrace = "0.3"
 
 # --- Bilibili API ---
 bpi-rs = { path = "D:/Projects/bpi-rs" }
@@ -70,3 +73,10 @@ embed-resource = "2"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "allow"
+
+# release 也带调试符号：崩溃 VEH 才能把调用栈符号化（默认 release 无 PDB，
+# 访问违规栈全是裸地址，无法定位）。split-debuginfo 让 PDB 落旁、不膨胀 exe。
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 1

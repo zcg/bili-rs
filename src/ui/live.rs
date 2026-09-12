@@ -2,7 +2,7 @@
 //!
 //! 纯渲染函数（无任何 hooks，满足 reactor hook 固定序列约束）。
 //! 数据流在 app.rs 持有（live_rooms 共享槽 + fire 通道），
-//! 本模块只负责把数据渲染成 Element。
+//! 本模块只负责把数据渲染成 View。
 //!
 //! 虚拟化机制与首页（ui/home.rs `virtual_masonry`）完全一致：只挂载
 //! [offset - 0.25*viewport, offset + 1.25*viewport] 窗口内的卡片，其余用占位
@@ -15,6 +15,7 @@
 use windows_reactor::*;
 
 use crate::model::{LiveAreaTab, LiveRoomItem, fmt_count};
+use crate::ui::kit;
 
 /// B站品牌粉
 #[allow(non_snake_case)]
@@ -34,7 +35,7 @@ const TEXT_SECONDARY: Color = Color {
     g: 0xA7,
     b: 0xB0,
 };
-/// 卡片背景：完全透明（亚克力透出，"卡片"靠浅色文字 + 描边界定）
+/// 卡片背景：完全透明（材质透出，"卡片"靠浅色文字 + 描边界定）
 const CARD_BG: Color = Color {
     a: 0,
     r: 0xF6,
@@ -67,8 +68,12 @@ const LIVE_TEXT_AREA_HEIGHT: f64 = 110.0;
 ///
 /// `tabs` 为父分区列表、`cur_tab` 当前选中（0 = 推荐，>0 = 父分区 id）。
 /// `handlers` 按 room_id 取稳定卡片回调（app.rs 缓存）；`hover` 是当前 hover
-/// 的 room_id（Option<u64>，索引随滑窗变化会失效）。`scroll_offset` 与
-/// `on_scroll` 驱动虚拟窗口（滚动时重渲染只挂载可见卡片）。
+/// 的 room_id（Option<u64>，索引随滑窗变化会失效）。
+///
+/// `viewer` 是 app.rs 持有的 `ElementRef<ScrollViewer>`：`Root::view` 的
+/// `use_effect` 用它注册 `observe_scroll_offsets`，滚动偏移 / 内容高 / 视口高经
+/// `RootMsg::LiveScroll` 回到 `Root::update`——同时驱动虚拟窗口（`scroll_offset`）
+/// 与触底分页（分区 tab 追加下一页）。本函数只负责把 ref 绑到列表 ScrollViewer。
 #[allow(clippy::too_many_arguments)]
 pub fn live_list_ui(
     cols: usize,
@@ -80,74 +85,93 @@ pub fn live_list_ui(
     on_tab: impl Fn(i32) + Clone + 'static,
     hover: Option<u64>,
     handlers: impl Fn(u64) -> LiveHandlers + Clone + 'static,
+    viewer: &ElementRef<ScrollViewer>,
     scroll_offset: f64,
-    on_scroll: impl Fn(f64) + Clone + 'static,
     viewport_h: f64,
-    on_load_more: impl Fn() + Clone + 'static,
     on_retry: impl Fn() + Clone + 'static,
-) -> Element {
+) -> View {
+
     // 顶部 tab 栏固定（不随列表滚动）
     let tab_bar = live_tab_bar(tabs, cur_tab, on_tab);
 
     // 内容区（滚动虚拟网格）
-    let content: Element = if items.is_empty() && error.is_none() {
+    let content: View = if items.is_empty() && error.is_none() {
         // 首屏加载 / 切换分区加载中
-        vstack((
-            ProgressRing::indeterminate().width(48.0).height(48.0),
-            text_block("正在加载直播…").foreground(TEXT_SECONDARY),
-        ))
-        .spacing(12.0)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center)
-        .into()
+        StackPanel::new()
+            .spacing(12.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((
+                ProgressRing::new()
+                    .is_active(true)
+                    .is_indeterminate(true)
+                    .width(48.0)
+                    .height(48.0),
+                kit::text_block("正在加载直播…").foreground(TEXT_SECONDARY),
+            ))
     } else if items.is_empty() && let Some(err) = &error {
         // 首屏失败（如分区直播未登录）
-        vstack((
-            text_block("加载失败").font_size(18.0).bold(),
-            text_block(err).foreground(TEXT_SECONDARY).wrap(),
-            button("重新加载").on_click(on_retry),
-        ))
-        .spacing(12.0)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .vertical_alignment(VerticalAlignment::Center)
-        .into()
+        StackPanel::new()
+            .spacing(12.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((
+                kit::text_block("加载失败")
+                    .font_size(18.0)
+                    .font_weight(FontWeight::BOLD),
+                kit::text_block(err)
+                    .foreground(TEXT_SECONDARY)
+                    .text_wrapping(TextWrapping::Wrap),
+                Button::new().on_click(on_retry).content("重新加载"),
+            ))
     } else {
-        virtual_live_grid(cols, cover_height, items, handlers, hover, scroll_offset, viewport_h)
+        virtual_live_grid(
+            cols,
+            cover_height,
+            items,
+            handlers,
+            hover,
+            scroll_offset,
+            viewport_h,
+        )
     };
 
-    // 滚动区：透明背景确保整个内容区命中指针测试；on_view_changed 更新虚拟
-    // 窗口 + 触底分页（加载中/无更多时忽略）。
-    let inner = vstack((content,))
-        .spacing(0.0)
+    // 滚动区：透明背景确保整个内容区命中指针测试。
+    // （ScrollViewer 自身没有 padding，内边距由外层 Border 提供，效果一致。）
+    let inner = Border::new()
         .background(Color {
             a: 0,
             r: 0,
             g: 0,
             b: 0,
-        });
-    let sv = scroll_viewer(inner)
-        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
-        .padding(16.0)
-        .on_view_changed(move |offset, scrollable| {
-            on_scroll(offset);
-            if scrollable > 0.0 && offset + 800.0 >= scrollable {
-                on_load_more();
-            }
         })
+        .padding(16.0)
+        .content(
+            StackPanel::new()
+                .spacing(0.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .children((content,)),
+        );
+    let sv = ScrollViewer::new()
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
+        // 滚动观察锚点（`Root` 侧注册 observe_scroll_offsets）
+        .element_ref(viewer)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .vertical_alignment(VerticalAlignment::Stretch);
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .content(inner);
 
     // 根用 grid [Auto, STAR]：vstack（StackPanel）主轴不拉伸，scroll_viewer
     // 高度=内容 → 永不滚动（用户反馈直播页滚不动）；STAR 行给有界高度。
-    grid((
-        border(tab_bar).grid_row(0).grid_column(0),
-        border(sv).grid_row(1).grid_column(0),
-    ))
-    .rows([GridLength::Auto, GridLength::STAR])
-    .columns([GridLength::STAR])
-    .horizontal_alignment(HorizontalAlignment::Stretch)
-    .vertical_alignment(VerticalAlignment::Stretch)
-    .into()
+    Grid::new()
+        .rows([GridLength::Auto, GridLength::STAR])
+        .columns([GridLength::STAR])
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .children((
+            Border::new().grid_row(0).grid_column(0).content(tab_bar),
+            Border::new().grid_row(1).grid_column(0).content(sv),
+        ))
 }
 
 /// 顶部父分区 tab 栏：横向滚动（13 个 tab 窄窗口一行放不下）。选中 tab 粉色
@@ -156,22 +180,33 @@ fn live_tab_bar(
     tabs: &[LiveAreaTab],
     cur: i32,
     on_tab: impl Fn(i32) + Clone + 'static,
-) -> Element {
-    let mut children: Vec<Element> = vec![live_tab_button("推荐", 0, cur == 0, on_tab.clone())];
+) -> View {
+    // 动态长度列表只能走 keyed_children（children() 只吃静态元组/数组）。
+    let mut children: Vec<KeyedView> = Vec::new();
+    children.push(KeyedView::new(
+        "tab-rec",
+        live_tab_button("推荐", 0, cur == 0, on_tab.clone()),
+    ));
     for t in tabs {
-        children.push(live_tab_button(&t.name, t.id, cur == t.id, on_tab.clone()));
+        children.push(KeyedView::new(
+            format!("tab-{}", t.id),
+            live_tab_button(&t.name, t.id, cur == t.id, on_tab.clone()),
+        ));
     }
-    scroll_viewer(hstack(children).spacing(8.0).padding(Thickness {
-        left: 16.0,
-        top: 10.0,
-        right: 16.0,
-        bottom: 6.0,
-    }))
-    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Hidden)
-    .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-    .height(46.0)
-    .horizontal_alignment(HorizontalAlignment::Stretch)
-    .into()
+    ScrollViewer::new()
+        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Hidden)
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+        .height(46.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .content(
+            // 内边距由 StackPanel 自身承担（旧实现在 hstack 上 `.padding(..)`，
+            // 数值不变：左 16 / 上 10 / 右 16 / 下 6）。
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .padding(Thickness::new(16.0, 10.0, 16.0, 6.0))
+                .keyed_children(children),
+        )
 }
 
 /// 单个分区 tab 按钮（圆角胶囊；选中：粉字 + 浅粉底 + 粉描边）。
@@ -180,47 +215,44 @@ fn live_tab_button(
     id: i32,
     selected: bool,
     on_tab: impl Fn(i32) + Clone + 'static,
-) -> Element {
-    border(
-        text_block(name)
-            .font_size(13.0)
-            .foreground(if selected { BILI_PINK() } else { TEXT_SECONDARY }),
-    )
-    .background(if selected {
-        Color {
-            a: 40,
-            r: 0xFB,
-            g: 0x72,
-            b: 0x99,
-        }
-    } else {
-        Color {
-            a: 0,
-            r: 0,
-            g: 0,
-            b: 0,
-        }
-    })
-    .border_brush(if selected {
-        BILI_PINK()
-    } else {
-        Color {
-            a: 40,
-            r: 0xFF,
-            g: 0xFF,
-            b: 0xFF,
-        }
-    })
-    .border_thickness(Thickness::uniform(if selected { 1.0 } else { 0.0 }))
-    .corner_radius(15.0)
-    .padding(Thickness {
-        left: 12.0,
-        top: 5.0,
-        right: 12.0,
-        bottom: 5.0,
-    })
-    .on_tapped(move || on_tab(id))
-    .into()
+) -> View {
+    Border::new()
+        .background(if selected {
+            Color {
+                a: 40,
+                r: 0xFB,
+                g: 0x72,
+                b: 0x99,
+            }
+        } else {
+            Color {
+                a: 0,
+                r: 0,
+                g: 0,
+                b: 0,
+            }
+        })
+        .border_brush(if selected {
+            BILI_PINK()
+        } else {
+            Color {
+                a: 40,
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            }
+        })
+        .border_thickness(Thickness::uniform(if selected { 1.0 } else { 0.0 }))
+        .corner_radius(15.0)
+        .padding(Thickness::new(12.0, 5.0, 12.0, 5.0))
+        // 点击 = Border 的 Tapped 路由事件（按下与抬起都落在本元素内才触发；
+        // 按下后拖到别处再抬手不会误触发，语义比 on_pointer_released 正确）。
+        .on_tapped(move || on_tab(id))
+        .content(
+            kit::text_block(name)
+                .font_size(13.0)
+                .foreground(if selected { BILI_PINK() } else { TEXT_SECONDARY }),
+        )
 }
 
 // ===================== 虚拟化网格（与首页 virtual_masonry 同构） =====================
@@ -279,11 +311,11 @@ fn visible_range(cum: &[f64], top: f64, bottom: f64) -> (usize, usize) {
 }
 
 /// 占位 spacer（虚拟化撑高用）：固定高度空白 Border，布局成本极低。
-fn spacer(h: f64) -> Element {
-    border(Element::Empty)
+fn spacer(h: f64) -> View {
+    Border::new()
         .height(h)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .into()
+        .content(View::empty())
 }
 
 /// 直播网格虚拟化渲染：只挂载 [offset - 0.25*viewport, offset + 1.25*viewport]
@@ -297,26 +329,26 @@ fn virtual_live_grid<F>(
     hover: Option<u64>,
     offset: f64,
     viewport_h: f64,
-) -> Element
+) -> View
 where
     F: Fn(u64) -> LiveHandlers + Clone + 'static,
 {
     if items.is_empty() {
-        return Element::Empty;
+        return View::empty();
     }
     let layout = build_live_grid_layout(cols, cover_height, items);
     let top = (offset - viewport_h * 0.25).max(0.0);
     let bottom = offset + 1.25 * viewport_h;
-    let mut col_elems: Vec<Element> = Vec::with_capacity(cols);
+    let mut col_elems: Vec<KeyedView> = Vec::with_capacity(cols);
     for c in 0..cols {
         let cum = &layout.col_cum[c];
         let idxs = &layout.col_indices[c];
         let (start, end) = visible_range(cum, top, bottom);
-        let mut children: Vec<Element> = Vec::new();
+        let mut children: Vec<KeyedView> = Vec::new();
         // 顶部占位：该列可见区之前的累积估算高度
         let top_h = if start > 0 { cum[start - 1] } else { 0.0 };
         if top_h > 0.5 {
-            children.push(spacer(top_h).with_key(format!("col{c}_top")));
+            children.push(KeyedView::new(format!("col{c}_top"), spacer(top_h)));
         }
         // 可见卡片（真实布局堆叠，卡间 spacing 精确、无错位）
         for &i in &idxs[start..end] {
@@ -324,7 +356,13 @@ where
             let hovered = hover == Some(item.room_id);
             // 稳定的卡片事件回调（同 room_id 跨渲染复用同一 Arc，can_skip_update 命中）
             let (tapped, entered, exited) = handlers(item.room_id);
-            children.push(live_card(item, cover_height, hovered, tapped, entered, exited));
+            children.push(KeyedView::new(
+                // 稳定 key（room_id）：虚拟窗口平移、顶部 spacer 出现/消失会让每列
+                // children 整体平移一位，positional 匹配错位 → 所有卡片被 unmount/mount
+                // 重新解码 → 封面统一闪烁。room_id key 让 reconciler 走 keyed 匹配。
+                format!("live-{}", item.room_id),
+                live_card(item, cover_height, hovered, tapped, entered, exited),
+            ));
         }
         // 底部占位：使该列底对齐估算总高（后面还有卡时才有）
         let bottom_h = if end == 0 {
@@ -335,20 +373,26 @@ where
             0.0
         };
         if bottom_h > 0.5 {
-            children.push(spacer(bottom_h).with_key(format!("col{c}_bottom")));
+            children.push(KeyedView::new(format!("col{c}_bottom"), spacer(bottom_h)));
         }
-        col_elems.push(
-            vstack(children)
-                .spacing(ROW_SPACING)
+        // keyed_children 直接返回 View，无法再链式挂 grid_column，因此列由
+        // Border 承载列号，内部再放卡片 StackPanel。
+        col_elems.push(KeyedView::new(
+            format!("col{c}"),
+            Border::new()
                 .grid_column(c as i32)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .into(),
-        );
+                .content(
+                    StackPanel::new()
+                        .spacing(ROW_SPACING)
+                        .keyed_children(children),
+                ),
+        ));
     }
-    grid(col_elems)
+    Grid::new()
         .columns(std::iter::repeat_n(GridLength::STAR, cols))
         .column_spacing(16.0)
-        .into()
+        .keyed_children(col_elems)
 }
 
 /// 单张直播卡片高度（虚拟化行分配用）：封面 cover_height（16:9）+ 间距 +
@@ -369,7 +413,7 @@ fn live_card(
     tapped: Callback<()>,
     entered: Callback<PointerEventInfo>,
     exited: Callback<()>,
-) -> Element {
+) -> View {
     let white = Color {
         a: 255,
         r: 0xFF,
@@ -379,88 +423,119 @@ fn live_card(
     let cover_uri = crate::img_cache::display_uri(&item.cover);
 
     // 封面（grid 叠放：灰底占位 + 图片 + 在线角标右上角）
-    let cover: Element = grid((
-        border(Element::Empty)
-            .background(Color {
-                a: 255,
-                r: 0x1F,
-                g: 0x1F,
-                b: 0x24,
-            })
-            .height(cover_height)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
-        Image::new_with_uri(cover_uri)
+    // `Image::source` 返回 Result：URI 不合法时不渲染图片，灰底占位与角标仍在。
+    // `decode_width(320)` 限制解码宽度（卡片显示宽约 300 DIP），省内存与解码开销。
+    let cover_img: View = match Image::new().source(cover_uri) {
+        Ok(img) => img
             .decode_width(320)
             .stretch(Stretch::UniformToFill)
             .height(cover_height)
-            .horizontal_alignment(HorizontalAlignment::Stretch),
-        border(text_block(format!("{}人", fmt_count(item.online))).font_size(11.0).foreground(white))
-            .background(BILI_PINK())
-            .corner_radius(4.0)
-            .padding(4.0)
-            .margin(6.0)
-            .horizontal_alignment(HorizontalAlignment::Right)
-            .vertical_alignment(VerticalAlignment::Top),
-    ))
-    .horizontal_alignment(HorizontalAlignment::Stretch)
-    .into();
-    let cover = border(cover).corner_radius(8.0);
-
-    border(
-        vstack((
-            cover,
-            // 文本区：固定高容器（与首页 feed_card 等高化一致）。高度
-            // LIVE_TEXT_AREA_HEIGHT 确定 → 卡片总高 = cover + spacing + 该值，
-            // 与 estimate_live_card_height 精确一致，虚拟化零误差。
-            vstack((
-                // 分区 tag（灰色圆角，hover 变粉）
-                border(
-                    text_block(if item.area.is_empty() { "直播" } else { &item.area })
-                        .font_size(11.0)
-                        .foreground(if hovered { BILI_PINK() } else { TEXT_SECONDARY }),
-                )
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .into(),
+        Err(_) => View::empty(),
+    };
+    let cover: View = Grid::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .children((
+            Border::new()
                 .background(Color {
-                    a: 40,
-                    r: 0xFB,
-                    g: 0x72,
-                    b: 0x99,
+                    a: 255,
+                    r: 0x1F,
+                    g: 0x1F,
+                    b: 0x24,
                 })
+                .height(cover_height)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .content(View::empty()),
+            cover_img,
+            Border::new()
+                .background(BILI_PINK())
                 .corner_radius(4.0)
                 .padding(4.0)
-                .horizontal_alignment(HorizontalAlignment::Left),
-                // 标题（hover 变粉提示可点；max_lines(2) + 省略号保证文本区不溢出）
-                text_block(&item.title)
-                    .font_size(15.0)
-                    .bold()
-                    .wrap()
-                    .max_lines(2)
-                    .text_trimming(TextTrimming::CharacterEllipsis)
-                    .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
-                // UP名（APP 分区接口无头像字段，只显示昵称；单行省略）
-                text_block(&item.up_name)
-                    .font_size(13.0)
-                    .foreground(TEXT_SECONDARY)
-                    .text_trimming(TextTrimming::CharacterEllipsis)
-                    .wrap(),
-            ))
-            .spacing(8.0)
-            .height(LIVE_TEXT_AREA_HEIGHT)
-            .vertical_alignment(VerticalAlignment::Top),
-        ))
-        .spacing(ROW_SPACING)
-        .padding(12.0),
-    )
-    .corner_radius(8.0)
-    .background(CARD_BG)
-    .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
-    .border_thickness(Thickness::uniform(1.0))
-    .on_tapped(tapped)
-    .on_pointer_entered(entered)
-    .on_pointer_exited(exited)
-    // 稳定 key（room_id）：虚拟窗口平移、顶部 spacer 出现/消失会让每列
-    // children 整体平移一位，positional 匹配错位 → 所有卡片被 unmount/mount
-    // 重新解码 → 封面统一闪烁。room_id key 让 reconciler 走 keyed 匹配。
-    .with_key(format!("live-{}", item.room_id))
-    .into()
-}
+                .margin(6.0)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Top)
+                .content(
+                    kit::text_block(format!("{}人", fmt_count(item.online)))
+                        .font_size(11.0)
+                        .foreground(white),
+                ),
+        ));
+    let cover = Border::new().corner_radius(8.0).content(cover);
 
+    Border::new()
+        .corner_radius(8.0)
+        .background(CARD_BG)
+        .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
+        .border_thickness(Thickness::uniform(1.0))
+        // 卡片点击 = Tapped 路由事件（按下与抬起都在卡内才触发），且回调
+        // **原样透传** `tapped`：`Callback<()>` 可直接作为 `IntoUnitCallback`
+        // 传入，不再包一层闭包 → 同 room_id 跨渲染仍是同一 Arc，
+        // `can_skip_update` 照常命中（见 LiveHandlers 注释）。
+        .on_tapped(tapped)
+        .on_pointer_entered(entered)
+        // 退出事件仍需包一层转发闭包：`on_pointer_exited` 收
+        // `Callback<PointerEventInfo>`，而 `LiveHandlers` 里退出回调是
+        // `Callback<()>`（类型别名与 app.rs 共享，签名不动）。包出的闭包每次
+        // 渲染都是新 Arc，但只在 hover 状态变化（该卡片本就要重渲染）时重建。
+        .on_pointer_exited(move |_: PointerEventInfo| {
+            exited.call(());
+        })
+        // 内边距 12 由 StackPanel 自身承担（旧实现即 vstack 上的 `.padding(12.0)`）；
+        // 卡片高度估算 estimate_live_card_height 的 +24 与此对应，数值不变。
+        .content(
+            StackPanel::new()
+                .spacing(ROW_SPACING)
+                .padding(12.0)
+                .children((
+                    cover,
+                    // 文本区：固定高容器（与首页 feed_card 等高化一致）。高度
+                    // LIVE_TEXT_AREA_HEIGHT 确定 → 卡片总高 = cover + spacing + 该值，
+                    // 与 estimate_live_card_height 精确一致，虚拟化零误差。
+                    StackPanel::new()
+                        .spacing(8.0)
+                        .height(LIVE_TEXT_AREA_HEIGHT)
+                        .vertical_alignment(VerticalAlignment::Top)
+                        .children((
+                            // 分区 tag（灰色圆角，hover 变粉）
+                            Border::new()
+                                .background(Color {
+                                    a: 40,
+                                    r: 0xFB,
+                                    g: 0x72,
+                                    b: 0x99,
+                                })
+                                .corner_radius(4.0)
+                                .padding(4.0)
+                                .horizontal_alignment(HorizontalAlignment::Left)
+                                .content(
+                                    kit::text_block(if item.area.is_empty() {
+                                        "直播"
+                                    } else {
+                                        &item.area
+                                    })
+                                    .font_size(11.0)
+                                    .foreground(if hovered {
+                                        BILI_PINK()
+                                    } else {
+                                        TEXT_SECONDARY
+                                    }),
+                                ),
+                            // 标题（hover 变粉提示可点；max_lines(2) + 省略号保证文本区不溢出）
+                            kit::text_block(&item.title)
+                                .font_size(15.0)
+                                .font_weight(FontWeight::BOLD)
+                                .text_wrapping(TextWrapping::Wrap)
+                                .max_lines(2)
+                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
+                            // UP名（APP 分区接口无头像字段，只显示昵称；单行省略）
+                            kit::text_block(&item.up_name)
+                                .font_size(13.0)
+                                .foreground(TEXT_SECONDARY)
+                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                .text_wrapping(TextWrapping::Wrap),
+                        )),
+                )),
+        )
+}

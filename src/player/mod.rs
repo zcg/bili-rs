@@ -16,6 +16,7 @@ use erika::core::{
 use erika::presenter::{PresenterConfig, PresenterRuntime};
 
 pub mod policy;
+pub mod url_ttl;
 
 /// B站播放地址防盗链所需的请求头。
 /// UA 必须用 Safari：B站 CDN 对 Chrome UA 限速（参考 PiliPlus，
@@ -327,20 +328,31 @@ impl Player {
     }
 
     /// attach SwapChainPanel surface（raw = ISwapChainPanelNative*，UI 线程）
-    pub fn attach_panel(&mut self, raw: *mut c_void, w: u32, h: u32) -> Result<(), String> {
+    ///
+    /// `w`/`h` 是**物理像素**（DIP × 合成缩放）；`content_scale` 是同一份 DPI
+    /// 缩放，内核用它把按逻辑单位表达的叠加层（弹幕/字幕视口）换算回物理像素。
+    /// 之前这里硬编码 1.0：150% 缩放下弹幕视口被当成 1.5 倍，弹幕尺寸/走位全错。
+    pub fn attach_panel(
+        &mut self,
+        raw: *mut c_void,
+        w: u32,
+        h: u32,
+        content_scale: f64,
+    ) -> Result<(), String> {
         let surface = PlatformSurface::Wgpu(WgpuSurfaceHandle::new(
             WgpuSurfaceKind::WindowsSwapChainPanel,
             raw as u64,
             0,
             w,
             h,
-            1.0,
+            content_scale,
         ));
         self.runtime.attach_surface(surface).map_err(|e| e.to_string())
     }
 
-    pub fn resize(&mut self, w: u32, h: u32) {
-        let _ = self.runtime.resize_surface(w, h, 1.0);
+    /// 面板尺寸变化：`w`/`h` 物理像素，`content_scale` 同 `attach_panel`。
+    pub fn resize(&mut self, w: u32, h: u32, content_scale: f64) {
+        let _ = self.runtime.resize_surface(w, h, content_scale);
     }
 
     /// 打开播放地址（UI 线程同步网络 IO——调用前应置 render_paused；
