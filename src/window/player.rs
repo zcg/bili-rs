@@ -900,8 +900,13 @@ impl Component for PlayerWindow {
             play_state: PlayState::default(),
             danmaku_enabled: Rc::new(Cell::new(true)),
             rate_ref: Rc::new(Cell::new(1.0f64)),
-            play_requested: 0,
-            play_req_atomic: Arc::new(AtomicU32::new(0)),
+            play_requested: 1,
+            // **初值给 1（= 用户已经表达了播放意图）**：播放窗口只会由
+            // `window_bus::WindowRequest::Player` 打开，而那来自用户点击卡片
+            // ——"点了就是要看"，不该让 open 完成、内核 Ready 之后停在那里
+            // 等用户再点一次播放（旧实现初值 0 → `wants_play` 恒 false →
+            // 进来黑屏转圈、必须手点播放才开始）。
+            play_req_atomic: Arc::new(AtomicU32::new(1)),
             last_handled_play_req: Arc::new(AtomicU32::new(0)),
             preload_pending: Arc::new(AtomicBool::new(false)),
             resume_after_heal: Arc::new(AtomicBool::new(false)),
@@ -1605,7 +1610,11 @@ impl PlayerWindow {
 
     /// bvid 变化 → 重置播放相关 UI/共享状态（先于新详情到达）。
     fn reset_for_new_bvid(&mut self) {
-        self.play_req_atomic.store(0, Ordering::Relaxed);
+        // **保留播放意图（保持 1，不清零）**：切视频的入口只有两处——点卡片
+        // 开窗、点相关视频/合集/分 P——都是明确的"我要看这个"。旧实现在这里
+        // `store(0)`，导致每换一个视频都要手动再点一次播放（用户反馈）。
+        // 真正的"预载"语义由 `preload_pending` 单独承担，不靠这个计数区分。
+        self.play_req_atomic.store(1, Ordering::Relaxed);
         self.preload_pending.store(false, Ordering::Relaxed);
         self.resume_after_heal.store(false, Ordering::Relaxed);
         self.heal_resume_pos_ms.store(0, Ordering::Relaxed);
@@ -1613,7 +1622,7 @@ impl PlayerWindow {
         // 回退点（此时 p.position() 已被 Erika 清零）。不清 → 新视频首源失败时
         // 会拿**上一个视频**的进度当续播目标。
         self.last_good_pos_ms.store(0, Ordering::Relaxed);
-        self.play_requested = 0;
+        self.play_requested = 1; // 与 play_req_atomic 同步：新视频同样是"想播"
         self.switch_page = 0;
         self.switch_qn = 0;
         self.switch_notice = None;
@@ -6425,9 +6434,9 @@ impl PlayerWindow {
     /// 会员专属档位（qn > max_available_qn）用 disabled 菜单项：字灰 + 不可点。
     /// 新版菜单 API：`Menu::new([MenuItem::item(key, label),
     /// MenuItem::disabled(key, label)], cb)` + `Button::menu(menu)`（`MenuExt`）。
-    /// 回调拿到的是 **key**（不是 label），所以 key 里编码档位下标
-    /// （`format!("q{idx}")`），回调按 key 反查 qn——与原实现的"按 desc 反查 qn"
-    /// 等价（disabled 项本来也不触发回调，与原行为一致）。
+    /// **回调拿到的是 label（显示文本）而不是 key**（reactor 在
+    /// `native/winui/mod.rs` 的 `MenuFlyoutItem::Click` 里派发 `label`，`key`
+    /// 不参与派发）——所以这里按 label 反查档位，别再用 key 编码下标。
     fn quality_combo(detail: &VideoDetailModel, auto_qn: bool, cx: &mut ViewContext<Self>) -> View {
         if detail.qualities.is_empty() {
             return Button::new()
@@ -6476,14 +6485,20 @@ impl PlayerWindow {
             // → 必须**最后**调用（`.content()` 消费 builder 并返回 `View`）。
             .menu(Menu::new(
                 items,
-                cx.callback(move |key: String| {
-                    // key 形如 "q3" → 下标 → qn。disabled 项不触发点击。
-                    let qn = key
-                        .strip_prefix('q')
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .and_then(|idx| cb_snapshot.get(idx))
+                cx.callback(move |label: String| {
+                    // ⚠️ 回调拿到的是 **label（显示文本）**，**不是 key**——
+                    // reactor 的 `MenuFlyoutItem::Click` 派发的是
+                    // `EventPayload::String(label)`，而 `MenuItem::Item { label,
+                    // enabled, .. }` 把 `key` 忽略掉了（gallery 样例的闭包参数
+                    // 同样叫 label）。旧代码按 key 解析（`strip_prefix('q')`），
+                    // 于是**每次点击都落到 `unwrap_or(AUTO_QN)`** → 选 720P/4K
+                    // 一律变成"自动"，画面与按钮都不变（用户反馈的"点了没反应"）。
+                    // 这里按 label 反查：label 在 snapshot 内唯一（同一视频的
+                    // 画质描述不重复），disabled 项本来也不触发回调。
+                    let qn = cb_snapshot
+                        .iter()
+                        .find(|(_, desc, _)| *desc == label)
                         .map(|(qn, _, _)| *qn)
-                        // 解析失败（理论不可达）：退回"自动"
                         .unwrap_or(AUTO_QN);
                     PlayerMsg::SetQn(qn)
                 }),
