@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Bili-rs 的 MSIX 清单（自包含 / self-contained）。
+
+  自包含的含义：**不声明任何 Microsoft.WindowsAppRuntime 的 PackageDependency**。
+  Windows App SDK 2.5.1 的运行时文件（Microsoft.ui.xaml.dll 等 33 个 dll + 3 个 .pri
+  + zh-CN/en-us 语言资源）由 build.rs 的 windows_reactor_setup::as_self_contained()
+  拷到 target/<profile>/ 下，package-msix.ps1 原样打进包内。因此目标机器无需安装
+  任何 Windows App SDK / Windows App Runtime，WinApp CLI 也不会往清单里注入框架包依赖。
+
+  两条不要动的约束：
+  1. Executable 必须是包内相对路径（bili-rs.exe），不能是 target\release\... 这种
+     构建机绝对/相对路径——MSIX 里只认包根相对路径。
+  2. Publisher 必须与签名证书的 Subject 完全一致，否则 makeappx/signtool 校验失败
+     （CN=BiliRs，对应 msix\bili-rs.pfx）。
+-->
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap rescap">
+  <Identity Name="BiliRs" Publisher="CN=BiliRs" Version="1.0.0.0" />
+
+  <Properties>
+    <DisplayName>Bili-rs</DisplayName>
+    <PublisherDisplayName>BiliRs</PublisherDisplayName>
+    <Description>B站（bilibili.com）第三方 Windows 桌面客户端</Description>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <!-- MinVersion 10.0.17763.0 = Windows 10 1809。WinUI 3 / Windows App SDK 2.x
+         的硬下限；不要再往下降，Windows 10 已 EOL 且 App SDK 不再验证。 -->
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="zh-CN" />
+  </Resources>
+
+  <Applications>
+    <!-- Windows.FullTrustApplication：WinUI 3 桌面应用必需的 full-trust 入口点。
+         播放器走 Erika/D3D11 + 32MB 预读缓冲，full trust 下无需再声明网络能力。 -->
+    <Application Id="App" Executable="bili-rs.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Bili-rs"
+                          Description="B站（bilibili.com）第三方 Windows 桌面客户端"
+                          Square150x150Logo="Assets\Square150x150Logo.png"
+                          Square44x44Logo="Assets\Square44x44Logo.png"
+                          BackgroundColor="transparent" />
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>
