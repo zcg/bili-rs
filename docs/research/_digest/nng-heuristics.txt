@@ -1,0 +1,71 @@
+1: SOURCE: https://www.nngroup.com/articles/ten-usability-heuristics/
+4: 10 Usability Heuristics for User Interface Design - NN/G 
+88: 10 Usability Heuristics for User Interface Design
+107:  Jakob Nielsen's 10 general principles for interaction design. They are called "heuristics" because they are broad rules of thumb and not specific usability guidelines.
+111:  Thank you to Kate Moran and Feifei Liu for updating the heuristic names, descriptions, and examples. 
+115: 1: Visibility of System Status 
+123: 5: Error Prevention 
+125: 6: Recognition Rather than Recall 
+127: 7: Flexibility and Efficiency of Use 
+129: 8: Aesthetic and Minimalist Design 
+131: 9: Help Users Recognize, Diagnose, and Recover from Errors 
+135: Free 10 Heuristics Poster 
+137: 1: Visibility of System Status
+145:  Use the heuristics to defend and inform your design in our self-paced course, 10 Usability Heuristics — created by the team who brought you the framework first.
+149: Example of Usability Heuristic #1: 
+163: Full article: Visibility of System Status 
+165:  3-minute video about the Visibility Heuristic 
+175: Example of Usability Heuristic #2: 
+199: Example of Usability Heuristic #3: 
+223: Example of Usability Heuristic #4: 
+241: 5: Error Prevention
+247: Example of Usability Heuristic #5: 
+263:  3-minute video: Error Prevention 
+265: 6: Recognition Rather than Recall
+271: Example of Usability Heuristic #6: 
+289: 7: Flexibility and Efficiency of Use
+295: Example of Usability Heuristic #7: 
+309: Full article: Flexibility and Efficiency of Use: The 7th Usability Heuristic Explained 
+311:  3-minute video: Flexibility and Efficiency of Use 
+313: 8: Aesthetic and Minimalist Design
+317:  This heuristic doesn't mean you have to use a flat design — it's about making sure you're keeping the content and visual design focused on the essentials. Ensure that the visual elements of the interface support the user's primary goals.
+319: Example of Usability Heuristic #8: 
+333: Full article: Aesthetic and Minimalist Design (Usability Heuristic #8) 
+335:  3-minute video: Aesthetic and Minimalist Design 
+337: 9: Help Users Recognize, Diagnose, and Recover from Errors
+341:  These error messages should also be presented with visual treatments that will help users notice and recognize them.
+343: Example of Usability Heuristic #9: 
+363:  It’s best if the system doesn’t need any additional explanation. However, it may be necessary to provide documentation to help users understand how to complete their tasks. 
+367: Example of Usability Heuristic #10: 
+381: Full article: Help and Documentation: The 10th Usability Heuristic 
+385: Free 10 Heuristics Poster
+387:  Download a free summary poster or 10 detailed posters of the 10 Usability Heuristics, designed by Kelley Gordon , Kate Moran , and Feifei Liu .
+389: Download and print our free usability heuristic posters . Hang them at home, in your office, or gift them to a colleague. 
+393:  I originally developed the heuristics for heuristic evaluation in collaboration with Rolf Molich in 1990 [Molich and Nielsen 1990; Nielsen and Molich 1990]. Four years later, I refined the heuristics based on a factor analysis of 249 usability problems [Nielsen 1994a] to derive a set of heuristics with maximum explanatory power, resulting in this revised set of heuristics [Nielsen 1994b].
+395:  In 2020, we updated this article, adding more explanation, examples, and related links. While we slightly refined the language of the definitions, the 10 heuristics themselves have remained relevant and unchanged since 1994. When something has remained true for 26 years, it will likely apply to future generations of user interfaces as well.
+401: 10 Usability Heuristics Applied to C omplex Applications — Examples of the heuristics applied to complex and domain-specific software applications.
+403:  10 Usability Heuristics Applied to Virtual Reality — See the heuristics applied to 3D virtual environments.
+405:  10 Usability Heuristics Applied to Video Games — Great examples of the 10 heuristics in highly interactive and highly visual user interfaces that have an entertainment purpose.
+407:  10 Usability Heuristics Applied to Everyday Life (Just for fun)
+413:  Bruce "Tog" Tognazzini's list of basic principles for interface design . The list is slightly too long for heuristic evaluation but serves as a useful checklist.
+419:  Nielsen, J., and Molich, R. (1990). Heuristic evaluation of user interfaces, Proc. ACM CHI'90 Conf. (Seattle, WA, 1-5 April), 249-256.
+421:  Nielsen, J. (1994a). Enhancing the explanatory power of usability heuristics. Proc. ACM CHI'94 Conf. (Boston, MA, April 24-28), 152-158.
+423:  Nielsen, J. (1994b). Heuristic evaluation. In Nielsen, J., and Mack, R.L. (Eds.), Usability Inspection Methods, John Wiley & Sons, New York, NY.
+425:  Citing the Heuristics
+427:  You may use these heuristics in your own work. Please credit Jakob Nielsen and provide the address for this page [nngroup.com/articles/ten-usability-heuristics] or cite the paper above [Nielsen 1994a]. If you want to print copies of this page or reproduce the content online, however, please see our copyright info for details. Copyright © by Jakob Nielsen.ISSN 1548-5552
+431: All Posters - 10 Usability Heuristics (ZIP) 
+433: Summary Poster - 10 Usability Heuristics (PDF) 
+435: Summary Poster, A4 Size - 10 Usability Heuristics (PDF) 
+437: Summary Poster, Letter Size - 10 Usability Heuristics (PDF) 
+447: ten heuristics,Heuristic Evaluation,Top 10 
+451: Heuristic Evaluation 
+453:  Heuristic Evaluation 
+460: Heuristic Evaluation of User Interfaces
+466: Usability Heuristic 8: Aesthetic and Minimalist Design
+473: Usability Heuristic 4: Consistency and Standards
+480: Usability Heuristic 3: User Control & Freedom
+489: Visibility of System Status (Usability Heuristic #1)
+503: Applying UX Principles to the Visual Design of Graphical Artifacts: The Case of the Heuristics Posters
+510: How to Conduct a Heuristic Evaluation
+517: Maintain Consistency and Adhere to Standards (Usability Heuristic #4)
+524: User Control and Freedom (Usability Heuristic #3)

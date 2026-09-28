@@ -1,0 +1,267 @@
+﻿SOURCE: https://uxpatternsguide.com/patterns/destructive-action-confirmation/
+STATUS: 200
+
+Skip to main content UX Patterns Guide 
+Saved 0 UI + UX Error Prevention And Recovery established 
+ Destructive action confirmation
+ After a destructive command is invoked, show a focused destructive confirmation that names the target and destructive verb, inventories the loss, offers a safe keep path, requires any needed acknowledgement, blocks unavailable commits, and reports the final outcome.
+ Open in lab Compare alternatives 
+ + Save ↗ Share in LinkedIn 
+
+Source trail checked 2026-06-09 
+ Sources 5 claims 
+ Surface Final destructive commit review 
+ Platforms web, mobile, desktop 
+ This date means the linked source trail was reviewed. It is not a claim that every use of this pattern is validated for every audience.
+ 
+ Decision first Choose this pattern when the problem matches
+ 
+ Use when
+ A user has initiated a destructive command that can permanently remove, revoke, reset, deactivate, or cancel something valuable.
+ The system can name the target and enumerate meaningful loss or external effects before final commitment.
+ Undo or restore cannot fully recover the prior state, or the recovery path is limited enough that users must decide before commit.
+ 
+ Avoid when
+ The action is a routine reversible archive, hide, dismiss, move, reorder, or trash move.
+ A warning before the destructive command is sufficient and no final commit review is needed.
+ The decision is consequential but not destructive, such as sending money or sharing private data.
+ The confirmation cannot add object, scope, or consequence information beyond the trigger label.
+ The action needs a longer dependency-resolution workflow rather than a final yes-or-no commit.
+ 
+ Problem it prevents
+ Users can permanently delete, remove, deactivate, reset, or cancel valuable objects without understanding exactly what will be lost, especially when the final prompt uses vague labels, hides affected scope, or treats reversible cleanup like irreversible destruction.
+
+Test the behavior Open the interactive example when you need it
+ The full lab is intentionally loaded on request. That keeps this reading page fast while preserving the strong and weak states, keyboard checks, and failure scenarios.
+ 
+ In the lab you can switch between strong UI, weak UI, strong UX, and weak UX;
+ trigger required, empty, loading, error, and recovery states;
+ inspect keyboard and accessibility expectations beside the demo.
+ 
+ Launch Destructive action confirmation in the lab 
+ 
+ UX Patterns newsletter Get the first UX Patterns Guide issue
+ Join the launch list for source-backed briefs with states to test and mistakes to avoid.
+ 
+ Email address Join launch list 
+ 
+ By joining, you agree to receive the launch announcement and future UX Patterns Guide issues. We use this address only for the newsletter; unsubscribe anytime. Privacy 
+
+Pattern anatomy What a strong implementation has to make clear
+ 
+ User need The user has already selected a destructive command such as Delete, Remove, Cancel, Deactivate, Reset, Revoke, or Permanently erase.
+ 
+ Pattern promise After a destructive command is invoked, show a focused destructive confirmation that names the target and destructive verb, inventories the loss, offers a safe keep path, requires any needed acknowledgement, blocks unavailable commits, and reports the final outcome.
+ 
+ Required state Idle state where the destructive command is visible but not committed.
+ 
+ Recovery path Users delete the wrong object because the confirmation title omits the target name.
+ 
+ Access contract Use alertdialog semantics or platform equivalent when the destructive decision requires an immediate response.
+
+Quality bar The difference between expert and weak execution
+ 
+ Strong implementation Specific, visible, recoverable
+ 
+ Delete Payments project? lists 4 dashboards, 12 saved views, 3 webhooks, and 8 shared links, offers Keep project, and labels the danger action Delete Payments project.
+ Cancel Pro subscription? shows the billing date, lost seats, and export deadline before enabling Cancel subscription after an acknowledgement checkbox.
+ A user opens Delete workspace, reviews the object count and webhooks, cancels, and returns to the same workspace with nothing changed.
+ A user acknowledges permanent deletion, commits it, and receives a final status that the workspace and integrations were removed.
+ 
+ Weak implementation Vague, hidden, hard to recover from
+ 
+ A modal says Are you sure? with OK and Cancel after the user clicks Delete, without naming the project or what disappears.
+ A red Delete button is enabled immediately beside a vague statement that cannot be undone.
+ A user confirms deletion because OK looks like the primary next step, then discovers shared links and child reports were lost.
+ A user sees so many confirmations for low-risk cleanup that they skip reading the one that permanently removes production data.
+
+UI guidance Render a destructive confirmation after the user invokes a destructive command, with a title and final action button that repeat the destructive verb and target, such as Delete workspace or Cancel subscription.
+ Show the affected object, scope, and loss inventory before the final action, including child records, shared links, members, automations, billing, integrations, or external effects when they apply.
+ UX guidance Use destructive action confirmation to create one informed stop before permanent or externally visible loss, not to slow every routine cleanup action.
+ Make the safe path explicit and easy, keep the destructive action unavailable until required review is satisfied, and report whether the object was kept, blocked, or permanently committed.
+
+Implementation contract What the implementation must handle
+ 
+ States
+ Idle state where the destructive command is visible but not committed.
+ Review state that names the destructive verb, target object, and affected scope.
+ Dependency-blocked state where deletion cannot continue until related jobs, locks, billing, or permissions are resolved.
+ Acknowledgement-required state for permanent loss or external effects.
+ 
+ Interaction
+ The confirmation appears only after a user-initiated destructive command.
+ The title, body, and final button all refer to the same target and destructive action.
+ The confirmation inventory is specific enough for users to decide whether to cancel.
+ The safe path closes the confirmation without changing the target object.
+ 
+ Accessibility
+ Use alertdialog semantics or platform equivalent when the destructive decision requires an immediate response.
+ Give the confirmation an accessible name from the visible destructive title.
+ Associate the loss inventory as the dialog description or make it reachable immediately after the title.
+ Keep focus inside the modal layer while it is open and make the safe action keyboard reachable.
+ 
+ Review
+ What exactly will be gone, revoked, cancelled, reset, or deactivated after commit?
+ Can the product list enough affected scope to change the user's decision?
+ Is this permanent destruction, a reversible trash move, or a routine archive action?
+ Does the final button say the destructive verb and target?
+
+Evidence trail Source-backed claims behind this guidance
+ 
+ Atlassian Forge UI Kit: Modal danger appearance 
+ Atlassian - checked 2026-06-09 
+ 
+ Atlassian danger modal examples show destructive delete copy, affected child content, cancel, and danger action styling.
+ 
+ Maersk Design System: Dialog 
+ Maersk - checked 2026-06-09 
+ 
+ Maersk dialog guidance reserves disruptive dialogs for decisions and explicitly includes destructive-action confirmation.
+ 
+ Apple Human Interface Guidelines: Alerts 
+ Apple - checked 2026-06-08 
+ 
+ Apple alert guidance supports deliberate destructive-action treatment and warns against ambiguous confirmation labels.
+ 
+ Microsoft Windows UX Guide: Confirmations 
+ Microsoft - checked 2026-06-08 
+ 
+ Microsoft confirmation guidance supports specific consequence information and alternatives such as undo or prevention.
+ 
+ WAI-ARIA APG: Alert and Message Dialogs Pattern 
+ W3C Web Accessibility Initiative - checked 2026-06-08 
+ 
+ APG supplies alertdialog semantics for important modal decisions requiring a response.
+
+Full agent/debug reference Problem Context
+ The user has already selected a destructive command such as Delete, Remove, Cancel, Deactivate, Reset, Revoke, or Permanently erase.
+ The action can cause permanent data loss, account loss, subscription cancellation, permission removal, key reset, webhook deletion, public-link breakage, or irreversible external effects.
+ The product can enumerate the affected object, child objects, relationships, integrations, billing effects, or recovery limits before committing.
+ The team must distinguish permanent destruction from reversible archive, trash, dismiss, hide, or undoable cleanup.
+ Selection Rules
+ Choose destructive action confirmation when a destructive command needs a final commit review before permanent or externally visible loss.
+ Use the destructive verb and target in the title and final button; avoid OK, Yes, Continue, Proceed, and Confirm for the final destructive action.
+ List the affected scope in concrete terms: object name, count, child records, members, shared links, integrations, billing, audit, or external systems.
+ Keep the safe path first or easiest to reach when cancellation leaves everything unchanged.
+ Disable the destructive action until required acknowledgement, dependency resolution, or scope review is complete.
+ Use ordinary confirmation dialog for high-consequence decisions that are not mainly destructive.
+ Use undo or restore when deletion is actually a reversible trash move and the prior state can be restored faithfully.
+ Use warning text before the destructive command when the user only needs consequence copy before starting the delete flow.
+ Escalate to typed confirmation for severe broad-scope deletion, workspace or account closure, production data deletion, or security-critical reset.
+ Required States
+ Idle state where the destructive command is visible but not committed.
+ Review state that names the destructive verb, target object, and affected scope.
+ Dependency-blocked state where deletion cannot continue until related jobs, locks, billing, or permissions are resolved.
+ Acknowledgement-required state for permanent loss or external effects.
+ Safe cancellation state that keeps the object unchanged and returns focus to the destructive trigger or object row.
+ Committing state after deliberate confirmation with disabled duplicate submissions.
+ Committed outcome state that reports what was permanently removed and where focus or navigation goes next.
+ Alternative recovery state where undo, trash restore, archive, or warning text is the more appropriate pattern.
+ Interaction Contract
+ The confirmation appears only after a user-initiated destructive command.
+ The title, body, and final button all refer to the same target and destructive action.
+ The confirmation inventory is specific enough for users to decide whether to cancel.
+ The safe path closes the confirmation without changing the target object.
+ Escape cancels only when the destructive action has not started and cancellation is safe.
+ The destructive button cannot be activated until required acknowledgement or dependency checks pass.
+ Committing disables duplicate activation and shows a clear in-progress state.
+ After cancel, block, or completion, focus returns to the trigger, the preserved object, or a clear post-deletion status.
+ Implementation Checklist
+ Identify the destructive verb, target object, owner, and exact irreversible boundary before designing the confirmation.
+ Inventory child records, relationships, shared links, integrations, billing effects, audit retention, external notifications, and recovery windows.
+ Write the title as a destructive question or statement using the target name.
+ Write the final action label as the destructive verb plus object type or object name.
+ Write the safe action as the preserved outcome, such as Keep project, Keep subscription, or Do not delete.
+ Block commit when dependencies make deletion invalid or when required acknowledgement is incomplete.
+ Prevent duplicate destructive submissions while the deletion request is committing.
+ Record cancellation, blocked, and committed outcomes in a status region or audit trail where appropriate.
+ Review whether undo, restore-from-trash, warning text, or command placement would protect users with less interruption.
+ Common Generated-UI Mistakes
+ Using a vague Are you sure prompt that does not name the object, count, or consequence.
+ Labelling the destructive commit OK, Yes, Continue, or Confirm.
+ Making the destructive action the default Enter target before the user reviews the loss.
+ Using the same severe confirmation for reversible archive, hide, dismiss, and move-to-trash actions.
+ Omitting child objects, shared links, subscriptions, automations, webhooks, or permissions from the loss inventory.
+ Offering undo after an irreversible deletion has already crossed the system boundary.
+ Showing the confirmation after the destructive action has already started.
+ Critique Questions
+ What exactly will be gone, revoked, cancelled, reset, or deactivated after commit?
+ Can the product list enough affected scope to change the user's decision?
+ Is this permanent destruction, a reversible trash move, or a routine archive action?
+ Does the final button say the destructive verb and target?
+ Is the safe action phrased as the preserved outcome?
+ What blocks deletion, and how does the confirmation show that block?
+ What state receives focus after cancel, block, and commit?
+ 
+ Review checklist
+ What exactly will be gone, revoked, cancelled, reset, or deactivated after commit?
+ Can the product list enough affected scope to change the user's decision?
+ Is this permanent destruction, a reversible trash move, or a routine archive action?
+ Does the final button say the destructive verb and target?
+ 
+ Common mistakes
+ Using a vague Are you sure prompt that does not name the object, count, or consequence.
+ Labelling the destructive commit OK, Yes, Continue, or Confirm.
+ Making the destructive action the default Enter target before the user reviews the loss.
+ Using the same severe confirmation for reversible archive, hide, dismiss, and move-to-trash actions.
+ 
+ Related patterns
+ Confirmation dialog 
+ Undo 
+ Warning text 
+ Modal dialog 
+ Alert 
+ 
+ Compare with
+ Destructive action confirmation vs confirmation dialog vs undo vs warning text 
+ Ambiguous destructive action copy vs destructive action confirmation vs typed confirmation vs dangerous-action review vs confirmation fatigue vs warning text 
+ Confirmation fatigue vs confirmation dialog vs destructive action confirmation vs undo vs warning text vs dangerous-action review 
+ Dangerous-action review vs destructive action confirmation vs typed confirmation vs human approval gate vs review before submit vs security warning 
+ 
+ Reference fields Aliases
+ delete confirmation destructive confirmation danger confirmation remove confirmation cancel subscription confirmation deactivate account confirmation permanent delete review 
+ Variants
+ Permanent delete confirmation
+ Bulk delete confirmation
+ Subscription cancellation confirmation
+ Account deactivation confirmation
+ Permission removal confirmation
+ API key reset confirmation
+ Integration disconnect confirmation
+ Dependency-blocked delete confirmation
+ Failure modes
+ Users delete the wrong object because the confirmation title omits the target name.
+ Users underestimate deletion because child records, links, webhooks, or members are not listed.
+ Users habituate because low-risk actions use the same destructive confirmation treatment.
+ Keyboard users accidentally commit because the destructive action is the first focused control.
+ Deletion can be submitted twice while the first request is still committing.
+ Cancellation leaves users unsure whether the destructive action was stopped.
+
+Accessibility Use alertdialog semantics or platform equivalent when the destructive decision requires an immediate response.
+ Give the confirmation an accessible name from the visible destructive title.
+ Associate the loss inventory as the dialog description or make it reachable immediately after the title.
+ Keep focus inside the modal layer while it is open and make the safe action keyboard reachable.
+ Do not rely on red styling alone; use destructive labels, consequence text, and status copy.
+ Avoid accidental Enter commits by placing initial focus on safe action, acknowledgement, or explanatory content when needed.
+ Report blocked, cancelled, committing, and committed outcomes in a status region.
+ Keyboard Behavior Enter or Space on the destructive trigger opens the confirmation rather than committing destruction.
+ Tab and Shift+Tab cycle through the confirmation controls while the dialog is open.
+ Escape follows the same unchanged-object path as the safe cancel action until commit begins.
+ The destructive button remains disabled until acknowledgement or dependency checks are satisfied.
+ During committing, duplicate activation is disabled and focus does not move to the background page.
+ After cancellation, focus returns to the destructive trigger or preserved object; after deletion, focus moves to a stable status or parent list.
+ Variants Permanent delete confirmation
+ Bulk delete confirmation
+ Subscription cancellation confirmation
+ Account deactivation confirmation
+ Permission removal confirmation
+ API key reset confirmation
+ Integration disconnect confirmation
+ Dependency-blocked delete confirmation
+ Verification
+ Source trail checked: 2026-06-09 
+
+UX Patterns Guide Source-backed guidance for choosing, testing, and implementing interaction patterns.
+ 
+ Saved items
+ Copy list Close

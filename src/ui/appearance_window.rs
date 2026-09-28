@@ -8,47 +8,20 @@
 
 use windows_reactor::*;
 
-use crate::prefs::appearance::{self, Appearance, Corner, Material};
+use crate::prefs::appearance::{self, Appearance, Corner, Material, Motion};
 use crate::ui::kit;
 
-const TEXT_PRIMARY: Color = Color {
-    a: 255,
-    r: 0xEF,
-    g: 0xEF,
-    b: 0xF3,
-};
-const TEXT_SECONDARY: Color = Color {
-    a: 255,
-    r: 0xA2,
-    g: 0xA7,
-    b: 0xB0,
-};
-/// 未选中胶囊：几乎透明，只靠描边界定（材质透出来才好看）
-const CHIP_BG: Color = Color {
-    a: 0,
-    r: 0,
-    g: 0,
-    b: 0,
-};
-const CHIP_BORDER: Color = Color {
-    a: 40,
-    r: 0xFF,
-    g: 0xFF,
-    b: 0xFF,
-};
-const SELECTED_BG: Color = Color {
-    a: 48,
-    r: 0xFB,
-    g: 0x72,
-    b: 0x99,
-};
-
+// 文字色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
+// 本文件此前自带一份拷贝，浅色主题下就是白底白字——不要再复制回来。
 #[derive(Clone)]
 pub enum AppearanceMsg {
     SetMaterial(Material),
     SetIntensity(f64),
     SetOpacity(f64),
     SetCorner(Corner),
+    /// 动画档位（关闭 / 快速 / 标准 / 舒缓）。改的是全站过渡时长，见
+    /// `crate::ui::kit::motion` 与 `prefs::appearance::Motion`。
+    SetMotion(Motion),
     /// 外观被改动了（本窗口、设置页或任何别的窗口发起）。
     ///
     /// 本窗口自己拖滑块也会收到：`update` 里什么都不做，`view()` 会重新读全局
@@ -65,9 +38,19 @@ impl Component for AppearanceWindow {
 
     fn create(_input: &(), cx: &ComponentContext<Self>) -> Self {
         let tx = cx.sender();
-        // 用 `subscribe_checked` 并直接返回 `send` 的结果：本窗口关了之后 sender
-        // 送不出去，这条订阅会被 `notify_subscribers` 清掉，不会永久残留。
-        appearance::subscribe_checked(move || tx.send(AppearanceMsg::Changed));
+        // 存活判据必须是 `is_alive()`，**不能**是 `send()` 的返回值：`send` 返回
+        // `false` 还有第三个原因——"队列瞬时占满"（容量 4096，见 windows-reactor
+        // `core/component/mod.rs` 的 `LocalSender`）。那时本窗口明明还开着，据
+        // 此把订阅判死会让它**此后再也不响应外观变更**（改主题它一直是旧的，
+        // 非重开不可）。`is_alive()` 决定"要不要回收订阅"，`send` 的结果只
+        // 表示"这一条消息被丢了"。详见 `prefs::appearance::subscribe_checked`。
+        appearance::subscribe_checked(move || {
+            if !tx.is_alive() {
+                return false;
+            }
+            let _ = tx.send(AppearanceMsg::Changed);
+            true
+        });
         Self
     }
 
@@ -85,6 +68,7 @@ impl Component for AppearanceWindow {
                 ..current
             },
             AppearanceMsg::SetCorner(corner) => Appearance { corner, ..current },
+            AppearanceMsg::SetMotion(motion) => Appearance { motion, ..current },
         };
         appearance::set(next);
     }
@@ -105,19 +89,21 @@ impl Component for AppearanceWindow {
         let mut sections: Vec<(&'static str, View)> = Vec::new();
 
         // ---- 背景材质：两行三列 ----
+        //
+        // 选中态完全由 `current.material` 决定，且每拍重新声明一次——胶囊本体
+        // 是无状态的 `Button`（见 `kit::chip`），没有"控件自己记住的选中态"
+        // 可以跟 state 脱节。这里刻意不留任何渲染期缓存：`current` 就是这一拍的
+        // 真值，点一下 → SetMaterial → `appearance::set` 广播 → 本窗口收到
+        // `Changed` 重绘 → 高亮跟着 state 走。
         sections.push(("materials-title", section_title("背景材质")));
         let chips: Vec<View> = Material::ALL
             .iter()
             .map(|material| {
                 let material = *material;
                 let sender = sender.clone();
-                chip(
-                    material.label(),
-                    material == current.material,
-                    move || {
-                        let _ = sender.send(AppearanceMsg::SetMaterial(material));
-                    },
-                )
+                kit::chip(material.label(), material == current.material, move || {
+                    let _ = sender.send(AppearanceMsg::SetMaterial(material));
+                })
             })
             .collect();
         sections.push(("materials", chip_grid(chips, 3)));
@@ -158,12 +144,52 @@ impl Component for AppearanceWindow {
             .map(|corner| {
                 let corner = *corner;
                 let sender = sender.clone();
-                chip(corner.label(), corner == current.corner, move || {
+                kit::chip(corner.label(), corner == current.corner, move || {
                     let _ = sender.send(AppearanceMsg::SetCorner(corner));
                 })
             })
             .collect();
         sections.push(("corners", chip_grid(corners, 3)));
+
+        // ---- 动画档位 ----
+        //
+        // 四档是**全站过渡时长的开关**（列表卡片悬停反馈、登录弹窗入场都读它，
+        // 见 `crate::ui::kit::motion`）。放在「外观」：它管的是"整个应用的动效
+        // 快慢"，与材质 / 圆角同样全站生效。
+        //
+        // 设置页的「外观与个性化」里另有同一档位的入口（`ui/page/settings.rs`），
+        // 读写的都是 `prefs::appearance` 这一个真源——两处点哪边都行，不会打架。
+        // 之所以在设置页也放一份：动态画面敏感的用户找的是"设置里能关动画的开关"，
+        // 不该要求他们先猜到它藏在二级「外观」窗口里。
+        //
+        // 「关闭」不是"时长为 0"：各调用点拿到 `None` 就**不挂过渡属性**、直接渲染
+        // 终值（0ms 的 WinUI 过渡会在 native 侧炸掉），所以关闭档下不会有任何
+        // 半透明的中间帧。
+        sections.push(("motion-title", section_title("动画")));
+        let motions: Vec<View> = Motion::ALL
+            .iter()
+            .map(|motion| {
+                let motion = *motion;
+                let sender = sender.clone();
+                kit::chip(motion.label(), motion == current.motion, move || {
+                    let _ = sender.send(AppearanceMsg::SetMotion(motion));
+                })
+            })
+            .collect();
+        // 4 档正好排满一行（`chip_grid` 的 per_row 必须整除胶囊数，见该函数断言）。
+        sections.push(("motions", chip_grid(motions, 4)));
+        sections.push((
+            "motion-note",
+            kit::caption(
+                "动画档位控制全站的过渡时长（列表卡片的悬停反馈、登录弹窗的入场）。\
+                 选「关闭」则所有过渡直接跳到位——晕动症 / 前庭敏感的用户建议关闭。\
+                 设置页的「外观与个性化」里也有同一开关。\
+                 缓动曲线由 WinUI 的隐式过渡内置决定，当前不可调。",
+            )
+            .foreground(kit::text_secondary())
+            .text_wrapping(TextWrapping::Wrap)
+            .into(),
+        ));
 
         sections.push((
             "note",
@@ -172,7 +198,7 @@ impl Component for AppearanceWindow {
                  云母 / 亚克力的通透效果需要系统开启「透明效果」；窗口圆角只有 4px 与 8px 两档，\
                  系统不提供更大的窗口圆角。",
             )
-            .foreground(TEXT_SECONDARY)
+            .foreground(kit::text_secondary())
             .text_wrapping(TextWrapping::Wrap)
             .into(),
         ));
@@ -205,7 +231,7 @@ fn section_title(text: &str) -> View {
     kit::text_block(text)
         .font_size(15.0)
         .font_weight(FontWeight::BOLD)
-        .foreground(TEXT_PRIMARY)
+        .foreground(kit::text_primary())
         .into()
 }
 
@@ -254,30 +280,6 @@ fn chip_grid(chips: Vec<View>, per_row: usize) -> View {
         .into()
 }
 
-fn chip(label: &str, selected: bool, on_click: impl Fn() + Clone + 'static) -> View {
-    Border::new()
-        .corner_radius(8.0)
-        .background(if selected { SELECTED_BG } else { CHIP_BG })
-        .border_brush(if selected {
-            crate::prefs::theme::accent()
-        } else {
-            CHIP_BORDER
-        })
-        .border_thickness(Thickness::uniform(1.0))
-        .padding(10.0)
-        .on_pointer_released(move |_info: PointerEventInfo| on_click())
-        .content(
-            kit::text_block(label.to_string())
-                .font_size(13.0)
-                .foreground(if selected {
-                    crate::prefs::theme::accent()
-                } else {
-                    TEXT_PRIMARY
-                }),
-        )
-        .into()
-}
-
 /// 一行滑块：标签 + 轨道 + 右侧百分比。
 ///
 /// `value` 是**受控属性**（`controlled = "ValueChanged"`）：每一拍都必须声明
@@ -293,7 +295,7 @@ fn slider_row(
         .children((
             kit::text_block(label.to_string())
                 .font_size(13.0)
-                .foreground(TEXT_PRIMARY)
+                .foreground(kit::text_primary())
                 .width(96.0)
                 .grid_column(0),
             Slider::new()
@@ -306,7 +308,7 @@ fn slider_row(
                 .grid_column(1),
             kit::text_block(format!("{:.0}%", value * 100.0))
                 .font_size(13.0)
-                .foreground(TEXT_SECONDARY)
+                .foreground(kit::text_secondary())
                 .width(44.0)
                 .grid_column(2),
         ))

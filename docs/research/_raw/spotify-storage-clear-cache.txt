@@ -1,0 +1,416 @@
+﻿SOURCE: https://support.spotify.com/us/article/storage-information/
+STATUS: 200
+
+Spotify storage information - Spotify Spotify Support Site Explore Premium 
+
+Install App 
+
+Sign up 
+ Log in 
+
+Home 
+
+ In-app features 
+
+ Spotify storage information
+
+Ask 
+ You're engaging with an AI-powered tool. Learn how your data is managed and shared. 
+
+Manage your account Your profile, payment and more. 
+
+Spotify storage information
+ Spotify uses your device memory to:
+ Store parts of music and podcasts as cache, so it can play without lagging
+ Store downloaded music and podcasts to play offline
+ We recommend having at least 1GB of free memory on your device for Spotify.
+ Manage memory usage
+ To free up space or fix common issues, you can clear your cache or manage where your downloads are stored.
+ 
+ iPhone 
+ Clear your cache
+ Tap your profile picture at the top.
+ Tap Settings and privacy .
+ Tap Data-saving and offline .
+ Under Storage , tap Clear next to Clear cache .
+ Downloads storage
+ On iPhone, Spotify saves downloads in an encrypted form on your device’s storage.
+ If you need more room for a new download, iOS automatically frees up space by deleting any unused stored data.
+ If no more stored data can be deleted, you need to free up space by manually removing downloaded tracks .
+
+Android 
+ Clear your cache
+ Tap your profile picture at the top.
+ Tap Settings and privacy .
+ Tap Data-saving and offline .
+ Under Storage , tap Clear next to Clear cache .
+ Downloads storage
+ If your Android device has an external SD card, you can store your downloads there instead of the device's internal memory.
+ Tip: Make sure your SD card has at least 1GB free space. The storage option only appears if your SD card is available and accessible.
+ Swipe left or tap your profile picture.
+ Tap Settings and privacy .
+ Tap Data-saving and offline .
+ Under Storage , select where you want to save your downloads.
+ Tap Continue .
+ The transfer takes a few minutes, depending on the size of your library. You can listen as normal during the transfer, but Spotify restarts afterwards.
+ If you don’t have enough storage space, you need to free up space by manually removing downloaded tracks .
+
+Desktop 
+ Clear your cache
+ Click your profile picture at the top, and select Settings .
+ Scroll down to Storage .
+ Click Clear cache .
+ Tip: Click Change location to store your cache somewhere else.
+ If you don’t have enough storage space, you need to free up space by manually removing downloaded tracks .
+
+Related Articles
+ Listen offline 
+ Spotify not playing 
+ Local files 
+ Internet and data usage 
+ Supported devices for Spotify 
+ 
+ Was this article helpful? Yes
+ 
+ No
+
+Payments & billing 
+ Recommended topics 
+ Price updates 
+ Failed payment help 
+ Accepted payment methods 
+ How to change your payment details 
+ Spotify gift cards 
+ How to cancel Premium plans 
+ Payments for Duo plan 
+ Payments for Family plan 
+
+Manage payments 
+ How to change your payment details 
+ Payments for Duo plan 
+ Payments for Family plan 
+ Check your receipts 
+ How to cancel Premium plans 
+ Your billing date 
+ Can’t subscribe to Premium in the iOS app 
+
+Payment methods 
+ Accepted payment methods 
+ Mobile billing payments for Spotify 
+ PayPal payments for Spotify 
+ Spotify gift cards 
+ Paying for Spotify with Google Play Billing 
+
+Charge help 
+ Failed payment help 
+ Canceled but still charged 
+ Refund policy 
+ Charged but don’t use Spotify Premium 
+ Charged too much 
+ Charged twice 
+ Charged for a free trial 
+ Does the price for Premium include tax? 
+ Price updates 
+ Audiobook refund policy 
+ Contact us 
+
+Manage your account 
+ Logging In 
+ Changing how you log into Spotify 
+ Can’t log in to Spotify 
+ Spotify login methods 
+ How to reset or change your Spotify password 
+ Logging in to Spotify with Facebook 
+ Logging in to Spotify with Apple 
+ Logging in to Spotify with Google 
+ Logging in to Spotify with Samsung 
+ Can’t play abroad 
+ Spotify disabled accounts 
+ How to log out of Spotify 
+
+Profile Help 
+ Manage and customize your Spotify profile 
+ Your Spotify username and display name 
+ Your Spotify profile picture 
+ Profile and playlist user image guidelines 
+ Privacy and social controls 
+ Recently played artists 
+
+Account settings 
+ Change your email address 
+ Change your country or region settings 
+ Closing your account and deleting your data 
+ Your Spotify notification settings 
+ Edit your gender or date of birth 
+ How to log out of Spotify 
+ Unlinking your Spotify from third-party creators 
+
+Security 
+ Protect your Spotify account 
+ Think your account’s been hacked? 
+ Is this Spotify email legit? 
+ Abuse detection 
+ Verify your email address 
+ Contact us 
+
+Premium plans 
+ Available plans 
+ Premium Individual 
+ Premium Student 
+ Duo plan 
+ Family plan 
+ Spotify Kids 
+ Hulu with Premium Student 
+ Premium for Starbucks Partners 
+ Basic plans 
+
+Plan settings 
+ Your Spotify plan details 
+ How to cancel Premium plans 
+ How to change Premium plans 
+ Premium not working 
+ Can’t join Family plan 
+ Can’t join Duo plan 
+
+Premium Family 
+ Family plan 
+ Invite or remove Family plan members 
+ Address and verification for Family plan 
+ Payments for Family plan 
+ Can’t join Family plan 
+ Managed accounts for young listeners 
+ Setting up a managed account on Premium Family 
+ Graduating to a self-managed account 
+ Spotify Kids 
+
+Premium Duo 
+ Duo plan 
+ Invite or remove Duo plan members 
+ Address and verification for Duo plan 
+ Payments for Duo plan 
+ Can’t join Duo plan 
+
+Premium Student 
+ Premium Student 
+ Renew Premium Student 
+ Premium Student verification not working 
+ University or college not listed for Premium Student 
+
+Managed accounts 
+ Managed accounts for young listeners 
+ Setting up a managed account on Premium Family 
+ Setting up a managed account 
+ Graduating to a self-managed account 
+
+In-app features 
+ Getting started 
+ Getting started on Spotify 
+ What is Spotify? 
+ Your Library 
+ Now Playing view 
+ Where is Spotify available? 
+ Your Premium benefits 
+ Supported devices for Spotify 
+ Spotify for public or commercial use 
+ Spotify keyboard shortcuts 
+ Spotify for Artists 
+ Spotify for Creators 
+
+App settings 
+ Video settings 
+ Explicit content settings 
+ Volume normalization 
+ Audio quality 
+ Autoplay tracks 
+ Transitions between tracks 
+ Equalizer 
+ How to enable private listening 
+ Internet and data usage 
+ Spotify storage information 
+ How to hide and display the Create button 
+ How to change the app language 
+ Offline Backup 
+ Exclusive mode 
+
+Troubleshooting 
+ Reinstalling your Spotify app 
+ Updating your Spotify app 
+ Spotify not playing 
+ Why has the app changed? 
+ Spotify is offline 
+ Can’t hear any sound on Spotify 
+ Missing music or podcasts 
+ Spotify web player help 
+ Ongoing issues 
+ Faulty or inaccurate metadata 
+ Checking your Spotify app version 
+ Contact us 
+
+Playlists 
+ Create and edit playlists 
+ Find playlists on Spotify 
+ Mixed Playlists 
+ Spotify Mixes 
+ Save and recover playlists 
+ Collaborative playlists 
+ Playlist folders 
+ Publishing playlists to your profile 
+ Customize your playlist cover 
+ Profile and playlist user image guidelines 
+ Social recommendations in playlists 
+ Prompted Playlists 
+
+Features 
+ Add-ons 
+ Now Playing view 
+ Search 
+ Search autocomplete 
+ Your Library 
+ Listen offline 
+ Unlock Audiobooks 
+ Sort and filter 
+ Play Queue 
+ Recent activity 
+ Shuffle play 
+ Spotify Radio 
+ View lyrics 
+ Local files 
+ Follow artists, podcasts, and shows 
+ Spotify Connect 
+ Spotify on other apps 
+ How to hide and unhide songs 
+ Suggest a feature 
+ Exclude a playlist or track from your taste profile 
+ DJ 
+ Spotify lock screen widget on iPhone 
+ Spotify Home screen widget on Android 
+ Music videos on Spotify 
+ Fitness With Spotify 
+ Your Updates 
+ Spotify Messages 
+ Talk to Spotify to discover and shape your listening 
+
+Social features 
+ Spotify Wrapped 
+ How to enable private listening 
+ Follow your friends and manage followers 
+ Share from Spotify 
+ Listening Activity 
+ Start or join a Jam 
+ Discord and Spotify 
+ Spotify on SharePlay 
+ Social recommendations in playlists 
+ Listening Party 
+ TikTok and Spotify 
+
+Podcasts 
+ Podcasts and shows 
+ Spotify for Creators 
+ Podcast paid subscriptions 
+
+Audiobooks 
+ Audiobooks in Premium plans 
+ Audiobooks Subscriber Catalog 
+ Purchasing audiobook listening time 
+ Unlock Audiobooks 
+ Audiobooks Access plan 
+ Refund policy for purchased top-ups 
+ Audiobook refund policy 
+
+Live events 
+ Live Events feed 
+ Presale and merch emails 
+ Concerts Near You 
+
+Listening privacy 
+ How to enable private listening 
+ Publishing playlists to your profile 
+ Playlist privacy and access 
+ Privacy and social controls 
+
+Devices & troubleshooting 
+ Speakers 
+ Spotify on speakers 
+ Spotify on Alexa devices 
+ Spotify on Google devices 
+ Spotify on Sonos 
+ Spotify Connect 
+ Bluetooth help for Spotify 
+
+Smart watches 
+ Spotify on Apple Watch 
+ Spotify on Fitbit 
+ Spotify on Garmin Smartwatch 
+ Spotify on Samsung Tizen smartwatches 
+ Spotify on Wear OS 
+ Spotify Connect 
+ Bluetooth help for Spotify 
+
+TVs 
+ Spotify on TV 
+ Spotify Connect 
+
+Gaming 
+ Spotify on PlayStation 
+ Spotify on Xbox 
+ Spotify Connect 
+ Discord and Spotify 
+
+Cars 
+ Spotify in the car 
+ Google Maps and Spotify 
+ Spotify Connect 
+ Bluetooth help for Spotify 
+
+Voice assistants 
+ Siri and Spotify 
+ Bixby and Spotify 
+ Spotify on Google devices 
+
+Safety & privacy 
+ Data rights and privacy choices 
+ Understanding your data 
+ Safety and Privacy Centre 
+
+Need more help?
+ Visit our help community to get answers from expert fans!
+ Search or ask in Community 
+
+ Spotify Company
+
+ About 
+ Jobs 
+ For the Record 
+ Communities
+
+ For Artists 
+ Developers 
+ Advertising 
+ Investors 
+ Vendors 
+ Useful Links
+
+ Support 
+ Web Player 
+ Free Mobile App 
+ Contact Spotify 
+ Spotify Plans
+
+ Premium Individual 
+ Premium Duo 
+ Premium Family 
+ Premium Student 
+ Spotify Free 
+ Audiobooks Access 
+
+Legal 
+ Safety & Privacy Center 
+ Privacy Policy 
+ Cookies 
+ About Ads 
+ Accessibility 
+ Notice at Collection 
+ Your Privacy Choices California Consumer Privacy Act (CCPA) Opt-Out Icon 
+ © 2026 Spotify AB
+
+ USA

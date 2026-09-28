@@ -1,5 +1,13 @@
 # Bili-rs 项目全景预热报告：架构、代码、Git 演进与依赖库
 
+> ⚠️ **2026-09 订正**：本文初版把「按稳定标识缓存事件回调」的收益写成"命中 `can_skip_update`／
+> 跳过 diff 与事件重挂"——**该机制在 reactor 里不存在**（全源码检索零命中），已改正为事实表述。
+> 真实收益只有两项：省掉闭包构造，以及省掉一次 `SetRoutedCallback`（native 侧
+> `routed_callbacks` 的表项插入/替换）。reactor **没有**"未变化子树跳过 reconcile"：每派发一条
+> 消息 `ComponentStore::drain()` 就无条件把组件标脏，随后重跑 `view()` 并全量 reconcile。降渲染
+> 成本只有两条路：① 少发消息（事件驱动／定时器降频）；② 少放元素（虚拟化／长列表拆子组件）。
+> 权威表述见 `src/app.rs:531` 与 `src/ui/page/home.rs` 的 `CardHandlers` 文档注释。
+
 ## 执行摘要
 
 Bili-rs 是一个用纯 Rust 编写的 B 站（bilibili.com）Windows 桌面客户端，采用 WinUI 3 Fluent 界面、Erika 自研播放内核与 bpi-rs API 客户端，构成「UI / Service / Player」三层架构。项目自 2026-08-01 起共 43 次提交，源码约 21,700 行，全部集中在 `src/` 下 32 个 `.rs` 文件，其中 `player_window.rs` 单文件 7,070 行承载整个播放与详情页。工作区当前有两个未提交文件（`src/main.rs`、`src/player_window.rs`），改动内容是评论区内存储上限（新增 `COMMENTS_CAP = 300`）与渲染路径去克隆优化，属于进行中的性能收尾工作。
@@ -50,7 +58,7 @@ windows-reactor 提供 React 风格的 hooks：`use_state`、`use_ref`（HookRef
 
 高频重渲染下的性能纪律体现在「渲染路径持锁借用而非克隆」。`app.rs` 在 `Route::Home` 分支持 `feed_ref.lock()` 的 guard 直到 `home_ui` 构建完毕，注释解释得很清楚：hover、每秒 FPS 打点、窗口 resize 都会触发 `app()` 重渲染，每帧克隆 60-200 条 `FeedItem`（每条含 6-8 个堆分配 String）是无谓的分配与拷贝。这次未提交的改动把同样的手法推广到了评论区和 `VideoDetailModel`。
 
-另一个关键技巧是**按稳定标识缓存事件回调**。首页卡片按 `bvid`、直播卡片按 `room_id` 缓存三个 `Callback`（tapped / entered / exited），因为 `Callback` 的 `PartialEq` 是 `Arc::ptr_eq`，跨渲染复用同一 Arc 就能命中 `can_skip_update`，跳过 diff 与事件重挂。这正是拖拽与滚动掉帧的根因修复。注意 hover 态刻意不用全局索引而用 bvid/room_id，因为索引会随列表刷新与滑窗平移而失效。
+另一个关键技巧是**按稳定标识缓存事件回调**。首页卡片按 `bvid`、直播卡片按 `room_id` 缓存三个 `Callback`（tapped / entered / exited）：`Callback` 内部是 `Rc<dyn Fn>`，`PartialEq` 是 `Rc::ptr_eq`（或两侧 identity 相等；`Callback::new` 出来的 identity 恒为 `None`），跨渲染复用同一个 `Rc` 就让 planner 判定 `callback_changed` 为假，省掉闭包构造与一次 `SetRoutedCallback`（事件回调表项替换）。这正是拖拽与滚动掉帧的根因修复（省的是回调表写入与闭包分配，**不是**"跳过重渲染"——见文首订正）。注意 hover 态刻意不用全局索引而用 bvid/room_id，因为索引会随列表刷新与滑窗平移而失效。
 
 ## 播放器子系统
 

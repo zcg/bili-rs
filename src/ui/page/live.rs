@@ -4,56 +4,33 @@
 //! 数据流在 app.rs 持有（live_rooms 共享槽 + fire 通道），
 //! 本模块只负责把数据渲染成 View。
 //!
-//! 虚拟化机制与首页（ui/home.rs `virtual_masonry`）完全一致：只挂载
-//! [offset - 0.25*viewport, offset + 1.25*viewport] 窗口内的卡片，其余用占位
-//! spacer 撑高。直播卡片全部等高（封面 16:9 + 固定高文本区），因此最短列
-//! 分配 ≡ 规则轮转（i%cols），与旧网格布局一致。
+//! 虚拟化机制与首页瀑布流**共用同一套实现**（[`crate::ui::virtual_grid`]：列分配 +
+//! 可见区间 + 占位 spacer）：只挂载 [offset - 0.25*viewport, offset + 1.25*viewport]
+//! 窗口内的卡片，其余用占位 spacer 撑高。直播卡片全部等高（封面 16:9 + 固定高
+//! 文本区），因此最短列分配 ≡ 规则轮转（i%cols），与旧网格布局一致。
 //!
-//! 直播间详情已迁移到独立弹窗（live_window.rs，窗口内后台拉取），
-//! 主窗口不再渲染详情页——避免主窗口卡死。
+//! 直播间详情已迁移到独立窗口（`src/window/live.rs::LiveWindow`，窗口内后台
+//! 拉取），主窗口不再渲染详情页——避免主窗口卡死。
 
 use windows_reactor::*;
 
 use crate::model::{LiveAreaTab, LiveRoomItem, fmt_count};
+use crate::ui::card::CardHover;
 use crate::ui::kit;
+use crate::ui::virtual_grid;
 
-/// B站品牌粉
-#[allow(non_snake_case)]
-fn BILI_PINK() -> Color {
-    crate::prefs::theme::accent()
-}
-/// 文字（深色亚克力背景 → 浅色）
-const TEXT_PRIMARY: Color = Color {
-    a: 255,
-    r: 0xEF,
-    g: 0xEF,
-    b: 0xF3,
-};
-const TEXT_SECONDARY: Color = Color {
-    a: 255,
-    r: 0xA2,
-    g: 0xA7,
-    b: 0xB0,
-};
-/// 卡片背景：完全透明（材质透出，"卡片"靠浅色文字 + 描边界定）
-const CARD_BG: Color = Color {
-    a: 0,
-    r: 0xF6,
-    g: 0xF7,
-    b: 0xFB,
-};
-/// 卡片描边（半透明白）
-const CARD_BORDER: Color = Color {
-    a: 0x80,
-    r: 0xFF,
-    g: 0xFF,
-    b: 0xFF,
-};
+// 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
+// 本文件此前自带一份拷贝，浅色主题下就是白底白字——不要再复制回来。
 
 /// 单张卡片的三类事件回调：点击打开直播间、指针进入（hover 变粉）、指针退出。
-/// 由 app.rs 按 room_id 缓存为稳定 `Callback`（Arc 指针相等）：卡片渲染重用时
-/// 三个闭包跨渲染保持同一 Arc → reconciler `can_skip_update` 命中，未变化的
-/// 卡片跳过 diff 与事件重挂（虚拟化滚动时 FPS 卡顿的根因消除，同首页）。
+/// 由 app.rs 按 room_id 缓存为稳定 `Callback`：卡片渲染重用时三个闭包跨渲染仍是
+/// 同一个 `Rc`（`Callback` 内部是 `Rc<dyn Fn(T) -> bool>`，`PartialEq` =
+/// `Rc::ptr_eq` 或两侧 identity 相等；`Callback::new` 的 identity 是 `None`）→
+/// planner 判定 `callback_changed` 为假，省掉每张卡的闭包构造 + 一次
+/// `SetRoutedCallback`（native 侧 `routed_callbacks` 表项插入/替换）。
+/// ⚠️ 省掉的**只有这两项**，不是"跳过 diff"：reactor 里**没有** `can_skip_update`
+/// / "未变化子树跳过 reconcile" 这类机制（全源码检索零命中），组件收到消息一律
+/// 重跑 `view()` 并全量 reconcile（口径同 `crate::ui::card::CardHandlers`）。
 pub type LiveHandlers = (Callback<()>, Callback<PointerEventInfo>, Callback<()>);
 
 /// 虚拟化行间距（列内上下卡片间距，估算累积高度用，与卡片内部 cover→文本
@@ -139,7 +116,7 @@ pub fn live_list_ui(
                     .is_indeterminate(true)
                     .width(48.0)
                     .height(48.0),
-                kit::text_block("正在加载直播…").foreground(TEXT_SECONDARY),
+                kit::text_block("正在加载直播…").foreground(kit::text_secondary()),
             ))
     } else if items.is_empty() && let Some(err) = &error {
         // 首屏失败（如分区直播未登录）；数据侧把"分区真 0 条"也写成错误文案
@@ -153,7 +130,7 @@ pub fn live_list_ui(
                     .font_size(18.0)
                     .font_weight(FontWeight::BOLD),
                 kit::text_block(err)
-                    .foreground(TEXT_SECONDARY)
+                    .foreground(kit::text_secondary())
                     .text_wrapping(TextWrapping::Wrap),
                 // 三个分支（错误块 / 中性态 / 错误条）都要用 `on_retry`：一律 clone
                 // 出闭包再交给按钮，谁都不 move 走原值，顺序改动不会互相牵制。
@@ -179,7 +156,7 @@ pub fn live_list_ui(
                 kit::text_block("暂时没有直播内容")
                     .font_size(18.0)
                     .font_weight(FontWeight::BOLD),
-                kit::text_block("稍后再试，或点下方「刷新」按钮").foreground(TEXT_SECONDARY),
+                kit::text_block("稍后再试，或点下方「刷新」按钮").foreground(kit::text_secondary()),
                 Button::new()
                     .on_click({
                         let fire = on_retry.clone();
@@ -261,8 +238,9 @@ fn live_tab_bar(
     for (i, t) in tabs.iter().enumerate() {
         children.push(KeyedView::new(
             // key 必须唯一：数据侧 `live_area_list` 无去重（直接整表替换），接口
-            // 偶发返回重复 id 时裸 id 会撞 reactor 的唯一约束（`DuplicateKey`，
-            // 整帧渲染命令被丢弃）；另外父分区 id 理论上有可能是 0，会与"推荐"的
+            // 偶发返回重复 id 时裸 id 会撞 reactor 的唯一约束（`DuplicateKey`：
+            // 关掉整个窗口 / 退出 UI 线程，不是"丢一帧"）；另外父分区 id 理论上有
+            // 可能是 0，会与"推荐"的
             // 哨兵（`live_cur <= 0`）语义撞车 —— 带上序号后两者都不冲突。
             format!("tab-{}-{i}", t.id),
             live_tab_button(&t.name, t.id, cur == t.id, on_tab.clone()),
@@ -284,118 +262,29 @@ fn live_tab_bar(
         )
 }
 
-/// 单个分区 tab 按钮（圆角胶囊；选中：粉字 + 浅粉底 + 粉描边）。
+/// 单个分区 tab（选中态 accent 实心胶囊）。
+///
+/// 形制统一走 `kit::chip`——原先这里手拼 `Border + on_tapped`（半透明粉底 + 粉描边
+/// + 15px 圆角），与材质档/搜索 tab 是另外两套写法，且没有任何 hover / 焦点反馈。
 fn live_tab_button(
     name: &str,
     id: i32,
     selected: bool,
     on_tab: impl Fn(i32) + Clone + 'static,
 ) -> View {
-    Border::new()
-        .background(if selected {
-            Color {
-                a: 40,
-                r: 0xFB,
-                g: 0x72,
-                b: 0x99,
-            }
-        } else {
-            Color {
-                a: 0,
-                r: 0,
-                g: 0,
-                b: 0,
-            }
-        })
-        .border_brush(if selected {
-            BILI_PINK()
-        } else {
-            Color {
-                a: 40,
-                r: 0xFF,
-                g: 0xFF,
-                b: 0xFF,
-            }
-        })
-        .border_thickness(Thickness::uniform(if selected { 1.0 } else { 0.0 }))
-        .corner_radius(15.0)
-        .padding(Thickness::new(12.0, 5.0, 12.0, 5.0))
-        // 点击 = Border 的 Tapped 路由事件（按下与抬起都落在本元素内才触发；
-        // 按下后拖到别处再抬手不会误触发，语义比 on_pointer_released 正确）。
-        .on_tapped(move || on_tab(id))
-        .content(
-            kit::text_block(name)
-                .font_size(13.0)
-                .foreground(if selected { BILI_PINK() } else { TEXT_SECONDARY }),
-        )
+    kit::chip(name, selected, move || on_tab(id))
 }
 
-// ===================== 虚拟化网格（与首页 virtual_masonry 同构） =====================
+// ===================== 虚拟化网格（列分配 / 可见区间走 ui::virtual_grid） =====================
 
-/// 规则网格虚拟化布局。直播卡片全部等高 → 最短列插入恒等于规则轮转
-/// （i%cols），与旧网格布局一致；高度均匀使各列底对齐、无瀑布落差。
-struct LiveGridLayout {
-    /// 每列的 item 索引（按列内顺序）
-    col_indices: Vec<Vec<usize>>,
-    /// col_cum[c][k] = 该列第 k 张卡**底边**的累积估算高度（含卡高 + 间距），
-    /// 严格单调递增 → 二分查找可见范围。
-    col_cum: Vec<Vec<f64>>,
-    /// 各列总高（估算，去掉末尾间距）
-    col_totals: Vec<f64>,
-}
-
-/// 计算网格布局（最矮列插入；等高卡片下等价轮转分配）。
-fn build_live_grid_layout(cols: usize, cover_height: f64, items: &[LiveRoomItem]) -> LiveGridLayout {
-    let mut col_indices: Vec<Vec<usize>> = vec![Vec::new(); cols];
-    let mut col_heights: Vec<f64> = vec![0.0; cols];
-    let card_h = estimate_live_card_height(cover_height);
-    for (i, _) in items.iter().enumerate() {
-        let col = col_heights
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(c, _)| c)
-            .unwrap_or(0);
-        col_indices[col].push(i);
-        col_heights[col] += card_h + ROW_SPACING;
-    }
-    let mut col_cum: Vec<Vec<f64>> = vec![Vec::new(); cols];
-    for c in 0..cols {
-        let mut cum = 0.0;
-        for _ in &col_indices[c] {
-            cum += card_h + ROW_SPACING;
-            col_cum[c].push(cum);
-        }
-    }
-    let col_totals: Vec<f64> = (0..cols)
-        .map(|c| col_cum[c].last().map_or(0.0, |x| *x - ROW_SPACING))
-        .collect();
-    LiveGridLayout {
-        col_indices,
-        col_cum,
-        col_totals,
-    }
-}
-
-/// 该列可见卡片索引范围 [start, end)：cum 单调递增（卡底位置），
-/// 底边 ≤ top 的卡在窗口上方、底边 > bottom 的卡在窗口下方，均不可见。
-fn visible_range(cum: &[f64], top: f64, bottom: f64) -> (usize, usize) {
-    let start = cum.partition_point(|&b| b <= top);
-    let end = cum.partition_point(|&b| b <= bottom);
-    (start, end)
-}
-
-/// 占位 spacer（虚拟化撑高用）：固定高度空白 Border，布局成本极低。
-fn spacer(h: f64) -> View {
-    Border::new()
-        .height(h)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .content(View::empty())
-}
-
-/// 直播网格虚拟化渲染：只挂载 [offset - 0.25*viewport, offset + 1.25*viewport]
-/// 窗口内的卡片，窗口外上下用占位 spacer 撑到该列估算总高。`handlers` 按
-/// room_id 取稳定卡片回调；`hover` 是当前 hover 的 room_id。
+/// 直播网格虚拟化渲染：只挂载 [`virtual_grid::visible_bounds`] 窗口内的卡片，
+/// 窗口外上下用占位 spacer 撑到该列估算总高。
+///
+/// 列分配、可见区间二分、spacer 生成顺序全部由 [`crate::ui::virtual_grid`] 提供
+/// （与首页瀑布流共用同一套实现）；本函数只提供两样页面特有的东西：估算高度
+/// （[`estimate_live_card_height`]，等高卡片 → 最矮列插入恒等于规则轮转 `i % cols`）
+/// 与卡片 builder。`handlers` 按 room_id 取稳定卡片回调；`hover` 是当前 hover 的
+/// room_id。
 fn virtual_live_grid<F>(
     cols: usize,
     cover_height: f64,
@@ -411,55 +300,39 @@ where
     if items.is_empty() {
         return View::empty();
     }
-    let layout = build_live_grid_layout(cols, cover_height, items);
-    let top = (offset - viewport_h * 0.25).max(0.0);
-    let bottom = offset + 1.25 * viewport_h;
+    let layout = virtual_grid::build_layout(cols, ROW_SPACING, items.len(), |_| {
+        estimate_live_card_height(cover_height)
+    });
+    let (top, bottom) = virtual_grid::visible_bounds(offset, viewport_h);
     let mut col_elems: Vec<KeyedView> = Vec::with_capacity(cols);
     for c in 0..cols {
-        let cum = &layout.col_cum[c];
-        let idxs = &layout.col_indices[c];
-        let (start, end) = visible_range(cum, top, bottom);
-        let mut children: Vec<KeyedView> = Vec::new();
-        // 顶部占位：该列可见区之前的累积估算高度
-        let top_h = if start > 0 { cum[start - 1] } else { 0.0 };
-        if top_h > 0.5 {
-            children.push(KeyedView::new(format!("col{c}_top"), spacer(top_h)));
-        }
-        // 可见卡片（真实布局堆叠，卡间 spacing 精确、无错位）
-        for &i in &idxs[start..end] {
-            let item = &items[i];
-            let hovered = hover == Some(item.room_id);
-            // 稳定的卡片事件回调（同 room_id 跨渲染复用同一 Arc，can_skip_update 命中）
-            let (tapped, entered, exited) = handlers(item.room_id);
-            children.push(KeyedView::new(
-                // key 既要**稳定**又要**唯一**：
-                //  · 稳定（room_id）：虚拟窗口平移、顶部 spacer 出现/消失会让每列
-                //    children 整体平移一位，positional 匹配错位 → 所有卡片被
-                //    unmount/mount 重新解码 → 封面统一闪烁。room_id key 让
-                //    reconciler 走 keyed 匹配，控件按 key 复用。
-                //  · 唯一：数据侧（app.rs `spawn_live`）追加分支只用**旧表**建
-                //    `known` 去重、不会把本页已通过的项加回 `known`，page == 1
-                //    更是整表替换零去重 → 同一页内的重复 room_id 会直接进列表，
-                //    裸 room_id 当 key 就撞 reactor 的唯一约束（`DuplicateKey`，
-                //    整帧渲染命令被丢弃）。补上序号兜底唯一。
-                //    序号取 `i`＝items 里的**全局**下标（不是可见窗口内的槽位号）：
-                //    直播列表只追加、不从头丢弃（整表替换只发生在切分区 page == 1），
-                //    全局下标对同一张卡跨渲染恒定 → 稳定性不受影响。
-                format!("live-{}-{i}", item.room_id),
-                live_card(item, cover_height, hovered, tapped, entered, exited),
-            ));
-        }
-        // 底部占位：使该列底对齐估算总高（后面还有卡时才有）
-        let bottom_h = if end == 0 {
-            layout.col_totals[c]
-        } else if end < idxs.len() {
-            (layout.col_totals[c] - cum[end - 1]).max(0.0)
-        } else {
-            0.0
-        };
-        if bottom_h > 0.5 {
-            children.push(KeyedView::new(format!("col{c}_bottom"), spacer(bottom_h)));
-        }
+        // 本列：顶部 spacer + 可见卡片 + 底部 spacer（顺序与高度算法在
+        // virtual_grid 里，key 用 `live-{room_id}-{全局下标}`，理由见下）
+        let (children, _visible) =
+            virtual_grid::column_children(&layout, c, top, bottom, |i| {
+                let item = &items[i];
+                let hovered = hover == Some(item.room_id);
+                // 稳定的卡片事件回调（同 room_id 跨渲染复用同一 Rc）：省的是闭包构造与
+                // `SetRoutedCallback` 表替换，**不**省本次 reconcile（见 `LiveHandlers`）
+                let (tapped, entered, exited) = handlers(item.room_id);
+                (
+                    // key 既要**稳定**又要**唯一**：
+                    //  · 稳定（room_id）：虚拟窗口平移、顶部 spacer 出现/消失会让每列
+                    //    children 整体平移一位，positional 匹配错位 → 所有卡片被
+                    //    unmount/mount 重新解码 → 封面统一闪烁。room_id key 让
+                    //    reconciler 走 keyed 匹配，控件按 key 复用。
+                    //  · 唯一：数据侧（app.rs `spawn_live`）追加分支只用**旧表**建
+                    //    `known` 去重、不会把本页已通过的项加回 `known`，page == 1
+                    //    更是整表替换零去重 → 同一页内的重复 room_id 会直接进列表，
+                    //    裸 room_id 当 key 就撞 reactor 的唯一约束（`DuplicateKey`：
+                    //    关掉整个窗口 / 退出 UI 线程，不是"丢一帧"）。补上序号兜底唯一。
+                    //    序号取 `i`＝items 里的**全局**下标（不是可见窗口内的槽位号）：
+                    //    直播列表只追加、不从头丢弃（整表替换只发生在切分区 page == 1），
+                    //    全局下标对同一张卡跨渲染恒定 → 稳定性不受影响。
+                    format!("live-{}-{i}", item.room_id),
+                    live_card(item, cover_height, hovered, tapped, entered, exited),
+                )
+            });
         // keyed_children 直接返回 View，无法再链式挂 grid_column，因此列由
         // Border 承载列号，内部再放卡片 StackPanel。
         col_elems.push(KeyedView::new(
@@ -489,8 +362,8 @@ fn estimate_live_card_height(cover_height: f64) -> f64 {
 
 /// 单张直播卡片：封面（16:9 + 在线角标）+ 固定高文本区（分区 tag + 标题
 /// 截断 2 行 + UP名 单行省略）。`tapped`/`entered`/`exited` 是 app.rs 按
-/// room_id 缓存的稳定回调（直接透传给 builder，不改包闭包——包一层就会
-/// 新建 Arc，破坏 can_skip_update）。
+/// room_id 缓存的稳定回调：**直接透传**给 builder 才保住回调身份（包一层闭包
+/// 就是新 `Rc`，白丢 `SetRoutedCallback` 表替换那一项省法，见 `LiveHandlers`）。
 fn live_card(
     item: &LiveRoomItem,
     cover_height: f64,
@@ -534,7 +407,7 @@ fn live_card(
                 .content(View::empty()),
             cover_img,
             Border::new()
-                .background(BILI_PINK())
+                .background(kit::accent())
                 .corner_radius(4.0)
                 .padding(4.0)
                 .margin(6.0)
@@ -550,19 +423,28 @@ fn live_card(
 
     Border::new()
         .corner_radius(8.0)
-        .background(CARD_BG)
-        .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
+        .background(kit::card_bg())
+        .border_brush(if hovered { kit::accent() } else { kit::card_border() })
         .border_thickness(Thickness::uniform(1.0))
+        // hover「激活动画」：与首页/我的/历史收藏同一套（同源见
+        // [`CardHover::hover_lift`]：上浮量、缩放倍率、补间时长都出自 ui/card.rs）。
+        // 本页是虚拟化网格——滚动只会增删卡片（key 集合变化），同 key 元素不会被
+        // 重新 mount，属性按值下发即可。
+        .hover_lift(hovered)
         // 卡片点击 = Tapped 路由事件（按下与抬起都在卡内才触发），且回调
-        // **原样透传** `tapped`：`Callback<()>` 可直接作为 `IntoUnitCallback`
-        // 传入，不再包一层闭包 → 同 room_id 跨渲染仍是同一 Arc，
-        // `can_skip_update` 照常命中（见 LiveHandlers 注释）。
+        // **原样透传** `tapped`：`Callback<()>` 命中 `IntoUnitCallback` 的原样
+        // 返回分支，不再包一层闭包 → 同 room_id 跨渲染仍是同一 `Rc`，省掉一次
+        // `SetRoutedCallback` 表替换（见 LiveHandlers 注释；这里省的**不是** diff）。
         .on_tapped(tapped)
         .on_pointer_entered(entered)
         // 退出事件仍需包一层转发闭包：`on_pointer_exited` 收
         // `Callback<PointerEventInfo>`，而 `LiveHandlers` 里退出回调是
-        // `Callback<()>`（类型别名与 app.rs 共享，签名不动）。包出的闭包每次
-        // 渲染都是新 Arc，但只在 hover 状态变化（该卡片本就要重渲染）时重建。
+        // `Callback<()>`（类型别名与 app.rs 共享，签名不动）。代价如实记：这层
+        // 包装每次渲染都是新 `Rc`（`Callback::new` 的 identity 恒为 None），于是
+        // **每次渲染、每张可见卡**都会为 pointer_exited 重发一次
+        // `SetRoutedCallback`（表项替换，见 planner/element.rs 的 `callback_changed`
+        // 与 native/winui 的 `routed_callbacks`）。量级不大，但确实存在——它不会
+        // 因为"卡片没变"而被跳过（reactor 无"未变化子树跳过 reconcile"机制）。
         .on_pointer_exited(move |_: PointerEventInfo| {
             exited.call(());
         })
@@ -601,9 +483,9 @@ fn live_card(
                                     })
                                     .font_size(11.0)
                                     .foreground(if hovered {
-                                        BILI_PINK()
+                                        kit::accent()
                                     } else {
-                                        TEXT_SECONDARY
+                                        kit::text_secondary()
                                     }),
                                 ),
                             // 标题（hover 变粉提示可点；max_lines(2) + 省略号保证文本区不溢出）
@@ -613,11 +495,11 @@ fn live_card(
                                 .text_wrapping(TextWrapping::Wrap)
                                 .max_lines(2)
                                 .text_trimming(TextTrimming::CharacterEllipsis)
-                                .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
+                                .foreground(if hovered { kit::accent() } else { kit::text_primary() }),
                             // UP名（APP 分区接口无头像字段，只显示昵称；单行省略）
                             kit::text_block(&item.up_name)
                                 .font_size(13.0)
-                                .foreground(TEXT_SECONDARY)
+                                .foreground(kit::text_secondary())
                                 .text_trimming(TextTrimming::CharacterEllipsis)
                                 .text_wrapping(TextWrapping::Wrap),
                         )),

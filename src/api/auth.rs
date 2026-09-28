@@ -16,15 +16,42 @@ use bpi_rs::AppSigner;
 
 use super::Service;
 
-/// 登录态内存缓存：`is_logged_in()` 被播放/主窗口渲染时高频调用，不能每次读
-/// cookie 文件（播放中 500ms 轮询重渲染）。`save_cookie` 成功 / `logout` 置位，
-/// 首次访问懒加载文件。跨线程安全（Mutex）。
-static LOGGED_IN: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
-
-/// 设置登录态缓存（幂等；未初始化时先初始化）
-fn set_logged_in(v: bool) {
-    *LOGGED_IN.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(v);
+/// 登录态缓存条目：值 + 回源时刻。
+///
+/// 带时刻是为了让缓存在一段 TTL 后回源读 cookie 文件。旧实现只缓存
+/// `Option<bool>` 且永不失效：cookie 文件被外部删除（非 logout 途径，如用户
+/// 清理 %LOCALAPPDATA%、目录迁移失败）后，UI 会一直显示已登录，而写接口
+/// 全部失败，用户看不出真实原因。
+struct LoginCache {
+    value: Option<bool>,
+    /// 上次回源读 cookie 文件的时刻。
+    read_at: Option<std::time::Instant>,
 }
+
+/// 缓存有效期：超过后 `is_logged_in` 回源读一次 cookie 文件。
+///
+/// 取 30s 的权衡：`is_logged_in` 跑在渲染热路径上，不能每次读文件；而两次写
+/// 操作（点赞/投币/评论）之间的间隔通常远大于 30s，用户感知不到这次回源。
+const LOGIN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+static LOGGED_IN: OnceLock<Mutex<LoginCache>> = OnceLock::new();
+
+fn login_cache() -> &'static Mutex<LoginCache> {
+    LOGGED_IN.get_or_init(|| {
+        Mutex::new(LoginCache {
+            value: None,
+            read_at: None,
+        })
+    })
+}
+
+/// 设置登录态缓存（幂等；未初始化时先初始化），并把回源时刻推到当前。
+fn set_logged_in(v: bool) {
+    let mut g = login_cache().lock().unwrap();
+    g.value = Some(v);
+    g.read_at = Some(std::time::Instant::now());
+}
+
 
 /// 登录二维码（UI 层）
 pub struct QrLogin {
@@ -286,13 +313,17 @@ pub fn apply_cookie(cookie: &str) -> Result<(), String> {
 
 /// 是否已登录（内存缓存；未初始化时从 cookie 文件懒加载一次）
 pub fn is_logged_in() -> bool {
-    let cache = LOGGED_IN.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().unwrap();
-    if let Some(v) = *guard {
-        return v;
+    let mut g = login_cache().lock().unwrap();
+    let fresh = matches!(
+        (g.value, g.read_at),
+        (Some(_), Some(at)) if at.elapsed() < LOGIN_CACHE_TTL
+    );
+    if fresh {
+        return g.value.unwrap();
     }
     let v = load_cookie().is_some();
-    *guard = Some(v);
+    g.value = Some(v);
+    g.read_at = Some(std::time::Instant::now());
     v
 }
 
@@ -368,13 +399,13 @@ pub fn nav() -> Result<Option<LoginUser>, String> {
 /// （重建会连带丢掉共享连接池，且本函数的调用方持有 `&'static Service`，
 /// 重建等于要改所有引用点）。
 ///
-/// **已知缺口（不影响登出的正确性，记录在案）**：`clear_account` 的
-/// `AUTH_COOKIE_NAMES` 里也包含 `buvid3`，因此这次登出会连游客设备指纹一起
-/// 过期。它不影响"已登出"这个结论（`SESSDATA`/`bili_jct` 都没了，写接口
-/// 不可能再以原账号成功），但**本次进程内**后续匿名请求（推荐流/搜索）会
-/// 少一个 `buvid3`，理论上更容易被风控 `-352` 拦。这里不做异步补齐（登出
-/// 是同步接口，且补齐本身也要发一次网络请求）；下次启动时
-/// `Service::init` 的 `ensure_buvid_cookies()` 会重新种入。
+/// **设备指纹的处理（本轮闭环）**：`clear_account` 的 `AUTH_COOKIE_NAMES` 里也
+/// 包含 `buvid3`，所以这次登出会连游客设备指纹一起过期。它不影响"已登出"这个
+/// 结论（`SESSDATA`/`bili_jct` 都没了，写接口不可能再以原账号成功），但**本次
+/// 进程内**后续匿名请求（推荐流/搜索）会少一个指纹，更容易被风控 `-352` 拦。
+/// 因此登出后立刻调 `ensure_buvid_cookies()` 重新种一次——登出是同步接口，
+/// 而 `Service::block_on` 正是给这种"同步上下文里跑一次网络请求"准备的。
+/// 补种失败**不**让登出失败（身份已经清干净了），只留诊断。
 pub fn logout() -> Result<(), String> {
     let path = cookie_path();
     if path.exists() {
@@ -388,6 +419,14 @@ pub fn logout() -> Result<(), String> {
     // "缓存说没登录、client 还能发评论"的错配会换个地方复现）
     clear_access_token_cache();
     Service::get().client().clear_account();
+    // 补种 buvid3（理由见文档注释）：失败只记诊断，不影响登出结论。
+    if let Err(e) = Service::get()
+        .block_on(async { Service::get().client().ensure_buvid_cookies().await })
+    {
+        crate::core::diag::diag(format!(
+            "[auth] 登出后补种 buvid 失败（本次进程内匿名请求可能更易被风控拦）：{e}"
+        ));
+    }
     set_logged_in(false);
     // my_mid 缓存同步清空（退出后"我的空间"判定回到未登录态）
     *MY_MID.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;

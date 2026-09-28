@@ -21,6 +21,14 @@ windows = { path = "D:/Projects/windows-rs/crates/libs/windows", features = [
 ] }
 windows-core = { path = "D:/Projects/windows-rs/crates/libs/core" }
 windows-threading = { path = "D:/Projects/windows-rs/crates/libs/threading" }
+# WebView2：仅风控人机验证窗口使用（承载极验滑块）。
+# 极验会采集 canvas 指纹、轨迹采样与时序特征并执行混淆 JS，服务端校验的是浏览器里
+# 算出来的 validate —— 纯 Rust 没有任何合法生成路径，所以必须挂一个真浏览器内核。
+# 只开 reactor 集成（不需要 system 窗口宿主：控件由 XAML 树承载）。
+# 注：ADR-0001 否决的是"用 WebView2 播视频"，与此用途无关。
+windows-webview = { path = "D:/Projects/windows-rs/crates/libs/webview", features = [
+    "reactor",
+] }
 # 崩溃抓取：访问违规（0xc0000005）不经过 Rust panic hook，靠 VEH 写符号化调用栈
 backtrace = "0.3"
 
@@ -29,10 +37,19 @@ bpi-rs = { path = "D:/Projects/bpi-rs" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 
 # --- CDN 测速 ---
-reqwest = { version = "0.12", default-features = false, features = [
+# 版本必须与 bpi-rs 保持一致（0.13）：两边都把 `RequestBuilder` / `Error` 跨 crate
+# 边界传递（`service.client().get(url).send()` 直接返回 bpi-rs 的 reqwest 类型），
+# 版本一旦分叉就是 `From<reqwest::Error> is not implemented for reqwest::Error`
+# ——两个同名不同源的类型，编译期才炸，且报错完全看不出是版本分叉。
+# 0.13 把 `rustls-tls` 更名为 `rustls`（TLS 后端选择从 feature 名改为值语义）。
+# 与 bpi-rs 保持一致：两边都把 `RequestBuilder` / `Error` 跨 crate 边界传递
+# （`service.client().get(url).send()` 直接返回 bpi-rs 的 reqwest 类型），版本一旦
+# 分叉就是 `From<reqwest::Error> is not implemented for reqwest::Error`
+# ——两个同名不同源的类型，编译期才炸，且报错完全看不出是版本分叉。
+reqwest = { version = "0.13", default-features = false, features = [
     "stream",
     "http2",
-    "rustls-tls",
+    "rustls",
     "blocking",
 ] }
 url = "2"
@@ -41,7 +58,9 @@ serde_json = "1"
 
 # --- QR 扫码登录（二维码渲染 → PNG） ---
 qrcode = { version = "0.14", default-features = false, features = ["image"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+# png：二维码渲染/雪碧图单帧 PNG 编码；jpeg：解码 videoshot 雪碧图（进度条拖动预览用，
+# 见 core/sprite.rs；0.25 的 jpeg feature 同时开启 zune-jpeg 解码与 JpegEncoder 编码）
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # --- Player kernel (Erika, native deps built via xtask) ---
 # libass 字幕渲染栈：需先 `cargo run -p xtask -- deps build --all` 构建
@@ -65,6 +84,12 @@ better_mimalloc_rs = { path = "D:/Projects/better_mimalloc_rs", features = [
     "secure",
 ] }
 jiff = "0.2.35"
+# 弹幕合并的拼音（谐音）级：pinyin crate（MIT，mozillazg/rust-pinyin）提供
+# 无声调拼音，替代 pakku.js 那份 GPL-3.0 词典（详见 core/danmaku_merge.rs 的
+# `pinyin_tokens`）。只开 `plain`：要的是不带声调的音节（"是/时" 同为 shi）；
+# `heteronym`（多音字展开）**故意不开**——实测它会把"耗"一个字炸成 6 个 token，
+# 罕见读音反而把同音短语的音节表推远，见 `pinyin_tokens` 的说明。
+pinyin = { version = "0.11.0", default-features = false, features = ["plain"] }
 
 [build-dependencies]
 windows-reactor-setup = { path = "D:/Projects/windows-rs/crates/libs/reactor-setup" }

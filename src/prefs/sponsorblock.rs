@@ -3,8 +3,13 @@
 //! 数据源：BilibiliSponsorBlock 社区服务器（bsbsb.top），API 由 bpi-rs
 //! `sponsorblock` 客户端封装。设置持久化到数据目录。
 //!
+//! **默认关闭**（[`Settings::default`]）：启用这个功能 = 把"你在看哪个视频"持续
+//! 发给第三方社区服务器；`track_stats` 还会上报跳过记录。隐私相关的开关一律
+//! opt-in，由用户在设置页自己打开，且设置页把这件事写明了。
+//!
 //! 每类片段可配置动作：禁用 / 总是跳过 / 跳过一次 / 手动跳过（播放时显示按钮）。
-//! 默认策略对齐 PiliPlus：赞助/自我推广=总是跳过，其余=跳过一次，填充=禁用。
+//! 各类别默认动作对齐 PiliPlus：赞助/自我推广=总是跳过，其余=跳过一次，填充=禁用
+//! （这份表只在用户已经把总开关打开之后才起作用）。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,10 +89,21 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            // 默认关闭：这是一个**会把你在看什么发给第三方**的功能。
+            //
+            // 打开它，播放器就会把当前视频的 BV 号 + 分 P 送到 BilibiliSponsorBlock
+            // 社区服务器（bsbsb.top）去查片段；打开下面的"跳过统计上报"还会额外上报
+            // 你跳过了哪一段。这类"默认替用户做主、自动外联"的行为不该由我们替他勾上
+            // ——愿意用的用户自己开一次即可，设置页也把上报行为写明了。
+            //
+            // 注意：这不改变已存在的用户配置。`load()` 在文件缺失时才回落本默认值，
+            // 老用户文件里存着 `enabled: true` 就还是开着（那是他当年选过的）。
+            enabled: false,
             min_duration: 1.0,
             show_toast: true,
-            track_stats: true,
+            // 上报开关同理默认关闭：它控制的是"把跳过记录发到社区服务器"，
+            // 不是本地统计。本地统计在这个模块里并不存在。
+            track_stats: false,
             user_id: String::new(),
             actions: std::collections::HashMap::new(),
         }
@@ -99,8 +115,12 @@ fn settings_path() -> PathBuf {
 }
 
 static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
-/// 运行时总开关镜像（播放器 500ms 轮询线程动态读，避免锁整个 Settings）
-static ENABLED: AtomicBool = AtomicBool::new(true);
+/// 运行时总开关镜像（播放器 500ms 轮询线程动态读，避免锁整个 Settings）。
+///
+/// 初值必须与 [`Settings::default`] 的 `enabled` 一致（关）：镜像在 `load()` 之前
+/// 就是可读的，初值取 `true` 会让"启动到 load 之间"的任何一次读取都拿到"已启用"，
+/// 于是默认关闭的承诺在这个窗口里被悄悄打破。
+static ENABLED: AtomicBool = AtomicBool::new(false);
 
 fn cell() -> &'static Mutex<Settings> {
     SETTINGS.get_or_init(|| Mutex::new(Settings::default()))
@@ -156,8 +176,8 @@ pub fn snapshot() -> Settings {
 /// 本函数让调用方在持锁状态下只读使用，零分配。
 ///
 /// 闭包内**不得**调用本模块任何会再次加锁的函数（`snapshot` / `save` /
-/// `load` —— 同锁重入即死锁）。锁序约定见 `player_window` poll 的注释：
-/// settings → sb_segments → sb_skipped_once，无反向路径。
+/// `load` —— 同锁重入即死锁）。锁序约定见 `window/player.rs` 轮询里的片段跳过段
+/// （每 500ms 一次的那处）：settings → sb_segments → sb_skipped_once，无反向路径。
 pub fn with_settings<R>(f: impl FnOnce(&Settings) -> R) -> R {
     let guard = cell().lock().unwrap();
     f(&guard)

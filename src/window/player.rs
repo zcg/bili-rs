@@ -21,12 +21,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_reactor::*;
 
+use crate::core::sprite::{SpriteFrameCache, SpritePlan, slice_sprite_frames};
 use crate::model::{
     CommentItem, FavFolderModel, PageModel, SubtitleTrackModel, VideoDetailModel, fmt_count,
     fmt_duration, fmt_duration_ms,
@@ -38,30 +39,11 @@ use crate::api;
 /// 别名（`windows_core::Result`），本文件凡是「值 + 错误串」的地方都用它。
 type Res<T> = std::result::Result<T, String>;
 
-#[allow(non_snake_case)]
-fn BILI_PINK() -> Color {
-    crate::prefs::theme::accent()
-}
-// 文字/卡片色与主窗口一致：背景是深色亚克力材质，正文用浅色
-// （透明卡片 + 浅色文字浮在深色亚克力上，见 ui/home.rs 注释）。
-const TEXT_PRIMARY: Color = Color {
-    a: 255,
-    r: 0xEF,
-    g: 0xEF,
-    b: 0xF3,
-};
-const TEXT_SECONDARY: Color = Color {
-    a: 255,
-    r: 0xA2,
-    g: 0xA7,
-    b: 0xB0,
-};
-const CARD_BG: Color = Color {
-    a: 0,
-    r: 0xF6,
-    g: 0xF7,
-    b: 0xFB,
-};
+use crate::ui::card::CardHover;
+use crate::ui::kit;
+
+// 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
+// 本文件此前自带一份拷贝，浅色主题下就是白底白字——不要再复制回来。
 
 /// 简介区固定高度（DIP）：长简介内部滚动，不撑爆左列 Auto 行 → 播放器 Star
 /// 行稳定不被挤压。13px 字约 5 行可见，更多内容滚轮查看。
@@ -71,6 +53,265 @@ const DESC_AREA_HEIGHT: f64 = 96.0;
 /// 左列行由 Auto 改 Pixel 固定：收藏/分享浮窗（高可变）作为溢出层显示在
 /// 上方视频区，不参与布局 → 打开浮窗时播放器 Star 行不会被挤压。
 const INFO_AREA_H: f64 = 240.0;
+
+/// 避让**两行**控制条所需的底部间距（约）：第一行进度条 34 + 行距 6 +
+/// 第二行按钮 32 + 容器上下内边距 ≈ 92px，留一点余量取 100。
+///
+/// 悬浮在控制条**上方**的浮层（过渡提示、发弹幕输入框）用它做 bottom margin。
+/// 这两处原先分别是 56 / 68 —— 那是控制条还是**单行**时代的常量；控制条改成
+/// 两行后高度涨了约 38px，不改就会被控制条压住。
+const CONTROL_BAR_CLEARANCE: f64 = 100.0;
+
+/// 字幕「CC」按钮的宽度 / 高度（DIP）。
+///
+/// **有轨时比其他控制按钮（40×32）小一圈**：用户 2026-09 的原话——人工字幕与
+/// AI 字幕互为补充、谁有都行，按钮"可以变小一点"，并明确说不要用汉字展示
+///（见 [`PlayerWindow::subtitle_button`] 的图标说明）。缩小到 32×28 后它仍
+/// 是控制条里唯一带弹出菜单的图标按钮（菜单项是汉字，按钮本身不是）。
+/// 三个版本沿革：96 宽的下拉框（用户否掉）→ 40×32 图标钮（与同排同栅格）
+/// → 32×28（无轨消失 + 有轨小一号，见 `subtitle_button_visible`）。
+const SUBTITLE_BTN_W: f64 = 32.0;
+/// 见 [`SUBTITLE_BTN_W`]。
+const SUBTITLE_BTN_H: f64 = 28.0;
+
+/// 字幕菜单首项（"关闭字幕"）的固定文案。
+///
+/// **照抄上游**：PiliPlus `plugin/pl_player/view/view.dart:708`、PiliNara
+/// 同文件 `:836` 的菜单首项都是这四个字。用户否掉的是**按钮文案**写
+/// "关闭字幕"（那是下拉框的表头），不是菜单里的这个动作项。
+const SUBTITLE_OFF_LABEL: &str = "关闭字幕";
+
+/// 字幕（CC）菜单的一项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubtitleMenuItem {
+    /// 菜单上显示的文字。**也是回调唯一能拿到的载荷**：reactor 的 `Menu` 只在
+    /// `MenuFlyoutItem::Click` 里派发 label（`element.rs` 的
+    /// `pub on_click: Callback<String>`），`key` 不参与派发。
+    label: String,
+    /// 当前是否生效（第 0 项 = "关闭字幕"；`1..=` = 轨道第 `idx-1` 项）。
+    checked: bool,
+}
+
+/// 字幕（CC）菜单的条目表（纯函数，可单测）。
+///
+/// 顺序与上游一致：第 0 项固定"关闭字幕"，其后按轨道原序排列；标签取
+/// `lan_doc`（PiliPlus `plugin/pl_player/view/view.dart:721` 的
+/// `e.lanDoc ?? e.lan`——我们的 `SubtitleTrackModel.lan_doc` 由
+/// `api::video::to_track` 填好，AI 轨道已带"（AI）"后缀，见
+/// `subtitle.dart:15-21` 的同款处理，所以空值兜底只是防御）。
+///
+/// **人工字幕与 AI 字幕在这张表里是同一条流水线**：AI 不是另一种菜单、也不是
+/// 另一个开关，只是 `lan_doc` 上带后缀的一条普通轨道——这正是用户要的"两种
+/// 都可以在一起用，只是用户选择罢了"。
+///
+/// **label 唯一化是必需的**：回调只能拿到 label（同上），两条轨道若 `lan_doc`
+/// 相同，`position` 会把第 2 条的点击解析成第 1 条。消歧后缀用**语言码 `lan`**
+///（`zh-CN` / `ai-zh`，本身有信息量），而不是纯序号——用户明确反对菜单里出现
+/// 无关的数字尾巴。
+fn subtitle_menu_labels(tracks: &[SubtitleTrackModel], current: usize) -> Vec<SubtitleMenuItem> {
+    let base: Vec<String> = tracks
+        .iter()
+        .map(|t| {
+            let doc = t.lan_doc.trim();
+            if doc.is_empty() {
+                t.lan.clone()
+            } else {
+                doc.to_string()
+            }
+        })
+        .collect();
+    let mut items = Vec::with_capacity(base.len() + 1);
+    items.push(SubtitleMenuItem {
+        label: SUBTITLE_OFF_LABEL.to_string(),
+        checked: current == 0,
+    });
+    for (i, label) in base.iter().enumerate() {
+        let label = if base[..i].contains(label) {
+            format!("{label} · {}", tracks[i].lan)
+        } else {
+            label.clone()
+        };
+        items.push(SubtitleMenuItem {
+            label,
+            checked: current == i + 1,
+        });
+    }
+    items
+}
+
+/// CC 按钮的三态判据（纯函数，可单测）：`(可用, 已开启, 提示文案)`。
+///
+/// - **可用**：至少有一条字幕轨道。`current` 越界不影响可用性——轨道表刚到、
+///   选中索引还没跟上时不该把按钮灰掉。
+/// - **已开启**：当前选中了**存在的**轨道（`current` 落在 `1..=len`）。PiliPlus
+///   用 `val == 0` 判"关闭"（`view.dart:733`），我们多做一次上界检查：索引越界
+///   时按钮不该显示成"字幕开着"。
+/// - **提示**：可用时是动作名，不可用时说明原因（"点了没反应"的反面——虽然
+///   WinUI 的 `ToolTipService` 对被禁用的控件不一定弹，见 `subtitle_button`）。
+fn subtitle_button_state(track_count: usize, current: usize) -> (bool, bool, &'static str) {
+    let enabled = track_count > 0;
+    let active = enabled && current >= 1 && current <= track_count;
+    let tip = if enabled { "字幕" } else { "当前视频无字幕" };
+    (enabled, active, tip)
+}
+
+/// CC 按钮的显隐判据（纯函数，可单测）：**任一轨（含 AI）→ 显示；完全无轨 →
+/// 不显示**。
+///
+/// 用户原话（2026-09 补充需求）："如果字幕这边为空白——没有字幕，连 AI 字幕
+/// 也没有，什么字幕都没有——那么就不显示字幕按钮那个控件"。旧行为是"无轨
+/// 保留禁用态灰 CC、位置不塌陷"，用户明确要求改成**直接不显示**——有轨才显示。
+fn subtitle_button_visible(track_count: usize) -> bool {
+    track_count > 0
+}
+
+/// 进度条画面预览：时间（秒）→ 目标帧坐标 `(frame, page, x, y)`。
+///
+/// 纯函数（可单测）：无计划 / 时间越界 / 帧越界 → `None`，调用方降级为
+/// 纯时间气泡。组合语义固定为 `frame_index_at`（秒→帧）→ `page_xy`（帧→
+/// 页内坐标），防止两处接线各自实现一遍、语义漂移。
+fn sprite_target(plan: Option<&SpritePlan>, secs: f64) -> Option<(usize, usize, usize, usize)> {
+    let plan = plan?;
+    let frame = plan.frame_index_at(secs)?;
+    let (page, x, y) = plan.page_xy(frame)?;
+    Some((frame, page, x, y))
+}
+
+/// 进度条指针悬停换算：局部 x（DIP）→ 秒（纯函数，可单测）。
+///
+/// "鼠标放哪指哪"：`secs = x / slider_w * duration`，越界夹到 [0, duration]；
+/// 进度条宽度未知（首帧）或时长为 0 时返回 `None`（调用方回退当前播放位置）。
+fn hover_secs_at(x: f64, slider_w: f64, duration: f64) -> Option<f64> {
+    if slider_w <= 0.0 || duration <= 0.0 {
+        return None;
+    }
+    Some((x / slider_w).clamp(0.0, 1.0) * duration)
+}
+
+/// 自绘气泡的上移量（DIP，纯函数，可单测）：带预览图 = 图片高 + 文字/内边距
+/// 余量；无图 = 旧的固定 40.0（纯时间文字小气泡）。
+fn drag_tip_up(img_h: Option<f64>) -> f64 {
+    img_h.map_or(40.0, |h| h + 34.0)
+}
+
+/// 雪碧图页字节缓存上限（页）。
+///
+/// 每页 = 一张 1600×900 JPEG（数百 KB），3 页 ≈ 1~2MB。一次拖动通常只落在
+/// 连续一两页内，3 页足够覆盖"来回扫"的常见形态；再多对内存预算（400~
+/// 500MB）不划算——页字节没进 LRU 128 帧的统计口径，是独立的常驻小块。
+/// 超过上限丢最旧页（FIFO）。
+const SPRITE_PAGE_CACHE_CAP: usize = 3;
+
+/// 字幕「CC」按钮 / 菜单的单测。
+///
+/// 最该被锁住的一条：**人工字幕与 AI 字幕必须同时出现在同一张菜单里** ——
+/// 用户原话"因为这个字幕有的是用户自己上传的人工字幕，还有一些是 AI 字幕，
+/// 这些都可以在一起用嘛，对吧，只是用户选择罢了"。
+#[cfg(test)]
+mod subtitle_cc_tests {
+    use super::*;
+
+    fn track(id: u64, lan: &str, lan_doc: &str, is_ai: bool) -> SubtitleTrackModel {
+        SubtitleTrackModel {
+            id,
+            lan: lan.to_string(),
+            lan_doc: lan_doc.to_string(),
+            url: format!("//aisubtitle.hdslb.com/bfs/subtitle/{id}.json"),
+            is_ai,
+        }
+    }
+
+    /// 真实形态的两条轨道：一条用户上传的人工 CC + 一条 AI 字幕。
+    fn human_and_ai() -> Vec<SubtitleTrackModel> {
+        vec![
+            track(101, "zh-CN", "中文（中国）", false),
+            track(202, "ai-zh", "中文（自动生成）（AI）", true),
+        ]
+    }
+
+    #[test]
+    fn human_and_ai_tracks_share_one_menu() {
+        let items = subtitle_menu_labels(&human_and_ai(), 0);
+        assert_eq!(items.len(), 3, "「关闭字幕」+ 人工 + AI，共三条：{items:?}");
+        assert_eq!(items[0].label, SUBTITLE_OFF_LABEL);
+        assert!(items[0].checked, "current=0（关闭）时首项带勾");
+        assert_eq!(items[1].label, "中文（中国）", "人工字幕原样入列");
+        assert!(!items[1].checked);
+        assert_eq!(items[2].label, "中文（自动生成）（AI）", "AI 字幕同列、带（AI）");
+        assert!(!items[2].checked);
+        // 用户要的是"两种都能选"：断言两类**同时**在，而不是只剩一类。
+        assert!(items.iter().any(|i| i.label.contains("（AI）")));
+        assert!(items.iter().any(|i| !i.label.contains("（AI）")));
+    }
+
+    #[test]
+    fn selecting_each_kind_marks_exactly_that_row() {
+        // 选人工字幕
+        let items = subtitle_menu_labels(&human_and_ai(), 1);
+        assert_eq!(items.iter().filter(|i| i.checked).count(), 1);
+        assert!(items[1].checked && !items[0].checked && !items[2].checked);
+        // 选 AI 字幕
+        let items = subtitle_menu_labels(&human_and_ai(), 2);
+        assert_eq!(items.iter().filter(|i| i.checked).count(), 1);
+        assert!(items[2].checked && !items[0].checked && !items[1].checked);
+    }
+
+    #[test]
+    fn duplicate_labels_are_disambiguated_by_language_code() {
+        // 同一个 lan_doc 出现两次（不同语言码）：回调只能拿 label，不去重就会
+        // 把第 2 条的点击解析成第 1 条 → 选错轨道。
+        let tracks = vec![
+            track(1, "zh-CN", "中文（自动生成）", true),
+            track(2, "zh-Hans", "中文（自动生成）", true),
+        ];
+        let items = subtitle_menu_labels(&tracks, 0);
+        assert_eq!(items[1].label, "中文（自动生成）");
+        assert_eq!(items[2].label, "中文（自动生成） · zh-Hans");
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        let mut uniq = labels.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), labels.len(), "label 必须逐项唯一：{labels:?}");
+    }
+
+    #[test]
+    fn empty_lan_doc_falls_back_to_lan() {
+        let tracks = vec![track(7, "zh-TW", "", false)];
+        let items = subtitle_menu_labels(&tracks, 1);
+        assert_eq!(items[1].label, "zh-TW");
+    }
+
+    #[test]
+    fn button_state_follows_track_count_and_index() {
+        // 无轨道：禁用 + 说明文案（不是"点了没反应"）
+        assert_eq!(subtitle_button_state(0, 0), (false, false, "当前视频无字幕"));
+        assert_eq!(subtitle_button_state(0, 1), (false, false, "当前视频无字幕"));
+        // 有轨道但关着字幕：可用、不高亮
+        assert_eq!(subtitle_button_state(2, 0), (true, false, "字幕"));
+        // 选中两条轨道中的任一条：高亮
+        assert_eq!(subtitle_button_state(2, 1), (true, true, "字幕"));
+        assert_eq!(subtitle_button_state(2, 2), (true, true, "字幕"));
+        // 索引越界（轨道表刚换、索引还没跟上）：可用但**不**显示成"开着"
+        assert_eq!(subtitle_button_state(2, 3), (true, false, "字幕"));
+    }
+
+    /// 圆角"两级 + 一条指示条"的单点化：控件档只允许 6，浮层底板只允许 10，
+    /// 缓冲细条只允许 2；且 `control_corner()` 写出去的就是控件档。
+    ///
+    /// 这条测试的作用是**防止再次漂移**：用户抱怨的正是"同一排里有的圆有的方"，
+    /// 而漂移的来源就是各调用点写各自的字面量（4 / 10 / 6 混用）。
+    #[test]
+    fn radius_language_is_single_sourced() {
+        assert_eq!(PlayerWindow::CONTROL_RADIUS_PX, 6.0);
+        assert_eq!(PlayerWindow::PANEL_RADIUS_PX, 10.0);
+        assert_eq!(PlayerWindow::BUFFER_BAR_RADIUS_PX, 2.0);
+        let dbg = format!("{:?}", PlayerWindow::control_corner());
+        assert!(
+            dbg.contains("ControlCornerRadius"),
+            "control_corner() 必须写 ControlCornerRadius：{dbg}"
+        );
+    }
+}
 
 /// WinUI 标题栏标准高度（DIP）：与 WinUI TitleBar Standard 高度一致。
 /// 标题栏作为**独立叠加层**放在 root 顶部（不占布局行）——实测 TitleBar
@@ -112,14 +353,9 @@ fn title_bar_text(title: &str) -> String {
     }
 }
 
-/// 浮窗底板：不透明深色（收藏/分享浮窗承载面板）。旧实现用 CARD_BG（a=0
-/// 全透明）导致"寂寞"空窗，改为实底后浮窗才有实体感。
-const POPUP_BG: Color = Color {
-    a: 255,
-    r: 0x22,
-    g: 0x23,
-    b: 0x28,
-};
+// 浮窗底板走 `kit::panel_bg()`（实底面板色，跟随系统明暗）。旧实现用 kit::card_bg()
+// （a=0 全透明）导致"寂寞"空窗，后来改成写死的不透明深色——那在浅色主题下就是
+// "深色浮窗压深色文字"，一个字都读不出来。面板底和它上面的文字必须一起跟随主题。
 
 /// 播放器 UI 状态（轮询 Erika 刷新）
 #[derive(Clone, PartialEq)]
@@ -333,18 +569,30 @@ pub enum PlayerMsg {
     SetBvid(String),
     /// 详情加载完成
     DetailDone(Res<()>),
+    /// 详情加载失败后用户点"重试"：**重新拉 detail**（不是复用旧 URL 再 open）
+    ReloadDetail,
     /// 播放 URL 后台预探测完成（仅诊断参考）
     ProbeDone(bool),
     /// 用户点播放（播放请求 +1 → 触发 open）
     RequestPlay,
 
     // ── 播放状态 ──
-    /// 整值替换（500ms 轮询 / 结束态 / 缓冲态）
-    SetPlayState(PlayState),
+    //
+    // 已删除的五个**从未被构造**的变体（编译器 dead-code 警告指名，本次清理）：
+    //   · `SetPlayState(PlayState)` —— 整值替换 `play_state`。现在的所有写入点
+    //     都在组件自己的 `update` / `poll_tick` 里直接改字段（`poll_tick` 每
+    //     500ms 重建 `play_state` 快照），不需要绕一圈消息。
+    //   · `SetBuffering(bool)` —— 同上，`buffering` 由 `poll_tick` 与
+    //     `open_settled` 直接落字段。
+    //   · `SetSwitchNotice(Option<String>)` —— 过渡提示直接写 `switch_notice`
+    //     字段（`switch_qn_request` / policy 动作 / `StreamFailed` 三处）。
+    //   · `SetEnded(bool)` —— `ended` 由 `poll_tick` 的结束判定与 `maybe_open`
+    //     的"用户重新点播放"分支直接写。
+    //   · `ToggleMute` —— 从未被构造（控制条上没有静音按钮，M 键在新库也无法
+    //     注册）；要静音就用音量滑块，或按 ↓ 把音量减到 0。
+    // 保留它们只会让读者以为"还有一条消息路径"，故连 update 分支一起删除。
     /// 仅置 is_playing（乐观反馈）
     SetPlaying(bool),
-    /// 仅置 buffering
-    SetBuffering(bool),
     /// 仅置倍速
     SetRate(f64),
     /// 仅置音量
@@ -356,8 +604,6 @@ pub enum PlayerMsg {
     AdjustVolume(f64),
     /// 仅置弹幕开关
     SetDanmakuOn(bool),
-    /// 切画质过渡提示
-    SetSwitchNotice(Option<String>),
     /// 画质切换（AUTO_QN = 进自动模式）
     SetQn(u64),
     /// 分P 切换
@@ -376,8 +622,6 @@ pub enum PlayerMsg {
     /// `Ok(None)` = 成功；两种都重新走 `maybe_open`（此时 deadline/候选链
     /// 都按新 URL 重建）。`Err` = 失败，只记日志。
     HealReload(Res<Option<String>>),
-    /// 结束态
-    SetEnded(bool),
     /// 全屏
     SetFullscreen(bool),
     /// 500ms 播放轮询（自唤醒链）
@@ -388,6 +632,11 @@ pub enum PlayerMsg {
     OpenSettled,
     /// 重开后恢复渲染（policy 重开路径的一次性 100ms）
     ResumeRender,
+    /// 50ms 内核就绪探测（自唤醒链；见 [`OPEN_READY_PROBE_MS`]）。
+    ///
+    /// 只在"有一次开播/续播欠账"期间存在，内核一离开 `Opening` 就把
+    /// seek/play 交出去然后自行停链。
+    OpenReadyProbe,
 
     // ── 控制条显隐 ──
     /// 视频区/控制条上有指针移动
@@ -399,18 +648,70 @@ pub enum PlayerMsg {
 
     // ── 诊断 ──
     SetDiagOpen(bool),
-    SetDiagNet(NetworkDiag),
-    SetDiagStats(Box<erika::presenter::PresenterStats>),
+    /// **在流诊断浮层里切换选路模式**（自适应 / 手动）。
+    ///
+    /// 用户要求"面板里也提供『自适应』这个选项"：播放中不必跑设置页。
+    /// 处理时**只写模式真源**（`cdn::switch_mode`，与设置页是同一个入口 +
+    /// 同一份映射），面板里**不另存一份状态**；也**不做任何探测**——探测由
+    /// `prefs::net_adaptive` 按既有的触发式规则自己决定（切换不额外测一次）。
+    RouteModeChanged(crate::api::cdn::Mode),
+    SetDiagNet(Box<NetworkDiag>),
+    SetDiagStats(Box<DiagSnapshot>),
 
     // ── 字幕 ──
     SubtitleSelect(usize),
-    SetSubtitleStyle(Box<crate::prefs::subtitle::SubtitleStyle>),
+    // （原 `SetSubtitleStyle(Box<SubtitleStyle>)` 已删除：样式面板全面改为
+    //  "回调只排队标量、样式构造在 update 里做" 之后，这个整份样式的消息
+    //  再无构造点，只留下一个永不触发的 update 分支。整份样式的应用路径仍在
+    //  `PlayerWindow::apply_subtitle_style`，由下面每个标量变体共用。）
     SetStyleOpen(bool),
     SetColorPickerOpen(bool),
+    /// ── 字幕样式面板的**标量**调节（滑块 / 粗体开关 / 色块 / 取色器）──
+    ///
+    /// 这些回调整体必须是 `captureless` 映射（`cx.callback(|v: f64|
+    /// PlayerMsg::SubtitleFontScale(v))`），才能拿到跨帧稳定的 `Callback`
+    /// identity：reactor 的 `ComponentContext::callback`
+    ///（`core/component/mod.rs` 的 `ComponentContext::callback`，1033-1041 行）
+    /// **只对 `size_of::<F>() == 0` 的闭包**
+    /// 发放稳定 identity（`Callback::new_identified`），捕获了环境则
+    /// `Callback::new_with_acceptance` → `identity = None`。
+    ///
+    /// 而 `Callback::PartialEq`（`element.rs` 的
+    /// `impl<T> PartialEq for Callback<T>`，2445-2454 行）是
+    /// `Rc::ptr_eq(callback) || identity 相等`——identity 为 None 时**只能靠
+    /// `ptr_eq`**，即"同一个 Rc 克隆出来的才相等"。旧实现把「克隆 style 快照 →
+    /// 改字段 → `on_change.call(新 style)`」整段写在捕获了 `base` 的闭包里，
+    /// 于是每个渲染帧都新建一个 `Rc` → 每帧都不相等 →
+    /// ① 每个 Slider/ComboBox/ColorPicker/ToggleSwitch 的 native 事件处理器
+    ///    每次重渲染都重新 detach/attach（播放中每 500ms 必有一次重渲染，
+    ///    拖动/选色会被 reconciliation 打断）；
+    /// ② 面板层的 diff 永远认为"变了"，整块面板被重建。
+    ///
+    /// 改为"回调只排队标量、样式构造收拢到 `update`"——既满足本文件开头的
+    /// 组件契约（回调只 `cx.message`/`cx.callback` 排队），又天然拿到稳定
+    /// identity。**不要再把这些逻辑写回渲染期闭包。**
+    SubtitleFontScale(f64),
+    SubtitleOutlineWidth(f64),
+    SubtitleShadowDepth(f64),
+    /// 底部位置（DIP，滑块给 f64，落状态时取整）
+    SubtitleMarginV(f64),
+    SubtitleBold(bool),
+    /// 预设色块（0xRRGGBBAA）
+    SubtitleColorPreset(u32),
+    /// 取色器（ColorPicker）选中的任意色
+    SubtitleColorRgba(Color),
+    ResetSubtitleStyle,
 
     // ── 弹幕样式 / 弹幕发送 ──
-    SetDanmakuStyle(Box<crate::prefs::danmaku::DanmakuStyle>),
+    // （原 `SetDanmakuStyle(Box<DanmakuStyle>)` 已删除，理由同 `SetSubtitleStyle`）
     SetDanmakuStyleOpen(bool),
+    /// 弹幕样式面板的标量调节（理由同上面字幕那组）
+    DanmakuFontSize(f64),
+    DanmakuOpacity(f64),
+    DanmakuOutlineWidth(f64),
+    /// 阴影档位（0=无 / 1=柔和 / 2=中等 / 3=强）
+    DanmakuShadowDepth(i32),
+    ResetDanmakuStyle,
     SetDanmakuInputOpen(bool),
     SendDanmaku,
     DanmakuTyped(String),
@@ -423,7 +724,7 @@ pub enum PlayerMsg {
     CommentSort(u32),
     /// 主评论页拉取完成（列表/游标已由后台线程写回各自 Arc 槽）
     CommentPageDone(Res<()>),
-    OpenThread(CommentItem),
+    OpenThread(Box<CommentItem>),
     CloseThread,
     ReplySeq(u64),
     /// 回复列表滚动到近底 → 自动拉下一页（同 `CommentAutoLoad`）
@@ -443,25 +744,65 @@ pub enum PlayerMsg {
     Toview,
     ToviewDone(Res<()>),
     Action(PlayAction),
-    ActionDone(Res<PlayAction>),
-    RelationDone(Res<(bool, bool, bool)>),
-    SetShareOpen(bool),
+    /// **必须带着发起请求时的 bvid**：互动状态是"某个视频的"属性，回写前要
+    /// 比对当前 bvid，否则切视频后旧响应会污染新视频的点赞/投币状态与计数
+    ///（本条链此前唯独缺了这道防护——detail/danmaku/subtitle 等都有）。
+    ActionDone(String, Res<PlayAction>),
+    /// 同 `ActionDone`：带发起时的 bvid（互动状态查询结果）
+    RelationDone(String, Res<(bool, bool, bool)>),
     ShareAction(ShareAction),
     SetShareFeedback(Option<String>),
     ToggleFollow,
-    FollowQueryDone(Res<bool>),
-    FollowDone(Res<()>),
+    /// 带发起时的 **fid**（UP 主 mid）：关注状态属于某个 UP 主，切视频后
+    /// 旧响应不能写到新视频的 `followed` 上。
+    FollowQueryDone(u64, Res<bool>),
+    /// 同 `FollowQueryDone`：带发起时的 fid
+    FollowDone(u64, Res<()>),
     ToggleFav,
     FavLoad,
     FavLoaded(Res<Vec<FavFolderModel>>),
     AddFav(u64),
-    FavAddDone(Res<()>),
+    /// 带发起时的 **aid**：收藏成功后的"星标实心 + 计数 +1"只对同一个视频有效。
+    FavAddDone(u64, Res<()>),
 
     // ── 其它 UI ──
     SetDragTip(u32),
+    /// 拖动进度条后「松手」短定时器到期（见 [`DRAG_RELEASE_IDLE_MS`]）。
+    ///
+    /// 只做一件事：把停稳后的最终位置提交成一次 seek。**不跑整个 `poll_tick`**
+    /// ——那条 500ms 链的节奏不能被拖动值流打乱（每次值变化都重排它会让
+    /// 策略/诊断采样频率翻倍）。
+    DragRelease,
     SetCoverHover(bool),
     /// 指针停在进度条上（`Slider` 自身没有指针事件，由包一层的 `Border` 上报）
     SetSliderHover(bool),
+    /// 指针在进度条上的局部 x（DIP，`PointerEventInfo.x`）：hover（未拖拽）时
+    /// 气泡时间点由它换算——"鼠标放哪指哪"（任务 ② 的 hover 跟随）。
+    SetSliderHoverPos(f64),
+    /// 详情就绪后后台拉回的进度条预览雪碧图计划（`None` = 无预览/拉取失败，
+    /// 气泡保持纯时间文字；**不重试**）。
+    ///
+    /// 载荷必须 `Send`（消息经 sender / spawn_background 跨线程传递），故用
+    /// `Arc` 而非 `Rc`——UI 线程存 `Option<Arc<SpritePlan>>`，后台解码任务
+    /// `Arc::clone` 共享同一份计划（零拷贝），渲染期 `.as_ref()` 读。
+    SpritePlanReady(Option<Arc<SpritePlan>>),
+    /// 后台解码完成（或失败）的一批帧：`(frame, PNG字节)` 与 `page` 结对，
+    /// 键 `(page, frame)` 与 `SpriteFrameCache` LRU 一致——快速拖动时消息返回
+    /// 时目标格可能已前进，**键必须随帧走**，不能从窗口状态推（会错位）。
+    /// 空表 = 失败：仅复位解码去重位，气泡降级纯时间。
+    SpriteFramesReady {
+        page: usize,
+        frames: Vec<(usize, Arc<[u8]>)>,
+    },
+    /// 相关视频列表的 hover 归属变化：`(bvid, 是否进入)`。
+    ///
+    /// 载荷带**被划过/被离开的卡身份**而不是 `None`：指针从 A 卡移到 B 卡时
+    /// A 的退出事件可能迟于 B 的进入事件到达，`None` 载荷会把 B 的新归属误清
+    /// （表现为"划过一张高亮全灭"）。判定收在 `hover_owner_after`（纯函数，
+    /// 单测锁定）：`hovered=false` 只在当前归属**仍是该卡**时才清空。
+    SetRelatedHover { bvid: String, hovered: bool },
+    /// 播放结束推荐卡的 hover 归属变化（同上；与相关视频列表分开存）。
+    SetEndedHover { bvid: String, hovered: bool },
     SetSbToast(Option<(String, Instant)>),
     /// 绝对 seek 到指定毫秒（空降助手"手动跳过"按钮；旧实现是渲染期闭包内
     /// 直接 `p.seek(end)`，新版渲染期不持有 Player 借用 → 排队到 update）
@@ -469,8 +810,6 @@ pub enum PlayerMsg {
     /// 相对 seek（键盘 ← / → 的 ±5s；旧实现是快捷键回调内直接
     /// `p.seek(p.position() ± 5.0)`，同上改为排队）
     SeekBy(f64),
-    /// 切换静音（旧 M 快捷键；新库没有 M 键 → 控制条静音按钮走这里）
-    ToggleMute,
     /// 播放/暂停切换（空格键 / 控制条播放键）
     ///
     /// 旧实现是回调闭包内直接操作 Player：在播 → `pause()`；已 open 过 →
@@ -502,6 +841,12 @@ pub struct PlayerWindow {
     surface: ElementRef<SwapChainPanel>,
     /// 面板合成缩放（DPI）：DIP → 物理像素换算
     surface_scale: Rc<Cell<f32>>,
+    /// 视频区**实测尺寸**（DIP，`on_surface` 每次 Metrics 都写）。
+    ///
+    /// 诊断浮窗浮在视频区之上，尺寸就该跟视频区走（`diag_panel_size`），而不是写死
+    /// 420 宽：窗口大 → 面板大；窗口小 → 面板自动收缩到不溢出。首帧（还没测出来）
+    /// 是 `(0, 0)`，公式对 0 取下限，不会算出 0 尺寸的面板。
+    surface_size: Cell<(f64, f64)>,
     /// 待处理的可视尺寸（物理像素 + 同一份 DPI 缩放）；由 150ms 去抖 timer 消费。
     /// 缩放必须与尺寸一起带过去：内核用它换算弹幕/字幕视口（见 `Player::resize`）。
     pending_size: Rc<Cell<Option<(u32, u32, f64)>>>,
@@ -516,7 +861,11 @@ pub struct PlayerWindow {
     thread_scroll_armed: Rc<Cell<bool>>,
 
     // ── 详情 ──
-    detail: Arc<Mutex<Option<VideoDetailModel>>>,
+    /// 详情模型。**内层是 `Arc`**（`Option<Arc<VideoDetailModel>>`）：模型较大
+    /// （`related` 20~40 项 × 6 个 String、`pages`、`collection`、`qualities`），
+    /// 而渲染期每帧都要拿一份快照——`Arc::clone` 是 O(1)，深拷贝是 40~80 次堆
+    /// 分配。写侧保持"整体替换"语义：修改走 `update_detail`（写时复制）。
+    detail: Arc<Mutex<Option<Arc<VideoDetailModel>>>>,
     /// 当前期望详情的 bvid（防陈旧响应写回）：拉详情 fire 无 generation 机制，
     /// 快速连点相关视频 B→C 时 B 的慢响应晚到会把 C 的详情覆盖成 B 的
     ///（标题/相关视频错位）。fire 闭包写回前与它比对，过期即丢弃。
@@ -530,6 +879,23 @@ pub struct PlayerWindow {
     /// 弹幕开关真实源：播放轮询每次用快照重建 play_state，若硬编码
     /// danmaku_on: true 会覆盖用户 toggle（"弹幕消失一下又重新出现"）。
     danmaku_enabled: Rc<Cell<bool>>,
+    /// **单调缓冲前沿**（视频流，字节）：`max(cache_end)`，只增不减。
+    ///
+    /// 内核的 `cache_end` 是**当前 demux 窗口的末端**，seek 时整窗会搬到新
+    /// 位置——直接拿它画缓冲条/百分比，用户就会看到"拖动进度条时缓冲条跟着
+    /// 倒退"（用户 2026-09-14 反馈："缓冲只应该只增不减，除非我把整个窗口关掉
+    /// 从头开始"）。缓冲的语义是"**已经下载到过哪里**"，与播放位置无关；
+    /// 只有换视频（`reset_for_new_bvid`）才清零。
+    max_video_cache_end: Rc<Cell<u64>>,
+    /// 同上，音频流。
+    max_audio_cache_end: Rc<Cell<u64>>,
+    /// 过渡提示（`switch_notice`）的出现时刻（ms）；0 = 当前没有提示。
+    ///
+    /// 用来给提示加**与网络状态无关的兜底淡出**：旧实现的清除条件挂在策略的
+    /// `NotifySlow { clear: true }` 上，而那条要求"供给已恢复"——弱网下供给
+    /// 长时间不恢复，一条"正在切换画质…"/"所选镜像多次失败…"就能挂屏几分钟，
+    /// 用户看到的就是"卡在那个小提示上不动"（2026-09-14 反馈）。
+    notice_set_at_ms: Arc<AtomicU64>,
     /// 倍速真实源：与弹幕开关同理——轮询重建会覆盖 rate（按钮跳回"1.00x"）。
     rate_ref: Rc<Cell<f64>>,
     /// 播放请求计数（渲染信号）：递增会让 `maybe_open` 重跑 open/play。
@@ -548,6 +914,12 @@ pub struct PlayerWindow {
     /// open 失败自愈：候选源队列（主源/官方直链/兜底镜像）+ 重试游标
     retry_sources: Arc<Mutex<Vec<(String, Option<String>)>>>,
     retry_index: Arc<AtomicUsize>,
+    /// 自愈阶梯一的开关：**当前这条 URL 是否已经给过"同 URL 重开"机会**。
+    ///
+    /// 阶梯一的语义见换源处的注释：第一跳是重开同一个 URL（PiliPlus 唯一恢复
+    /// 动作），它**不推进候选游标**；只有它失败才落回候选链。`open` 提交成功
+    /// 时与 `retry_index` 一起复位。
+    same_url_retried: Arc<AtomicBool>,
     /// 自愈候选耗尽标志：耗尽后 poll 不再每 500ms 重复执行耗尽分支
     heal_exhausted: Arc<AtomicBool>,
     /// 耗尽后"重拉 play_url"的节流时间戳（ms）。
@@ -556,11 +928,31 @@ pub struct PlayerWindow {
     /// （87008/-352 之类，换 CDN 完全无效）时等于一直踩风控，越试越坏。这里限成
     /// 30 秒一次。
     heal_reload_at: Arc<AtomicU64>,
-    /// 画质切换请求（0 = 无）
-    switch_qn: u64,
     /// 画质"自动"模式（ABR 升降档的依据）：**由用户显式选择，绝不默认开启**。
     /// 初始值跟随设置页画质偏好；播放器画质菜单可临时切换，不回写偏好。
+    ///
+    /// **只有用户来源才有资格改写它**（见 [`QnSource`] / [`auto_qn_after_request`]）：
+    /// policy 的自动升/降档走的也是画质切换通道，但**不碰**本标志——否则自动降
+    /// 一次档就把 ABR 自己关掉了（`policy::decide` 第 3/4 步的 `auto_quality`
+    /// 门禁失效）。
     auto_qn: Rc<Cell<bool>>,
+    /// **本次（或即将）打开的视频流实际画质码**，供 `open_*_for_qn` 选 read-ahead 档。
+    ///
+    /// 为什么播放窗要自己存一份：`playback::Player::open_streams` 内部有
+    /// `CURRENT_VIDEO_QN`，但那是**上一次 open 之后**才写的值；而 read-ahead 必须在
+    /// **open 之前**按目标档算出来（`open_streams` 的 `qn` 参数就是为这件事存在的）。
+    /// 「自动」档下用户没有显式 qn，用 `prefs::playback::resolve_request_qn` 解析出的
+    /// 请求档作为近似——它与服务端实际降级后的档位可能不同，但 read-ahead 只分
+    /// 4K / 非 4K 两档，一档之差就是 32MB 与 16MB，不影响正确性。
+    ///
+    /// 写入点：画质切换请求（`switch_qn_request` / `StreamFailed` / 策略升降档执行处）
+    /// 与首次 open 前的解析结果。读取点：全部 `open_dash_for_qn` / `open_for_qn` 调用。
+    video_qn: Arc<AtomicU64>,
+    // （原 `switch_qn` 字段已删除：它只有写入点 —— `StreamFailed` / `reset_for_new_bvid`
+    //  / `switch_qn_request` —— 全文**没有任何读取点**，既不是状态机的输入也不是
+    //  渲染数据。旧注释曾宣称「switch_qn 归 0 = 无待处理切换」，那是**假的**：
+    //  没有任何代码读它来判定"有无待处理切换」。真实去重由 `opened_once` 与
+    //  Erika 的 state 承担。）
     /// 画质/分P 切换过渡提示（"正在切换画质…"）
     switch_notice: Option<String>,
     /// 分P 切换请求（cid，0 = 无）
@@ -592,7 +984,7 @@ pub struct PlayerWindow {
     /// 手动跳过按钮当前激活片段（uuid, start, end, 标签）
     sb_manual: Arc<Mutex<Option<(String, f64, f64, String)>>>,
 
-    // ── 播放源策略锚点（阈值/判据全在 src/player/policy.rs） ──
+    // ── 播放源策略锚点（阈值/判据全在 src/playback/policy.rs） ──
     recovered_ticks: Arc<AtomicU32>,
     abr_last_downshift_ms: Arc<AtomicU64>,
     stall_ticks: Arc<AtomicU32>,
@@ -600,6 +992,15 @@ pub struct PlayerWindow {
     stall_last_reopen_ms: Arc<AtomicU64>,
     starve_ticks: Arc<AtomicU32>,
     healthy_ticks: Arc<AtomicU32>,
+    /// **链路吞吐估计**（`policy::LinkThroughput`）：窗口**未满**时采样 `est_bps`
+    /// （那时内核在全力读 socket，是真实链路吞吐），窗口满时用它替代被背压钳住
+    /// 的 `supply_bps` 去判升档（见 `policy::effective_supply_bps` 与
+    /// `policy::LinkThroughput` 的完整因果）。
+    ///
+    /// **必须是实例字段**：两个播放窗口各走自己的链路，共用一个估计会让一个窗口
+    /// 在高速网络上学到的值去放行另一个窗口的升档（用错链路的容量判据）。
+    /// `Cell` 足够——只在 UI 线程的 `poll_tick` 里读写（渲染期只读，读的是快照）。
+    link_tp: Cell<policy::LinkThroughput>,
     /// 起播缓冲门槛兜底放行时刻（ms；0 = 未拦截）
     start_gate_deadline_ms: Arc<AtomicU64>,
     net_notice_active: Arc<AtomicBool>,
@@ -648,9 +1049,217 @@ pub struct PlayerWindow {
     /// 进程级 static 会让第二个播放窗口的结束横幅被吞。
     ended_marked: Cell<bool>,
 
+    // ── 控制条显隐 / 进度条拖拽：原进程级 static，全部挪进实例字段 ──
+    /// 控制条"最后交互"时间戳（单调钟 ms）。
+    ///
+    /// **必须是实例字段**：进程级 static 下，在 A 窗口移动鼠标会把时间戳
+    /// 刷新，B 窗口的 `controls_tick` 读到 `idle < 3s` → B 的控制条
+    ///（190 alpha 黑底那一层）**永不自动隐藏**。多窗口是受支持的特性
+    ///（见 `open_player_window` 注释），各窗口的控制条显隐必须各自独立。
+    controls_last_active_at: Cell<u64>,
+    /// 指针活动节流锚点（墙钟 ms）与"控制条当前是否可见"的镜像（`Rc<Cell>`）。
+    /// 供指针回调在**不排队消息**的情况下判断是否需要唤醒渲染。
+    ///
+    /// 为什么必须有这块：`on_pointer_moved` 的回调走 `cx.callback`，**每次事件
+    /// 都会排队一条消息**，而 reactor 的组件模型是"有消息 → 必重跑 `view()`
+    /// → 整棵树重建"（几百个元素，含右栏列表）。鼠标在视频区/控制条上移动时
+    /// 事件频率是每帧数十到数百次——等于把整窗重渲染挂在鼠标上，还与视频渲染
+    /// 抢同一个 UI 线程。这里的回调改为**普通闭包**（不排队消息）：
+    /// · 节流窗口内（<120ms）什么都不做；
+    /// · 控制条已可见（镜像为 true）时只刷新时间戳，不唤醒渲染；
+    /// · 需要"从隐藏变可见"时才 `sender.send(ControlsActivity)`。
+    controls_ping_at: Rc<Cell<u64>>,
+    controls_visible_cell: Rc<Cell<bool>>,
+    /// 最近一次 Slider 值变化时间戳（墙钟 ms）。任何 ValueChanged 都刷新——
+    /// 含轮询程序刷新（播放中持续刷新抑制 seek）；用户拖拽停止后不再刷新，
+    /// 轮询据此检测"松手"再 seek（on_pointer_released 被 Slider 处理，不可依赖）。
+    ///
+    /// **必须是实例字段**：进程级 static 下，A 窗口拖进度条会把 `value_age`
+    /// 压到 <1200ms，B 窗口 tick 据此判定 `dragging=true` → B 的 `shown_pos`
+    /// 取 A 拖出来的值（B 的进度条显示错位）。
+    ///
+    /// `Rc<Cell>` 而不是裸 `Cell`：进度条 `Slider::on_value_changed` 的回调
+    /// 是 `'static` 闭包（捕获不了 `&self`），必须共享同一个格子才能读写。
+    last_value_at: Rc<Cell<u64>>,
+    /// 轮询显示的位置（ms；拖拽期间保持用户拖拽值 + seek 锁定值）。
+    /// 同上：进程级 static 会让两个窗口互相覆盖 `shown_pos`。
+    last_shown_pos: Rc<Cell<u64>>,
+    /// 拖拽活跃：值变化停顿 600ms 且目标偏离播放位置 > 0.8s 时判定为松手，seek 一次。
+    /// 同上：进程级 static 下 A 松手后 `swap(false)` 被谁先跑谁消费——
+    /// B 窗口的 tick 可能先跑并**对 B 执行 `seek(A 的位置)`**。
+    drag_active: Rc<Cell<bool>>,
+    /// 最近一次程序更新 Slider 的时间戳（ms）。WinUI 程序设置 Slider.Value 也触发
+    /// ValueChanged，且 reconciler 在下一 UI 帧**异步**应用属性——布尔标志会在
+    /// set.call 返回后复位、等 on_value_changed 触发时已失效。改用时间戳：
+    /// on_value_changed 距最近程序更新 250ms 内的值变化视为程序刷新（忽略），之外
+    /// 才是用户真实拖拽。若误判，拖拽判定恒为真，松手后自动 seek 回卡住的显示值 →
+    /// 画面反复拉回同一位置（"循环播放"根因）。
+    last_prog_update_at: Rc<Cell<u64>>,
+    /// 轮询 set position 的目标值（ms）。时间戳判定在 UI 线程繁忙（全屏渲染卡顿）
+    /// 时可能失效——reconciler 应用 Slider.Value 延迟 >250ms，on_value_changed 触发
+    /// 时距 `last_prog_update_at` 已超 250ms → 轮询刷新被误判为用户拖拽 → 刷新
+    /// `last_value_at` → auto-hide 的 dragging 判定恒真 → 控制条播放中永不自动隐藏。
+    /// 值匹配免疫延迟：on_value_changed 收到的值与轮询目标一致 → 必为程序刷新。
+    last_prog_value: Rc<Cell<u64>>,
+    /// 最近一次 seek 的时间戳（ms）与目标（ms）。seek 后 shown_pos 据此锁定显示。
+    /// 两个时钟分属不同语义（见 `controls_tick` / `poll_tick` 注释），
+    /// 全部与 `last_value_at` 一样必须是实例字段。
+    last_seek_at: Cell<u64>,
+    last_seek_target: Cell<u64>,
+    /// 上一次采样到的内核状态编码（`[perf][KERNEL]` 状态转换打点用）。
+    /// 初值 `u8::MAX` = 哨兵：首个采样不打（换视频重置后的首态没有对比意义）。
+    /// 实例字段：两个窗口共用一份会把彼此的状态转换吞掉。
+    poll_state_code: Cell<u8>,
+    /// `[poll]` 心跳日志的节流锚点与上一次打印的状态编码（每 5s 一条，
+    /// 状态变化时无条件立即打印）。
+    last_poll_log_at: Cell<u64>,
+    last_poll_state_code: Cell<u8>,
+
+    // ── 上报 / 落盘节流锚点（原进程级 static）──
+    /// 观看进度**服务端**上报锚点（15s 一次）。
+    ///
+    /// **必须是实例字段**：进程级 static 下同时开两个播放窗口时，15s 内只有
+    /// 一个窗口能上报 → **另一个视频在 B 站云历史里的进度缺失**
+    ///（这条上报正是"我的页历史永远空"的修复）。
+    last_report_at: Cell<u64>,
+    /// 进度**本地**心跳落盘锚点（5s 一次）。同上：进程级 static 会让两个窗口
+    /// 互相压制对方的落盘（崩溃丢失窗口被拉长到 15s+）。
+    last_progress_save_ms: Cell<u64>,
+
+    // ── FPS / 诊断差分基线（原进程级 static）──
+    /// 每秒采样用的 9 个差分基线：UI 帧数 / **真正上屏的视频帧** / 合成提交帧 /
+    /// 解码帧 / 背压丢帧 / 空闲跳过的渲染 tick / 视频下载字节 / 音频下载字节 /
+    /// 上次差分时刻。
+    ///
+    /// **必须是实例字段**：两个窗口的 `fps_tick` 在同一 UI 线程交替执行，
+    /// 进程级 static 会让 `swap` 互相偷走基线 → 后跑的窗口显示"视频 0 fps"、
+    /// 网络速度 "0.00 MB/s"（差分恒 0）。
+    fps_last_frames: Cell<u64>,
+    /// 上屏视频帧基线（`PresenterStats::presented_video_frames`）。
+    fps_last_presented: Cell<u64>,
+    /// 合成提交帧基线（`PresenterStats::rendered_video_frames`，含没换帧的重复
+    /// present）。与 `fps_last_presented` 分开：混用会把合成帧率当成视频帧率。
+    fps_last_rendered: Cell<u64>,
+    fps_last_decoded: Cell<u64>,
+    fps_last_drops: Cell<u64>,
+    fps_last_skipped: Cell<u64>,
+    fps_last_dl_v: Cell<u64>,
+    fps_last_dl_a: Cell<u64>,
+    fps_last_dl_at: Cell<u64>,
+    /// HTTP Range 请求数基线（`StreamDiag::http_requests`，Erika 进程级单调
+    /// 计数）。与 `fps_last_dl_*` **同一处、同一 `dt_s`** 结算——请求速率
+    /// （次/秒）就是这样差分出来的，不能另立窗口口径（见 `StreamDiag::
+    /// http_req_per_s` 的注释）。同样必须是实例字段：进程级 static 会让两个
+    /// 窗口的 `fps_tick` 互相偷基线。
+    fps_last_req_v: Cell<u64>,
+    fps_last_req_a: Cell<u64>,
+    /// UI 帧计数（渲染观察回调每帧 +1）与最近一帧 `Player::tick()` 耗时（微秒）。
+    ///
+    /// 渲染回调是 `Fn` 闭包、拿不到 `&mut self`，故用 `Rc<Cell>` 承载；
+    /// 仍必须**每窗口一份**：进程级 static 下两个窗口的帧计数会合流，
+    /// FPS 面板互相污染（显示的是"两个窗口加起来"的帧率）。
+    ui_frames: Rc<Cell<u64>>,
+    tick_us: Rc<Cell<u64>>,
+
+    // ── open 收尾 / 窗口生命周期 ──
+    /// open 前 `pause_rendering()` 之后**待补的 resume**。
+    ///
+    /// `open_settled`（100ms 收尾）里唯一配对的 `resume_rendering()` 在
+    /// `try_borrow_mut` 冲突时会被跳过，而 `poll_tick` 在 Ready/Playing 下
+    /// **没有任何 resume**——一旦跳过就是**画面永久冻结**。用一个实例标志把
+    /// "欠下的 resume"记下来，由 `poll_tick` 在下次成功借用时补做。
+    /// 同一标志也覆盖 `arm_one_shot(OpenSettled)` 注册失败（定时器创建失败 →
+    /// `open_settled` 根本不执行）的情况。
+    pending_render_resume: Cell<bool>,
+    /// "已有在飞的 open"守卫。
+    ///
+    /// `open_dash` 是**异步**的：提交成功后要过一会儿内核才把 state 变成
+    /// `Opening`，而 `maybe_open` 原有的"防重复 open"守卫**只判 `Opening`**。
+    /// 在这个窗口期里，open-effect 的重开路径与 poll 的自愈换源分支可能各提交
+    /// 一次 `open_dash` → 两个 bg_open 线程同时在飞 → **teardown 与在飞线程
+    /// 竞态**（已记录的 0xc0000005 诱因）。用一个实例标志把"已提交、尚未收尾"
+    /// 这段窗口封住：置位 = open 提交成功且收尾还没跑。
+    /// 兜底清位在 `poll_tick`（内核已给出终态）与 `reset_for_new_bvid`。
+    open_in_flight: Cell<bool>,
+    /// 上一次 open 尝试的**失败原因**（渲染期直接展示给用户 + 提供"重试"）。
+    ///
+    /// 为什么单独存一份：`maybe_open` 里有三条失败路径**只写诊断日志**
+    /// （`Player` 未创建 / 详情里没有 DASH 视频流 / 没有 DASH 音频流）。其中
+    /// "详情成功但没有流地址"这一条 `detail.play_error` 是 `None`，于是
+    /// `show_play_error` 判定不成立 → 用户只看到黑屏封面，**没有任何解释**，
+    /// 只能去翻日志（同 live.rs 里 `open_error` 要解决的问题）。
+    open_error: Option<String>,
+    // （曾计划加一个"窗口关闭标志（Drop 置位）"给风控复检线程做取消用，
+    //  最终改用 reactor 的**作用域取消**：`cx.spawn_background` 的
+    //  `CancellationToken` + `sleep_or_cancelled` 分段睡眠，窗口退休时 token
+    //  自动置位。再维护一份自己的标志只会多出一个"只写不读"的死字段。）
+
+    // ── 下拉/菜单回调缓存（帧间 identity 必须稳定）──
+    /// 画质菜单项快照 `(qn, 描述, 是否可用)`：菜单回调**不捕获快照**，
+    /// 而是每帧写进这个共享槽、回调读它反查 qn。
+    quality_menu_state: Rc<RefCell<Vec<(u64, String, bool)>>>,
+    /// 画质菜单回调。**必须在 `create` 里构造一次并缓存**：
+    ///
+    /// `Menu` 的相等性依赖回调相等，而捕获型闭包的 `Callback` identity 恒为
+    /// `None`，只能靠 `Rc::ptr_eq`——每帧新建闭包必然不等 →
+    /// `planner/view.rs` 的 `ViewKind::Menu` 分支无相等短路（440-481）→
+    /// `engine` 无条件 `revision += 1` → 原生侧 `SetFlyout(None)` 后**重建
+    /// MenuFlyout**（`native/winui/mod.rs` 的 `Command::SetOwnedMenu` 分支，
+    /// 3229-3245 行先解绑、3260 起重建）→ 菜单每次重渲染自己关掉，
+    /// 且 `core/pump/native_work.rs:360-362` 对 revision 不匹配的点击**静默丢弃**
+    ///（无诊断）→ 用户"点了没反应"。播放页每 500ms 轮询重渲染，必然踩中。
+    /// 缓存同一个 `Rc`（clone 出来的）→ `ptr_eq` 成立 → 帧间相等 → 不再重建。
+    quality_pick_cb: Callback<String>,
+    /// 字幕（CC）菜单项快照 = **有序 label 表**，下标即 `SubtitleSelect` 的索引
+    /// 语义（`0` = 关闭字幕，`1..=` 轨道第 `idx-1` 项）。与
+    /// [`PlayerWindow::quality_menu_state`] 同款：菜单回调不捕获快照，而是每帧
+    /// 写进这个共享槽、回调读它反查索引。
+    subtitle_menu_state: Rc<RefCell<Vec<String>>>,
+    /// 字幕（CC）菜单回调，同款缓存（理由见 `quality_pick_cb`）。
+    ///
+    /// 载荷是**菜单项的 label（显示文本）**而不是索引：reactor 的 `Menu` 只在
+    /// `MenuFlyoutItem::Click` 里派发 label（`element.rs:783-800` 的
+    /// `pub on_click: Callback<String>`；native 侧 `native/winui/mod.rs` 的
+    /// `MenuItem::Item`/`Radio` 分支都 `sink.enqueue(label)`），`key` 不参与派发。
+    /// 所以必须靠 label 反查——见 `subtitle_menu_labels` 的 label 唯一化处理。
+    subtitle_pick_cb: Callback<String>,
+    /// 字幕预设色块（`Border::on_tapped`）回调，顺序同 `SUBTITLE_COLOR_PRESETS`。
+    /// 每个色块必须捕获自己的色值 → 闭包天然是捕获型 → 只能靠实例字段缓存
+    /// 拿稳定 identity（理由同 `quality_pick_cb`）。
+    subtitle_color_cbs: Vec<Callback<()>>,
+
     // ── 弹幕时间线 ──
     danmaku: Arc<Mutex<Option<erika::danmaku::DanmakuTimeline>>>,
     danmaku_state: ReqState<()>,
+    /// **合并前**的原始弹幕条目（后台拉取后写入）。
+    ///
+    /// 唯一用途：合并设置变化时重新合并（[`PlayerWindow::refeed_danmaku`]）。
+    /// 合并是有损的（重复条目被并成一条），结果反推不回原始序列，不保留就
+    /// 只能等下次打开视频才生效——而那正是用户抱怨的"看不到效果"。
+    danmaku_raw: Arc<Mutex<Option<Vec<crate::core::danmaku_merge::Danmaku>>>>,
+    /// 最近一次拉取/重新合并的真实统计（诊断浮窗那一行的唯一数据源）。
+    ///
+    /// **Arc 槽**：合并跑在后台线程，统计随弹幕一起写回（与 `danmaku` 同款）；
+    /// UI 线程在 `DanmakuDone` 里搬到 `danmaku_merge_stats` 供渲染期读。
+    danmaku_merge_slot: Arc<Mutex<Option<crate::api::video::DanmakuMergeStats>>>,
+    danmaku_merge_stats: Option<crate::api::video::DanmakuMergeStats>,
+    /// 已应用的合并设置版本号（`prefs::danmaku::merge_rev` 的快照）：
+    /// 轮询里比对不一致 = 用户在设置页改了弹幕合并 → 用内存里的原始弹幕重算。
+    danmaku_merge_rev: Rc<Cell<u64>>,
+    /// 已应用的**屏蔽规则**版本号（`prefs::danmaku::block_words_rev` 的快照）。
+    ///
+    /// 与 `danmaku_merge_rev` 同款、同一触发面（设置页）：合并设置改的是"哪些
+    /// 弹幕被并成一条"，屏蔽规则改的是"哪些弹幕根本不上屏"——两者都在设置页的
+    /// 弹幕卡片里，都必须改完立刻生效。
+    ///
+    /// 与合并那条的**结构性差别**：合并参数不在 `DanmakuStyle` 里，所以 `poll_tick`
+    /// 每次都是拿 `danmaku_style_ref` 里那份**创建窗口时的快照**去应用；而规则
+    /// （`block_words`）是 `DanmakuStyle` 的字段，播放窗口自己没有任何一处重读磁盘，
+    /// 于是设置页写下的新规则永远进不来。这个版本号就是那条缺失的通道：比对到
+    /// 变化 → 重读磁盘 → 同时刷新 `danmaku_style_ref`（内核用的那份）、
+    /// `danmaku_style`（诊断浮窗「屏蔽规则」那行的读点，见 `diag_body`）与
+    /// 传给面板的渲染期快照。
+    danmaku_rule_rev: Rc<Cell<u64>>,
 
     // ── 全屏 / 结束 / 已播 ──
     fullscreen: bool,
@@ -664,7 +1273,8 @@ pub struct PlayerWindow {
     fps_text: String,
     diag_open: bool,
     diag_net: NetworkDiag,
-    diag_stats: erika::presenter::PresenterStats,
+    /// 内核性能统计快照（每秒一次；仅在诊断浮层开着时更新，见 `PlayerMsg::Fps`）
+    diag_stats: DiagSnapshot,
 
     // ── 恢复进度 / open 状态 ──
     /// 恢复播放进度（秒；open 完成后 seek）
@@ -674,6 +1284,19 @@ pub struct PlayerWindow {
     /// 画质/分P 切换前的播放状态（Some(是否在播放)）：重开完成时按它决定
     /// play/保持暂停，配合 resume_pos seek 回原位置。用一次即清。
     switch_playing: Rc<Cell<Option<bool>>>,
+    /// **本次续播会话**是否已经把 seek 交给过内核。
+    ///
+    /// 判据由 [`resume_seek_action`]（纯函数，单测锁定）给出：同一次续播里为
+    /// **同一个目标位**重复发 seek 不是"去重"，是**再排一次队**——Erika 的
+    /// playback worker 顺序消费命令（`begin_playback_command_execution` 只丢掉
+    /// **比已执行序号更旧**的命令），于是第二个 seek 会在第一个的预滚跑完之后
+    /// 再从头做一遍（flush 解码器 → 定位关键帧 → 丢帧追帧），而它要的目标位
+    /// 与第一个**完全相同**——纯白付。
+    ///
+    /// 置位点：`issue_resume_seek`；清除点：每一次"新续播会话"的起点
+    /// （`resume_after_heal` 被置 true 的三处），语义是"新的一条流，之前那次
+    /// seek 已经作废"。
+    resume_seek_sent: Rc<Cell<bool>>,
 
     // ── 控制栏显隐（PiliPlus 桌面端逻辑） ──
     /// 初始隐藏；鼠标进入/移动 → 显示 + 刷新交互时间戳；静止 3s → 自动隐藏；
@@ -708,7 +1331,8 @@ pub struct PlayerWindow {
     comment_fetch_seq: u64,
     /// 评论请求**代际**：每次发请求 +1，响应回来比一次，不一致即丢弃。
     /// 旧实现只比 bvid——切排序后旧排序那一页仍满足"bvid 相同"，会被当成
-    /// 合法追加塞进新列表（重复 rpid → keyed key 重复 → DuplicateKey）。
+    /// 合法追加塞进新列表（重复 rpid → keyed key 重复 → 声明期拒绝整棵声明
+    /// 并 shutdown 该窗口 pump；运行期 `exit_ui_thread()` 直接退出 UI 线程）。
     comments_gen: Arc<AtomicU64>,
     /// 评论排序：0=热度（默认，like）｜1=时间（官方时序）
     comment_sort: u32,
@@ -738,8 +1362,8 @@ pub struct PlayerWindow {
     has_coin: bool,
     has_fav: bool,
     rel_state: ReqState<()>,
-    /// 分享面板开关 + 操作结果反馈文字
-    share_open: bool,
+    /// 分享操作结果反馈文字（分享面板本身是挂在按钮上的原生 `Flyout`，
+    /// 开关状态不进宿主 state —— `Flyout` 没有 IsOpen 读数/事件）
     share_feedback: Option<String>,
     /// 操作栏账号动作（点赞/投币）请求 + 状态
     action_req: Option<(PlayAction, u32)>,
@@ -800,6 +1424,44 @@ pub struct PlayerWindow {
     /// 指针停在进度条上（`SetSliderHover` 落状态）：hover（未拖拽）时也显示
     /// 时间 tooltip。
     slider_hover: bool,
+    /// 指针在进度条上的局部 x（DIP，`SetSliderHoverPos` 落状态）。hover 时
+    /// 气泡时间点 = `x / slider_w × duration`（"鼠标放哪指哪"）；`None` = 未悬停。
+    slider_hover_pos: Option<f64>,
+
+    // ── 进度条画面预览（videoshot 雪碧图，任务 ②） ──
+    /// 雪碧图计划（详情就绪后后台拉取；`None` = 无预览/失败，气泡降级纯时间）。
+    /// 用 `Arc` 而非 `Rc`：消息与后台解码任务都要求 `Send`，`Arc::clone`
+    /// 让后台线程与渲染期共享同一份计划（零拷贝）；单窗口生命周期内
+    /// UI 线程是唯一写者，渲染期 `.as_ref()` 只读。
+    sprite_plan: Option<Arc<SpritePlan>>,
+    /// 单帧 PNG 缓存（LRU 128 帧，键 `(page, frame)`）。UI 线程读写——后台线程
+    /// 解码完经 `SpriteFramesReady` 消息回投，由 update 落缓存。
+    sprite_frames: Rc<RefCell<SpriteFrameCache>>,
+    /// 雪碧图页字节缓存（上限 [`SPRITE_PAGE_CACHE_CAP`] 页）：同页跨格拖动
+    /// 不重复下载（拖动来回扫时最常见的命中形态）。
+    sprite_pages: Arc<Mutex<Vec<(usize, Arc<[u8]>)>>>,
+    /// 后台解码单槽位去重：`true` = 已有一次解码在飞，新目标只更新时间、不
+    /// 再发请求；帧回来（或失败）时复位。
+    sprite_decode_busy: bool,
+    /// 最近一次后台解码的开始时刻（wall ms，仅 `sprite_decode_busy` 期间有效）：
+    /// 帧到达时结算解码耗时进 `[viewpoint]` 日志。
+    sprite_decode_started_at: Option<u64>,
+    /// 最近一次目标格 `(page, frame)`：拖动快速扫过时**目标格变化才动作**
+    /// （同一格的重复拖动不重新解码/不重复发起请求）。
+    sprite_target_frame: Option<(usize, usize)>,
+    /// 相关视频列表里**指针停留的那张卡的 bvid**（`None` = 没有）。
+    ///
+    /// 用 **bvid** 而不是列表下标：这份列表会随详情刷新整体重建，用下标做 key
+    /// 会出现"指针在 A 上、高亮跑到隔壁"（仓库里同类事故记录见
+    /// `ui/private_tabs.rs:23-36`）。bvid 在数据侧已去重（见 `related_list`），
+    /// 所以它天然是这张列表里稳定且唯一的身份。
+    /// 写侧：卡片的 `on_pointer_entered/exited` → `SetRelatedHover`；读侧：
+    /// `related_list` 逐卡用 `card_hovered` 判定 → `.hover_lift(hovered)`。
+    related_hover: Option<String>,
+    /// 播放结束推荐卡里指针停留的那张卡的 bvid（同上，与相关视频列表**分开存**：
+    /// 两份列表可能同时可见，同一支视频也可能同时出现在两边，共用一个字段会
+    /// 让"划过 A 列表的卡、B 列表里同 bvid 的卡一起亮"）。
+    ended_hover: Option<String>,
 
     // ── 一次性小状态 ──
     /// detail 数据加载完成前"立即进播放页"失败提示的兜底
@@ -811,12 +1473,21 @@ pub struct PlayerWindow {
     // ── 定时器（全部由组件持有；重设前先 cancel） ──
     /// 500ms 播放轮询
     poll_timer: Option<ComponentTimer>,
+    /// 拖动进度条「松手」短定时器（见 [`DRAG_RELEASE_IDLE_MS`]）。
+    ///
+    /// **独立于 `poll_timer`**：它不改变 500ms 自唤醒链的节奏，只是在拖动期间
+    /// 额外催一次 `Poll`，让松手判定不必等下一次 500ms 相位。
+    drag_release_timer: Option<ComponentTimer>,
     /// 1s FPS/诊断采样
     fps_timer: Option<ComponentTimer>,
     /// 1s 控制条静止检查
     controls_timer: Option<ComponentTimer>,
     /// 150ms 交换链 resize 去抖
     resize_timer: Option<ComponentTimer>,
+    /// 50ms 内核就绪探测（见 [`OPEN_READY_PROBE_MS`]）：open 在飞/续播待办期间，
+    /// 内核一离开 `Opening` 就立刻把 seek/play 交出去（不再等 500ms 采样相位）。
+    /// 自唤醒链：`arm_open_ready_probe` → `update(OpenReadyProbe)` → 就绪前续期。
+    open_ready_timer: Option<ComponentTimer>,
     /// 一次性定时器注册表：**容量上限 + 淘汰最旧**（防缓慢内存泄漏）
     one_shot_timers: Vec<(u64, ComponentTimer)>,
 }
@@ -831,6 +1502,66 @@ impl PlayerWindow {
         self.poll_timer = cx
             .set_timeout(Duration::from_millis(500), PlayerMsg::Poll)
             .ok();
+    }
+
+    /// （重）启动拖动进度条的「松手」短定时器。
+    ///
+    /// 每次 `Slider` 值变化都调用：先 `cancel` 掉上一个再重排，所以它只在
+    /// **值静止 [`DRAG_RELEASE_IDLE_MS`] 之后**才真正到期 —— 等价于"拖动停顿
+    /// 即松手"，而不再依赖 500ms 轮询链的相位（旧行为实测平均多等 880ms）。
+    fn arm_drag_release(&mut self, cx: &ComponentContext<Self>) {
+        if let Some(t) = self.drag_release_timer.take() {
+            t.cancel();
+        }
+        self.drag_release_timer = cx
+            .set_timeout(
+                Duration::from_millis(DRAG_RELEASE_IDLE_MS),
+                PlayerMsg::DragRelease,
+            )
+            .ok();
+    }
+
+    /// 拖动停稳：把最终位置**合并成一次** seek 提交。
+    ///
+    /// 与 `poll_tick` 里那段松手判定同语义、同去重标志（`drag_active`），
+    /// 两者互为兜底：本方法先跑就把 `drag_active` 清掉，`poll_tick` 那次的
+    /// `replace(false)` 会拿到 `false` 而跳过；反之若本方法因借用冲突没提交，
+    /// 会把 `drag_active` **还原成 true** 让轮询路径接住。
+    ///
+    /// **合并而非丢弃**：拖动全程一次 seek 都不发（由 `on_value_changed` 决定），
+    /// 这里只发停稳后的最终值。
+    fn commit_drag_release(&mut self) {
+        self.drag_release_timer = None;
+        // 值还在变（用户仍在拖）：不提交，下一次值变化会重新 arm。
+        // 用**墙钟**读取——`last_value_at` 由 Slider 回调以墙钟写入（见
+        // `poll_tick` 里 `value_age` 的注释），两者口径必须一致。
+        if wall_now_ms().saturating_sub(self.last_value_at.get()) < DRAG_RELEASE_IDLE_MS {
+            return;
+        }
+        if !self.drag_active.replace(false) {
+            return; // 已被 poll_tick 的兜底路径提交过
+        }
+        let target_ms = self.last_shown_pos.get();
+        let Ok(mut guard) = self.player.try_borrow_mut() else {
+            // 借用冲突（别处正持 Player）→ 把标志还回去，让 500ms 轮询兜底。
+            self.drag_active.set(true);
+            return;
+        };
+        let Some(p) = guard.as_mut() else {
+            self.drag_active.set(true);
+            return;
+        };
+        let pos_ms = (p.position() * 1000.0) as u64;
+        // 与当前播放位置相差不足 800ms 就不 seek：拖动幅度极小的情况发一次
+        // seek 要付完整的解码器 flush + 重缓冲代价，得不偿失。
+        if target_ms.abs_diff(pos_ms) > 800 {
+            let now_ms = now_ms();
+            // 记录 seek 目标供 `shown_pos` 锁定（seek 异步，期间 position 仍是
+            // 旧值；不锁会导致进度条跳回原位）。
+            self.last_seek_at.set(now_ms);
+            self.last_seek_target.set(target_ms);
+            p.seek(target_ms as f64 / 1000.0);
+        }
     }
 
     /// 启动/续接 1s FPS + 诊断采样。
@@ -853,10 +1584,283 @@ impl PlayerWindow {
             .ok();
     }
 
+    // ===================== 内核就绪探测链（起播/续播的时机源） =====================
+
+    /// 内核状态快照（`None` = Player 尚未挂载或正被借用）。只读且不持有借用。
+    fn kernel_state(&self) -> Option<erika::core::PlayerState> {
+        self.player
+            .try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.state()))
+    }
+
+    /// （重）启动 50ms 内核就绪探测链（幂等：已有在飞的探测就只保留一个）。
+    fn arm_open_ready_probe(&mut self, cx: &ComponentContext<Self>) {
+        if self.open_ready_timer.is_some() {
+            return; // 已在飞：下一次探测到期后会自己续期
+        }
+        self.open_ready_timer = cx
+            .set_timeout(
+                Duration::from_millis(OPEN_READY_PROBE_MS),
+                PlayerMsg::OpenReadyProbe,
+            )
+            .ok();
+        if self.open_ready_timer.is_none() {
+            // 注册失败：不能静默——这条链是"续播就位"的唯一提前通道，
+            // 没有它就只能退回 500ms 轮询（照旧能播，只是慢半拍）。如实记一条。
+            crate::core::diag::diag(
+                "[ready-probe] set_timeout 注册失败，退回 500ms 轮询驱动续播",
+            );
+        }
+    }
+
+    /// 探测到期：内核还开着就续期，一旦离开 `Opening` 就**立刻**把欠下的
+    /// seek/play 交出去（详见 [`OPEN_READY_PROBE_MS`]）。
+    ///
+    /// 只做这一件事——不复用 `PlayerMsg::Poll`（那条链上挂着固定周期的策略与
+    /// 诊断采样，重排相位会让它们的采样频率翻倍）。
+    fn open_ready_probe(&mut self, cx: &ComponentContext<Self>) {
+        self.open_ready_timer = None;
+        // 没有欠账 → 停链（自唤醒链的终止条件，不无条件续拍）
+        if !self.resume_after_heal.load(Ordering::Relaxed) {
+            return;
+        }
+        // 先只读探测：内核还在 Opening（或 Player 尚未挂载）→ 续期，不做任何写操作。
+        let state = self.kernel_state();
+        match state {
+            // open 失败：自愈换源归 500ms 轮询（它要按候选链重开、还要记 host
+            // 失败分），这里不插手也不续期。
+            Some(erika::core::PlayerState::Error) => {
+                crate::core::diag::diag("[ready-probe] 内核 Error → 停链，交轮询自愈换源");
+                return;
+            }
+            Some(erika::core::PlayerState::Opening) | None => {
+                self.arm_open_ready_probe(cx);
+                return;
+            }
+            Some(_) => {}
+        }
+        let Ok(mut guard) = self.player.try_borrow_mut() else {
+            self.arm_open_ready_probe(cx); // 借用冲突：留一拍，欠账标记不会丢
+            return;
+        };
+        let Some(p) = guard.as_mut() else {
+            drop(guard); // RefMut 带 Drop：先结束借用再取 &mut self（见本文件既有模式）
+            self.arm_open_ready_probe(cx);
+            return;
+        };
+        match p.state() {
+            // 内核就绪的这一拍：把续播 seek 与 play 顺序交出去
+            //
+            // `resume_when_ready` / `resume_correct_if_playing` 是关联函数
+            // （所需 self 状态以字段引用传入）：`p` 借自 `self.player` 期间
+            // 调 `&mut self` 方法会 E0502，字段级拆分借用与之共存。
+            erika::core::PlayerState::Ready => Self::resume_when_ready(
+                p,
+                &self.start_gate_deadline_ms,
+                &self.detail,
+                &self.heal_resume_pos_ms,
+                &self.resume_after_heal,
+                &self.resume_seek_sent,
+                &mut self.play_state,
+            ),
+            // 已经在播（`pending_play` 抢跑 / 用户手动播）但位置不对 → 纠偏
+            erika::core::PlayerState::Playing => Self::resume_correct_if_playing(
+                p,
+                &self.heal_resume_pos_ms,
+                &self.resume_after_heal,
+                &self.start_gate_deadline_ms,
+                &self.resume_seek_sent,
+            ),
+            // Paused/Stopped：用户自己的暂停意图优先，不动它，也不续期
+            _ => return,
+        }
+        drop(guard); // 显式结束 RefMut（带 Drop，borrow 会活到作用域末尾）
+        // 还有欠账（例如起播门槛还没到）→ 继续探；已落定则停链。
+        if self.resume_after_heal.load(Ordering::Relaxed) {
+            self.arm_open_ready_probe(cx);
+        }
+    }
+
+    /// 记下"要等内核就绪才能执行的续播"，并启动就绪探测链。
+    ///
+    /// 用在**不能立刻动手**的场合：内核还在 `Opening`（playback worker 尚未创建，
+    /// `seek` 会以 "no media is open" 失败、裸 `play` 只会排队成 `pending_play`
+    /// 然后从 0 开播）。把目标位记成"欠账"，由探测链在内核就绪的那一拍
+    /// seek→play（顺序不能反，理由见 [`Self::resume_when_ready`]）。
+    ///
+    /// `resume_secs` ≤ 1.0 视为"没有续播目标"（首帧附近，不值得付一次重新拉流），
+    /// 此时只欠一次"就绪即播"。
+    fn defer_play_until_ready(&mut self, resume_secs: f64, cx: &ComponentContext<Self>) {
+        if resume_secs > 1.0 {
+            // 新的续播会话：之前那条流上发出的 seek 已作废
+            self.resume_seek_sent.set(false);
+            self.heal_resume_pos_ms
+                .store((resume_secs * 1000.0) as u64, Ordering::Relaxed);
+        }
+        self.resume_after_heal.store(true, Ordering::Relaxed);
+        self.play_state.buffering = true;
+        crate::core::diag::diag(format!(
+            "[resume] 内核未就绪 → 欠一次续播 @{resume_secs:.1}s（{}ms 就绪探测链已启动）",
+            OPEN_READY_PROBE_MS
+        ));
+        self.arm_open_ready_probe(cx);
+    }
+
+    /// 内核 **Ready** 这一拍要做的全部续播动作：先 seek 到位、再 play。
+    ///
+    /// 调用点有两处，但**只有这一段实现**：
+    /// ① [`Self::open_ready_probe`]：内核刚离开 `Opening` 的那一拍（探测链）；
+    /// ② [`Self::poll_tick`] 的 500ms 采样点（兜底——探测链注册失败 / 被借用
+    ///    冲突挡掉时，续播仍然会在下一拍发生，只是晚一点）。
+    ///
+    /// # 为什么顺序必须是 seek → play
+    ///
+    /// play/seek 都是异步命令，`seek()` 在**发送时**读 `inner.state` 决定
+    /// `resume_after_seek`：若先 play，此刻 state 还是 Ready（play 尚未被 worker
+    /// 处理）→ `resume_after_seek=false` → worker 执行 seek 后引擎转 Paused，
+    /// 续播失效、新源从头播。先 seek（Ready→Paused，时钟落在目标位）再 play
+    /// （Paused→Playing，从目标位继续），与画质/分P 切换的续播顺序一致。
+    ///
+    /// # 为什么不能要求 `!p.is_playing()`
+    ///
+    /// 切档/换源的 open 在 Erika Opening 状态时排队 `pending_play`（core.rs：
+    /// `Opening → pending_play`，Ready 后自动播放）——bg_open 完成后
+    /// `is_playing()` 已是 true，加上 `!is_playing` 就会跳过 seek → 新源从头播
+    /// （"播一小段跳回开头重播"的根因）。无论内核是否已自动播，都要 seek 归位；
+    /// 未播（切档前暂停）则补 play。
+    ///
+    /// # 起播缓冲门槛（只等 1 秒量）
+    ///
+    /// 点播放后内核从空窗起步，直接开播＝边播边从零爬坡，供给爬坡期跟不上消费
+    /// 就冻帧干等。但门槛本身不能高：2026-09-14 的 `%TEMP%\bili-rs-diag.log` 实证
+    /// 过一次 12.9 秒黑屏——`[start-gate] 窗口 0.25MB <1MB → 等待自然预读，8s
+    /// 兜底放行`，随后 8 秒里 `dl=524288B` 一动不动；等满兜底才放行，而放行后
+    /// 同一份源 1 秒内就爬到 0.9MB/393KB/s——等待白白换来 8 秒黑屏。
+    /// 门槛取「1 秒码率」：正常网络 Ready 时已握有 1 个 256KB 段，条件当场满足、
+    /// 零等待；真慢网最多等下面的兜底值。
+    ///
+    /// ⚠️ **门槛期不重复发 seek**：进入门槛期时已经把那一次 seek 发出去了
+    /// （它才是让内核开始回填字节的原因），放行时只补 play——重复 seek 会在
+    /// worker 里**再排一次队**（见 [`resume_seek_action`]）。
+    fn resume_when_ready(
+        p: &mut Player,
+        start_gate_deadline_ms: &Arc<AtomicU64>,
+        detail: &Arc<Mutex<Option<Arc<VideoDetailModel>>>>,
+        heal_resume_pos_ms: &Arc<AtomicU64>,
+        resume_after_heal: &Arc<AtomicBool>,
+        resume_seek_sent: &Rc<Cell<bool>>,
+        play_state: &mut PlayState,
+    ) {
+        let gate_nd = p.network_diag();
+        let gate_window = gate_nd
+            .video
+            .cache_end
+            .saturating_sub(gate_nd.video.cache_start);
+        let gate_wall = now_ms();
+        let gate_deadline = start_gate_deadline_ms.load(Ordering::Relaxed);
+        let gate_open = gate_deadline != 0 && gate_wall >= gate_deadline;
+        let gate_qn = detail
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.current_qn)
+            .unwrap_or(80);
+        // 1 秒码率的字节数 = 需求 bps / 8；下限 128KB 防止低码率档把门槛压到
+        // "零"（那样等于没有门槛）。
+        let gate_start_at = ((policy::qn_demand_bps(gate_qn) / 8.0) as u64).max(128 * 1024);
+        if gate_window < gate_start_at && !gate_open {
+            if gate_deadline == 0 {
+                start_gate_deadline_ms
+                    .store(gate_wall + GATE_FALLBACK_MS, Ordering::Relaxed);
+                let pos_ms0 = heal_resume_pos_ms.load(Ordering::Relaxed);
+                Self::issue_resume_seek(p, resume_seek_sent, pos_ms0, false);
+                // **不调用 p.preload**：UI 路径上的 preload 与播放内核锁互斥
+                // （实测整窗冻结）。
+                crate::core::diag::diag(format!(
+                    "[start-gate] 窗口 {:.2}MB < 门槛 {:.2}MB → {}ms 兜底放行（seek 已先交出，让内核开始回填）",
+                    gate_window as f64 / 1_048_576.0,
+                    gate_start_at as f64 / 1_048_576.0,
+                    GATE_FALLBACK_MS
+                ));
+            }
+            // 门槛未到：欠账保持（探测链/轮询下一拍再看）
+            play_state.buffering = true;
+            return;
+        }
+        start_gate_deadline_ms.store(0, Ordering::Relaxed);
+        resume_after_heal.store(false, Ordering::Relaxed);
+        let pos_ms = heal_resume_pos_ms.load(Ordering::Relaxed);
+        let was_playing = p.is_playing();
+        Self::issue_resume_seek(p, resume_seek_sent, pos_ms, false);
+        if !was_playing {
+            p.play();
+        }
+        crate::core::diag::diag(format!(
+            "[resume] 内核 Ready → 续播 @{:.1}s（{}）",
+            pos_ms as f64 / 1000.0,
+            if was_playing {
+                "内核已自动播，seek 归位"
+            } else {
+                "seek 已交出，补 play"
+            }
+        ));
+        play_state.is_playing = true;
+        play_state.buffering = false;
+    }
+
+    /// 续播 seek 的**唯一发射点**（去重 + 诊断都收在这里）。
+    ///
+    /// `force`：播放中纠偏用（位置**真的**落在别处，必须纠），无视"同一目标只发
+    /// 一次"的约束。
+    fn issue_resume_seek(p: &mut Player, resume_seek_sent: &Rc<Cell<bool>>, pos_ms: u64, force: bool) {
+        let already_sent = resume_seek_sent.get();
+        if !resume_seek_action(pos_ms, already_sent, force) {
+            if pos_ms > 1000 && already_sent && !force {
+                crate::core::diag::diag(format!(
+                    "[resume] 续播 seek @{:.1}s 已在本次会话交出过 → 不再重发（避免 worker 里排第二次队）",
+                    pos_ms as f64 / 1000.0
+                ));
+            }
+            return;
+        }
+        p.seek(pos_ms as f64 / 1000.0);
+        resume_seek_sent.set(true);
+    }
+
+    /// 续播**纠偏**：已经在播但位置明显低于续播目标 → 立即 seek 归位；已到目标
+    /// 位 → 续播完成，清掉欠账。
+    ///
+    /// 这条路径存在的前提是"内核可能自己从 0 开播了"（`pending_play` 抢跑 /
+    /// 用户手动 play）。它**不走去重**（`force=true`）：能走到这里就说明位置真的
+    /// 不对，必须纠。
+    fn resume_correct_if_playing(
+        p: &mut Player,
+        heal_resume_pos_ms: &Arc<AtomicU64>,
+        resume_after_heal: &Arc<AtomicBool>,
+        start_gate_deadline_ms: &Arc<AtomicU64>,
+        resume_seek_sent: &Rc<Cell<bool>>,
+    ) {
+        if !p.is_playing() {
+            return;
+        }
+        let pos = p.position();
+        let resume_target = heal_resume_pos_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+        if resume_target > 1.0 && pos < resume_target - 5.0 {
+            Self::issue_resume_seek(p, resume_seek_sent, (resume_target * 1000.0) as u64, true);
+            crate::core::diag::diag(format!(
+                "[resume] 播放中纠偏 {pos:.1}s → {resume_target:.1}s（内核已自行从 0 开播）"
+            ));
+        } else {
+            resume_after_heal.store(false, Ordering::Relaxed);
+            heal_resume_pos_ms.store(0, Ordering::Relaxed);
+            start_gate_deadline_ms.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// 注册一个一次性定时器（容量 16、淘汰最旧——防缓慢内存泄漏）。
     fn arm_one_shot(&mut self, cx: &ComponentContext<Self>, delay: Duration, msg: PlayerMsg) {
-        if let Ok(timer) = cx.set_timeout(delay, msg) {
-            self.one_shot_timers
+        if let Ok(timer) = cx.set_timeout(delay, msg) {            self.one_shot_timers
                 .push((ONE_SHOT_TID.fetch_add(1, Ordering::Relaxed), timer));
             while self.one_shot_timers.len() > 16 {
                 // `Vec::remove` 返回被淘汰的 `ComponentTimer`（`#[must_use]`）——
@@ -864,7 +1868,14 @@ impl PlayerWindow {
                 let _ = self.one_shot_timers.remove(0);
             }
         } else {
-            eprintln!("[play] Player 未创建（SwapChainPanel 未挂载）");
+            // 文案如实描述失败原因：旧文案写"Player 未创建（SwapChainPanel 未挂载）"
+            // 是**错的**——这里的失败只可能是 `cx.set_timeout` 没能注册定时器，
+            // 与 Player 是否创建无关。误导性的文案会让人往完全错误的方向排查。
+            // 只留 diag：本文件统一走 `crate::core::diag`（GUI 进程的 stderr
+            // 没人看，诊断文件才是唯一能被回捞的通道），不重复往 stderr 打一份。
+            crate::core::diag::diag(format!(
+                "[timer] set_timeout 失败：延迟 {delay:?} 的消息不会到达"
+            ));
         }
     }
 }
@@ -878,16 +1889,95 @@ impl Component for PlayerWindow {
     fn create(input: &String, cx: &ComponentContext<Self>) -> Self {
         let bvid = input.clone();
         // 外观变更广播：设置页改完，靠这条消息把本窗口叫醒重绘。
+        //
+        // **必须用 `subscribe_checked`**（而不是 `subscribe`）：`subscribe`
+        // 把回调包成 `move || { notify(); true }`——**永远报告"还活着"**，
+        // 于是窗口关闭后这条订阅仍留在全局订阅表里（其闭包里的 `sender` 也
+        // 一起被吊住）。播放窗口是"一条视频一个实例"，列表随开窗次数**线性增长**，
+        // 每次设置页改外观都要遍历并调用一堆已死窗口的 sender。
+        // `subscribe_checked` 的回调返回 `bool`（是否继续存活），
+        // `notify_subscribers` 会把返回 false 的条目剔掉；窗口关闭后
+        // `sender.send` 失败 → 返回 false → 下次广播即回收。
+        // 同款写法需求还在 `window/live.rs` / `window/up.rs`（不在本次改动范围）。
         let appearance_tx = cx.sender();
-        crate::prefs::appearance::subscribe(move || {
-            let _ = appearance_tx.send(PlayerMsg::AppearanceChanged);
+        crate::prefs::appearance::subscribe_checked(move || {
+            // `LocalSender::send` 直接返回 `bool`（是否投递成功）——窗口关闭后
+            // send 失败 → 返回 false → `notify_subscribers` 下次广播即回收条目。
+            appearance_tx.send(PlayerMsg::AppearanceChanged)
         });
+        // 画质菜单：快照槽 + **构造一次**的回调（理由见字段注释：Menu 的帧间
+        // 相等性只认同一个 `Rc`——捕获型闭包的 Callback identity 恒为 None）。
+        let quality_menu_state = Rc::new(RefCell::new(Vec::<(u64, String, bool)>::new()));
+        let sender = cx.sender();
+        let quality_pick_cb = {
+            let state = quality_menu_state.clone();
+            sender.callback(move |label: String| {
+                // 菜单回调拿到的是 **label（显示文本）**、不是 key（reactor 的
+                // `MenuFlyoutItem::Click` 派发 `EventPayload::String(label)`）。
+                //
+                // 按**档位描述**精确匹配回快照取 qn：描述来自 B 站返回的
+                // `detail.qualities`，同一支视频内不会重复；禁用项（带"（会员）"
+                // 后缀）不派发点击，也不会误匹配。
+                //
+                // 匹配不中时**什么都不做**（保持当前档），绝不 `unwrap_or(AUTO_QN)`
+                // ——那会把"没解析出来"伪装成"用户选了自动"（这正是旧注释担心的
+                // 那类静默错误）。
+                let qn = state
+                    .borrow()
+                    .iter()
+                    .find(|(_, desc, enabled)| *enabled && desc == &label)
+                    .map(|(qn, _, _)| *qn);
+                match qn {
+                    Some(qn) => PlayerMsg::SetQn(qn),
+                    None => {
+                        crate::core::diag::diag(format!(
+                            "[qn] 菜单回调 label 未匹配到档位（{label:?}），保持当前画质"
+                        ));
+                        PlayerMsg::Noop
+                    }
+                }
+            })
+        };
+        // 字幕（CC）菜单 + 预设色块回调（同款缓存；色块必须捕获自己的色值，
+        // 是"捕获型闭包"的典型样本，只能靠实例字段拿稳定 identity）。
+        let subtitle_menu_state = Rc::new(RefCell::new(Vec::<String>::new()));
+        let subtitle_pick_cb = {
+            let state = subtitle_menu_state.clone();
+            sender.callback(move |label: String| {
+                // 同 `quality_pick_cb`：载荷是 label 而非 key/索引，只能反查。
+                // 槽里的 label 表由 `subtitle_menu_labels` 保证**逐项唯一**
+                // （重复的 `lan_doc` 会补 ` · lan` 后缀），所以 `position` 不会
+                // 把第 2 条轨道的点击解析成第 1 条。
+                //
+                // 匹配不中时**什么都不做**并记一条诊断——绝不 `unwrap_or(0)`：
+                // 那会把"没解析出来"伪装成"用户关掉了字幕"，正是旧注释担心的
+                // 那类静默错误。
+                let idx = state.borrow().iter().position(|l| l == &label);
+                match idx {
+                    Some(i) => PlayerMsg::SubtitleSelect(i),
+                    None => {
+                        crate::core::diag::diag(format!(
+                            "[subtitle] CC 菜单回调 label 未匹配到轨道（{label:?}），保持当前选择"
+                        ));
+                        PlayerMsg::Noop
+                    }
+                }
+            })
+        };
+        let subtitle_color_cbs: Vec<Callback<()>> = SUBTITLE_COLOR_PRESETS
+            .iter()
+            .map(|(rgba, _)| {
+                let rgba = *rgba;
+                sender.callback(move |()| PlayerMsg::SubtitleColorPreset(rgba))
+            })
+            .collect();
         let mut window = Self {
             bvid: bvid.clone(),
             player: Rc::new(RefCell::new(None)),
             panel_proxy: None,
             surface: ElementRef::new(),
             surface_scale: Rc::new(Cell::new(1.0f32)),
+            surface_size: Cell::new((0.0, 0.0)),
             pending_size: Rc::new(Cell::new(None)),
             comment_scroll_ref: ElementRef::new(),
             thread_scroll_ref: ElementRef::new(),
@@ -899,6 +1989,9 @@ impl Component for PlayerWindow {
             detail_state: ReqState::Idle,
             play_state: PlayState::default(),
             danmaku_enabled: Rc::new(Cell::new(true)),
+            max_video_cache_end: Rc::new(Cell::new(0)),
+            max_audio_cache_end: Rc::new(Cell::new(0)),
+            notice_set_at_ms: Arc::new(AtomicU64::new(0)),
             rate_ref: Rc::new(Cell::new(1.0f64)),
             play_requested: 1,
             // **初值给 1（= 用户已经表达了播放意图）**：播放窗口只会由
@@ -913,10 +2006,17 @@ impl Component for PlayerWindow {
             heal_resume_pos_ms: Arc::new(AtomicU64::new(0)),
             retry_sources: Arc::new(Mutex::new(Vec::new())),
             retry_index: Arc::new(AtomicUsize::new(0)),
+            same_url_retried: Arc::new(AtomicBool::new(false)),
             heal_exhausted: Arc::new(AtomicBool::new(false)),
             heal_reload_at: Arc::new(AtomicU64::new(0)),
-            switch_qn: 0,
             auto_qn: Rc::new(Cell::new(crate::prefs::playback::is_auto())),
+            // 初始值 = 偏好解析出的请求档（"自动"档在这里落成实际请求的 qn）。
+            // 之后每次画质切换 / 策略升降档都会覆盖它。
+            video_qn: Arc::new(AtomicU64::new(
+                crate::prefs::playback::resolve_request_qn(
+                    crate::prefs::playback::load(),
+                ),
+            )),
             switch_notice: None,
             switch_page: 0,
             url_probe: Arc::new(Mutex::new(None)),
@@ -935,6 +2035,8 @@ impl Component for PlayerWindow {
             stall_last_reopen_ms: Arc::new(AtomicU64::new(0)),
             starve_ticks: Arc::new(AtomicU32::new(0)),
             healthy_ticks: Arc::new(AtomicU32::new(0)),
+            // 初值 = 未知（无估计）：窗口满时回落实测供给，与改造前行为一致
+            link_tp: Cell::new(policy::LinkThroughput::new()),
             start_gate_deadline_ms: Arc::new(AtomicU64::new(0)),
             net_notice_active: Arc::new(AtomicBool::new(false)),
             source_opened_at_ms: Arc::new(AtomicU64::new(0)),
@@ -953,8 +2055,56 @@ impl Component for PlayerWindow {
             last_preload_growth_ms: Cell::new(0),
             last_preload_switch_ms: Cell::new(0),
             ended_marked: Cell::new(false),
+            // 拖拽/控制条锚点：初值 0 = "从未"（哨兵语义与原来的进程级 static 一致）
+            controls_last_active_at: Cell::new(0),
+            controls_ping_at: Rc::new(Cell::new(0)),
+            // 控制条初值可见（与 `controls_visible: true` 同源）
+            controls_visible_cell: Rc::new(Cell::new(true)),
+            last_value_at: Rc::new(Cell::new(0)),
+            last_shown_pos: Rc::new(Cell::new(0)),
+            drag_active: Rc::new(Cell::new(false)),
+            last_prog_update_at: Rc::new(Cell::new(0)),
+            // 初值给哨兵而不是 0：0 是合法的"位置 0ms"，首帧用户若正好在开头附近
+            // 拖拽会被值匹配误判成程序刷新（吞掉第一次拖拽）。哨兵不可能是真实值。
+            last_prog_value: Rc::new(Cell::new(u64::MAX)),
+            last_seek_at: Cell::new(0),
+            last_seek_target: Cell::new(0),
+            poll_state_code: Cell::new(u8::MAX),
+            last_poll_log_at: Cell::new(0),
+            last_poll_state_code: Cell::new(u8::MAX),
+            last_report_at: Cell::new(0),
+            last_progress_save_ms: Cell::new(0),
+            fps_last_frames: Cell::new(0),
+            fps_last_presented: Cell::new(0),
+            fps_last_rendered: Cell::new(0),
+            fps_last_decoded: Cell::new(0),
+            fps_last_drops: Cell::new(0),
+            fps_last_skipped: Cell::new(0),
+            fps_last_dl_v: Cell::new(0),
+            fps_last_dl_a: Cell::new(0),
+            fps_last_dl_at: Cell::new(0),
+            fps_last_req_v: Cell::new(0),
+            fps_last_req_a: Cell::new(0),
+            ui_frames: Rc::new(Cell::new(0)),
+            tick_us: Rc::new(Cell::new(0)),
+            pending_render_resume: Cell::new(false),
+            open_in_flight: Cell::new(false),
+            open_error: None,
+            quality_menu_state,
+            quality_pick_cb,
+            subtitle_menu_state,
+            subtitle_pick_cb,
+            subtitle_color_cbs,
             danmaku: Arc::new(Mutex::new(None)),
             danmaku_state: ReqState::Idle,
+            danmaku_raw: Arc::new(Mutex::new(None)),
+            danmaku_merge_slot: Arc::new(Mutex::new(None)),
+            danmaku_merge_stats: None,
+            // 起始值取"当前版本"：打开播放窗口本身不该触发一次无意义的重算
+            danmaku_merge_rev: Rc::new(Cell::new(crate::prefs::danmaku::merge_rev())),
+            // 同上：窗口创建时 `danmaku_style_ref` 立刻就是按磁盘那次 `load()`
+            // 建的，与当前规则版本天然一致，不该在首个 tick 再重读一遍。
+            danmaku_rule_rev: Rc::new(Cell::new(crate::prefs::danmaku::block_words_rev())),
             fullscreen: false,
             ended: false,
             ever_played: false,
@@ -962,10 +2112,11 @@ impl Component for PlayerWindow {
             fps_text: "UI -- fps".to_string(),
             diag_open: false,
             diag_net: NetworkDiag::default(),
-            diag_stats: erika::presenter::PresenterStats::default(),
+            diag_stats: DiagSnapshot::default(),
             resume_pos: Rc::new(Cell::new(0.0f64)),
             opened_once: Rc::new(Cell::new(false)),
             switch_playing: Rc::new(Cell::new(None)),
+            resume_seek_sent: Rc::new(Cell::new(false)),
             // 打开播放器时先显示控制条（PiliPlus / 网页端同款）：用户需要立刻看到
             // 播放与进度控件；随后 3 秒无鼠标活动会由 ControlsExit/超时逻辑自动隐藏。
             controls_visible: true,
@@ -1002,7 +2153,6 @@ impl Component for PlayerWindow {
             has_coin: false,
             has_fav: false,
             rel_state: ReqState::Idle,
-            share_open: false,
             share_feedback: None,
             action_req: None,
             action_state: ReqState::Idle,
@@ -1032,12 +2182,23 @@ impl Component for PlayerWindow {
             slider_width: Rc::new(Cell::new(0.0f64)),
             cover_hover: false,
             slider_hover: false,
+            slider_hover_pos: None,
+            sprite_plan: None,
+            sprite_frames: Rc::new(RefCell::new(SpriteFrameCache::new())),
+            sprite_pages: Arc::new(Mutex::new(Vec::new())),
+            sprite_decode_busy: false,
+            sprite_decode_started_at: None,
+            sprite_target_frame: None,
+            related_hover: None,
+            ended_hover: None,
             warm_bvid: Rc::new(RefCell::new(String::new())),
             popup_anchor_x: Rc::new(Cell::new((0.0f64, 0.0f64))),
             poll_timer: None,
+            drag_release_timer: None,
             fps_timer: None,
             controls_timer: None,
             resize_timer: None,
+            open_ready_timer: None,
             one_shot_timers: Vec::new(),
         };
         // 交换链桥代理：必须在任何 Player 创建之前就位（Erika attach 时要指针）。
@@ -1062,12 +2223,19 @@ impl Component for PlayerWindow {
 
             // ── 生命周期 ──
             PlayerMsg::SetBvid(bvid) => self.switch_bvid(bvid, cx),
+            PlayerMsg::ReloadDetail => self.retry_detail(cx),
             PlayerMsg::DetailDone(result) => self.on_detail_done(result, cx),
             PlayerMsg::ProbeDone(_ok) => {
                 self.probe_state = req_ok();
             }
             PlayerMsg::DanmakuDone(result) => {
                 self.danmaku_state = req_state(result);
+                // 合并统计从 Arc 槽搬到渲染期读的字段（与 `feed_danmaku` 同一条
+                // 时序：槽 → UI 线程字段）。失败分支不覆盖旧值——面板不该在
+                // "陈旧响应"那一拍闪成"尚未拉到弹幕"。
+                if let Some(stats) = self.danmaku_merge_slot.lock().unwrap().take() {
+                    self.danmaku_merge_stats = Some(stats);
+                }
                 if self.danmaku_state.is_success() {
                     self.feed_danmaku();
                 }
@@ -1080,9 +2248,7 @@ impl Component for PlayerWindow {
             }
 
             // ── 播放状态 ──
-            PlayerMsg::SetPlayState(state) => self.play_state = state,
             PlayerMsg::SetPlaying(playing) => self.play_state.is_playing = playing,
-            PlayerMsg::SetBuffering(buffering) => self.play_state.buffering = buffering,
             PlayerMsg::SetRate(rate) => {
                 self.rate_ref.set(rate);
                 self.play_state.rate = rate;
@@ -1110,12 +2276,36 @@ impl Component for PlayerWindow {
                     self.play_state.volume = next;
                 }
             }
+            // 弹幕开关：**必须同时写内核**（`Player::set_danmaku_enabled` →
+            // Erika presenter 的 `config.enabled`；Erika 在 `!enabled` 时直接
+            // 不再产出弹幕图元，是真正的"隐藏"而不是遮一层）。
+            //
+            // 这里此前只写了两份宿主状态、**没有调用内核**——对照下面的音量
+            // （`SetVolume`）就能看出缺口：那颗按钮亮/灰一切正常（ToggleButton
+            // 是受控属性，宿主状态同步成功），画面上的弹幕却一条不少。用户
+            // 2026-09-14 反馈的"点击亮了还是灰了，弹幕都依旧存在，完全失效"
+            // 就是这个断点。控制条上那颗按钮的注释（"接 Erika
+            // set_danmaku_enabled"）描述的是**应当如此**，而代码并非如此。
+            //
+            // `try_borrow_mut` 失败（借用被渲染期占用）时会丢掉这一次写入，
+            // 而弹幕开关不会有"下一次"——由 `poll_tick` 里的
+            // `sync_danmaku_enabled` 兜底对齐，不依赖用户再点一次。
             PlayerMsg::SetDanmakuOn(on) => {
                 self.danmaku_enabled.set(on);
                 self.play_state.danmaku_on = on;
+                if let Ok(mut guard) = self.player.try_borrow_mut()
+                    && let Some(p) = guard.as_mut()
+                {
+                    p.set_danmaku_enabled(on);
+                } else {
+                    crate::core::diag::diag(
+                        "[danmaku] 开关写入时 player 正被借用，转交 poll 兜底对齐",
+                    );
+                }
             }
-            PlayerMsg::SetSwitchNotice(notice) => self.switch_notice = notice,
-            PlayerMsg::SetQn(qn) => self.switch_qn_request(qn, cx),
+            // 画质菜单（用户手动选具体档位 / 切回"自动"）：`QnSource::Manual`
+            // —— 这是**唯一**允许改写 `auto_qn` 的来源。
+            PlayerMsg::SetQn(qn) => self.switch_qn_request(qn, QnSource::Manual, cx),
             PlayerMsg::SetPage(cid) => self.switch_page_request(cid, cx),
             PlayerMsg::StreamReady => self.maybe_open(cx),
             PlayerMsg::HealReload(result) => match result {
@@ -1127,7 +2317,25 @@ impl Component for PlayerWindow {
                     // 进入时提前返回，没有拿旧 URL 开流）
                     self.maybe_open(cx);
                 }
-                Err(e) => crate::core::diag::diag(format!("[open] 降级重拉 play_url 失败: {e}")),
+                Err(e) => {
+                    crate::core::diag::diag(format!("[open] 降级重拉 play_url 失败: {e}"));
+                    // **失败也必须把过渡提示收回去**（与上面的 `StreamFailed`
+                    // 同一条理由）：`switch_notice` 是渲染期的悬浮提示，带
+                    // 200 alpha 的黑底、且 `is_hit_test_visible(false)`（不吃
+                    // 点击）、**没有任何自动消失计时器**——只有显式置 None 才
+                    // 会消失。此前这个分支只打一行诊断就返回，于是
+                    // `3573-3589` 在"所选镜像多次失败"时挂上的那条提示
+                    // （"所选镜像多次失败，本视频已临时改用官方源播放"）会
+                    // **永久挂屏**：重拉失败不再有后续动作，30 秒节流期内也
+                    // 没有任何新提示覆盖它。用户 2026-09-14 反馈的"提示一小段
+                    // 文字然后在那里卡住不动"即此。
+                    self.switch_notice = None;
+                    // `resume_after_heal` 同样要清：它由 open_settled 的
+                    // Opening 分支置位（"Ready 后补 seek + play"），而本轮
+                    // 重拉没有产生新的 open，残留的 true 会让 poll 在**下一次
+                    // 换源**时拿一个早已过期的目标位置去 seek。
+                    self.resume_after_heal.store(false, Ordering::Relaxed);
+                }
             },
             PlayerMsg::StreamFailed(e) => {
                 crate::core::diag::diag(format!("[switch] 拉流失败: {e}"));
@@ -1139,13 +2347,10 @@ impl Component for PlayerWindow {
                 // - `switch_notice` 是渲染期的"正在切换画质…"浮层，不清就**永久挂屏**；
                 // - `switch_playing` 是 `open_settled` 用来恢复播放/暂停的"切换前
                 //   状态"，残留的 `Some(false)` 会命中那条 `else if switch_now ==
-                //   Some(false)` 分支 → 用户之后真正点的那次播放被吞掉（点了不播）；
-                // - `switch_qn` 归 0 = 无待处理切换。
+                //   Some(false)` 分支 → 用户之后真正点的那次播放被吞掉（点了不播）。
                 self.switch_notice = None;
                 self.switch_playing.set(None);
-                self.switch_qn = 0;
             }
-            PlayerMsg::SetEnded(ended) => self.ended = ended,
             PlayerMsg::SetFullscreen(on) => {
                 self.fullscreen = on;
                 apply_fullscreen(&self.player, on);
@@ -1155,10 +2360,16 @@ impl Component for PlayerWindow {
                 self.arm_poll(cx);
             }
             PlayerMsg::Fps => {
-                let (net, stats) = self.fps_tick();
-                // 诊断快照经消息落状态（见 fps_tick 尾部注释）
-                let _ = cx.sender().send(PlayerMsg::SetDiagNet(net));
-                let _ = cx.sender().send(PlayerMsg::SetDiagStats(Box::new(stats)));
+                let (net, snap) = self.fps_tick();
+                // 诊断快照经消息落状态（见 fps_tick 尾部注释）。
+                // 内核统计**只在诊断浮层开着时**才落状态：每条消息都会触发
+                // 一次整窗重渲染，而默认（浮层关）状态下 `stats` 没有任何读者
+                // ——白送一次 1/s 的全树重建。开关打开的那一刻 `SetDiagOpen`
+                // 会补一次采样，所以不会显示陈旧值。
+                let _ = cx.sender().send(PlayerMsg::SetDiagNet(Box::new(net)));
+                if crate::prefs::appearance::get().debug_overlay {
+                    let _ = cx.sender().send(PlayerMsg::SetDiagStats(Box::new(snap)));
+                }
                 self.arm_fps(cx);
             }
             PlayerMsg::OpenSettled => self.open_settled(cx),
@@ -1167,71 +2378,152 @@ impl Component for PlayerWindow {
                     && let Some(p) = guard.as_mut()
                 {
                     p.resume_rendering();
+                    // 配对恢复已完成 → 撤掉"欠一次 resume"标记（poll 兜底据此判断）
+                    self.pending_render_resume.set(false);
                 }
             }
+            // 内核就绪探测（见 [`OPEN_READY_PROBE_MS`]）
+            PlayerMsg::OpenReadyProbe => self.open_ready_probe(cx),
 
             // ── 控制条显隐 ──
             PlayerMsg::ControlsActivity => {
-                // 单调钟（policy_now_ms）：CONTROLS_LAST_ACTIVE_AT 只用于
+                // 单调钟（policy_now_ms）：`controls_last_active_at` 只用于
                 // **间隔测量**（自动隐藏判定），墙钟被回拨/校时会把它变成
                 // "永远刚交互过"→ 控制条永不自动隐藏。全部读写点已统一到
                 // 这个时钟（此处 + ControlsExit + controls_tick）。
-                CONTROLS_LAST_ACTIVE_AT.store(policy_now_ms(), Ordering::Relaxed);
-                self.controls_visible = true;
+                self.controls_last_active_at.set(policy_now_ms());
+                self.set_controls_visible(true);
+                // 控制条隐藏时 1s 自唤醒链已停（见 ControlsTick 分支）→ 这里
+                // 必须重新起链，否则控制条会**再也不自动隐藏**。
+                self.arm_controls(cx);
             }
             PlayerMsg::ControlsTick => {
+                // 控制条已经隐藏 → 没有"再隐藏一次"这回事：**停止自唤醒链**。
+                // 旧实现无条件续拍，于是"鼠标不动、控制条已隐藏"的稳态下仍然
+                // 每秒重渲染一次整窗（消息到达 = `view()` 重跑），纯浪费；
+                // 重新显示由 `ControlsActivity`（指针移动）负责重新起链。
+                if !self.controls_visible {
+                    return;
+                }
                 self.controls_tick();
                 self.arm_controls(cx);
             }
             PlayerMsg::ControlsExit => {
                 // 鼠标离开视频区/控制条：**200ms 延迟确认**——期间若落到另一热点
-                // （视频区↔控制条跨界，CONTROLS_LAST_ACTIVE_AT 被 on_pointer_moved
-                // 刷新），到达时 idle < 200ms → 不隐藏，避免跨界闪烁。旧实现是
-                // `schedule_controls_exit_delay` 里的 `DispatcherTimer::new_one_shot(200ms)`，
-                // 新版用 `arm_one_shot` 注册一次性定时器，到点再发一条同消息复核。
+                // （视频区↔控制条跨界，`controls_last_active_at` 被
+                // on_pointer_moved 刷新），到达时 idle < 200ms → 不隐藏，避免跨界
+                // 闪烁。旧实现是 `schedule_controls_exit_delay` 里的
+                // `DispatcherTimer::new_one_shot(200ms)`，新版用 `arm_one_shot`
+                // 注册一次性定时器，到点再发一条同消息复核。
                 // 与写入端同用单调钟（见 ControlsActivity 分支说明）
                 let now = policy_now_ms();
-                let idle = now.saturating_sub(CONTROLS_LAST_ACTIVE_AT.load(Ordering::Relaxed));
+                let idle = now.saturating_sub(self.controls_last_active_at.get());
                 if idle < 200 {
                     self.arm_one_shot(cx, Duration::from_millis(200), PlayerMsg::ControlsExit);
                     return;
                 }
                 diag_log(&format!("[controls] exit-hide idle={idle}ms"));
-                self.controls_visible = false;
+                self.set_controls_visible(false);
             }
 
             // ── 诊断 ──
-            PlayerMsg::SetDiagOpen(open) => self.diag_open = open,
-            PlayerMsg::SetDiagNet(net) => self.diag_net = net,
+            PlayerMsg::SetDiagOpen(open) => {
+                self.diag_open = open;
+                // 面板打开这一刻补一次内核采样：关闭期间不送 `SetDiagStats`
+                //（省一次 1/s 的整窗重渲染），不补的话打开瞬间会渲染空统计
+                //（全 0），要等下一秒才有数据。
+                if open {
+                    let _ = cx.sender().send(PlayerMsg::Fps);
+                }
+            }
+            PlayerMsg::RouteModeChanged(mode) => {
+                // **唯一动作入口**：与设置页的模式下拉同一个函数（真源 =
+                // `cdn_route_mode.json` + `cdn.json`），面板里不存第二份状态。
+                crate::api::cdn::switch_mode(mode);
+                crate::core::diag::diag(format!(
+                    "[player] 诊断浮层切换选路模式：{}（与设置页同源；下一次 open 生效）",
+                    mode.label()
+                ));
+            }
+            PlayerMsg::SetDiagNet(net) => self.diag_net = *net,
             PlayerMsg::SetDiagStats(stats) => self.diag_stats = *stats,
 
             // ── 字幕 ──
-            PlayerMsg::SubtitleSelect(sel) => self.subtitle_select(sel),
-            PlayerMsg::SetSubtitleStyle(style) => {
-                if let Ok(mut guard) = self.player.try_borrow_mut()
-                    && let Some(p) = guard.as_mut()
-                {
-                    p.apply_subtitle_style(&style);
-                }
-                crate::prefs::subtitle::save(&style);
-                self.subtitle_style = *style;
+            PlayerMsg::SubtitleSelect(sel) => self.subtitle_select(sel, cx),
+            // 样式面板的标量调节：**只改一个字段**（基于当前真实样式，而不是
+            // 渲染期快照），再走同一条 apply 路径。样式构造收拢在这里，
+            // 渲染期回调才能保持 captureless（identity 稳定，见消息注释）。
+            PlayerMsg::SubtitleFontScale(v) => {
+                let mut s = self.subtitle_style.clone();
+                s.font_scale = v;
+                self.apply_subtitle_style(s);
+            }
+            PlayerMsg::SubtitleOutlineWidth(v) => {
+                let mut s = self.subtitle_style.clone();
+                s.outline_width = v;
+                self.apply_subtitle_style(s);
+            }
+            PlayerMsg::SubtitleShadowDepth(v) => {
+                let mut s = self.subtitle_style.clone();
+                s.shadow_depth = v;
+                self.apply_subtitle_style(s);
+            }
+            PlayerMsg::SubtitleMarginV(v) => {
+                let mut s = self.subtitle_style.clone();
+                s.margin_vertical = v.round() as i32;
+                self.apply_subtitle_style(s);
+            }
+            PlayerMsg::SubtitleBold(on) => {
+                let mut s = self.subtitle_style.clone();
+                s.bold = on;
+                self.apply_subtitle_style(s);
+            }
+            PlayerMsg::SubtitleColorPreset(rgba) => {
+                let mut s = self.subtitle_style.clone();
+                s.primary_color_rgba = rgba;
+                self.apply_subtitle_style(s);
+            }
+            PlayerMsg::SubtitleColorRgba(c) => {
+                let mut s = self.subtitle_style.clone();
+                // Color{r,g,b,a} → 0xRRGGBBAA（Erika 按 to_be_bytes 解析）
+                s.primary_color_rgba = ((c.r as u32) << 24)
+                    | ((c.g as u32) << 16)
+                    | ((c.b as u32) << 8)
+                    | (c.a as u32);
+                self.apply_subtitle_style(s);
+            }
+            PlayerMsg::ResetSubtitleStyle => {
+                self.apply_subtitle_style(crate::prefs::subtitle::SubtitleStyle::default());
             }
             PlayerMsg::SetStyleOpen(open) => self.style_open = open,
             PlayerMsg::SetColorPickerOpen(open) => self.color_picker_open = open,
 
             // ── 弹幕样式 / 发送 ──
-            PlayerMsg::SetDanmakuStyle(style) => {
-                *self.danmaku_style_ref.borrow_mut() = (*style).clone();
-                if let Ok(mut guard) = self.player.try_borrow_mut()
-                    && let Some(p) = guard.as_mut()
-                {
-                    p.apply_danmaku_style(&style);
-                }
-                crate::prefs::danmaku::save(&style);
-                self.danmaku_style = *style;
+            PlayerMsg::DanmakuFontSize(v) => {
+                let mut s = self.danmaku_style.clone();
+                s.font_size = v.round();
+                self.apply_danmaku_style(s);
+            }
+            PlayerMsg::DanmakuOpacity(v) => {
+                let mut s = self.danmaku_style.clone();
+                s.opacity = v;
+                self.apply_danmaku_style(s);
+            }
+            PlayerMsg::DanmakuOutlineWidth(v) => {
+                let mut s = self.danmaku_style.clone();
+                s.outline_width = v;
+                self.apply_danmaku_style(s);
+            }
+            PlayerMsg::DanmakuShadowDepth(i) => {
+                let mut s = self.danmaku_style.clone();
+                s.shadow = i;
+                self.apply_danmaku_style(s);
+            }
+            PlayerMsg::ResetDanmakuStyle => {
+                self.apply_danmaku_style(crate::prefs::danmaku::DanmakuStyle::default());
             }
             PlayerMsg::SetDanmakuStyleOpen(open) => self.danmaku_style_open = open,
-            PlayerMsg::SetDanmakuInputOpen(open) => self.set_danmaku_input_open(open),
+            PlayerMsg::SetDanmakuInputOpen(open) => self.set_danmaku_input_open(open, cx),
             PlayerMsg::SendDanmaku => self.send_danmaku(cx),
             PlayerMsg::DanmakuTyped(s) => {
                 *self.danmaku_input.lock().unwrap() = s;
@@ -1257,7 +2549,7 @@ impl Component for PlayerWindow {
             }
             PlayerMsg::CommentSort(sort) => self.comment_sort_request(sort, cx),
             PlayerMsg::CommentPageDone(result) => self.on_comment_page(result),
-            PlayerMsg::OpenThread(root) => self.open_thread(root, cx),
+            PlayerMsg::OpenThread(root) => self.open_thread(*root, cx),
             PlayerMsg::CloseThread => self.thread_root = None,
             PlayerMsg::ReplySeq(seq) => {
                 self.thread_fetch_seq = seq;
@@ -1280,7 +2572,16 @@ impl Component for PlayerWindow {
                 *self.reply_input.lock().unwrap() = s;
             }
             PlayerMsg::OpenReply(target) => {
-                *self.reply_input.lock().unwrap() = String::new();
+                // **只在"换了回复目标"时才清空草稿**。
+                //
+                // 旧实现每次点「回复」都无条件清空全局 `reply_input`：用户已经打了
+                // 半天的字，在点开另一个人的回复框时会**静默消失**（没有任何提示，
+                // 也找不回来）。改为：同一目标重复点开（收起→再展开）保留草稿；
+                // 换目标才清——不同人/不同楼的回复内容本就该重打，而且不清会把
+                // 草稿挂到另一个人的回复框里，发送时发错地方。
+                if self.reply_target.as_ref() != Some(&target) {
+                    *self.reply_input.lock().unwrap() = String::new();
+                }
                 self.reply_target = Some(target);
             }
             PlayerMsg::SendReply => self.send_reply(cx),
@@ -1292,29 +2593,99 @@ impl Component for PlayerWindow {
             PlayerMsg::Toview => self.request_toview(cx),
             PlayerMsg::ToviewDone(result) => self.toview_state = req_state(result),
             PlayerMsg::Action(action) => self.request_action(action, cx),
-            PlayerMsg::ActionDone(result) => self.on_action_done(result),
-            PlayerMsg::RelationDone(result) => self.on_relation_done(result),
-            PlayerMsg::SetShareOpen(open) => self.share_open = open,
+            PlayerMsg::ActionDone(bvid, result) => self.on_action_done(&bvid, result),
+            PlayerMsg::RelationDone(bvid, result) => self.on_relation_done(&bvid, result),
             PlayerMsg::ShareAction(action) => {
-                // 分享结果是本地字符串（复制链接/打开浏览器），经 `SetShareFeedback`
-                // 落状态——与 UI 只排队消息的纪律一致（也避免重复分支逻辑）。
-                let fb = self.run_share_action(action);
-                let _ = cx.sender().send(PlayerMsg::SetShareFeedback(Some(fb)));
+                // 执行结果经 `SetShareFeedback` 回来——与 UI 只排队消息的纪律
+                // 一致（进程调用在后台，不再阻塞 UI 线程）。
+                self.run_share_action(action, cx);
             }
             PlayerMsg::SetShareFeedback(fb) => self.share_feedback = fb,
             PlayerMsg::ToggleFollow => self.request_follow(cx),
-            PlayerMsg::FollowQueryDone(result) => self.on_follow_query_done(result),
-            PlayerMsg::FollowDone(result) => self.on_follow_done(result),
+            PlayerMsg::FollowQueryDone(fid, result) => self.on_follow_query_done(fid, result),
+            PlayerMsg::FollowDone(fid, result) => self.on_follow_done(fid, result),
             PlayerMsg::ToggleFav => self.toggle_fav(cx),
             PlayerMsg::FavLoad => self.load_fav_folders(cx),
             PlayerMsg::FavLoaded(result) => self.on_fav_loaded(result),
             PlayerMsg::AddFav(media_id) => self.add_fav(media_id, cx),
-            PlayerMsg::FavAddDone(result) => self.on_fav_add_done(result),
+            PlayerMsg::FavAddDone(aid, result) => self.on_fav_add_done(aid, result),
 
             // ── 其它 UI ──
-            PlayerMsg::SetDragTip(ms) => self.drag_tip_ms = ms,
+            PlayerMsg::SetDragTip(ms) => {
+                self.drag_tip_ms = ms;
+                // 每次进度条值变化都续期"松手"短定时器：拖动一停就提交 seek，
+                // 不必等 500ms 轮询相位（旧行为实测平均多等 880ms，见
+                // `DRAG_RELEASE_IDLE_MS` 的文档）。
+                self.arm_drag_release(cx);
+                // 画面预览：随拖动目标推进后台解码（LRU 去重 + 单槽位防重入）
+                self.on_sprite_target(ms as f64 / 1000.0, cx);
+            }
+            PlayerMsg::DragRelease => self.commit_drag_release(),
             PlayerMsg::SetCoverHover(hover) => self.cover_hover = hover,
-            PlayerMsg::SetSliderHover(hover) => self.slider_hover = hover,
+            PlayerMsg::SetSliderHover(hover) => {
+                self.slider_hover = hover;
+                // 离开进度条：悬停坐标失效（下次进入从当前位置重新换算）
+                if !hover {
+                    self.slider_hover_pos = None;
+                }
+            }
+            PlayerMsg::SetSliderHoverPos(x) => {
+                // "鼠标放哪指哪"：x 是进度条局部坐标（DIP），悬停未拖拽时气泡
+                // 时间点由它换算；拖动中仍以拖拽值（SetDragTip）为准。
+                self.slider_hover_pos = Some(x);
+                if !self.slider_hover {
+                    return;
+                }
+                if let Some(secs) =
+                    hover_secs_at(x, self.slider_width.get(), self.play_state.duration)
+                {
+                    self.on_sprite_target(secs, cx);
+                }
+            }
+            PlayerMsg::SpritePlanReady(plan) => self.on_sprite_plan_ready(plan, cx),
+            PlayerMsg::SpriteFramesReady { page, frames } => {
+                // 复位解码去重位：不管成败，单槽位空出来（失败不重试本格，
+                // 但之后的拖动仍能继续请求新格）。
+                self.sprite_decode_busy = false;
+                let decode_ms = self
+                    .sprite_decode_started_at
+                    .take()
+                    .map(|t| now_ms().saturating_sub(t));
+                if frames.is_empty() {
+                    crate::core::diag::diag(
+                        "[viewpoint] 帧解码/下载失败 → 气泡保持纯时间，下一步拖动不受影响",
+                    );
+                    return;
+                }
+                let n = {
+                    let mut cache = self.sprite_frames.borrow_mut();
+                    let mut n = 0usize;
+                    for (frame, png) in frames.iter() {
+                        cache.insert((page, *frame), png.clone());
+                        n += 1;
+                    }
+                    n
+                };
+                if let Some(ms_) = decode_ms {
+                    crate::core::diag::diag(format!(
+                        "[viewpoint] 帧入缓存 {n} 张（图# {page}）解码耗时 {ms_}ms"
+                    ));
+                }
+                // 帧到达时用户可能已拖到下一格：按最新目标立即续跑（拖动快速
+                // 扫过时形成"一格一格追"的流水线，而不是等下一次拖动事件）。
+                if let Some(secs) = self.current_sprite_target_secs() {
+                    self.on_sprite_target(secs, cx);
+                }
+            }
+            PlayerMsg::SetRelatedHover { bvid, hovered } => {
+                // `take` 免克隆：迁移判据只读旧值，随后整体替换
+                let slot = self.related_hover.take();
+                self.related_hover = hover_owner_after(slot.as_deref(), &bvid, hovered);
+            }
+            PlayerMsg::SetEndedHover { bvid, hovered } => {
+                let slot = self.ended_hover.take();
+                self.ended_hover = hover_owner_after(slot.as_deref(), &bvid, hovered);
+            }
             PlayerMsg::SetSbToast(toast) => self.sb_toast = toast,
             // 空降助手"手动跳过"：seek 到片段尾（旧实现是渲染期闭包直接
             // `p.seek(end)`；渲染期不持有 Player 借用，改在 update 里执行）
@@ -1333,16 +2704,6 @@ impl Component for PlayerWindow {
                     p.seek((p.position() + delta).max(0.0));
                 }
             }
-            // 静音切换（旧 M 快捷键；新库 AcceleratorKey 无 M → 控制条按钮）
-            PlayerMsg::ToggleMute => {
-                if let Ok(mut guard) = self.player.try_borrow_mut()
-                    && let Some(p) = guard.as_mut()
-                {
-                    let next = if p.volume() > 0.01 { 0.0 } else { 1.0 };
-                    p.set_volume(next);
-                    self.play_state.volume = next;
-                }
-            }
             // 播放/暂停切换（空格键 / 控制条播放键）。旧实现是回调闭包内
             // 直接操作 Player：在播 → pause；已 open 过 → play；否则递增
             // 播放请求计数触发 open（`maybe_open` 会完整走一次拉流）。
@@ -1351,6 +2712,10 @@ impl Component for PlayerWindow {
                 // 渲染快照（按钮文案 / 暂停版式立刻翻转），500ms 轮询再读回内核
                 // 真实状态做校验——两边一致。
                 let mut optimistic: Option<bool> = None;
+                // 内核还在 Opening 且有续播目标 → 本次 play 不能直接交出去，
+                // 记成欠账（见 `play_dispatch`）。`RefMut` 还活着时不能调
+                // `&mut self` 的方法，所以先落在这个局部量上。
+                let mut deferred: Option<f64> = None;
                 let handled = if let Ok(mut guard) = self.player.try_borrow_mut()
                     && let Some(p) = guard.as_mut()
                 {
@@ -1359,15 +2724,32 @@ impl Component for PlayerWindow {
                         optimistic = Some(false);
                         true
                     } else if self.opened_once.get() {
-                        p.play();
-                        optimistic = Some(true);
-                        true
+                        let saved = self.resume_pos.get();
+                        if play_dispatch(p.state(), saved) == PlayDispatch::DeferUntilReady {
+                            deferred = Some(saved);
+                            true // 已受理（欠账记下，由就绪探测链补 play）
+                        } else {
+                            p.play();
+                            optimistic = Some(true);
+                            true
+                        }
                     } else {
                         false
                     }
                 } else {
                     false
                 };
+                if let Some(saved) = deferred {
+                    // 用户明确点了播放：意图计数必须 +1（进入窗口的预载态可能是 0，
+                    // `resume_when_ready` 会按 `play_req_atomic > 0` 判定要不要播）。
+                    self.play_req_atomic.fetch_add(1, Ordering::Relaxed);
+                    self.play_requested = self.play_requested.wrapping_add(1);
+                    if saved > 1.0 {
+                        self.resume_pos.set(0.0); // 目标位转交给欠账（单一真源）
+                    }
+                    self.defer_play_until_ready(saved, cx);
+                    return;
+                }
                 if let Some(playing) = optimistic {
                     let _ = cx.sender().send(PlayerMsg::SetPlaying(playing));
                 }
@@ -1406,12 +2788,19 @@ impl Component for PlayerWindow {
         let surface = self.surface.clone();
         let player = self.player.clone();
         let sender = cx.sender();
+        // 帧计数 / tick 耗时必须是**每窗口一份**：进程级 static 下两个播放窗口
+        // 的帧计数会合流，各自的 FPS 面板显示的是"两个窗口加起来"的帧率。
+        // 渲染回调是 `Fn` 闭包（拿不到 `&mut self`）→ 用 `Rc<Cell<u64>>` 承载。
+        let ui_frames = self.ui_frames.clone();
+        let tick_us = self.tick_us.clone();
         cx.use_effect_guard("player-surface", (), move || {
             let player = player.clone();
             let sender = sender.clone();
+            let ui_frames = ui_frames.clone();
+            let tick_us = tick_us.clone();
             surface.observe_surface(move |ev| match ev {
                 SwapChainPanelEvent::Rendering => {
-                    UI_FRAMES.fetch_add(1, Ordering::Relaxed);
+                    ui_frames.set(ui_frames.get().wrapping_add(1));
                     // **try_borrow_mut 防闪退**：渲染回调每帧触发，其他 UI 回调
                     //（如 open 的 borrow_mut 持有期间消息泵重入）可能正持有借用。
                     // 冲突时跳过本帧，绝不能 panic——reactor 把回调 panic 视为
@@ -1422,7 +2811,7 @@ impl Component for PlayerWindow {
                     if let Some(p) = guard.as_mut()
                         && let Some(d) = p.tick()
                     {
-                        TICK_US.store(d.as_micros() as u64, Ordering::Relaxed);
+                        tick_us.set(d.as_micros() as u64);
                     }
                 }
                 other => {
@@ -1453,7 +2842,7 @@ impl Component for PlayerWindow {
             let player = teardown_player.clone();
             let detail = teardown_detail.clone();
             Some(Box::new(move || {
-                eprintln!("[player-window] cleanup 执行：保存进度 + stop");
+                crate::core::diag::diag("[player-window] cleanup 执行：保存进度 + stop");
                 // try_borrow 防闪退（本文件统一约定：`borrow()` 在 UI 线程重入
                 // 时会 panic → 进程 abort）。冲突时取不到位置 → saved_pos=0 →
                 // 跳过保存；5s 心跳已把进度压到 ≤5s 丢失窗口，不会更差。
@@ -1466,7 +2855,7 @@ impl Component for PlayerWindow {
                     .lock()
                     .unwrap()
                     .clone()
-                    .map(|d| (d.bvid, d.aid, d.current_cid));
+                    .map(|d| (d.bvid.clone(), d.aid, d.current_cid));
                 if let Some((bvid, aid, cid)) = info
                     && saved_pos > 10.0
                 {
@@ -1515,17 +2904,36 @@ impl PlayerWindow {
             return;
         };
         self.surface_scale.set(scale_x);
+        // 诊断浮窗的自适应依据：视频区**实际 DIP 尺寸**（面板浮在它上面，就按它算）。
+        // 写在这里而不是 pending_size：pending_size 会被去抖 timer `take()` 掉，
+        // 只在"有待处理 resize"时存在；这个字段是"最近一次实测值"，随时可读。
+        self.surface_size.set((width, height));
         // **交换链按 DIP 建，不乘合成缩放**：WinUI 的 `SwapChainPanel` 把交换链内容
         // 当作 *DIP 坐标* 映射到面板（`CompositionScale` 只决定它取样的像素密度）。
         // 按物理像素建链会让交换链比面板"大 scale 倍"，屏幕上的表现就是**只显示
         // 视频左上角那一块**、且窗口缩放后内容错位（用户反复反馈的"截取左上区域、
-        // 没有把整段视频缩放进播放区"）。缩放仍通过 `Metrics` 的 scale 供内核换算
-        // 弹幕/字幕视口使用，但**不进交换链尺寸**。
+        // 没有把整段视频缩放进播放区"）。
         let pw = width.max(1.0).round() as u32;
         let ph = height.max(1.0).round() as u32;
         diag_log(&format!(
             "[surface] metrics DIP {width:.0}x{height:.0} scale {scale_x:.3} -> {pw}x{ph}（DIP 建链，推迟执行）"
         ));
+        // ⚠️ 第三项（Erika 的 `content_scale`）传 **1.0**，不是 `scale_x`。
+        //
+        // Erika 的契约（`erika/src/core.rs` 的 `SurfaceMetrics` 文档 + 测试）：
+        // `physical_extent` 是 GPU 渲染目标的**像素**尺寸、**绝不**由 content_scale
+        // 推导；`content_scale` 只负责把"逻辑 UI 单位"换算成"物理像素"
+        //（内核用它算弹幕字号 `effective_font_size(.., scale_factor)`、描边偏移、
+        // 弹幕滚动时长归一，见 `erika/src/danmaku.rs`）。
+        //
+        // 而本项目是**按 DIP 建链**（见上），也就是"内核眼中的物理像素"== DIP。
+        // 那么逻辑 UI 单位（用户设置的 30px 弹幕字号）→ 渲染目标像素就是 1:1，
+        // content_scale 必须是 1.0；传 `scale_x` 会让 200% DPI 屏上的弹幕/字幕
+        // **放大两倍**（`30 × 2 = 60`）。
+        // 旧代码在这里写 1.0、却在 `attach_panel` 里传真实 `scale_x` —— 两处
+        // 口径相反，表现为"首次 resize 之后弹幕/字幕尺寸跳变"。现在统一为 1.0，
+        // 并且注释不再宣称"缩放仍通过 scale 供内核换算"（那是一句与代码不符、
+        // 且会误导下一位维护者的说明）。
         self.pending_size.set(Some((pw, ph, 1.0)));
         // resize 去抖 + 离屏执行：SizeChanged 内同步重建 DXGI 交换链会与 XAML 布局/
         // 合成重入（0xc0000005 已知诱因）。只记录最新尺寸，150ms 一次性 timer 合并
@@ -1553,16 +2961,34 @@ impl PlayerWindow {
             return;
         };
         if let Some(p) = guard.as_mut() {
-            // Opening 中跳过 resize：bg_open 异步拉流期间 Erika 内部锁状态未知，
-            // player.resize 可能与拉流线程抢锁致 UI 线程挂起（点最大化卡死诱因）。
-            // 尺寸留在 pending，`poll_tick` 在 Opening 结束后补做——否则交换链会停在
-            // 旧尺寸，画面被拉伸/裁切。
-            if p.state() == erika::core::PlayerState::Opening {
-                self.pending_size.set(Some((pw, ph, scale)));
-                crate::core::diag::diag("[surface] resize 跳过（Opening 中，保留 pending）");
-                return;
-            }
+            // **交换链 resize 不再受内核状态约束**（旧实现：`state() == Opening`
+            // → 把尺寸塞回 `pending_size` 直接返回，靠 500ms 轮询等 open 结束）。
+            //
+            // 旧守卫的理由写的是"bg_open 期间 Erika 内部锁状态未知，resize 可能与
+            // 拉流线程抢锁致 UI 线程挂起"。逐层核实后**不成立**：
+            //   · `Player::resize` → `PresenterRuntime::resize_surface` →
+            //     `D3d11Renderer::resize_surface`（`ResizeBuffers` / 重建交换链）
+            //     —— 纯渲染面操作，`&mut self` 独占（就是这一次 `try_borrow_mut`）；
+            //   · bg_open 线程（`VideoPlaybackEngine::open_with_decoder_resources`）
+            //     从不碰 `PresenterRuntime` / renderer：它拿到的
+            //     `PlaybackDecoderResources` 在 Windows 上是**空结构体**，
+            //     两侧没有共享锁；解码器与渲染器各持一个 D3D11 device，只在
+            //     帧导入时按句柄 `OpenSharedResource`。
+            // 而旧行为的代价是确定性的：`ensure_player` 用 960x540 建链，150ms 后
+            // 的第一次 resize 若正落在 open 期间就被推迟，交换链会一直停在
+            // 960x540 直到 open 结束（慢网数秒），而渲染在 `open_settled`（+100ms）
+            // 就已恢复 —— 用户看到"窗口开了但画面尺寸不对"。
+            //
+            // 尺寸**记账**仍在：`pending_size` 的语义是"请求过但还没落到交换链的
+            // 尺寸"，只在玩家借用冲突（上面的 `else` 分支）时才需要重投，
+            // `poll_tick` 继续兜底补做。这里不再"跳过"任何一步。
+            let state = p.state();
             p.resize(pw, ph, scale);
+            if state == erika::core::PlayerState::Opening {
+                crate::core::diag::diag(format!(
+                    "[surface] resize {pw}x{ph} scale={scale:.3}（打开中，直接重建交换链，不推迟）"
+                ));
+            }
         } else {
             self.pending_size.set(Some((pw, ph, scale)));
         }
@@ -1585,12 +3011,21 @@ impl PlayerWindow {
         let mut p = match Player::new() {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("Player::new failed: {e}");
+                // 诊断 + 可见反馈（stderr 在 GUI 进程里没人看，统一走 diag）
+                crate::core::diag::diag(format!("[play] Player::new failed: {e}"));
+                self.open_error = Some(format!("播放器内核初始化失败：{e}"));
                 return;
             }
         };
-        if let Err(e) = p.attach_panel(raw, 960, 540, self.surface_scale.get() as f64) {
-            eprintln!("attach_panel failed: {e}");
+        // `content_scale` 同样传 **1.0**（不是 `surface_scale`）：交换链按 DIP 建，
+        // 内核眼中的"物理像素"就是 DIP，逻辑单位换算是 1:1。与 `on_surface` 的
+        // `pending_size` 保持同一口径——旧代码这里传真实 DPI、那边传 1.0，两处
+        // 相反，首次 resize 后弹幕/字幕尺寸会跳变（见 on_surface 的详细说明）。
+        // 初始尺寸 960x540 只在这 150ms 去抖窗口内有效，随后被真实 Metrics 覆盖，
+        // 所以口径统一比"初始值更精确"更重要。
+        if let Err(e) = p.attach_panel(raw, 960, 540, 1.0) {
+            crate::core::diag::diag(format!("[play] attach_panel failed: {e}"));
+            self.open_error = Some(format!("交换链挂载失败：{e}"));
             return;
         }
         // 补喂弹幕：弹幕可能在 Player 创建前就已加载完成，喂入时因 player 尚未
@@ -1608,6 +3043,16 @@ impl PlayerWindow {
 
     // ── 详情 ──
 
+    /// 就地修改详情模型（**写时复制**）。
+    ///
+    /// `detail` 里存的是 `Arc<VideoDetailModel>`（渲染期只 `Arc::clone`，不再
+    /// 深拷贝整个模型），`Arc` 不给 `&mut` → 改字段只能是"复制一份、改完整体
+    /// 替换"。调用点全是低频动作（点赞 / 投币 / 收藏），一次深拷贝可忽略；
+    /// 换来的是渲染热路径上不再有整模型克隆。
+    fn update_detail(&self, f: impl FnOnce(&mut VideoDetailModel)) {
+        update_detail_slot(&self.detail, f);
+    }
+
     /// bvid 变化 → 重置播放相关 UI/共享状态（先于新详情到达）。
     fn reset_for_new_bvid(&mut self) {
         // **保留播放意图（保持 1，不清零）**：切视频的入口只有两处——点卡片
@@ -1622,9 +3067,15 @@ impl PlayerWindow {
         // 回退点（此时 p.position() 已被 Erika 清零）。不清 → 新视频首源失败时
         // 会拿**上一个视频**的进度当续播目标。
         self.last_good_pos_ms.store(0, Ordering::Relaxed);
+        // 缓冲前沿**必须一起清**：它是"这条流已经下载到过哪里"的单调观测值，
+        // 不清的话新视频的缓冲条会沿用上一个视频的进度（上一条缓到 90%，新视频
+        // 一开就显示 90% 缓冲）。这正是用户说的"缓冲只增不减，除非我把整个窗口
+        // 关掉从头开始"——换视频等价于"从头开始"。
+        // （换源 / 切画质不清：那两种情况缓冲**不该**倒退，新源会自己追上来。）
+        self.max_video_cache_end.set(0);
+        self.max_audio_cache_end.set(0);
         self.play_requested = 1; // 与 play_req_atomic 同步：新视频同样是"想播"
         self.switch_page = 0;
-        self.switch_qn = 0;
         self.switch_notice = None;
         self.ended = false;
         self.ever_played = false;
@@ -1632,6 +3083,10 @@ impl PlayerWindow {
         self.last_handled_play_req.store(0, Ordering::Relaxed);
         self.detail_error = false;
         self.opened_once.set(false);
+        // 新视频 = 旧 open 的结果已无意义（旧流马上会被 stop），清掉在飞标记
+        // 与上一次的失败原因，免得新视频的首次 open 被守卫挡掉 / 首页就顶着旧报错。
+        self.open_in_flight.set(false);
+        self.open_error = None;
         *self.url_probe.lock().unwrap() = None;
         self.resume_pos.set(0.0);
         self.switch_playing.set(None);
@@ -1661,12 +3116,36 @@ impl PlayerWindow {
         self.sb_segments.lock().unwrap().clear();
         self.sb_skipped_once.lock().unwrap().clear();
         *self.sb_manual.lock().unwrap() = None;
+        // 画面预览（任务 ②）跨视频清空：计划、帧缓存、页字节缓存、解码去重位
+        // 与目标格**必须一起清**——旧视频的 plan 会让新视频拖动时按旧网格裁图
+        //（错位），旧页字节/旧帧则是纯浪费（新视频键不同，LRU 也会自己逐出，
+        // 但解码去重位不清会让新视频的第一次预览请求被错误吞掉）。
+        self.sprite_plan = None;
+        self.sprite_frames.borrow_mut().clear();
+        self.sprite_pages.lock().unwrap().clear();
+        self.sprite_decode_busy = false;
+        self.sprite_decode_started_at = None;
+        self.sprite_target_frame = None;
+        self.slider_hover_pos = None;
         // 停止旧媒体
         if let Ok(mut guard) = self.player.try_borrow_mut()
             && let Some(p) = guard.as_mut()
         {
             p.stop();
         }
+    }
+
+    /// 详情加载失败后用户点"重试"：**重新拉详情**。
+    ///
+    /// 为什么不"只重新 open 一次"：失败可能来自 bvid 无效 / view 接口风控 /
+    /// 网络超时（此时详情压根没拿到，没有 URL 可用），也可能是详情里的直链早已
+    /// 过期（签名 deadline / CDN 换源）。重拉详情是唯一能同时覆盖这些情况的动作
+    /// ——复用旧 URL 只会让用户点多少次失败多少次（同 live.rs `Retry` 的理由）。
+    fn retry_detail(&mut self, cx: &ComponentContext<Self>) {
+        crate::core::diag::diag(format!("[detail] 用户重试 bvid={}", self.bvid));
+        self.detail_error = false;
+        self.detail_state = ReqState::Idle;
+        self.load_detail(cx);
     }
 
     /// 拉取当前 bvid 的详情（含 DASH 双流地址）。
@@ -1715,7 +3194,7 @@ impl PlayerWindow {
                     ));
                     return PlayerMsg::DetailDone(Err("陈旧响应".to_string()));
                 }
-                *detail.lock().unwrap() = Some(d);
+                *detail.lock().unwrap() = Some(Arc::new(d));
                 PlayerMsg::DetailDone(Ok(()))
             }
             Err(e) => PlayerMsg::DetailDone(Err(e)),
@@ -1758,6 +3237,8 @@ impl PlayerWindow {
                 }
                 self.kick_detail_dependent(cx);
                 self.kick_account_queries(cx);
+                // 画面预览：详情就绪后后台拉雪碧图计划（失败降级，不重试）
+                self.fetch_sprite_plan(cx);
                 crate::core::diag::diag("[detail] 就绪 → open");
                 self.maybe_open(cx);
             }
@@ -1812,11 +3293,11 @@ impl PlayerWindow {
     /// 多源候选预热。
     fn kick_detail_dependent(&mut self, cx: &ComponentContext<Self>) {
         self.probe_play_url(cx);
-        self.fetch_subtitle_tracks();
-        self.fetch_sb_segments();
+        self.fetch_subtitle_tracks(cx);
+        self.fetch_sb_segments(cx);
         self.fetch_danmaku(cx);
         self.fetch_comments(cx);
-        self.warm_cdn();
+        self.warm_cdn(cx);
     }
 
     /// 详情就绪后查询账号互动状态（点赞/投币/收藏）与 UP 关注状态。
@@ -1828,12 +3309,13 @@ impl PlayerWindow {
             return;
         }
         self.rel_state = ReqState::loading();
+        let rel_bvid = bvid.clone();
         cx.spawn_background(move |_| {
-            match crate::api::video::video_relation(&bvid) {
-                Ok(v) => PlayerMsg::RelationDone(Ok((v.like, v.coin > 0, v.favorite))),
+            match crate::api::video::video_relation(&rel_bvid) {
+                Ok(v) => PlayerMsg::RelationDone(rel_bvid.clone(), Ok((v.like, v.coin > 0, v.favorite))),
                 Err(e) => {
-                    eprintln!("[relation] 互动状态查询失败: {e}");
-                    PlayerMsg::RelationDone(Err(e))
+                    crate::core::diag::diag(format!("[relation] 互动状态查询失败: {e}"));
+                    PlayerMsg::RelationDone(rel_bvid.clone(), Err(e))
                 }
             }
         });
@@ -1845,15 +3327,20 @@ impl PlayerWindow {
         }
         self.follow_query_state = ReqState::loading();
         cx.spawn_background(move |_| match crate::api::video::up_followed(fid) {
-            Ok(v) => PlayerMsg::FollowQueryDone(Ok(v)),
+            Ok(v) => PlayerMsg::FollowQueryDone(fid, Ok(v)),
             Err(e) => {
-                eprintln!("[follow] 关注状态查询失败: {e}");
-                PlayerMsg::FollowQueryDone(Err(e))
+                crate::core::diag::diag(format!("[follow] 关注状态查询失败: {e}"));
+                PlayerMsg::FollowQueryDone(fid, Err(e))
             }
         });
     }
 
-    /// 后台拉取弹幕时间线（写入 Arc 槽；UI 线程消费）。
+    /// 后台拉取弹幕（**含合并**）并写入 Arc 槽（UI 线程消费）。
+    ///
+    /// 合并发生在**这个后台线程**里：`danmaku_fetch` 内部是"网络 + 解析 + 合并"
+    /// 一条链，合并（`core::danmaku_merge`）要对每条弹幕与同窗口内的簇首做
+    /// 归一化 / 字符频次距离 / 2-gram 余弦比较，量级见该模块的时间窗聚类说明；
+    /// 放到 UI 线程就是"每开一个视频卡一次界面"，所以整条链必须留在这里。
     fn fetch_danmaku(&mut self, cx: &ComponentContext<Self>) {
         let Some((cid, bvid)) = self
             .detail
@@ -1866,19 +3353,76 @@ impl PlayerWindow {
         };
         self.danmaku_state = ReqState::loading();
         let dm = self.danmaku.clone();
+        let raw_slot = self.danmaku_raw.clone();
+        let stats_slot = self.danmaku_merge_slot.clone();
         let expected = self.expected_bvid.clone();
+        // 设置在后台线程读（读盘 + JSON 解析不进 UI 线程，与拉取同一条链）；
+        // 版本号在这里记下，`poll_tick` 据此判断"用户是否改过合并设置"。
+        let settings = crate::prefs::danmaku::load_merge();
+        self.danmaku_merge_rev.set(crate::prefs::danmaku::merge_rev());
+        // 规则版本号也记一笔（与上面完全对称）：本次拉取带的是**刚读的**合并参数，
+        // 而样式里有另一条路径（`poll_tick` 的规则版本比对）。用户上一步刚点过
+        // 「应用」时才可能出现一次差异，这里对齐后 `poll_tick` 就不会在切换视频的
+        // 同一轮里多发一次重读盘——正确性不依赖它（重载幂等），纯粹是省一次无谓
+        // 的读盘 + 一次内核重下发。
+        self.danmaku_rule_rev
+            .set(crate::prefs::danmaku::block_words_rev());
         cx.spawn_background(move |_| {
-            match api::video::danmaku_timeline(cid) {
-                Ok(timeline) => {
+            let params = settings.enabled.then(|| settings.to_params());
+            match api::video::danmaku_fetch(cid, params.as_ref()) {
+                Ok(feed) => {
                     // 陈旧响应丢弃：期间已切别的视频，旧弹幕喂进去会错屏
                     if *expected.lock().unwrap() != bvid {
                         return PlayerMsg::DanmakuDone(Err("陈旧响应".to_string()));
                     }
-                    *dm.lock().unwrap() = Some(timeline);
+                    // 统计先落日志：界面没看到时它是唯一可回捞的证据
+                    // （`%TEMP%\bili-rs-diag.log` 的 `[danmaku-merge]` 行）
+                    crate::core::diag::diag(format!("[danmaku-merge] {}", feed.stats.log_line()));
+                    // 原始条目留档：设置变化时要靠它重算（不重新联网）
+                    *raw_slot.lock().unwrap() = Some(feed.raw);
+                    *stats_slot.lock().unwrap() = Some(feed.stats);
+                    *dm.lock().unwrap() = Some(feed.timeline);
                     // 弹幕加载通常在播放开始前完成，进度本就为 0；**必须保留
                     // prev 状态**（播放中弹幕加载完成时用 Default 重建会把
                     // position 重置为 0 → 之后切画质/降档 resume 读到 0 → 新流
                     // 从 0 播）。此处只置 danmaku_on。
+                    PlayerMsg::DanmakuDone(Ok(()))
+                }
+                Err(e) => PlayerMsg::DanmakuDone(Err(e)),
+            }
+        });
+    }
+
+    /// 合并设置变更后，用**已在内存里的原始弹幕**重新合并并重新喂给内核
+    /// （"改完设置立刻生效"的实现；没有原始条目时留待下次拉取带新设置走）。
+    ///
+    /// 触发点：`poll_tick` 发现 `prefs::danmaku::merge_rev()` 前进。整条链路仍在
+    /// 后台线程：`danmaku_build`（纯 CPU）→ Arc 槽 → `DanmakuDone` 回 UI 线程补喂。
+    fn refeed_danmaku(&mut self, cx: &ComponentContext<Self>) {
+        // 版本号先记下：无论这次能不能重算（比如还没拉到弹幕），都不该在
+        // 每一轮轮询里重复尝试。
+        self.danmaku_merge_rev.set(crate::prefs::danmaku::merge_rev());
+        let Some(raw) = self.danmaku_raw.lock().unwrap().clone() else {
+            return;
+        };
+        let bvid = self.expected_bvid.lock().unwrap().clone();
+        let dm = self.danmaku.clone();
+        let stats_slot = self.danmaku_merge_slot.clone();
+        let expected = self.expected_bvid.clone();
+        let settings = crate::prefs::danmaku::load_merge();
+        cx.spawn_background(move |_| {
+            let params = settings.enabled.then(|| settings.to_params());
+            match api::video::danmaku_build(&raw, params.as_ref()) {
+                Ok((timeline, stats)) => {
+                    if *expected.lock().unwrap() != bvid {
+                        return PlayerMsg::DanmakuDone(Err("陈旧响应".to_string()));
+                    }
+                    crate::core::diag::diag(format!(
+                        "[danmaku-merge] 设置变更后重算：{}",
+                        stats.log_line()
+                    ));
+                    *stats_slot.lock().unwrap() = Some(stats);
+                    *dm.lock().unwrap() = Some(timeline);
                     PlayerMsg::DanmakuDone(Ok(()))
                 }
                 Err(e) => PlayerMsg::DanmakuDone(Err(e)),
@@ -1904,7 +3448,15 @@ impl PlayerWindow {
             return;
         };
         p.set_danmaku_timeline(timeline);
-        // 喂入 timeline 可能重置 Player 的 enabled 标志——重新同步用户偏好
+        // 对齐内核的弹幕开关：**幂等兜底**，不是"timeline 会重置 enabled"。
+        // `set_danmaku_timeline` → Erika `sync_danmaku_engine_timeline` 只替换轨与
+        // 时间线、invalidate 当前计划，完全不碰 `config`（enabled 在 config 里），
+        // 所以喂时间线本身不会把关掉的弹幕又打开。这里重放一次用户偏好的真实
+        // 原因：时间线往往在开关被点**之后**才到（拉取是异步的），而那次
+        // `SetDanmakuOn` 若撞上渲染期的 `try_borrow_mut` 占用就被丢掉，用户不会
+        // 再点第二次——同一套兜底理由见 `Player::sync_danmaku_enabled`。
+        // 内核值已一致时，`set_danmaku_enabled` 走到 `apply_config` 返回
+        // `Unchanged`，只剩一次 config 读取。
         p.set_danmaku_enabled(self.danmaku_enabled.get());
         self.play_state.danmaku_on = self.danmaku_enabled.get();
     }
@@ -1930,7 +3482,7 @@ impl PlayerWindow {
     }
 
     /// 后台拉取字幕轨道列表（PiliPlus 式：登录播放信息接口 / 未登录 dmView）。
-    fn fetch_subtitle_tracks(&mut self) {
+    fn fetch_subtitle_tracks(&mut self, cx: &ComponentContext<Self>) {
         let Some((bvid, cid)) = self
             .detail
             .lock()
@@ -1945,21 +3497,196 @@ impl PlayerWindow {
         // HookRef(!Send) 的时代结束：这里直接写 Arc<Mutex> 槽，渲染读得到。
         self.subtitle_idx.set(0);
         tracks.lock().unwrap().clear();
-        std::thread::spawn(move || match api::video::subtitle_tracks(&bvid, cid) {
-            Ok(list) => {
-                // 陈旧响应丢弃：期间已切别的视频，旧字幕列表会残留到新视频
-                if *expected.lock().unwrap() != bvid {
-                    return;
+        // 作用域取消的后台任务（替代裸 `std::thread::spawn`）：关窗即不再回写。
+        cx.spawn_background(move |_| {
+            match api::video::subtitle_tracks(&bvid, cid) {
+                Ok(list) => {
+                    // 陈旧响应丢弃：期间已切别的视频，旧字幕列表会残留到新视频
+                    if *expected.lock().unwrap() != bvid {
+                        return PlayerMsg::Noop;
+                    }
+                    crate::core::diag::diag(format!("[subtitle] 轨道 {} 条", list.len()));
+                    *tracks.lock().unwrap() = list;
                 }
-                crate::core::diag::diag(format!("[subtitle] 轨道 {} 条", list.len()));
-                *tracks.lock().unwrap() = list;
+                Err(e) => crate::core::diag::diag(format!("[subtitle] 拉取失败: {e}")),
             }
-            Err(e) => crate::core::diag::diag(format!("[subtitle] 拉取失败: {e}")),
+            PlayerMsg::Noop
+        });
+    }
+
+    // ── 进度条画面预览（videoshot 雪碧图，任务 ②） ──
+
+    /// 详情就绪后后台拉取雪碧图计划（`videoshot` 未登录可用）。
+    ///
+    /// 失败 / 无预览 → `SpritePlanReady(None)` 降级（气泡纯时间），**不重试**：
+    /// "该视频没有预览"是恒定的稿件属性，重试只会白费流量。
+    fn fetch_sprite_plan(&mut self, cx: &ComponentContext<Self>) {
+        let Some((bvid, cid)) = self
+            .detail
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| (d.bvid.clone(), d.current_cid))
+        else {
+            return;
+        };
+        let expected = self.expected_bvid.clone();
+        cx.spawn_background(move |_| {
+            match api::video::videoshot(&bvid, cid) {
+                Ok(shot) => {
+                    // 陈旧响应丢弃：期间已切别的视频（与新视频的 plan 尺寸无关）
+                    if *expected.lock().unwrap() != bvid {
+                        return PlayerMsg::Noop;
+                    }
+                    let mut plan = SpritePlan {
+                        img_x_len: shot.img_x_len as usize,
+                        img_y_len: shot.img_y_len as usize,
+                        img_x_size: shot.img_x_size as usize,
+                        img_y_size: shot.img_y_size as usize,
+                        images: shot
+                            .image
+                            .iter()
+                            .map(|u| api::video::absolutize_image_url(u))
+                            .collect(),
+                        index: shot.index,
+                        // 整页降采样参数：9/22 之后 `SpritePlan` 多了这个字段，
+                        // 用来把「URL 上要 CDN 缩到多大」与「格子实际多大」绑定在
+                        // 一起（只改一侧会让裁切矩形与解码图尺寸失配，整批丢弃）。
+                        // 这里先置 `None` = 按原图下载、原尺寸裁切，是**正确**的保守
+                        // 取值；降采样由下面显式调用 `downsample_page` 打开。
+                        cdn_page_size: None,
+                    };
+                    // 整页降采样（改格子尺寸 + 记录 CDN 缩放参数，两者必须同时
+                    // 生效，见 `core::sprite::downsample_page`）。大规格雪碧图
+                    // 4800×2700 的解码峰值 38.9MB → 约 9.7MB。
+                    let (ow, oh) = plan.page_size();
+                    let scaled = crate::core::sprite::downsample_page(&mut plan);
+                    crate::core::diag::diag(format!(
+                        "[viewpoint] 计划就绪：{} 页 {}×{} 格/页，每格 {}×{}，共 {} 帧{}",
+                        plan.images.len(),
+                        plan.img_x_len,
+                        plan.img_y_len,
+                        plan.img_x_size,
+                        plan.img_y_size,
+                        plan.total_frames(),
+                        if scaled {
+                            format!("（整页降采样 {ow}×{oh} → {:?}）", plan.cdn_page_size)
+                        } else {
+                            String::new()
+                        }
+                    ));
+                    PlayerMsg::SpritePlanReady(Some(Arc::new(plan)))
+                }
+                Err(e) => {
+                    crate::core::diag::diag(format!("[viewpoint] 不可用 code={e}（不重试）"));
+                    PlayerMsg::SpritePlanReady(None)
+                }
+            }
+        });
+    }
+
+    /// `SpritePlanReady` 落状态；若用户正悬停/拖动，立即按当前目标试解码一格
+    ///（计划到达晚于拖动起点时不用等下一次指针事件）。
+    fn on_sprite_plan_ready(&mut self, plan: Option<Arc<SpritePlan>>, cx: &ComponentContext<Self>) {
+        self.sprite_plan = plan;
+        if let Some(secs) = self.current_sprite_target_secs() {
+            self.on_sprite_target(secs, cx);
+        }
+    }
+
+    /// 当前"指针目标时间"（秒）：拖动窗口内 = 拖拽值；仅悬停 = 指针换算；
+    /// 都不是 → `None`（不触发解码，静候下一次事件）。
+    fn current_sprite_target_secs(&self) -> Option<f64> {
+        if now_ms().saturating_sub(self.last_value_at.get()) < 600 {
+            return Some(self.drag_tip_ms as f64 / 1000.0);
+        }
+        if let Some(x) = self.slider_hover_pos {
+            return hover_secs_at(x, self.slider_width.get(), self.play_state.duration);
+        }
+        None
+    }
+
+    /// 按"目标秒"推进画面预览：换算目标格 → LRU 命中即止；未命中且无在飞
+    /// 解码 → 后台线程 下载页字节（页缓存 3 页兜底）→ 切片 PNG → 消息回投。
+    ///
+    /// 全部在 update 里调用（UI 线程）：`fetch_image_bytes` + `slice_sprite_frame`
+    /// 的 CPU/网络工作在后台，气泡显示不阻塞拖动与 seek。
+    fn on_sprite_target(&mut self, secs: f64, cx: &ComponentContext<Self>) {
+        let Some(plan) = self.sprite_plan.clone() else {
+            return; // 计划未就绪 / 无预览：不动
+        };
+        let Some((frame, page, x, y)) = sprite_target(Some(plan.as_ref()), secs) else {
+            return;
+        };
+        // 目标格变化才动作：来回拖同一格不重复发起请求（解码去重第二道闸）
+        if self.sprite_target_frame == Some((page, frame)) {
+            return;
+        }
+        self.sprite_target_frame = Some((page, frame));
+        // LRU 命中：直接跳过（渲染期会从缓存取帧显示）
+        if self.sprite_frames.borrow_mut().get((page, frame)).is_some() {
+            return;
+        }
+        if self.sprite_decode_busy {
+            return; // 前一次在飞：等它回来（`SpriteFramesReady` 会按最新目标续跑）
+        }
+        self.sprite_decode_busy = true;
+        self.sprite_decode_started_at = Some(now_ms());
+        // 页字节缓存（同页跨格拖动不重复下载）：命中 → Arc 零拷贝进后台
+        let page_bytes: Option<Arc<[u8]>> = {
+            let pages = self.sprite_pages.lock().unwrap();
+            pages.iter().find(|(p, _)| *p == page).map(|(_, b)| b.clone())
+        };
+        // 下载 URL 走 plan 记录的 CDN 缩放参数（降采样时；未降采样则原样）。
+        // 与裁切用的 `img_x_size`/`img_y_size` 同源，见 `core::sprite`。
+        let url = crate::core::sprite::sprite_page_url(&plan, page).unwrap_or_default();
+        let plan_send = plan; // `Arc<SpritePlan>` 本身 Send：后台任务零拷贝共享同一份计划
+        let pages_slot = self.sprite_pages.clone();
+        // 单次要切的目标格：新版 `slice_sprite_frames` 是**批量**接口
+        // （`wanted: &[(frame, page, x, y)]`），一次解码顺带切出这一批里
+        // 缓存未命中的那些，比逐格重复解码整页快一个量级。这里只传当前这
+        // 一格，语义与旧的 `slice_sprite_frame` 完全一致。
+        let wanted = [(frame, page, x, y)];
+        cx.spawn_background(move |_| {
+            let jpeg: Arc<[u8]> = match page_bytes {
+                Some(b) => b,
+                None => match api::video::fetch_image_bytes(&url) {
+                    Ok(bytes) => {
+                        let arc: Arc<[u8]> = Arc::from(bytes);
+                        // 页字节入缓存（FIFO，上限 SPRITE_PAGE_CACHE_CAP 页）
+                        let mut pages = pages_slot.lock().unwrap();
+                        pages.retain(|(p, _)| *p != page);
+                        pages.push((page, arc.clone()));
+                        while pages.len() > SPRITE_PAGE_CACHE_CAP {
+                            pages.remove(0);
+                        }
+                        arc
+                    }
+                    Err(e) => {
+                        crate::core::diag::diag(format!("[viewpoint] 页下载失败: {e}"));
+                        return PlayerMsg::SpriteFramesReady {
+                            page,
+                            frames: Vec::new(),
+                        };
+                    }
+                },
+            };
+            // 批量切片：空批 = 失败（原因已由 `slice_sprite_frames` 打点），
+            // 语义与旧单帧版的 `Err` 分支一致。
+            let frames = slice_sprite_frames(&jpeg, &plan_send, &wanted);
+            if frames.is_empty() {
+                PlayerMsg::SpriteFramesReady {
+                    page,
+                    frames: Vec::new(),
+                }
+            } else {
+                PlayerMsg::SpriteFramesReady { page, frames }
+            }
         });
     }
 
     /// 后台拉取空降助手（SponsorBlock）片段（数据写 Arc 槽，poll 消费）。
-    fn fetch_sb_segments(&mut self) {
+    fn fetch_sb_segments(&mut self, cx: &ComponentContext<Self>) {
         if !crate::prefs::sponsorblock::enabled() {
             return;
         }
@@ -1980,28 +3707,32 @@ impl PlayerWindow {
         // 同理必须清。
         self.sb_segments.lock().unwrap().clear();
         *self.sb_manual.lock().unwrap() = None;
-        std::thread::spawn(move || match crate::prefs::sponsorblock::fetch_segments(&bvid, cid) {
-            Ok(list) => {
-                // 陈旧响应丢弃：期间已切别的视频，旧片段写回会按错时间点跳过
-                if *expected.lock().unwrap() != bvid {
-                    return;
+        // 作用域取消的后台任务（替代裸 `std::thread::spawn`）
+        cx.spawn_background(move |_| {
+            match crate::prefs::sponsorblock::fetch_segments(&bvid, cid) {
+                Ok(list) => {
+                    // 陈旧响应丢弃：期间已切别的视频，旧片段写回会按错时间点跳过
+                    if *expected.lock().unwrap() != bvid {
+                        return PlayerMsg::Noop;
+                    }
+                    crate::core::diag::diag(format!("[sb] 拉取到 {} 个片段", list.len()));
+                    *segs.lock().unwrap() = list;
                 }
-                crate::core::diag::diag(format!("[sb] 拉取到 {} 个片段", list.len()));
-                *segs.lock().unwrap() = list;
-            }
-            // 无片段（404）或失败：清空即可（不打扰播放）
-            Err(_) => {
-                if *expected.lock().unwrap() == bvid {
-                    *segs.lock().unwrap() = Vec::new();
+                // 无片段（404）或失败：清空即可（不打扰播放）
+                Err(_) => {
+                    if *expected.lock().unwrap() == bvid {
+                        *segs.lock().unwrap() = Vec::new();
+                    }
                 }
             }
+            PlayerMsg::Noop
         });
     }
 
     /// 后台预热多源候选缓存：detail 就绪（dash 双流 URL 已定）即并行测速，
     /// 用户点播放时 open_streams 命中 CANDIDATE_CACHE → 无需在 UI 线程同步
     /// 测速冻结。同视频仅预热一次。
-    fn warm_cdn(&mut self) {
+    fn warm_cdn(&mut self, cx: &ComponentContext<Self>) {
         let bvid_now = self.bvid.clone();
         if *self.warm_bvid.borrow() == bvid_now {
             return;
@@ -2020,25 +3751,52 @@ impl PlayerWindow {
         };
         let names = crate::api::cdn::current_names();
         *self.warm_bvid.borrow_mut() = bvid_now;
-        std::thread::spawn(move || {
+        // 作用域取消的后台任务（替代裸 `std::thread::spawn`）：纯 CPU/网络预热，
+        // 关窗后没有必要继续跑（结果写进进程级候选缓存，代价是下次重算）。
+        cx.spawn_background(move |_| {
             let _ = crate::playback::build_cdn_candidates(&v, &names);
             let _ = crate::playback::build_cdn_candidates(&a, &names);
+            PlayerMsg::Noop
         });
     }
 
     // ── 画质 / 分P 切换 ──
 
-    /// 画质选择：AUTO_QN → 进自动模式（ABR 接管升降档，不立即切流）；
-    /// 具体档位 → 退出自动、切流 + 记忆该档。
-    fn switch_qn_request(&mut self, qn: u64, cx: &ComponentContext<Self>) {
+    /// 画质选择。**来源决定是否改写自动模式**（见模块级 [`QnSource`]）：
+    /// - [`QnSource::Manual`]：`AUTO_QN` → 进自动模式（ABR 接管升降档，不立即
+    ///   切流）；具体档位 → 退出自动、切流 + 记忆该档；
+    /// - [`QnSource::Policy`]：policy 的自动升/降档 → 切流，但**自动模式保持原值**
+    ///   （否则自动降一次档就把 ABR 自己关掉了）。
+    fn switch_qn_request(&mut self, qn: u64, source: QnSource, cx: &ComponentContext<Self>) {
+        // **唯一的 `auto_qn` 写入点**：决策在纯函数里（见 `auto_qn_after_request`）。
+        // 不要在这里再写死 `set(false)`——那正是"自动降档后 ABR 静默停摆"的根因。
+        if let Some(next) = auto_qn_after_request(qn, source) {
+            self.auto_qn.set(next);
+        }
+        // 诊断：来源 + 自动模式去向一次说清。这类"策略自己把自己关掉"的缺陷
+        // 应当能在日志里一眼看出（"来源=policy 自动 → 退出自动模式"即异常）。
+        crate::core::diag::diag(format!(
+            "[qn] 画质请求 qn={} 来源={} → {}",
+            if qn == AUTO_QN {
+                "自动".to_string()
+            } else {
+                qn.to_string()
+            },
+            match source {
+                QnSource::Manual => "用户手动",
+                QnSource::Policy => "policy 自动",
+            },
+            match auto_qn_after_request(qn, source) {
+                Some(true) => "进入自动模式",
+                Some(false) => "退出自动模式",
+                None => "自动模式保持原值",
+            }
+        ));
         if qn == AUTO_QN {
-            self.auto_qn.set(true);
             crate::core::diag::diag("[abr] 画质切为自动（ABR 接管升降档）");
             return;
         }
-        self.auto_qn.set(false);
         self.switch_notice = Some("正在切换画质…".to_string());
-        self.switch_qn = qn;
         // 只借出当前画质与 cid（一次加锁）：画质未变即早退
         let snapshot = self
             .detail
@@ -2047,6 +3805,15 @@ impl PlayerWindow {
             .as_ref()
             .map(|d| (d.current_qn, d.cid));
         let Some((current_qn, d_cid)) = snapshot else {
+            // **detail 未就绪时要把过渡提示收回去**：`switch_notice` 是渲染期的
+            // "正在切换画质…"浮层，早退却不清它 → 浮层**永久挂屏**（用户看到的
+            // 是一直在"正在切换画质…"而画面毫无变化）。旧注释还宣称
+            // "`switch_qn` 归 0 = 无待处理切换"——那个字段只写不读，是假的；
+            // 这里如实清掉唯一的可见残留。
+            self.switch_notice = None;
+            crate::core::diag::diag(format!(
+                "[switch] 详情未就绪，画质切换 {qn} 已取消（避免残留过渡提示）"
+            ));
             return;
         };
         if current_qn == qn {
@@ -2084,15 +3851,13 @@ impl PlayerWindow {
         cx.spawn_background(move |_| {
             match api::video::play_stream_for_qn(&bvid, cid, qn) {
                 Ok(stream) => {
-                    let mut guard = detail.lock().unwrap();
-                    if let Some(model) = guard.as_mut() {
+                    update_detail_slot(&detail, |model| {
                         model.dash_video_url = stream.dash_video;
                         model.dash_audio_url = stream.dash_audio;
                         model.alt_video_url = stream.alt_video_url;
                         model.alt_audio_url = stream.alt_audio_url;
                         model.current_qn = stream.actual_qn;
-                    }
-                    drop(guard);
+                    });
                     // 画质记忆（手动切换与自动降档都走这里）：持久化实际生效
                     // 画质，下次打开视频默认应用。服务端可能降级（actual_qn <
                     // qn），存生效值而非请求值。
@@ -2149,16 +3914,14 @@ impl PlayerWindow {
                 .max(16);
             match api::video::play_stream_for_qn(&bvid, cid, qn) {
                 Ok(stream) => {
-                    let mut guard = detail.lock().unwrap();
-                    if let Some(model) = guard.as_mut() {
+                    update_detail_slot(&detail, |model| {
                         model.dash_video_url = stream.dash_video;
                         model.dash_audio_url = stream.dash_audio;
                         model.alt_video_url = stream.alt_video_url;
                         model.alt_audio_url = stream.alt_audio_url;
                         model.current_qn = stream.actual_qn;
                         model.current_cid = cid;
-                    }
-                    drop(guard);
+                    });
                     *probe.lock().unwrap() = None; // 重新探测
                     PlayerMsg::StreamReady
                 }
@@ -2171,7 +3934,90 @@ impl PlayerWindow {
 
     /// 字幕选择：0=关闭；≥1 → 后台下载正文转 VTT 写临时文件，存 pending，
     /// UI 轮询加载（跨线程只能走 Arc<Mutex>）。
-    fn subtitle_select(&mut self, sel: usize) {
+    /// 应用字幕样式（写内核 + 持久化 + 落渲染状态）。
+    ///
+    /// `SetSubtitleStyle` 与样式面板的每个标量调节都走这一条路径：样式构造
+    /// 只在 `update` 里发生（渲染期回调只排队标量 → `Callback` identity 稳定，
+    /// 见 `PlayerMsg` 里那组样式消息的注释）。
+    fn apply_subtitle_style(&mut self, style: crate::prefs::subtitle::SubtitleStyle) {
+        if let Ok(mut guard) = self.player.try_borrow_mut()
+            && let Some(p) = guard.as_mut()
+        {
+            p.apply_subtitle_style(&style);
+        }
+        crate::prefs::subtitle::save(&style);
+        self.subtitle_style = style;
+    }
+
+    /// 应用弹幕样式（写内核 + 持久化 + 落渲染状态；同 `apply_subtitle_style`）。
+    ///
+    /// **只用来应用"外观"改动**（播放器弹幕面板的字号/透明度/描边/阴影）。落盘走
+    /// [`crate::prefs::danmaku::save_with_ui_appearance`] 的读-改-写：同一份
+    /// `danmaku_style.json` 还有第二个写者（设置页的「屏蔽规则」编辑框），拿内存快照
+    /// 整份 `save()` 会把用户刚在设置页写下的 `block_words` 覆盖回旧值——现象就是
+    /// "规则点了应用却没生效"。
+    ///
+    /// 落进三个读点的必须是**合并后的那一份**（含磁盘上的规则）：`danmaku_style_ref`
+    /// 留着旧规则的话，`poll_tick` 每 500ms 拿它重下发给内核时又会把新规则顶掉。
+    ///
+    /// 唯一会改规则的入口是 `apply_danmaku_rules_from_disk`（设置页那条链）。
+    fn apply_danmaku_style(&mut self, style: crate::prefs::danmaku::DanmakuStyle) {
+        // 规则版本前移 = 磁盘上的规则比本窗口内存里的新（设置页刚写过）。先刷新
+        // 内存读点，再落盘——否则下面那次写盘还是会把新规则盖掉。
+        if self.danmaku_rule_rev.get() < crate::prefs::danmaku::block_words_rev() {
+            self.apply_danmaku_rules_from_disk();
+        }
+        let merged = crate::prefs::danmaku::save_with_ui_appearance(&style);
+        *self.danmaku_style_ref.borrow_mut() = merged.clone();
+        if let Ok(mut guard) = self.player.try_borrow_mut()
+            && let Some(p) = guard.as_mut()
+        {
+            p.apply_danmaku_style(&merged);
+        }
+        self.danmaku_style = merged;
+    }
+
+    /// 设置页改了屏蔽规则（`prefs::danmaku::block_words_rev` 前进）→ 重读磁盘、
+    /// 刷新本窗口的全部样式读点，并重下发给内核。
+    ///
+    /// 三个读点缺一不可（否则就是"规则生效了但界面显示旧规则"的数字骗人）：
+    ///
+    /// * `danmaku_style_ref`：`poll_tick` 每次 `apply_danmaku_style` 的取值来源；
+    /// * `danmaku_style`：诊断浮窗「屏蔽规则」那行（`self.danmaku_style.rule_summary()`）
+    ///   与弹幕面板渲染期快照的取值来源；
+    /// * 内核本身：下面 `p.apply_danmaku_style` 这一跳，规则进
+    ///   `DanmakuLayoutConfig::block_words` 后触发 `DanmakuConfigChange::Layout`
+    ///   （`block_words` 不在 Erika 的 paint-only 字段表里），generation bump →
+    ///   planner 作废在途请求 → 当前时间点的 plan 重新请求 → 重跑 `prepare`，
+    ///   而 `dfm::prepare_layout` **每次都会 `set_block_words` 并对整段时间线重新
+    ///   过滤**——所以改完规则是"整段重新过滤"，不是"只对新来的弹幕生效"。
+    ///
+    /// 版本号**先记下**再应用：应用过程里的任何一次落盘都不该再触发一轮重载。
+    /// `save()` 只写盘、不动版本号唯一的所有者（`save_block_words` 才 `+1`），
+    /// 所以本函数不会自激；即使将来有人改了那个约定，下一轮也只会多跑一次幂等的
+    /// 重载，不会死循环。
+    fn apply_danmaku_rules_from_disk(&mut self) {
+        // 读**应用之前**的版本号：万一 `load()` 期间设置页又写了一次（版本号再前
+        // 移），下一轮 `poll_tick` 仍会发现不一致并再应用一次；反过来若记下的是
+        // 读完之后的版本号，那次更新就会被永久漏掉（直到用户再改一次）。
+        let applied = crate::prefs::danmaku::block_words_rev();
+        let style = crate::prefs::danmaku::load();
+        self.danmaku_rule_rev.set(applied);
+        // 诊断浮窗那行 + 面板渲染期快照都读这个字段，必须与 ref 一起更新
+        self.danmaku_style = style.clone();
+        *self.danmaku_style_ref.borrow_mut() = style.clone();
+        if let Ok(mut guard) = self.player.try_borrow_mut()
+            && let Some(p) = guard.as_mut()
+        {
+            p.apply_danmaku_style(&style);
+        }
+        crate::core::diag::diag(format!(
+            "[danmaku] 设置页规则变更已下发内核：{}",
+            style.rule_summary()
+        ));
+    }
+
+    fn subtitle_select(&mut self, sel: usize, cx: &ComponentContext<Self>) {
         self.subtitle_idx.set(sel);
         if sel == 0 {
             if let Ok(mut guard) = self.player.try_borrow_mut()
@@ -2189,17 +4035,24 @@ impl PlayerWindow {
             .cloned();
         let Some(track) = track else { return };
         let pending = self.pending_subtitle.clone();
-        std::thread::spawn(move || match api::video::subtitle_vtt(&track.url) {
-            Ok(vtt) => {
-                let path = std::env::temp_dir().join(format!("bili-rs-sub-{}.vtt", track.id));
-                if let Err(e) = std::fs::write(&path, vtt) {
-                    crate::core::diag::diag(format!("[subtitle] 写临时文件失败: {e}"));
-                    return;
+        // **后台下载走 `cx.spawn_background` 而不是裸 `std::thread::spawn`**：
+        // 裸线程没有作用域取消，窗口关闭后仍会在后台跑完（并写 `pending` 槽——
+        // 槽随组件一起被丢弃，写入无意义）。`spawn_background` 随组件作用域取消。
+        cx.spawn_background(move |_| {
+            match api::video::subtitle_vtt(&track.url) {
+                Ok(vtt) => {
+                    let path =
+                        std::env::temp_dir().join(format!("bili-rs-sub-{}.vtt", track.id));
+                    if let Err(e) = std::fs::write(&path, vtt) {
+                        crate::core::diag::diag(format!("[subtitle] 写临时文件失败: {e}"));
+                        return PlayerMsg::Noop;
+                    }
+                    *pending.lock().unwrap() = Some((track.id, path.display().to_string()));
+                    crate::core::diag::diag(format!("[subtitle] 已下载待应用: {}", path.display()));
                 }
-                *pending.lock().unwrap() = Some((track.id, path.display().to_string()));
-                crate::core::diag::diag(format!("[subtitle] 已下载待应用: {}", path.display()));
+                Err(e) => crate::core::diag::diag(format!("[subtitle] 下载失败: {e}")),
             }
-            Err(e) => crate::core::diag::diag(format!("[subtitle] 下载失败: {e}")),
+            PlayerMsg::Noop
         });
     }
 
@@ -2208,8 +4061,14 @@ impl PlayerWindow {
     /// 发弹幕弹窗开关：打开时暂停视频并记录原状态，关闭时若原先在播则恢复。
     /// 用户要求"点发弹幕先暂停"、"发送后弹幕飘过"——暂停保证输入的弹幕时间点
     /// 准确，恢复保证发完接着看。
-    fn set_danmaku_input_open(&mut self, open: bool) {
+    ///
+    /// `cx` 用于"恢复播放时内核还在 `Opening`"这条路径：与 `TogglePlay`/`maybe_open`
+    /// 同一套判据（[`play_dispatch`]）——有续播目标时不能排 `pending_play`（会从 0
+    /// 起跑、把续播 seek 推后），改记欠账交给就绪探测链。
+    fn set_danmaku_input_open(&mut self, open: bool, cx: &ComponentContext<Self>) {
         self.danmaku_input_open = open;
+        // `RefMut` 活着时不能调 `&mut self` 方法，欠账先落在局部量
+        let mut deferred: Option<f64> = None;
         if let Ok(mut guard) = self.player.try_borrow_mut()
             && let Some(p) = guard.as_mut()
         {
@@ -2221,9 +4080,20 @@ impl PlayerWindow {
             } else {
                 let was = self.danmaku_was_playing.get();
                 if was && !p.is_playing() {
-                    p.play();
+                    let saved = self.resume_pos.get();
+                    if play_dispatch(p.state(), saved) == PlayDispatch::DeferUntilReady {
+                        deferred = Some(saved);
+                    } else {
+                        p.play();
+                    }
                 }
             }
+        }
+        if let Some(saved) = deferred {
+            if saved > 1.0 {
+                self.resume_pos.set(0.0);
+            }
+            self.defer_play_until_ready(saved, cx);
         }
     }
 
@@ -2263,7 +4133,7 @@ impl PlayerWindow {
         // 输入已清空 → 版本号 +1：下次渲染用新 key 重建一个空 TextBox（非受控
         // 输入框不重建就还显示上一次的文本）。打字期间该值不变，焦点/IME 稳定。
         self.danmaku_input_rev = self.danmaku_input_rev.wrapping_add(1);
-        self.set_danmaku_input_open(false);
+        self.set_danmaku_input_open(false, cx);
         self.danmaku_send_state = ReqState::loading();
         cx.spawn_background(move |_| {
             match crate::api::video::send_danmaku(&bvid, cid, &msg, progress_ms) {
@@ -2274,6 +4144,165 @@ impl PlayerWindow {
     }
 }
 // ===================== 组件方法：评论区 / 账号 / 控制条 / 采样 =====================
+
+/// 每秒速率（`fps_tick` 差分算得）：诊断面板要显示"现在还剩多少"而不是
+/// "从开播到现在一共多少"——累计计数在播放中根本不反映当前状况
+/// （`渲染帧` 累计值只能看出"一直在涨"，看不出此刻是 30fps 还是 120fps）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct DiagRates {
+    /// 解码帧率（每秒；= 内核解出的视频帧）
+    decode_fps: f64,
+    /// **真正上屏的视频帧率**（每秒；= `PresenterStats::presented_video_frames`
+    /// 的微分）：本秒换了多少个**不同的**视频帧，可与 `decode_fps` 并列比较。
+    ///
+    /// ⚠️ 它不是 [`Self::render_fps`]：`rendered_video_frames` 数的是"提交渲染
+    /// 的次数"，播放中包含没换帧的重复 present（30fps 素材在 120Hz 屏上 ≈120/s），
+    /// 把它当视频帧率会得到远高于解码帧率的假数字（Erika `PresenterStats` 的
+    /// 字段文档对此有明确警告）。
+    presented_fps: f64,
+    /// 合成提交帧率（每秒；= `PresenterStats::rendered_video_frames` 的微分，
+    /// `render_tick` 真的做了取样/合成/present 的次数）。**它跟随显示器合成
+    /// 帧率**，不代表视频的换帧速度。
+    render_fps: f64,
+    /// 本秒背压丢帧数
+    drop_delta: u64,
+    /// 本秒因空闲（未播放）跳过的 `render_tick` 数
+    skip_delta: u64,
+}
+
+/// 内核诊断快照（每秒一次，经 `PlayerMsg::SetDiagStats` 落状态）：内核计数 +
+/// 每秒速率。**只在诊断浮层开着时才送**——它的唯一消费者是 `diagnostic_panel`
+/// （网络快照另有 `SetDiagNet`，控制条缓存条要用，无条件送）。
+/// **每帧 `render_tick` 的耗时分解**（诊断浮窗「渲染细分」栏的来源）。
+///
+/// 为什么要有它（真机现象）：`[perf][CLIENT][1s]` 里 `tick(avg=11.32ms)` 只说明
+/// "UI 每帧在 Erika 的 `render_tick` 里花了 11ms"，**不说明花在哪**。同一个
+/// `presenter.rs::render_tick` 里依次跑：字幕泵 → **视频泵**（取解码帧 + 上传
+/// 渲染器）→ 音频泵 → 时钟同步 → **弹幕计划** → **`render_current_frame`**，
+/// 内核把这五段的 `Instant` 差值都记下来了（`PresenterRuntimeSnapshot`），
+/// 这里只是**原样搬到面板上**——不重算、不近似。
+///
+/// 配套的帧计数把"视频帧走了哪条导入路径"摊开：`零拷贝`/`硬解`都是 GPU
+/// 纹理直通，`CPU回退`涨说明每帧在做 CPU→GPU 拷贝（每帧十几毫秒的典型来源）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct TickBreakdown {
+    /// 整个 `render_tick`（≈ 日志里的 `tick_avg`）。
+    tick: Duration,
+    /// `pump_video`：从解码器取帧 + `renderer.upload_player_frame`。
+    pump_video: Duration,
+    /// 弹幕计划/字形刷新（`refresh_stale_danmaku_plan` + 运动采样）。
+    danmaku: Duration,
+    /// `renderer.render_current_frame` 的 **CPU 侧**耗时（提交到 GPU 为止）。
+    render: Duration,
+    /// 渲染器自记的 **GPU 时间**。与 `render` 对照即可分清"CPU 提交慢"还是
+    /// "GPU 真慢"（两者量级差不多的场景才需要继续细看）。
+    gpu: Duration,
+    /// 累计上屏过的**零拷贝**视频帧（GPU 纹理直通，无 CPU 拷贝）。
+    zero_copy_frames: u64,
+    /// 累计硬件解码帧数。
+    hardware_frames: u64,
+    /// 累计 CPU 回退导入帧数：**它涨 = 每帧在做 CPU→GPU 拷贝**。
+    cpu_fallback_frames: u64,
+    /// **视频帧交接栅栏**（Erika `wait_for_gpu`）的等待时长。
+    ///
+    /// 这是本面板**最重要的一格**，也是"拖动/缩放窗口不跟手、120Hz 拉不满"的
+    /// 直接来源：该栅栏跑在宿主的 UI 渲染回调线程上（与 `WM_MOVING`/`WM_SIZING`
+    /// 同一个线程），每个上屏视频帧调用一次。
+    ///
+    /// 历史缺陷：Erika 在该栅栏里用 `std::thread::sleep(1ms)` 轮询 GPU 完成，
+    /// 而 Windows 默认系统时钟粒度是 **15.625ms**（进程未调 `timeBeginPeriod`），
+    /// 于是"睡 1ms"实际睡满一个完整时钟中断周期 → **每个视频帧白等 ≈15.5ms**。
+    /// 已改为阻塞式 `GetData`（由 GPU 中断唤醒）。
+    ///
+    /// **判读**：正常应 <1ms。若看到它回到 10ms+ 量级，说明栅栏重新成为瓶颈。
+    wait_gpu: Duration,
+    /// `Present1` 提交耗时。修复后应为**亚毫秒** —— 它用的是
+    /// `DXGI_PRESENT_DO_NOT_WAIT`，本就是非阻塞设计。
+    present: Duration,
+    /// 字幕/HUD 平面准备耗时。
+    overlay_prepare: Duration,
+    /// 弹幕字形图集查找/光栅化 + 顶点构建耗时（CJK 新字形未命中图集时会变慢）。
+    danmaku_prepare: Duration,
+    /// 视频绘制提交耗时。
+    draw_video: Duration,
+    /// 叠加层（字幕 + 弹幕）绘制提交耗时。
+    draw_overlay: Duration,
+    /// `Present1` 真正提交进 DXGI 队列的累计次数。
+    present_submitted: u64,
+    /// `Present1` 因 `DXGI_ERROR_WAS_STILL_DRAWING` 被丢弃的累计次数。
+    ///
+    /// **它增长是好事**：说明队列满时 present 选择了**丢弃**而不是等待，
+    /// UI 线程因此还能服务窗口消息。若它不涨而 `present` 耗时却很高，
+    /// 那才是"present 在同步等 vsync"。
+    present_dropped: u64,
+    /// 栅栏累计调用次数（≈ 上屏视频帧数）。
+    wait_gpu_calls: u64,
+    /// 其中等待 >2ms 的次数。稳态播放应**恒为 0**；持续增长即回归信号。
+    slow_wait_gpu: u64,
+    // ===== present 的真实分布（为什么不能只看单点）=====
+    //
+    // `present` 字段是**最后一次**调用的耗时，一秒只留一个采样。真机 498 秒
+    // 摊开后是 p50=0.41ms、p90=1.11ms、p99=14.55ms —— 单点既可能报 0.32ms
+    // （看着很好）也可能报 1.88ms（看着很糟），**都不代表这一秒的真实水平**。
+    // 下面这组分位数才能回答"present 到底稳不稳"。
+    /// `Present1` 累计调用次数（均值 = [`Self::present_total`] ÷ 本值）。
+    present_calls: u64,
+    /// `Present1` 累计耗时。
+    present_total: Duration,
+    /// 单次 `Present1` 最长耗时。
+    present_max: Duration,
+    /// `Present1` 耗时超过 1ms 的次数。
+    present_over_1ms: u64,
+    /// `Present1` 耗时超过 8ms（120Hz 下一帧预算）的次数 —— **"在等合成器
+    /// 一帧"的指纹**。它持续增长时，优化我们自己的计算没有意义。
+    present_over_8ms: u64,
+    /// `GetFrameStatistics` 是否可用。**false 时下面三个读数保持上次值**，
+    /// 不能当 0 判读。
+    frame_stats_available: bool,
+    /// 显示器 vblank 速率，**毫赫兹**（120000 = 120.000Hz）。
+    ///
+    /// 这是"面板现在跑在几 Hz"的直接读数。掉帧时它掉到 60000 附近 = 面板/系统
+    /// 真的切到了 60Hz；若仍接近 120000 而每 vblank 提交≈500‰，则是合成器在
+    /// 我们这条链上按 60Hz 消费。
+    display_refresh_hz_milli: u32,
+    /// 每个 vblank 提交了几帧，千分之一（1000 = 1.000 帧/vblank）。
+    presents_per_refresh_milli: u32,
+    /// 每个 vblank 真正上屏了几帧，千分之一。
+    shown_frames_per_refresh_milli: u32,
+    /// 叠加层平面**真正执行** `UpdateSubresource` 的累计次数。
+    overlay_plane_uploads: u64,
+    /// 上传的叠加层平面总字节数。
+    overlay_plane_upload_bytes: u64,
+    /// 因内容与上次**逐字节相同**而跳过上传的累计次数。
+    ///
+    /// 静态字幕期间它应当持续增长而 `overlay_plane_uploads` 基本不动；字幕换句
+    /// 时上传次数跳一次。这是"跳过"真的生效了的直接证据。
+    overlay_plane_upload_skips: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct DiagSnapshot {
+    stats: erika::presenter::PresenterStats,
+    rates: DiagRates,
+    /// 每帧 `render_tick` 的耗时分解（见 [`TickBreakdown`]）。
+    tick_breakdown: TickBreakdown,
+    /// 音频输出**下溢（欠载）帧数**（累计；来自
+    /// `PresenterRuntimeSnapshot::audio_output_underflow_frames`，与每秒日志行的
+    /// "音频下溢累计"是同一个数）。
+    ///
+    /// **与 `stats.audio_failures` 不是一回事**：那个数的是输出操作
+    /// （`pause` / `configure` / `push` / `start` / `stop`）返回 `Err` 的次数，
+    /// 与"供不上数据"无关。曾把 `audio_failures` 当"音频欠载"显示——名字与真实
+    /// 语义不符，所以拆成两行、各用各的来源。
+    audio_underflow_frames: u64,
+    /// 内核最近一次弹幕准备的结果（含被屏蔽条数按原因分类的计数）。
+    ///
+    /// `DanmakuPreparedStats` 是 `Copy` 的值类型，所以能塞进这个 `Copy` 快照；
+    /// 诊断浮窗在渲染期读它、调 `filter_summary()` 拼那一行文字。
+    danmaku_prepared: erika::danmaku::DanmakuPreparedStats,
+    /// 编译失败的屏蔽规则条数（0 = 全部规则都生效）。
+    danmaku_rule_errors: usize,
+}
 
 impl PlayerWindow {
     // ── 主评论列表（游标式拉取；首页替换、后续追加） ──
@@ -2307,8 +4336,14 @@ impl PlayerWindow {
         // 代际快照（bvid + 排序 + 本次请求序号三者的等价物）：每次发请求取一个
         // 新代际，响应回来先比代际、不一致整条丢弃。旧实现只比 bvid——切排序时
         // 旧排序那一页仍然满足"bvid 相同"，会被当成**合法追加**塞进刚被替换的
-        // 新排序列表：同一批 rpid 出现两次 → keyed 列表 key 重复 → 运行期
-        // `DuplicateKey` 会让 UI 线程退出（不是"丢一帧"那么轻）。
+        // 新排序列表：同一批 rpid 出现两次 → keyed 列表 key 重复。
+        //
+        // ⚠️ key 重复在 reactor 里是**致命**的，不是"这一条不显示"：
+        //   · **声明期**（同一次声明里出现重复 key）→ reactor 拒绝整棵声明，
+        //     并 shutdown 该窗口的 pump；
+        //   · **运行期**（diff 之后才发现的重复）→ 走 `app/mod.rs` 的兜底
+        //     `exit_ui_thread()` —— **UI 线程直接退出**（主窗口就是整个应用退出）。
+        // 所以下面必须做数据侧去重，不能指望"渲染时自然消失"。
         // 局部名避开 `gen`（Rust 2024 的保留关键字，标识符位置直接报错）。
         let epoch = self.comments_gen.clone();
         let page_epoch = epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -2331,8 +4366,9 @@ impl PlayerWindow {
                     // clone Arc——省掉播放中每 500ms 一次的全量深拷贝。
                     let mut slot = comments.lock().unwrap();
                     // 按 rpid 去重（保留首次出现）：分页并发/重试会把同一批评论
-                    // 追加两遍，keyed 列表 key 重复 → DuplicateKey 直接让 UI 线程
-                    // 退出。首页也走同一套（服务端偶发页内重复同样致命）。
+                    // 追加两遍，keyed 列表 key 重复。key 重复是**致命**的（声明期
+                    // 拒绝整棵声明 + shutdown 窗口 pump；运行期 `exit_ui_thread()`
+                    // 直接退出 UI 线程），首页也走同一套（服务端偶发页内重复同样致命）。
                     let mut seen: HashSet<i64> = if is_first_page {
                         HashSet::with_capacity(page.items.len())
                     } else {
@@ -2359,7 +4395,7 @@ impl PlayerWindow {
                     PlayerMsg::CommentPageDone(Ok(()))
                 }
                 Err(e) => {
-                    eprintln!("[comment] list aid={aid} hot={hot} 失败: {e}");
+                    crate::core::diag::diag(format!("[comment] list aid={aid} hot={hot} 失败: {e}"));
                     *error.lock().unwrap() = Some(e.clone());
                     PlayerMsg::CommentPageDone(Err(e))
                 }
@@ -2469,9 +4505,9 @@ impl PlayerWindow {
                     PlayerMsg::ReplyPageDone(Ok(()))
                 }
                 Err(e) => {
-                    eprintln!(
+                    crate::core::diag::diag(format!(
                         "[comment] replies_page aid={aid} root={root_rpid} page={page} 失败: {e}"
-                    );
+                    ));
                     PlayerMsg::ReplyPageDone(Err(e))
                 }
             }
@@ -2511,66 +4547,105 @@ impl PlayerWindow {
         self.dispatch_comment_send(cx);
     }
 
-    /// 评论/回复真实接口 + 发送后风控双遍延迟检测线程。
+    /// 评论/回复真实接口 + 发送后风控双遍延迟检测。
     fn dispatch_comment_send(&mut self, cx: &ComponentContext<Self>) {
+        // **先确认 detail 就绪，再 take pending**。
+        //
+        // 旧实现顺序反了：`pending_comment.take()` 之后才查 detail，detail
+        // 未就绪就直接 return —— 用户刚敲的评论内容**被静默丢弃**，而按钮状态
+        // 还停在 Idle（`comment_send_state` 没进 loading），用户看到的是
+        // "点了发送没反应"，内容也找不回来。现在未就绪时**不消费** pending，
+        // 并给出可见的失败反馈。
+        // **只取需要的两个字段**：`VideoDetailModel` 含 `related`（20~40 项、
+        // 每项多个 String）/`pages`/`desc` 等大字段，整模型 clone 在这个"每次
+        // 发评论都会走"的路径上是上百次无谓堆分配。这里只用 aid 与 title。
+        let Some((aid, video_title)) = self
+            .detail
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| (d.aid, d.title.clone()))
+        else {
+            self.comment_send_state =
+                ReqState::Error("视频信息尚未加载完成，请稍后再发送".to_string());
+            crate::core::diag::diag("[comment] detail 未就绪，发送已取消（内容保留，可重试）");
+            return;
+        };
         let Some((msg, root, parent, _name)) = self.pending_comment.lock().unwrap().take() else {
             return;
         };
-        let Some(d) = self.detail.lock().unwrap().clone() else {
-            return;
-        };
-        let aid = d.aid;
-        let video_title = d.title.clone();
         self.comment_send_state = ReqState::loading();
         let sent_arc = self.sent_rpid.clone();
-        cx.spawn_background(move |_| {
-            match crate::api::comment::add(aid, &msg, root, parent) {
-                Ok(rpid) => {
-                    // 风控检测用：把 add 的 rpid 存入共享槽
-                    *sent_arc.lock().unwrap() = Some((rpid, msg.clone(), root));
-                    // **发送后风控双遍延迟检测**（PiliPlus biliSendCommAntifraud
-                    // 同款）：15s 首检（初步放行）+ 10min 复检（AI 审核长延迟），
-                    // 结果走 Windows 系统通知。独立线程不占 UI。
-                    let sent_arc2 = sent_arc.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_secs(15));
-                        let sent = sent_arc2.lock().unwrap().clone();
-                        let Some((rpid, msg, root)) = sent else {
-                            return; // 发送失败，无需检测
-                        };
-                        let run_check = |round: &str, notify_always: bool| {
-                            let result =
-                                crate::api::comment::check_comment(aid, rpid, &msg, root);
-                            let (ok, body) = match result {
-                                Ok(text) => (true, text),
-                                Err(text) => (false, text),
-                            };
-                            crate::core::diag::diag(format!(
-                                "[comment-check] {round} aid={aid} rpid={rpid} ok={ok} {body}"
-                            ));
-                            // 通知策略：首检必通知；复检只在异常时通知（正常静默）。
-                            // 结论落诊断日志：reactor 未导出系统通知 API（全仓库
-                            // grep 无 `send_app_notification` 之类条目），此处只写
-                            // `crate::diag`，不弹系统通知。
-                            if notify_always || !ok {
-                                let shown = match video_title.chars().count() {
-                                    n if n > 24 => format!(
-                                        "{}…",
-                                        video_title.chars().take(24).collect::<String>()
-                                    ),
-                                    _ => video_title.clone(),
-                                };
-                                crate::core::diag::diag(format!("[comment-notify] 评论检查（{round}）· {shown} → {body}"));
-                            }
-                        };
-                        run_check("15秒", true);
-                        std::thread::sleep(Duration::from_secs(600));
-                        run_check("10分钟", false);
-                    });
-                    PlayerMsg::CommentSendDone(Ok(()))
+        // 清掉上一轮的 rpid：风控复检任务靠这个槽判断"本次发送是否成功"，
+        // 残留的旧 rpid 会让它在本次发送失败时去检**上一条评论**。
+        *self.sent_rpid.lock().unwrap() = None;
+        // ── 风控复检任务 ──
+        //
+        // **与发送任务同作用域**（`cx.spawn_background`）：窗口关闭 → 作用域退休
+        // → token 置位 → 分段 sleep 立即返回，不再继续发 `check_comment` 请求。
+        // 旧实现用裸 `std::thread::spawn` + 一次 10 分钟 `sleep`：关窗后线程
+        // 仍存活 ≥10 分钟，还会继续打 B 站接口（实测风控场景下等于继续踩风控）。
+        let ck_sent = self.sent_rpid.clone();
+        let ck_title = video_title.clone();
+        cx.spawn_background(move |token| {
+            // 等发送任务把 rpid 写进共享槽（最多 30s）。
+            let mut waited = Duration::ZERO;
+            let sent = loop {
+                if let Some(sent) = ck_sent.lock().unwrap().clone() {
+                    break Some(sent);
                 }
-                Err(e) => PlayerMsg::CommentSendDone(Err(e)),
+                if token.is_cancelled() || waited >= Duration::from_secs(30) {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                waited += Duration::from_millis(250);
+            };
+            let Some((rpid, msg, root)) = sent else {
+                return PlayerMsg::Noop; // 发送失败/超时，无需检测
+            };
+            let run_check = |round: &str, notify_always: bool| {
+                let result = crate::api::comment::check_comment(aid, rpid, &msg, root);
+                let (ok, body) = match result {
+                    Ok(text) => (true, text),
+                    Err(text) => (false, text),
+                };
+                crate::core::diag::diag(format!(
+                    "[comment-check] {round} aid={aid} rpid={rpid} ok={ok} {body}"
+                ));
+                // 通知策略：首检必通知；复检只在异常时通知（正常静默）。
+                // 结论落诊断日志：reactor 未导出系统通知 API（全仓库
+                // grep 无 `send_app_notification` 之类条目），此处只写
+                // `crate::core::diag`，不弹系统通知。
+                if notify_always || !ok {
+                    let shown = match ck_title.chars().count() {
+                        n if n > 24 => format!("{}…", ck_title.chars().take(24).collect::<String>()),
+                        _ => ck_title.clone(),
+                    };
+                    crate::core::diag::diag(format!(
+                        "[comment-notify] 评论检查（{round}）· {shown} → {body}"
+                    ));
+                }
+            };
+            // **发送后风控双遍延迟检测**（PiliPlus biliSendCommAntifraud 同款）：
+            // 15s 首检（初步放行）+ 10min 复检（AI 审核长延迟）。
+            if sleep_or_cancelled(Duration::from_secs(15), &token) {
+                return PlayerMsg::Noop;
             }
+            run_check("15秒", true);
+            if sleep_or_cancelled(Duration::from_secs(600), &token) {
+                return PlayerMsg::Noop;
+            }
+            run_check("10分钟", false);
+            PlayerMsg::Noop
+        });
+        // ── 发送任务 ──
+        cx.spawn_background(move |_| match crate::api::comment::add(aid, &msg, root, parent) {
+            Ok(rpid) => {
+                // 风控检测用：把 add 的 rpid 存入共享槽
+                *sent_arc.lock().unwrap() = Some((rpid, msg.clone(), root));
+                PlayerMsg::CommentSendDone(Ok(()))
+            }
+            Err(e) => PlayerMsg::CommentSendDone(Err(e)),
         });
     }
 
@@ -2624,16 +4699,25 @@ impl PlayerWindow {
                 PlayAction::Coin => crate::api::video::coin_video(&bvid),
             };
             match result {
-                Ok(()) => PlayerMsg::ActionDone(Ok(action)),
+                Ok(()) => PlayerMsg::ActionDone(bvid, Ok(action)),
                 Err(e) => {
                     crate::core::diag::diag(format!("[action] {action:?} 失败: {e}"));
-                    PlayerMsg::ActionDone(Err(e))
+                    PlayerMsg::ActionDone(bvid, Err(e))
                 }
             }
         });
     }
 
-    fn on_action_done(&mut self, result: Res<PlayAction>) {
+    fn on_action_done(&mut self, bvid: &str, result: Res<PlayAction>) {
+        // **陈旧响应丢弃**：切视频后旧响应不能把"上一个视频点过赞"写到新视频上
+        //（`has_like` / `d.like` 都会错位）。同 detail/danmaku 的陈旧防护口径。
+        if self.bvid != bvid {
+            crate::core::diag::diag(format!(
+                "[action] 丢弃陈旧响应 bvid={bvid}（当前 {}）",
+                self.bvid
+            ));
+            return;
+        }
         match result {
             Ok(act) => {
                 // 点赞/投币成功 → 本地更新状态与计数（服务器已生效）
@@ -2641,16 +4725,16 @@ impl PlayerWindow {
                     PlayAction::Like => {
                         let new_like = !self.has_like;
                         self.has_like = new_like;
-                        if let Some(d) = self.detail.lock().unwrap().as_mut() {
+                        self.update_detail(|d| {
                             d.like =
                                 (d.like as i64 + if new_like { 1 } else { -1 }).max(0) as u64;
-                        }
+                        });
                     }
                     PlayAction::Coin => {
                         self.has_coin = true;
-                        if let Some(d) = self.detail.lock().unwrap().as_mut() {
+                        self.update_detail(|d| {
                             d.coin = d.coin.saturating_add(1);
-                        }
+                        });
                     }
                 }
                 self.action_state = ReqState::Success(act);
@@ -2659,7 +4743,15 @@ impl PlayerWindow {
         }
     }
 
-    fn on_relation_done(&mut self, result: Res<(bool, bool, bool)>) {
+    fn on_relation_done(&mut self, bvid: &str, result: Res<(bool, bool, bool)>) {
+        // 陈旧响应丢弃（同 `on_action_done`）
+        if self.bvid != bvid {
+            crate::core::diag::diag(format!(
+                "[relation] 丢弃陈旧响应 bvid={bvid}（当前 {}）",
+                self.bvid
+            ));
+            return;
+        }
         match result {
             Ok((like, coin, favorite)) => {
                 self.has_like = like;
@@ -2672,7 +4764,13 @@ impl PlayerWindow {
     }
 
     /// 分享（本地操作，无需登录）：复制链接 / 精确分享 / 浏览器打开。
-    fn run_share_action(&self, act: ShareAction) -> String {
+    ///
+    /// **真正的执行放在 `cx.spawn_background`**：`copy_to_clipboard` 走
+    /// `Command::output()` **同步等待** PowerShell 进程，冷启动实测 1~2 秒
+    /// （旧注释写的"约 200ms，可接受"是错的）——在 UI 线程上执行就是点一下
+    /// 「复制链接」整窗卡死无响应（消息泵被堵住，控制条/关闭按钮全不响应）。
+    /// UI 线程只做"取详情快照 + 拼文本"（都是很轻的活），进程调用全部进后台。
+    fn run_share_action(&self, act: ShareAction, cx: &ComponentContext<Self>) {
         let snapshot = self
             .detail
             .lock()
@@ -2680,28 +4778,34 @@ impl PlayerWindow {
             .as_ref()
             .map(|d| (d.bvid.clone(), d.title.clone(), d.up_name.clone()));
         let Some((bvid, title, up_name)) = snapshot else {
-            return "视频信息未就绪".to_string();
+            // 详情未就绪：给可见反馈（旧实现也返回这句，这里改为直接落状态）
+            let _ = cx
+                .sender()
+                .send(PlayerMsg::SetShareFeedback(Some("视频信息未就绪".to_string())));
+            return;
         };
         let link = format!("https://www.bilibili.com/video/{bvid}");
         let pos = self.play_state.position;
-        let fb: Res<()> = match act {
-            ShareAction::CopyLink => copy_to_clipboard(&link),
+        let text = match act {
+            ShareAction::CopyLink | ShareAction::OpenBrowser => link,
             // 精确分享：带当前播放时间（PiliPlus 同款 ?t= 秒）
-            ShareAction::CopyPrecise => {
-                copy_to_clipboard(&format!("{}?t={}", link, pos.max(0.0) as u64))
-            }
-            ShareAction::CopyText => {
-                copy_to_clipboard(&format!("{title} UP主: {up_name} - {link}"))
-            }
-            ShareAction::OpenBrowser => open_browser(&link),
+            ShareAction::CopyPrecise => format!("{}?t={}", link, pos.max(0.0) as u64),
+            ShareAction::CopyText => format!("{title} UP主: {up_name} - {link}"),
         };
-        match fb {
-            Ok(()) => match act {
-                ShareAction::OpenBrowser => "已在默认浏览器打开".to_string(),
-                _ => "已复制到剪贴板".to_string(),
-            },
-            Err(e) => format!("操作失败: {e}"),
-        }
+        cx.spawn_background(move |_| {
+            let fb: Res<()> = match act {
+                ShareAction::OpenBrowser => open_browser(&text),
+                _ => copy_to_clipboard(&text),
+            };
+            let msg = match fb {
+                Ok(()) => match act {
+                    ShareAction::OpenBrowser => "已在默认浏览器打开".to_string(),
+                    _ => "已复制到剪贴板".to_string(),
+                },
+                Err(e) => format!("操作失败: {e}"),
+            };
+            PlayerMsg::SetShareFeedback(Some(msg))
+        });
     }
 
     fn request_follow(&mut self, cx: &ComponentContext<Self>) {
@@ -2715,12 +4819,17 @@ impl PlayerWindow {
         let target = !self.followed;
         self.follow_state = ReqState::loading();
         cx.spawn_background(move |_| match crate::api::video::follow_up(fid, target) {
-            Ok(()) => PlayerMsg::FollowDone(Ok(())),
-            Err(e) => PlayerMsg::FollowDone(Err(e)),
+            Ok(()) => PlayerMsg::FollowDone(fid, Ok(())),
+            Err(e) => PlayerMsg::FollowDone(fid, Err(e)),
         });
     }
 
-    fn on_follow_query_done(&mut self, result: Res<bool>) {
+    fn on_follow_query_done(&mut self, fid: u64, result: Res<bool>) {
+        // 陈旧响应丢弃：切视频后旧 UP 主的关注状态不能写到新 UP 主上
+        if self.detail.lock().unwrap().as_ref().map(|d| d.up_mid) != Some(fid) {
+            crate::core::diag::diag(format!("[follow] 丢弃陈旧关注查询响应 fid={fid}"));
+            return;
+        }
         match result {
             Ok(v) => {
                 self.followed = v;
@@ -2730,7 +4839,12 @@ impl PlayerWindow {
         }
     }
 
-    fn on_follow_done(&mut self, result: Res<()>) {
+    fn on_follow_done(&mut self, fid: u64, result: Res<()>) {
+        // 陈旧响应丢弃（同上）：否则会把新视频的"关注"按钮状态直接反转错。
+        if self.detail.lock().unwrap().as_ref().map(|d| d.up_mid) != Some(fid) {
+            crate::core::diag::diag(format!("[follow] 丢弃陈旧关注响应 fid={fid}"));
+            return;
+        }
         match result {
             Ok(()) => {
                 // 服务器已生效 → 本地反转
@@ -2741,10 +4855,9 @@ impl PlayerWindow {
         }
     }
 
-    /// 点击"⭐ 收藏"→ 面板展开（首次自动加载收藏夹）；与分享面板互斥。
+    /// 点击"⭐ 收藏"→ 面板展开（首次自动加载收藏夹）。
     fn toggle_fav(&mut self, cx: &ComponentContext<Self>) {
         self.fav_open = !self.fav_open;
-        self.share_open = false;
         self.fav_load_req = self.fav_load_req.wrapping_add(1);
         self.load_fav_folders(cx);
     }
@@ -2763,7 +4876,7 @@ impl PlayerWindow {
                     PlayerMsg::FavLoaded(Ok(Vec::new()))
                 }
                 Err(e) => {
-                    eprintln!("[fav] 收藏夹加载失败: {e}");
+                    crate::core::diag::diag(format!("[fav] 收藏夹加载失败: {e}"));
                     PlayerMsg::FavLoaded(Err(e))
                 }
             }
@@ -2782,22 +4895,28 @@ impl PlayerWindow {
         self.fav_add_state = ReqState::loading();
         cx.spawn_background(move |_| {
             match crate::api::video::favorite_video(aid, media_id) {
-                Ok(()) => PlayerMsg::FavAddDone(Ok(())),
-                Err(e) => PlayerMsg::FavAddDone(Err(e)),
+                Ok(()) => PlayerMsg::FavAddDone(aid, Ok(())),
+                Err(e) => PlayerMsg::FavAddDone(aid, Err(e)),
             }
         });
     }
 
-    fn on_fav_add_done(&mut self, result: Res<()>) {
+    fn on_fav_add_done(&mut self, aid: u64, result: Res<()>) {
         self.fav_add_state = req_state(result);
         if !self.fav_add_state.is_success() {
             return;
         }
+        // **陈旧响应丢弃**：网络往返期间用户可能已经切到别的视频，此时把星标
+        // 点实、把计数 +1 会写到**新视频**头上（`has_fav` / `d.favorite` 一起错）。
+        if self.detail.lock().unwrap().as_ref().map(|d| d.aid) != Some(aid) {
+            crate::core::diag::diag(format!("[fav] 丢弃陈旧收藏响应 aid={aid}"));
+            return;
+        }
         // 收藏成功后星标实心、计数+1
         self.has_fav = true;
-        if let Some(d) = self.detail.lock().unwrap().as_mut() {
+        self.update_detail(|d| {
             d.favorite = d.favorite.saturating_add(1);
-        }
+        });
     }
 
     // ── 控制条 / 采样 ──
@@ -2807,15 +4926,15 @@ impl PlayerWindow {
     /// showControlDuration=3s 行为——鼠标停下控制条就消失，再动又出现。
     fn controls_tick(&mut self) {
         // 两个时钟各管一段，**不能混用**：
-        // - 交互锚点（CONTROLS_LAST_ACTIVE_AT）走单调钟——间隔测量必须免疫
+        // - 交互锚点（`controls_last_active_at`）走单调钟——间隔测量必须免疫
         //   墙钟回拨（回拨会让差值饱和成 0 → 判定"刚交互过"→ 永不自动隐藏）；
-        // - LAST_VALUE_AT 由 Slider 回调以**墙钟**写入（见 on_value_changed），
+        // - `last_value_at` 由 Slider 回调以**墙钟**写入（见 on_value_changed），
         //   比它必须同用墙钟。
         let now = policy_now_ms();
-        let last = CONTROLS_LAST_ACTIVE_AT.load(Ordering::Relaxed);
-        // 拖进度条中不自动隐藏（PiliPlus isSeeking 保护）。LAST_VALUE_AT 仅
+        let last = self.controls_last_active_at.get();
+        // 拖进度条中不自动隐藏（PiliPlus isSeeking 保护）。`last_value_at` 仅
         // 用户真实拖拽刷新（轮询程序刷新的 ValueChanged 被时间戳过滤掉）
-        let dragging = now_ms().saturating_sub(LAST_VALUE_AT.load(Ordering::Relaxed)) < 1200;
+        let dragging = now_ms().saturating_sub(self.last_value_at.get()) < 1200;
         if now.saturating_sub(last) < 3000 || dragging {
             return; // 期间有交互或在拖 → 下个周期再查
         }
@@ -2823,96 +4942,333 @@ impl PlayerWindow {
             "[controls] auto-hide idle={}ms",
             now.saturating_sub(last)
         ));
-        self.controls_visible = false;
+        self.set_controls_visible(false);
+    }
+
+    /// 统一写控制条可见性（**必须成对写镜像 `controls_visible_cell`**）。
+    ///
+    /// 镜像的唯一读者是指针移动回调（见 `controls_visible_cell` 注释）：它靠
+    /// 镜像决定"要不要排队一条消息把控制条唤出来"。漏写就会要么叫不醒
+    /// （镜像停在 true 而实际已隐藏）、要么每帧白唤（镜像停在 false）。
+    fn set_controls_visible(&mut self, visible: bool) {
+        self.controls_visible = visible;
+        self.controls_visible_cell.set(visible);
     }
 
     /// 每秒刷新 FPS 面板 + 流诊断数据（原 1s DispatcherTimer 闭包）。
-    fn fps_tick(&mut self) -> (NetworkDiag, erika::presenter::PresenterStats) {
-        static LAST_FRAMES: AtomicU64 = AtomicU64::new(0);
-        static LAST_RENDERED: AtomicU64 = AtomicU64::new(0);
-        static LAST_DECODED: AtomicU64 = AtomicU64::new(0);
-        static LAST_DROPS: AtomicU64 = AtomicU64::new(0);
-        static LAST_DL_V: AtomicU64 = AtomicU64::new(0);
-        static LAST_DL_A: AtomicU64 = AtomicU64::new(0);
-        static LAST_DL_AT: AtomicU64 = AtomicU64::new(0);
-        let frames = UI_FRAMES.load(Ordering::Relaxed);
-        let ui_fps = frames.saturating_sub(LAST_FRAMES.swap(frames, Ordering::Relaxed));
-        let tick_ms = TICK_US.load(Ordering::Relaxed) as f64 / 1000.0;
+    /// 返回（网络快照, 内核快照）：网络那条**无条件**要落状态（控制条缓存条
+    /// 靠它），内核那条只在诊断浮层开着时才落（见调用点）。
+    fn fps_tick(&mut self) -> (NetworkDiag, DiagSnapshot) {
+        // 差分基线全部是**实例字段**（原为 7 个进程级 static）：两个窗口的
+        // `fps_tick` 在同一 UI 线程交替执行，进程级 static 会让 `swap` 互相偷走
+        // 基线 → 后跑的窗口算出 "视频 0 fps" / 网络速度 "0.00 MB/s"。
+        let frames = self.ui_frames.get();
+        let ui_fps = frames.saturating_sub(self.fps_last_frames.replace(frames));
+        let tick_ms = self.tick_us.get() as f64 / 1000.0;
         // 每帧 tick 耗时聚合取走（无条件取，空闲期计数清零，避免暂停后恢复时
         // avg/max 混入长时间窗的陈旧采样）
         let (tick_n, tick_avg, tick_max) = crate::core::diag::take_ticks();
-        // 播放渲染帧率：rendered_video_frames 微分
+        // **真正上屏的视频帧率**：`presented_video_frames` 微分（本秒换了多少个
+        // 不同的视频帧）。**不要退回 `rendered_video_frames`**：那是"提交渲染的
+        // 次数"，播放中包含没换帧的重复 present → 30fps 素材在 120Hz 屏上会显示
+        // ~120fps 的假数字（Erika `PresenterStats::presented_video_frames` 的字段
+        // 文档明确警告过）。合成提交速率另算进 `rates.render_fps`，两者并列显示。
         let mut video_fps = 0.0f64;
+        let mut rates = DiagRates {
+            skip_delta: 0,
+            ..Default::default()
+        };
         let mut stats = erika::presenter::PresenterStats::default();
         let mut net = NetworkDiag::default();
+        // 内核快照（每秒一次、结构体拷贝 <1KB）：**无条件取**，不挂在下面
+        // "有活动播放"的条件块里——诊断浮窗需要的是"这一刻的真值"，缺采样会让
+        // 「音频欠载」「屏蔽命中」「规则错误」显示成陈旧值或 0（0 会被读成
+        // "没有下溢/没有屏蔽"，与"没采样"是两回事）。
+        let mut audio_underflow_frames = 0u64;
+        // 内核弹幕准备结果（取自上面那次 `runtime_snapshot()`，与音频欠载同源），
+        // 随 `DiagSnapshot` 一起交出去——诊断浮窗的「弹幕」栏要用。
+        let mut danmaku_prepared = erika::danmaku::DanmakuPreparedStats::default();
+        let mut danmaku_rule_errors = 0usize;
+        // 每帧 render_tick 的耗时分解（同一次 `runtime_snapshot()` 取走）。
+        let mut tick_bd = TickBreakdown::default();
         // try_borrow 同渲染回调：与其他回调的 borrow_mut 撞车时跳过本轮
         //（下轮 timer 再采样），不能 panic abort。
         if let Ok(g) = self.player.try_borrow()
             && let Some(p) = g.as_ref()
         {
             stats = p.stats();
-            video_fps = stats.rendered_video_frames.saturating_sub(LAST_RENDERED.swap(
-                stats.rendered_video_frames,
-                Ordering::Relaxed,
-            )) as f64;
+            // 两条基线都**无条件推进**：本秒没进"有活动"分支时也要保持基线新鲜，
+            // 否则下次进入时会跨越多秒、差分出远高于真实值的速率。
+            video_fps = stats
+                .presented_video_frames
+                .saturating_sub(self.fps_last_presented.replace(stats.presented_video_frames))
+                as f64;
+            let render_fps = stats
+                .rendered_video_frames
+                .saturating_sub(self.fps_last_rendered.replace(stats.rendered_video_frames))
+                as f64;
+            let snap = p.runtime_snapshot();
+            audio_underflow_frames = snap.audio_output_underflow_frames;
+            // 弹幕屏蔽的可见反馈：被屏蔽条数按原因分类 + 规则编译失败条数。
+            // 取的是**内核实际准备结果**，所以它反映的是"这一条规则在真数据上
+            // 真的拦掉了多少"，而不是配置里写了什么。
+            danmaku_prepared = snap.current_danmaku_prepared;
+            danmaku_rule_errors = snap.current_danmaku_rule_error_count;
+            // 渲染细分：内核记的同一次 tick 的分解，原样搬上面板（不重算）。
+            tick_bd = TickBreakdown {
+                tick: snap.last_tick_duration,
+                pump_video: snap.last_video_pump_duration,
+                danmaku: snap.last_danmaku_plan_duration,
+                render: snap.last_render_current_duration,
+                gpu: snap.renderer.last_gpu_duration,
+                zero_copy_frames: snap.renderer.zero_copy_video_frames,
+                hardware_frames: snap.renderer.hardware_video_frames,
+                cpu_fallback_frames: snap.renderer.cpu_video_frame_fallbacks,
+                // —— 根因指标（本次新增）——
+                wait_gpu: snap.renderer.last_wait_gpu_duration,
+                present: snap.renderer.last_present_duration,
+                overlay_prepare: snap.renderer.last_overlay_prepare_duration,
+                danmaku_prepare: snap.renderer.last_danmaku_prepare_duration,
+                draw_video: snap.renderer.last_draw_video_duration,
+                draw_overlay: snap.renderer.last_draw_overlay_duration,
+                present_submitted: snap.renderer.present_submitted,
+                present_dropped: snap.renderer.present_dropped,
+                wait_gpu_calls: snap.renderer.wait_gpu_calls,
+                slow_wait_gpu: snap.renderer.slow_wait_gpu_count,
+                // —— present 分布 / 合成器节拍 / 叠加上传（本次新增）——
+                present_calls: snap.renderer.present_calls,
+                present_total: snap.renderer.present_total,
+                present_max: snap.renderer.present_max,
+                present_over_1ms: snap.renderer.present_over_1ms,
+                present_over_8ms: snap.renderer.present_over_8ms,
+                frame_stats_available: snap.renderer.frame_stats_available,
+                display_refresh_hz_milli: snap.renderer.display_refresh_hz_milli,
+                presents_per_refresh_milli: snap.renderer.presents_per_refresh_milli,
+                shown_frames_per_refresh_milli: snap.renderer.shown_frames_per_refresh_milli,
+                overlay_plane_uploads: snap.renderer.overlay_plane_uploads,
+                overlay_plane_upload_bytes: snap.renderer.overlay_plane_upload_bytes,
+                overlay_plane_upload_skips: snap.renderer.overlay_plane_upload_skips,
+            };
+            // 空闲跳过的渲染 tick：暂停/未播放时"该跳的帧真的跳了"的直接证据
+            //（暂停前 n≈110/s，暂停后 n≈1/s 保活 + skip≈110/s）。
+            rates.skip_delta = p
+                .skipped_ticks()
+                .saturating_sub(self.fps_last_skipped.replace(p.skipped_ticks()));
             // 流诊断浮窗数据：网络/缓冲快照。**速度用字节差分自算**——Erika
             // est_bps 是源内 2s EMA，慢网下长时间贴底不动，观感"速度不可信"。
+            // 面板同时显示两者（差分=突发、est=2s 均值），见 `diagnostic_panel`。
+            //
+            // 差分的**实际粒度 = 宿主 1s 的 FPS 采样周期**（本函数由
+            // `PlayerMsg::Fps` 的 1s 自唤醒链驱动）。下面 `dt_s >= 0.3` 只是
+            // **下限守卫**（挡同秒内重复采样、避免 `dt_s` 为 0 时除零），并没有
+            // "0.3s 差分"这回事：1s 周期下它恒真、`dt_s` 恒 ≈1.0。
             let mut nd = p.network_diag();
             let now_ms_dl = now_ms();
-            let at = LAST_DL_AT.swap(now_ms_dl, Ordering::Relaxed);
+            let at = self.fps_last_dl_at.replace(now_ms_dl);
             let dt_s = now_ms_dl.saturating_sub(at) as f64 / 1000.0;
             if dt_s >= 0.3 {
                 let v_dl = nd.video.downloaded_bytes;
                 let a_dl = nd.audio.downloaded_bytes;
-                let pv = LAST_DL_V.swap(v_dl, Ordering::Relaxed);
-                let pa = LAST_DL_A.swap(a_dl, Ordering::Relaxed);
+                let pv = self.fps_last_dl_v.replace(v_dl);
+                let pa = self.fps_last_dl_a.replace(a_dl);
                 nd.video.download_speed_bps = v_dl.saturating_sub(pv) as f64 / dt_s;
                 nd.audio.download_speed_bps = a_dl.saturating_sub(pa) as f64 / dt_s;
+                // HTTP 请求速率（次/秒）：**同一次采样、同一个 `dt_s`** 的差分，
+                // 与上面的字节差分完全同口径（不再另立窗口——如"下载速度 ÷
+                // 每请求均值"那样混两个窗口）。
+                // `http_requests` 是 Erika 的**进程级单调**计数（含重试与断点
+                // 续传、换源不清零），故这里只需 saturating_sub 兜底任何计数
+                // 回退（进程重启后首帧）就绝不会算出负速率。
+                let v_req = nd.video.http_requests;
+                let a_req = nd.audio.http_requests;
+                let pvr = self.fps_last_req_v.replace(v_req);
+                let par = self.fps_last_req_a.replace(a_req);
+                nd.video.http_req_per_s = v_req.saturating_sub(pvr) as f64 / dt_s;
+                nd.audio.http_req_per_s = a_req.saturating_sub(par) as f64 / dt_s;
             }
             // —— 播放性能 1s 汇总（[perf][CLIENT][1s] 行，实时落盘 diag 日志）——
             // 有活动播放（渲染过帧或任一流未销毁）才输出，窗口空闲不打噪音。
             if stats.rendered_video_frames > 0 || nd.video.active || nd.audio.active {
-                let decode_fps = stats.decoded_video_frames.saturating_sub(LAST_DECODED.swap(
-                    stats.decoded_video_frames,
-                    Ordering::Relaxed,
-                )) as f64;
-                let drop_delta = stats.video_frame_backpressure_drops.saturating_sub(
-                    LAST_DROPS.swap(stats.video_frame_backpressure_drops, Ordering::Relaxed),
-                );
-                let snap = p.runtime_snapshot();
+                let drop_delta = stats
+                    .video_frame_backpressure_drops
+                    .saturating_sub(
+                        self.fps_last_drops
+                            .replace(stats.video_frame_backpressure_drops),
+                    );
+                rates.decode_fps = stats
+                    .decoded_video_frames
+                    .saturating_sub(self.fps_last_decoded.replace(stats.decoded_video_frames))
+                    as f64;
+                // 上屏 = 真的换了帧的次数（`video_fps`）；合成 = 提交渲染的次数
+                // （`render_fps`）。两个都不许互相冒充，见 `DiagRates` 字段文档。
+                rates.presented_fps = video_fps;
+                rates.render_fps = render_fps;
+                rates.drop_delta = drop_delta;
+                // `snap` 在上面（本块之外）已经取过一次：这里不重复调用
+                // `runtime_snapshot()`，它带出来的字段（音频下溢 / 弹幕准备 /
+                // 规则错误）在上面就已落好。
                 let mem = better_mimalloc_rs::ProcessInfo::get();
-                let v_cached = nd.video.cache_end.saturating_sub(nd.video.cache_start);
-                let a_cached = nd.audio.cache_end.saturating_sub(nd.audio.cache_start);
-                let v_pct = nd
-                    .video
-                    .content_length
-                    .map_or(0.0, |l| v_cached as f64 / l as f64 * 100.0);
-                let a_pct = nd
-                    .audio
-                    .content_length
-                    .map_or(0.0, |l| a_cached as f64 / l as f64 * 100.0);
+                // 缓冲口径（与面板一致）：**前沿** = cache_end（在文件中的绝对
+                // 位置，含整片预载桶 covered_until）；**窗** = 当前 demux 窗口
+                // 宽度（cache_end - cache_start）。旧写法只打"窗宽 / 总长"这个
+                // 比值并叫"缓冲 x%"，与面板/进度条的"前沿 %"不是一回事。
+                let v_front = nd.video.cache_end as f64 / 1048576.0;
+                let v_win = nd.video.cache_end.saturating_sub(nd.video.cache_start) as f64
+                    / 1048576.0;
+                let v_total = nd.video.content_length.unwrap_or(0) as f64 / 1048576.0;
+                let a_front = nd.audio.cache_end as f64 / 1048576.0;
+                let a_win = nd.audio.cache_end.saturating_sub(nd.audio.cache_start) as f64
+                    / 1048576.0;
+                let a_total = nd.audio.content_length.unwrap_or(0) as f64 / 1048576.0;
                 let pos = p.position();
                 let dur = p.duration().unwrap_or(0.0);
                 let state = p.state();
+                // HTTP 请求画像一并落盘（与浮窗那一行**同数据源**）：卡顿是
+                // **事后**报告的，"刚刚又卡了"能拿到的唯一凭据就是这行 1s 日志
+                // ——浮窗只有瞬时值，回看不到。有了它才能把"卡在哪一秒"与当时
+                // 的请求速率/每请求均值对齐（判定 CDN 限速 vs 流水线空转）。
+                let http_req_kb = if nd.video.http_requests > 0 {
+                    nd.video.http_request_bytes as f64 / nd.video.http_requests as f64 / 1024.0
+                } else {
+                    0.0
+                };
+                // **网络段不许把"不需要下载"显示成"没有速度"**：整片已缓冲完时
+                // `download_speed_bps` / `est_bps` 必然是 0，直接打
+                // `0KB/s(est 0)` 读起来像断网——而同一行旁边正写着
+                // `缓冲 v=前沿18.9/19MB`（真机事故现场）。
+                let v_net_label = if nd.video.whole_file_cached {
+                    "已完整缓冲".to_string()
+                } else {
+                    format!(
+                        "{:.0}KB/s(est {:.0})",
+                        nd.video.download_speed_bps / 1024.0,
+                        nd.video.est_bps / 1024.0
+                    )
+                };
+                let a_net_label = if nd.audio.whole_file_cached {
+                    "已完整缓冲".to_string()
+                } else {
+                    format!(
+                        "{:.0}KB/s(est {:.0})",
+                        nd.audio.download_speed_bps / 1024.0,
+                        nd.audio.est_bps / 1024.0
+                    )
+                };
                 crate::core::diag::event(
                     crate::core::diag::Source::Client,
                     "1s",
                     format!(
-                        "state={state:?} t={pos:.1}/{dur:.1}s | 渲染 ui={ui_fps}fps tick(n={tick_n} avg={tick_avg:.2} max={tick_max:.2}ms) | 内核 视频={video_fps:.1}fps 解码={decode_fps:.1}fps 背压丢帧+{drop_delta} 导入失败={} 渲染失败={} 音频下溢累计={} 队列={:.2}s | 缓冲 v={v_pct:.0}%({:.1}MB) a={a_pct:.0}%({:.1}MB) 在飞v+a={}/{} | 网络 v={:.0}KB/s(est {:.0}) a={:.0}KB/s(est {:.0}) | mem rss={:.0}MB commit={:.0}MB",
+                        "state={state:?} t={pos:.1}/{dur:.1}s | 渲染 ui={ui_fps}fps tick(n={tick_n} avg={tick_avg:.2} max={tick_max:.2}ms) 跳过={skip}/s | 内核 视频={video_fps:.1}fps 合成={render_fps:.0}fps 解码={decode:.1}fps 背压丢帧+{drop_delta} 导入失败={} 渲染失败={} 音频下溢累计={} 队列={:.2}s | 缓冲 v=前沿{v_front:.1}/{v_total:.0}MB 窗{v_win:.1}MB a=前沿{a_front:.1}/{a_total:.0}MB 窗{a_win:.1}MB 在飞v+a={}/{} | 网络 v={v_net_label} a={a_net_label} | HTTP v={}次(均{:.0}KB,≈{:.1}/s) | mem rss={:.0}MB commit={:.0}MB | 渲染细分 tick={:.2}ms 泵v={:.2} 弹幕={:.2} render={:.2} gpu={:.2} | 视频帧 零拷贝{} 硬解{} CPU回退{} | 弹幕atlas={:.2}ms 顶点={:.2}ms",
                         stats.import_failures,
                         stats.render_failures,
                         snap.audio_output_underflow_frames,
                         snap.audio_output_queued_duration.map_or(0.0, |d| d.as_secs_f64()),
-                        v_cached as f64 / 1048576.0,
-                        a_cached as f64 / 1048576.0,
                         nd.video.prefetch_in_flight,
                         nd.audio.prefetch_in_flight,
-                        nd.video.download_speed_bps / 1024.0,
-                        nd.video.est_bps / 1024.0,
-                        nd.audio.download_speed_bps / 1024.0,
-                        nd.audio.est_bps / 1024.0,
+                        nd.video.http_requests,
+                        http_req_kb,
+                        nd.video.http_req_per_s,
                         mem.current_rss as f64 / 1048576.0,
                         mem.current_commit as f64 / 1048576.0,
+                        // —— 渲染细分（**定位"tick 多少 ms 花在哪"的唯一入口**）——
+                        //
+                        // `tick(avg=11.32ms)` 只说明"UI 每帧在 Erika 的
+                        // `render_tick` 里花了 11ms"，不说明花在哪。这五项是内核
+                        // 自己记的**同一次 tick 的分解**（都是 `Instant::now()`
+                        // 差值，等于 `tick_avg` 的构成项），一眼能分清：
+                        //   · 泵v     = `pump_video`（解码帧取走 + 上传渲染器）；
+                        //   · 弹幕    = 弹幕计划/字形（`refresh_stale_danmaku_plan`）；
+                        //   · render  = `renderer.render_current_frame` 的 CPU 侧耗时；
+                        //   · gpu     = 渲染器自己记的 GPU 时间（与 render 对照即知
+                        //               "CPU 提交"还是"GPU 真慢"）；
+                        // 后面的帧计数把"视频帧走了哪条导入路径"直接摊开：
+                        // 零拷贝/硬解都是 GPU 纹理直通，`CPU回退` 涨说明每帧在做
+                        // CPU→GPU 拷贝（那是最典型的每帧十几毫秒的来源）。
+                        snap.last_tick_duration.as_secs_f64() * 1000.0,
+                        snap.last_video_pump_duration.as_secs_f64() * 1000.0,
+                        snap.last_danmaku_plan_duration.as_secs_f64() * 1000.0,
+                        snap.last_render_current_duration.as_secs_f64() * 1000.0,
+                        snap.renderer.last_gpu_duration.as_secs_f64() * 1000.0,
+                        snap.renderer.zero_copy_video_frames,
+                        snap.renderer.hardware_video_frames,
+                        snap.renderer.cpu_video_frame_fallbacks,
+                        snap.renderer.last_danmaku_atlas_duration.as_secs_f64() * 1000.0,
+                        snap.renderer.last_danmaku_vertex_build_duration.as_secs_f64() * 1000.0,
+                        skip = rates.skip_delta,
+                        decode = rates.decode_fps,
+                    ),
+                );
+                // —— 渲染分解（独立一行；**不改动上面的 1s 汇总行**）——
+                //
+                // 为什么必须单独一行、且必须给出 `UI占用`：
+                // `tick(n=60 avg=15.22 max=16.37ms)` 只说明"UI 每帧花 15ms"，
+                // 但**没有说这 15ms 占掉了 UI 线程多少**。宿主把渲染挂在
+                // `CompositionTarget::Rendering` 上，那个线程同时服务
+                // `WM_MOVING`/`WM_SIZING`/`WM_NCLBUTTONDOWN` —— 窗口拖拽与缩放
+                // 的跟手程度只由这一个数字决定：
+                //
+                //     UI占用 = n × avg / 1000ms
+                //
+                // 45% 以下：窗口操作基本跟手；>80%：鼠标消息只能挤缝隙，拖拽、
+                // 最大化/最小化、对角线缩放会明显发涩。
+                //
+                // **判读要点（按重要性排序）**：
+                //   1. `栅栏` —— 视频帧交接的 GPU 等待。它是**根因指标**：跑在
+                //      UI 线程上，每个上屏视频帧一次。历史缺陷下 ≈15.5ms/次
+                //      （`sleep(1ms)` 轮询撞 15.625ms 系统时钟粒度），已改为
+                //      阻塞 `GetData`。修复后应 <1ms，且 `慢栅栏` 应当恒为 0。
+                //      注意 `栅栏` 包含在 `泵v` 里（交接发生在上传新帧时）。
+                //   2. `present 提交/丢弃` —— 二者都涨说明 DO_NOT_WAIT 正常丢弃
+                //      满队列帧（这是**好事**，UI 线程不被 vsync 卡住）；若
+                //      `present` 耗时很高而丢弃不涨，才是同步等待。
+                //   3. `弹幕准备` —— CJK 字形未命中图集时的光栅化成本，密集弹幕
+                //      视频（如数万条）下会升高。
+                let sum_tick_ms = tick_n as f64 * tick_avg;
+                let ui_busy_pct = ui_busy_percent(tick_n, tick_avg);
+                // present 的**均值**：累计耗时 ÷ 累计次数。`present_calls == 0`
+                // 时给 0 且下面的分布段会显示"共 0 次"，不会被误读成"很快"。
+                let present_mean_ms = if tick_bd.present_calls == 0 {
+                    0.0
+                } else {
+                    tick_bd.present_total.as_secs_f64() * 1000.0 / tick_bd.present_calls as f64
+                };
+                crate::core::diag::event(
+                    crate::core::diag::Source::Client,
+                    "render",
+                    format!(
+                        "UI占用={ui_busy_pct:.1}% Σtick={sum_tick_ms:.0}ms/s (n={tick_n} avg={tick_avg:.2} max={tick_max:.2}ms) | 一拍={:.2}ms 泵v={:.2}[栅栏{:.2} 慢{}/{}] 弹幕计划={:.2} render={:.2}[准备{:.2} 绘制{:.2} present={:.2}] | present 提交{} 丢弃{} | 视频帧 零拷贝{} 硬解{} CPU回退{} | present 均{:.2} 最大{:.2}ms >1ms{} >8ms{} (共{}次) | 面板{:.1}Hz{} 每vblank提交{:.2}帧 上屏{:.2}帧 | 叠加上传{}次/{:.0}KB 跳过{}",
+                        tick_bd.tick.as_secs_f64() * 1000.0,
+                        tick_bd.pump_video.as_secs_f64() * 1000.0,
+                        tick_bd.wait_gpu.as_secs_f64() * 1000.0,
+                        tick_bd.slow_wait_gpu,
+                        tick_bd.wait_gpu_calls,
+                        tick_bd.danmaku.as_secs_f64() * 1000.0,
+                        tick_bd.render.as_secs_f64() * 1000.0,
+                        tick_bd.danmaku_prepare.as_secs_f64() * 1000.0,
+                        tick_bd.draw_video.as_secs_f64() * 1000.0
+                            + tick_bd.draw_overlay.as_secs_f64() * 1000.0,
+                        tick_bd.present.as_secs_f64() * 1000.0,
+                        tick_bd.present_submitted,
+                        tick_bd.present_dropped,
+                        tick_bd.zero_copy_frames,
+                        tick_bd.hardware_frames,
+                        tick_bd.cpu_fallback_frames,
+                        present_mean_ms,
+                        tick_bd.present_max.as_secs_f64() * 1000.0,
+                        tick_bd.present_over_1ms,
+                        tick_bd.present_over_8ms,
+                        tick_bd.present_calls,
+                        tick_bd.display_refresh_hz_milli as f64 / 1000.0,
+                        if tick_bd.frame_stats_available {
+                            ""
+                        } else {
+                            "(不可用)"
+                        },
+                        tick_bd.presents_per_refresh_milli as f64 / 1000.0,
+                        tick_bd.shown_frames_per_refresh_milli as f64 / 1000.0,
+                        tick_bd.overlay_plane_uploads,
+                        tick_bd.overlay_plane_upload_bytes as f64 / 1024.0,
+                        tick_bd.overlay_plane_upload_skips,
                     ),
                 );
             }
@@ -2923,13 +5279,27 @@ impl PlayerWindow {
         let mem_txt = proc_working_set_mb()
             .map(|m| format!(" · mem {m:.0}MB"))
             .unwrap_or_default();
+        // 空闲跳过数直接进 FPS 行：暂停/未播放时一眼能看出"帧真的跳过了"
+        //（tick 耗时聚合 n 归零，跳过数 ≈ 满频帧率）。
+        let skip_txt = if rates.skip_delta > 0 {
+            format!(" · 跳过 {}f", rates.skip_delta)
+        } else {
+            String::new()
+        };
         self.fps_text = format!(
-            "UI {ui_fps} fps · tick {tick_ms:.1}ms · 视频 {video_fps:.0} fps{mem_txt}"
+            "UI {ui_fps} fps · tick {tick_ms:.1}ms · 视频 {video_fps:.0} fps{mem_txt}{skip_txt}"
         );
         // 诊断快照经**消息**回写（`SetDiagNet` / `SetDiagStats`）：采样本身跑在
         // 本方法里（它需要 `&mut self` 读播放器 + 写 fps_text），诊断浮窗读的
-        // 两个字段则由 update 落状态——保持「回调只排队消息」的组件纪律。
-        (net, stats)
+        // 字段则由 update 落状态——保持「回调只排队消息」的组件纪律。
+        (net, DiagSnapshot {
+            stats,
+            rates,
+            audio_underflow_frames,
+            danmaku_prepared,
+            danmaku_rule_errors,
+            tick_breakdown: tick_bd,
+        })
     }
 }
 // ===================== 组件方法：open 主流程 =====================
@@ -2976,16 +5346,42 @@ impl PlayerWindow {
         // probe 是后台 HEAD（无 cookie，B 站 CDN 常拒 404/405），只作 mirror
         // 参考。源不可播时由 poll 自愈按序换源兜底。
         crate::core::diag::diag("[open-effect] 放行 → open");
-        let Some(d) = self.detail.lock().unwrap().clone() else {
+        // **只取本函数用得到的字段，不整模型深拷贝**：`VideoDetailModel` 含
+        // `related`（20~40 项、每项多个 String）/`pages`/`collection`/`desc`，
+        // 而本函数在"点播放 / 每次自愈重跑"的路径上都要走一遍——整模型 clone
+        // 是上百次堆分配 + 几百 KB 垃圾（同 `PlayerUiData::detail` 注释里的账）。
+        // 实际只用到：bvid、cid、qn、两对 DASH 地址、play_error。
+        let Some((
+            d_bvid,
+            d_cid,
+            d_qn,
+            d_play_error,
+            d_dash_video,
+            d_dash_audio,
+            d_alt_video,
+            d_alt_audio,
+        )) = self.detail.lock().unwrap().as_ref().map(|d| {
+            (
+                d.bvid.clone(),
+                d.current_cid,
+                d.current_qn,
+                d.play_error.clone(),
+                d.dash_video_url.clone(),
+                d.dash_audio_url.clone(),
+                d.alt_video_url.clone(),
+                d.alt_audio_url.clone(),
+            )
+        })
+        else {
             return;
         };
         // 纵深防御：detail 必须对应当前选中的视频（bvid 切换帧的状态可能仍是
         // 旧 Success），一旦错位还走到这里，开播 = "标题已是新视频、内容还是
         // 上一个"。不一致只等新详情。
-        if d.bvid != self.bvid {
+        if d_bvid != self.bvid {
             crate::core::diag::diag(format!(
                 "[open-effect] detail({})≠当前 bvid({})，跳过 open 等新详情",
-                d.bvid, self.bvid
+                d_bvid, self.bvid
             ));
             return;
         }
@@ -3040,8 +5436,8 @@ impl PlayerWindow {
                 // 把消息泵堵住（点播放后整窗卡死、连控制条都不响应）。同文件
                 // 其它拉流（画质切换 / 详情 / 弹幕）都走 `spawn_background`。
                 let detail_slot = self.detail.clone();
-                let bvid_reload = d.bvid.clone();
-                let (cid_reload, qn_reload) = (d.current_cid, d.current_qn);
+                let bvid_reload = d_bvid.clone();
+                let (cid_reload, qn_reload) = (d_cid, d_qn);
                 let notice = downgrade.then(|| {
                     "所选镜像多次失败，本视频已临时改用官方源播放".to_string()
                 });
@@ -3058,21 +5454,23 @@ impl PlayerWindow {
                             let (Some(v), Some(a)) = (v, a) else {
                                 return PlayerMsg::HealReload(Ok(None));
                             };
-                            let mut guard = detail_slot.lock().unwrap();
-                            let Some(model) = guard.as_mut() else {
-                                return PlayerMsg::HealReload(Ok(None));
-                            };
                             // 陈旧防护：网络往返期间用户可能已切到别的视频，
                             // 别把上一支视频的流地址写到新详情上。
-                            if model.bvid != bvid_reload {
+                            let cur_bvid = detail_slot
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .map(|m| m.bvid.clone());
+                            if cur_bvid.as_deref() != Some(bvid_reload.as_str()) {
                                 return PlayerMsg::HealReload(Ok(None));
                             }
-                            model.dash_video_url = Some(v);
-                            model.dash_audio_url = Some(a);
-                            model.alt_video_url = stream.alt_video_url;
-                            model.alt_audio_url = stream.alt_audio_url;
-                            model.current_qn = stream.actual_qn;
-                            drop(guard);
+                            update_detail_slot(&detail_slot, |model| {
+                                model.dash_video_url = Some(v);
+                                model.dash_audio_url = Some(a);
+                                model.alt_video_url = stream.alt_video_url;
+                                model.alt_audio_url = stream.alt_audio_url;
+                                model.current_qn = stream.actual_qn;
+                            });
                             PlayerMsg::HealReload(Ok(notice))
                         }
                         Err(e) => PlayerMsg::HealReload(Err(e)),
@@ -3085,20 +5483,25 @@ impl PlayerWindow {
         }
         // 目标流：DASH 双流（本客户端只走 DASH，无 MP4 兜底——用户明确要求
         // 不使用 MP4 直链播放）。
-        let dash_video = d.dash_video_url.clone();
-        let dash_audio = d.dash_audio_url.clone();
-        let Some(primary) = dash_video else {
+        let Some(primary) = d_dash_video else {
             crate::core::diag::diag(format!(
                 "[play] 无 DASH 视频流 bvid={} detail.play_error={:?}",
-                d.bvid, d.play_error
+                d_bvid, d_play_error
             ));
+            // 可见反馈（此前只有一行诊断日志 → 用户看到的是黑屏封面没任何解释）
+            self.open_error = Some(
+                "这个视频没有可用的 DASH 视频流（可能是会员/地区限制，或解析接口异常）"
+                    .to_string(),
+            );
             return;
         };
-        let Some(dash_audio) = dash_audio else {
+        let Some(dash_audio) = d_dash_audio else {
             crate::core::diag::diag(format!(
                 "[play] 无 DASH 音频流 bvid={} detail.play_error={:?}",
-                d.bvid, d.play_error
+                d_bvid, d_play_error
             ));
+            self.open_error =
+                Some("这个视频没有可用的 DASH 音频流（解析接口异常，可重试）".to_string());
             return;
         };
         let opened_url = self
@@ -3113,16 +5516,28 @@ impl PlayerWindow {
             if self.play_requested == 0 {
                 return;
             }
+            let saved = self.resume_pos.get();
+            // **内核还在拉流时不排队裸 play**：`pending_play` 会在 bg_open 完成后
+            // 从 0 自动开播，抢在续播 seek 之前（真机实测"Ready 后先播 0.4s、
+            // 宿主 0.45s 后才 seek 到 69s"）。判据收在 `play_dispatch`（纯函数，
+            // 有单测）：Opening + 有续播目标 → 记欠账、起就绪探测链。
+            //
+            // 旧实现这里只是 `return`，于是"什么时候播"完全取决于**这个 effect
+            // 什么时候再跑一次**（或 500ms 采样恰好落在 Ready 之后）——与内核
+            // 就绪时刻无关。现在由探测链在内核离开 Opening 的那一拍接手。
+            if play_dispatch(self.kernel_state().unwrap_or(erika::core::PlayerState::Ready), saved)
+                == PlayDispatch::DeferUntilReady
+            {
+                if saved > 1.0 {
+                    self.resume_pos.set(0.0); // 目标位转交给欠账（单一真源）
+                }
+                self.defer_play_until_ready(saved, cx);
+                return;
+            }
             let Ok(mut guard) = self.player.try_borrow_mut() else {
                 return;
             };
             if let Some(p) = guard.as_mut() {
-                // **Opening 中不排队裸 play**：pending_play 会在 bg_open 完成后
-                // 从 0 自动开播，抢在续播 seek 之前（实测"播两三秒跳回从零"）。
-                if p.state() == erika::core::PlayerState::Opening {
-                    return;
-                }
-                let saved = self.resume_pos.get();
                 if saved > 1.0 {
                     self.resume_pos.set(0.0);
                     p.seek(saved);
@@ -3138,14 +5553,22 @@ impl PlayerWindow {
             if self.play_requested == 0 {
                 return;
             }
+            let saved = self.resume_pos.get();
+            // 同上：Opening + 有续播目标 → 交给就绪探测链（不要在 Opening 里
+            // 排 pending_play 从 0 起跑）
+            if play_dispatch(self.kernel_state().unwrap_or(erika::core::PlayerState::Ready), saved)
+                == PlayDispatch::DeferUntilReady
+            {
+                if saved > 1.0 {
+                    self.resume_pos.set(0.0);
+                }
+                self.defer_play_until_ready(saved, cx);
+                return;
+            }
             let Ok(mut guard) = self.player.try_borrow_mut() else {
                 return;
             };
             if let Some(p) = guard.as_mut() {
-                if p.state() == erika::core::PlayerState::Opening {
-                    return;
-                }
-                let saved = self.resume_pos.get();
                 if saved > 1.0 {
                     self.resume_pos.set(0.0);
                     p.seek(saved);
@@ -3158,6 +5581,13 @@ impl PlayerWindow {
         // 常态）。首次 open 仍在 Opening 时本函数会因无关原因重跑 → 走到这里
         // 再次 open_dash → teardown 首个引擎 + 重开（epoch 递增）。teardown 与
         // 在飞的 bg_open 线程竞态是 0xc0000005 闪退的诱因。Opening 中跳过重开。
+        //
+        // **只判 `Opening` 不够**（这也是 Error 态要挡的原因）：内核状态是异步
+        // 回填的，从 `open_dash` 提交成功到 state 变 `Opening` 之间有一段窗口，
+        // 而 `state == Error` 时本函数的上面几段还会继续往下走（Error→Opening
+        // 是合法转换，重开就是靠它）——于是 poll 的自愈换源与这里的重开路径
+        // 可能各提交一次 open_dash。用 `open_in_flight` 把"已提交、尚未收尾"
+        // 这段窗口一并封住。
         {
             // try_borrow 防闪退：借用冲突时按"未在 Opening"处理（继续往下走，
             // 下面的 open_dash 用 try_borrow_mut，同样冲突即放弃本轮）。
@@ -3170,8 +5600,11 @@ impl PlayerWindow {
                         .map(|p| p.state() == erika::core::PlayerState::Opening)
                 })
                 .unwrap_or(false);
-            if opening {
-                crate::core::diag::diag("[open] 首次 open 仍在 Opening（bg_open 未完成），跳过重开");
+            if opening || self.open_in_flight.get() {
+                crate::core::diag::diag(format!(
+                    "[open] 跳过重开（opening={opening} inflight={}），避免双 bg_open 竞态",
+                    self.open_in_flight.get()
+                ));
                 return;
             }
         }
@@ -3207,7 +5640,7 @@ impl PlayerWindow {
             let mut sources = self.retry_sources.lock().unwrap();
             sources.clear();
             sources.push((video_target.clone(), Some(audio_target.clone())));
-            if let (Some(alt_v), Some(alt_a)) = (&d.alt_video_url, &d.alt_audio_url) {
+            if let (Some(alt_v), Some(alt_a)) = (&d_alt_video, &d_alt_audio) {
                 let alt_pair = (alt_v.clone(), Some(alt_a.clone()));
                 if !sources.contains(&alt_pair) {
                     crate::core::diag::diag("[open] 登记自愈备用源（官方直链）");
@@ -3230,6 +5663,9 @@ impl PlayerWindow {
                 )
             });
             self.retry_index.store(0, Ordering::Relaxed);
+            // 阶梯一的计数一并归零：换了一批新源 → 允许每个源再各给一次
+            // "同 URL 重开"的机会（见换源循环处的注释）
+            self.same_url_retried.store(false, Ordering::Relaxed);
             self.heal_exhausted.store(false, Ordering::Relaxed);
         }
         self.ended = false;
@@ -3241,21 +5677,47 @@ impl PlayerWindow {
             return;
         };
         let Some(p) = guard.as_mut() else {
-            eprintln!("[play] Player 未创建（SwapChainPanel 未挂载）");
+            // 可见反馈：此前只有一行 stderr → 用户看到纯黑播放区，不知道发生了什么
+            self.open_error = Some(
+                "播放器内核未创建（交换链面板尚未挂载完成），请稍候重试".to_string(),
+            );
+            crate::core::diag::diag(
+                "[play] Player 未创建（SwapChainPanel 未挂载），open 放弃本轮",
+            );
             return;
         };
         p.pause_rendering();
-        match p.open_dash(&video_target, &audio_target) {
+        // 欠一次 resume：真正的配对恢复在 `open_settled`（100ms 收尾）里，那里
+        // 可能因借用冲突 / 定时器注册失败被跳过 → 画面永久冻结。标志由
+        // `poll_tick` 兜底补做（见那里的说明）。
+        self.pending_render_resume.set(true);
+        // qn 决定视频流 read-ahead 档（4K 32MB / 其余 16MB），必须在 open **之前**
+        // 按目标画质算出来 —— 见 `video_qn` 字段注释。
+        let open_qn = self.video_qn.load(Ordering::Relaxed);
+        match p.open_dash_for_qn(&video_target, &audio_target, open_qn) {
             Ok(_) => crate::core::diag::diag("[open] open OK"),
             Err(e) => {
                 crate::core::diag::diag(format!("[open] open 失败: {e}"));
-                eprintln!("open failed: {e}");
                 // 无 MP4 回退（只走 DASH）：提交期失败 → 恢复渲染，由 poll 自愈
                 //（state=Error 检测）换源重试同一 DASH。
                 p.resume_rendering();
+                self.pending_render_resume.set(false);
                 return;
             }
         }
+        // 提交成功（异步在飞）→ 立刻记"有在飞的 open"，挡住并发的第二次提交
+        //（理由见 `open_in_flight` 字段注释）；`open_settled` 收尾时清位。
+        self.open_in_flight.set(true);
+        // 提交成功 → 清掉上一次的失败原因（否则新一次 open 已经跑起来了，
+        // 界面上还挂着上一条"没有可用流"的红字）。
+        self.open_error = None;
+        // **成功提交后立即置位 `opened_once`**（旧实现拖到 100ms 后的
+        // `open_settled` 才置位）。延迟置位留下的窗口里，第一次 open 若在 100ms
+        // 内就已不是 Opening，用户快速再点一次播放会**穿过** "已 open 过" 的
+        // 捷径与 Opening 检查 → 再走一遍 `pause_rendering` + `open_dash` ——
+        // 也就是"teardown 与在飞 bg_open 线程竞态"这个已记录的 0xc0000005
+        // 诱因窗口被重新打开。open 已提交（内核进入 Opening）即等价于"open 过"。
+        self.opened_once.set(true);
         drop(guard);
         // open 完成（异步）→ 100ms 后收尾：按"用户是否点过播放 / 切换前状态"
         // 决定 play / preload / 保持暂停。
@@ -3263,19 +5725,30 @@ impl PlayerWindow {
     }
 
     /// open 提交后的 100ms 收尾（原 timer100）。
-    fn open_settled(&mut self, _cx: &ComponentContext<Self>) {
+    fn open_settled(&mut self, cx: &ComponentContext<Self>) {
         self.opened_once.set(true);
+        // open 已经有结果了（无论成功/仍 Opening/失败）→ 撤掉"在飞"标记，
+        // 允许后续按需重开（Error 自愈、切画质）。
+        self.open_in_flight.set(false);
         // **try_borrow_mut 防闪退**：曾出现 "RefCell already borrowed" panic
         //（timer 闭包执行时 player 被另一处借用持有，UI 线程重入）→ 进程 abort。
-        // 冲突时跳过本次，由 poll 的 Ready 续播/自愈逻辑兜底。
+        //
+        // ⚠️ 但**不能就这么丢掉这次 resume**：本方法里那次 `resume_rendering()`
+        // 是 `maybe_open` 里 `pause_rendering()` 的**唯一配对**，而 `poll_tick`
+        // 在 Ready/Playing 下没有任何 resume —— 直接 return 的后果是
+        // **画面永久冻结**（音频照走、画面定格）。改为把"欠一次 resume"记在
+        // `pending_render_resume` 上，由 `poll_tick` 在下次成功借用时补做。
         let Ok(mut g) = self.player.try_borrow_mut() else {
-            crate::core::diag::diag("[timer100] player 正被借用，跳过本次");
+            self.pending_render_resume.set(true);
+            crate::core::diag::diag("[timer100] player 正被借用，resume 转交 poll 补做");
             return;
         };
         let Some(pp) = g.as_mut() else {
+            self.pending_render_resume.set(true);
             return;
         };
         pp.resume_rendering();
+        self.pending_render_resume.set(false);
         // 画质/分P 切换场景：切前播放状态记录在 switch_playing。重开完成后按它
         // play / 保持暂停——切换不递增 req，走 req_atomic 会误判成 preload，
         // 导致"切完不播"。用一次即清。
@@ -3285,18 +5758,26 @@ impl PlayerWindow {
         // open 是异步的（后台拉流）：立即返回 Ok 不代表成功。若 bg_open 已失败
         //（状态回填 Error）→ 不能盲目显示"播放中"，交播放轮询自愈换源重试。
         let p_state_now = pp.state();
+        // ⚠️ 下面各分支**只改 `is_playing` / `buffering` 两个字段**，绝不用
+        // `..PlayState::default()` 重建：`Default` 会把 position/duration/
+        // volume/rate/danmaku_on 一起打回初值 —— 换源/切档/自愈后**弹幕开关、
+        // 音量、倍速全部跳回默认**（进度条还会归零闪烁）。这与同一函数下面
+        // "保留其余字段"的注释是同一条理由，旧代码只在那一个分支做对了。
         if p_state_now == erika::core::PlayerState::Error {
             crate::core::diag::diag("[timer100] open 已失败（state=Error），等自愈换源重试");
             self.switch_notice = None;
-            self.play_state = PlayState {
-                is_playing: false,
-                buffering: false,
-                ..PlayState::default()
-            };
+            self.play_state.is_playing = false;
+            self.play_state.buffering = false;
         } else if p_state_now == erika::core::PlayerState::Opening {
-            // **bg_open 未完成（慢网拉流 8-13s 常态）**：此刻 seek()/play() 会
-            // 失败（Erika playback 尚未创建）→ 降档/切档后从 0 播放。委托 poll：
-            // Ready 后按 resume_after_heal 机制 seek 回位置 + play。
+            // **bg_open 未完成（慢网拉流 8-13s 常态）**：此刻 seek()/play() 都
+            // 不成立——`seek` 会以 "no media is open" 失败（playback worker 在
+            // open 成功那一刻才创建），裸 `play` 只会排成 `pending_play` 从 0
+            // 开播。所以把"续播到某个位置 + 播放"记成欠账，交给 **50ms 就绪探测
+            // 链**在内核离开 Opening 的那一拍执行（`poll_tick` 仍是兜底）。
+            //
+            // 旧实现只记欠账、等 500ms 轮询采样：内核 Ready 之后平均白等 250ms
+            // 才交出 seek，而 seek 之前那段"等回填字节"（实测 4.98s/5.10s）才是
+            // 起播延迟的大头——越早交出，越早开始等。
             let saved = self.resume_pos.get();
             self.resume_pos.set(0.0);
             if saved > 1.0 {
@@ -3305,17 +5786,17 @@ impl PlayerWindow {
             } else {
                 self.heal_resume_pos_ms.store(0, Ordering::Relaxed);
             }
-            self.resume_after_heal
-                .store(switch_now == Some(true) || req_now > 0, Ordering::Relaxed);
+            // 新的一条流 → 上一轮的 seek 记账作废（否则开启"去重"后新流的
+            // 第一次续播 seek 会被误判成"已经发过"而跳过）
+            self.resume_seek_sent.set(false);
+            let debt = switch_now == Some(true) || req_now > 0;
+            self.resume_after_heal.store(debt, Ordering::Relaxed);
             crate::core::diag::diag(format!(
-                "[timer100] open 仍在 Opening（bg_open 未完成），委托 poll Ready 续播（resume={saved:.1}s switch={switch_now:?}）"
+                "[timer100] open 仍在 Opening（bg_open 未完成），委托就绪探测链续播（resume={saved:.1}s switch={switch_now:?}）"
             ));
             // 黑屏期反馈"缓冲中"（转圈），open 完成由 poll 清
-            self.play_state = PlayState {
-                is_playing: false,
-                buffering: true,
-                ..PlayState::default()
-            };
+            self.play_state.is_playing = false;
+            self.play_state.buffering = true;
         } else if switch_now == Some(true) {
             // 切画质/分P 前在播放 → 恢复播放（seek 在下文恢复）
             self.switch_notice = None;
@@ -3325,19 +5806,13 @@ impl PlayerWindow {
                 pp.seek(saved);
             }
             pp.play();
-            self.play_state = PlayState {
-                is_playing: true,
-                buffering: false,
-                ..PlayState::default()
-            };
+            self.play_state.is_playing = true;
+            self.play_state.buffering = false;
         } else if switch_now == Some(false) {
             // 切画质/分P 前暂停 → 保持暂停（不 preload，避免顶掉暂停态）
             self.switch_notice = None;
-            self.play_state = PlayState {
-                is_playing: false,
-                buffering: false,
-                ..PlayState::default()
-            };
+            self.play_state.is_playing = false;
+            self.play_state.buffering = false;
         } else if req_now > 0 {
             self.switch_notice = None;
             let saved = self.resume_pos.get();
@@ -3346,21 +5821,23 @@ impl PlayerWindow {
                 pp.seek(saved);
             }
             pp.play();
-            self.play_state = PlayState {
-                is_playing: true,
-                buffering: false,
-                ..PlayState::default()
-            };
+            self.play_state.is_playing = true;
+            self.play_state.buffering = false;
         } else {
             // 进入窗口未点播放 → 预载第一段缓存（不播放），点播放命中缓存秒开。
             // is_playing 保持 false（否则按钮误显示"暂停"，观感像自动播放）。
             self.switch_notice = None;
             pp.preload(Duration::from_secs(60));
-            self.play_state = PlayState {
-                is_playing: false,
-                buffering: false,
-                ..PlayState::default()
-            };
+            self.play_state.is_playing = false;
+            self.play_state.buffering = false;
+        }
+        drop(g); // 显式结束 RefMut（带 Drop，borrow 会活到作用域末尾）
+        // 上面若记下了"等内核就绪再续播"的欠账（Opening 分支），这里起 50ms
+        // 就绪探测链：**内核一离开 Opening 就把 seek/play 交出去**，而不是等
+        // 下一次 500ms 采样。`arm_open_ready_probe` 需要 `&mut self`，必须等
+        // 上面对 `pp` 的借用（`g`）结束后才能调用。
+        if self.resume_after_heal.load(Ordering::Relaxed) {
+            self.arm_open_ready_probe(cx);
         }
     }
 }
@@ -3375,9 +5852,22 @@ impl PlayerWindow {
 /// 约束/关闭已有窗口"逻辑随即删除——多窗口由 reactor 原生支持（与
 /// `open_live_window` 同款约定）。
 pub fn open_player_window(bvid: String) {
-    eprintln!("[player_window] open_player_window: bvid={bvid}");
+    // 只留 diag（照 `window/live.rs` 的做法）：旧实现这里还有一条
+    // `eprintln!("[player_window] open_player_window: bvid=…")`，与下面这条
+    // 诊断双写——GUI 进程的 stderr 没人看，诊断文件才是可回捞的通道。
     crate::core::diag::diag(format!("[pw] open begin bvid={bvid}"));
     crate::core::window_bus::request(crate::core::window_bus::WindowRequest::Player { bvid });
+}
+
+/// 询问"是否已有活着的播放窗愿意就地换片"，供 `app.rs` 在消费
+/// `WindowRequest::Player` 时决定复用还是开新窗。
+///
+/// **恒返回 `false`**：单实例约束早已随新版 reactor 删除（见
+/// [`open_player_window`] 上方那段说明——多窗口由 reactor 原生支持）。
+/// 保留这个函数只是为了让 `app.rs` 那条"先问一句、问不到再开窗"的调用链继续
+/// 编译，语义与 9/22 版逐字节一致：**每个请求都开一个新播放窗**。
+pub fn request_player_window(_bvid: String) -> bool {
+    false
 }
 
 // ===================== 工具函数 =====================
@@ -3385,6 +5875,61 @@ pub fn open_player_window(bvid: String) {
 /// 画质"自动"档的哨兵值：画质菜单里"自动"项的 qn（真实档位远小于它）。
 /// 选中即进自动模式（ABR 接管升降档，不立即切流）。
 const AUTO_QN: u64 = u64::MAX;
+
+/// 一次画质档位切换的**来源**：决定该不该改写「自动模式」标志（`auto_qn`）。
+///
+/// ## 为什么两条来源不能共用一条写 `auto_qn` 的路径（别再合并回去）
+///
+/// `auto_qn` 是**用户的定规**（"画质由我定" ↔ "交给自动"），只有用户的显式选择
+/// 才有资格改写它。而 policy（ABR）的自动升/降档**也必须**走画质切换这条通道
+/// ——它同样要重开流、要续播回原位置、要记忆生效档位，所以两者最终都落到
+/// [`PlayerWindow::switch_qn_request`]。早先那个函数**无条件**
+/// `auto_qn.set(false)`，于是：
+/// - 自动降档**一次**之后 `auto_quality` 变 false → `policy::decide` 第 3 步
+///   （降档）与第 4 步（升档）的门禁全部失效 → **ABR 从此静默停摆**：网络恢复
+///   也不会再自动升回去。用户感知到的正是"自动降过一次画质，之后就再也不自动了"；
+/// - 更坏的是它**看起来**像用户的显式选择（同一个 `set(false)` 写入点、同一行
+///   代码），排查时极易被当成正常行为放过。
+///
+/// 所以来源必须显式传进来：手动 → 关自动；policy → 保持原值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QnSource {
+    /// 用户从画质菜单里选档（含选「自动」）。
+    Manual,
+    /// `policy::decide` 产出的自动升/降档。
+    Policy,
+}
+
+/// 一次画质请求之后 `auto_qn` 应有的新值：`None` = **保持原值**。
+///
+/// `auto_qn` 的决策全部收敛在这个纯函数里（唯一的写入决策点），便于把
+/// "policy 的自动动作绝不关自动模式"固化成单测（见 `auto_qn_tests`）。
+fn auto_qn_after_request(qn: u64, source: QnSource) -> Option<bool> {
+    // 用户点「自动」：与来源无关，这就是在要求自动模式（policy 不会产出 AUTO_QN）。
+    if qn == AUTO_QN {
+        return Some(true);
+    }
+    match source {
+        // 用户手动选具体档位 = 明确的用户定规：关掉自动，绝不再自动改画质。
+        QnSource::Manual => Some(false),
+        // policy 自动升降档：用户没有改过定规，自动模式**保持原值**。
+        QnSource::Policy => None,
+    }
+}
+
+/// 字幕文本色预设（0xRRGGBBAA，Erika 按 `to_be_bytes` 解析 → [R,G,B,A]）。
+///
+/// 提到模块级是因为**预设色块的回调需要在这里预先构造**（见
+/// [`PlayerWindow::create`]）：色块闭包必须捕获自己的色值，属捕获型闭包，
+/// 只能靠实例字段缓存拿到跨帧稳定的 `Callback` identity。
+const SUBTITLE_COLOR_PRESETS: [(u32, &str); 6] = [
+    (0xffff_ffff, "白"),
+    (0xfff0_00ff, "黄"),
+    (0x00c0_ffff, "青"),
+    (0x00cc_00ff, "绿"),
+    (0xff66_b2ff, "粉"),
+    (0xff99_33ff, "橙"),
+];
 
 /// 一次性定时器 ID 分配器（`one_shot_timers` 注册表的稳定键）。
 static ONE_SHOT_TID: AtomicU64 = AtomicU64::new(0);
@@ -3435,6 +5980,27 @@ fn open_browser(url: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// 可被 reactor 作用域取消打断的分段睡眠。
+///
+/// 返回 `true` = 期间检测到取消（调用方应立即放弃后续工作）。
+///
+/// `CancellationToken` 只能**观测**取消、不能中断已经进入执行的闭包：
+/// 一次 10 分钟的整段 `sleep` 会让"关窗后后台线程继续存活并发 API 请求"
+/// 照旧发生。切成 250ms 的小段就只是几十次原子标志读，取消延迟 ≤250ms。
+fn sleep_or_cancelled(total: Duration, token: &CancellationToken) -> bool {
+    const STEP: Duration = Duration::from_millis(250);
+    let mut left = total;
+    while left > Duration::ZERO {
+        if token.is_cancelled() {
+            return true;
+        }
+        let chunk = left.min(STEP);
+        std::thread::sleep(chunk);
+        left = left.saturating_sub(chunk);
+    }
+    token.is_cancelled()
+}
+
 /// 当前进程工作集（WS，MB）。FPS 面板挂它测"越用越多"的增长曲线。
 fn proc_working_set_mb() -> Option<f64> {
     use windows::Win32::processthreadsapi::GetCurrentProcess;
@@ -3471,6 +6037,19 @@ static PROGRESS_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, f64>>,
 > = std::sync::OnceLock::new();
 
+/// 进度表容量上限。
+///
+/// 本项目对"进程生命周期内只增不减的长命列表"一律设上限（`api/video.rs` 的
+/// `HOST_ERRORS_CAP=256`、`app.rs` 的 `ME_HISTORY_CAP=3000`、
+/// `ui/page/search.rs` 的 `SEARCH_MAX_ITEMS=300`）——这张表是"看过的每个视频
+/// 一条"，不设限就是无上限增长。
+///
+/// **到顶整体清空**（而不是逐条淘汰最旧）：与 `core/image_cache.rs` 的
+/// `URI_CACHE_MAX` 同样的取舍。这里全是"已看进度"的正缓存（没有"负缓存删掉后
+/// 必须重算/重请求"的语义），整体清空最安全也最简单——被清掉的条目下次打开该
+/// 视频时进度从 0 开始（等价于"很久以前看过、进度已遗忘"），不会产生错误行为。
+const PROGRESS_CACHE_CAP: usize = 4096;
+
 fn progress_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, f64>> {
     PROGRESS_CACHE.get_or_init(|| {
         let map = std::fs::read_to_string(progress_path())
@@ -3488,22 +6067,129 @@ fn progress_cache() -> &'static std::sync::Mutex<std::collections::HashMap<Strin
     })
 }
 
-/// 保存播放进度（关闭播放窗口 / 切换视频时）
-fn save_progress(bvid: &str, secs: f64) {
-    let path = progress_path();
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
-    // 简单 KV：每行 "bvid=secs"，避免引入 JSON 依赖
-    let out;
-    {
-        let mut map = progress_cache().lock().unwrap();
-        map.insert(bvid.to_string(), secs.round());
-        out = map
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("\n");
+/// 把一条进度写进内存镜像（含容量上限处置）。
+///
+/// 抽出来是因为两条路径都要它：`save_progress`（同步落盘）与
+/// `queue_progress_save`（后台落盘）。**读侧（`load_progress`）只看这份内存
+/// 镜像**，所以记忆点必须是同步的，只有磁盘 IO 可以异步。
+fn touch_progress_cache(bvid: &str, secs: f64) {
+    let mut map = progress_cache().lock().unwrap();
+    map.insert(bvid.to_string(), secs.round());
+    if map.len() > PROGRESS_CACHE_CAP {
+        // 到顶整体清空（理由见 `PROGRESS_CACHE_CAP`），清完把当前这条放回去
+        crate::core::diag::diag(format!(
+            "[progress] 进度表达到上限 {PROGRESS_CACHE_CAP}，整体清空重建"
+        ));
+        let keep_key = bvid.to_string();
+        let keep_val = secs.round();
+        map.clear();
+        map.insert(keep_key, keep_val);
     }
-    let _ = std::fs::write(&path, out);
+}
+
+/// 把整张进度表**原子落盘**（`progress.json.tmp` → 同名 `rename` 替换）。
+///
+/// 旧实现是 `std::fs::write(path, 整表)` —— 那是"截断 + 写"，而在 5s 心跳这种
+/// 频率下进程随时可能被杀或断电：半写/写空的文件会让**整张进度表损坏**（下次
+/// 启动所有进度一起丢），恰好把"5s 落盘防崩溃丢进度"这项保护本身给削弱了。
+/// `rename` 在同一卷上是原子的：读到的要么是旧的完整文件，要么是新的完整文件。
+fn write_progress_file() {
+    let path = progress_path();
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dir);
+    // 整表序列化：**复用同一个 String 缓冲**（`write!` 到已有缓冲零额外分配）。
+    // 旧写法对每一行 `format!` 一次、再 `Vec<String>` + `join` 一次。
+    let mut out = String::new();
+    {
+        let map = progress_cache().lock().unwrap();
+        out.reserve(map.len() * 24);
+        for (k, v) in map.iter() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(out, "{k}={v}");
+        }
+    }
+    // 临时文件必须与目标**同目录**（同卷）——跨卷 rename 不是原子操作、且可能失败。
+    let tmp = path.with_extension("json.tmp");
+    match std::fs::write(&tmp, out.as_bytes()) {
+        Ok(()) => {
+            if let Err(e) = std::fs::rename(&tmp, &path) {
+                crate::core::diag::diag(format!("[progress] 原子替换失败: {e}"));
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        Err(e) => crate::core::diag::diag(format!("[progress] 写临时文件失败: {e}")),
+    }
+}
+
+/// 进度落盘的专用后台写线程（首次用到时启动一次，进程生命周期内常驻）。
+struct ProgressWriter {
+    /// true = 有还没落盘的修改
+    pending: std::sync::Mutex<bool>,
+    /// 唤醒写线程（避免定时轮询）
+    signal: std::sync::Condvar,
+}
+
+static PROGRESS_WRITER: std::sync::OnceLock<&'static ProgressWriter> = std::sync::OnceLock::new();
+
+fn progress_writer() -> &'static ProgressWriter {
+    PROGRESS_WRITER.get_or_init(|| {
+        let writer: &'static ProgressWriter = Box::leak(Box::new(ProgressWriter {
+            pending: std::sync::Mutex::new(false),
+            signal: std::sync::Condvar::new(),
+        }));
+        // 线程体只做落盘；写失败由 `write_progress_file` 内部打诊断，不 panic。
+        let spawned = std::thread::Builder::new()
+            .name("progress-writer".to_string())
+            .spawn(move || progress_writer_loop(writer));
+        if let Err(e) = spawned {
+            crate::core::diag::diag(format!("[progress] 后台写线程启动失败（退回同步写）: {e}"));
+        }
+        writer
+    })
+}
+
+fn progress_writer_loop(writer: &'static ProgressWriter) {
+    loop {
+        let mut pending = writer.pending.lock().unwrap();
+        while !*pending {
+            pending = writer.signal.wait(pending).unwrap();
+        }
+        *pending = false;
+        drop(pending);
+        // 合并窗口：紧邻的两次请求（如"心跳 + 关窗"）合并成一次落盘。
+        // 心跳本身 5s 一次，这个 300ms 只影响突发场景，延迟落盘完全可接受
+        //（关窗/切视频走的是同步 `save_progress`，不等这条链）。
+        std::thread::sleep(Duration::from_millis(300));
+        write_progress_file();
+    }
+}
+
+/// 进度心跳（播放中每 5s）：**只更新内存镜像 + 让后台线程落盘，UI 线程零磁盘 IO**。
+///
+/// 用户可感知的收益：旧实现每 5s 在 UI 线程做 `create_dir_all` + 写临时文件 +
+/// `rename`（磁盘慢/杀软扫描 `%LOCALAPPDATA%` 时是 1-10ms 的整窗卡顿），而
+/// UI 线程同时还在驱动视频渲染（`SwapChainPanelEvent::Rendering` 与它同源）。
+/// 正确性不打折：内存镜像同步更新（`load_progress` 立刻可见），进程若随后被杀，
+/// 丢失的也只是"最多 5s 的进度"——与旧实现的丢失窗口一致。
+fn queue_progress_save(bvid: &str, secs: f64) {
+    touch_progress_cache(bvid, secs);
+    let writer = progress_writer();
+    *writer.pending.lock().unwrap() = true;
+    writer.signal.notify_one();
+}
+
+/// 同步保存播放进度（**关闭播放窗口 / 切换视频**时调用）。
+///
+/// 这两条路径之后进程可能立刻退出（关窗退出）或详情被清空，必须当场写盘——
+/// 异步版本会丢最后一次。心跳走 [`queue_progress_save`]。
+fn save_progress(bvid: &str, secs: f64) {
+    touch_progress_cache(bvid, secs);
+    write_progress_file();
 }
 
 /// 读取播放进度（走内存缓存，零磁盘 IO）
@@ -3533,13 +6219,15 @@ fn save_last_qn(qn: u64) {
 }
 
 // ---- FPS 面板共享计数 ----
-
-/// UI 帧计数（渲染观察回调每帧 +1，FPS 面板微分用）
-static UI_FRAMES: AtomicU64 = AtomicU64::new(0);
-/// 最近一帧 `Player::tick()` 耗时（微秒）
-static TICK_US: AtomicU64 = AtomicU64::new(0);
-/// 全屏状态镜像（按钮与快捷键共用；回调闭包读不到渲染期快照）
-static FULLSCREEN_ON: AtomicBool = AtomicBool::new(false);
+//
+// `UI_FRAMES` / `TICK_US` / `FULLSCREEN_ON` 三个进程级 static 已全部移除：
+// - 帧计数与 tick 耗时挪进 `PlayerWindow`（`ui_frames` / `tick_us`，见字段注释：
+//   进程级 static 下两个播放窗口的帧计数会合流、FPS 面板互相污染）；
+// - `FULLSCREEN_ON` 是**只写不读的死字段**（唯一写入点在本段下方的
+//   `apply_fullscreen`，全文没有任何读取点：全屏状态真源是 `self.fullscreen`
+//   → `view()` 的 `window_visuals(presenter(..))` 声明式下发，控制条文案读的
+//   也是渲染期快照）。旧注释宣称"控制条/渲染路径共用它"是不成立的，
+//   已连同字段一起删除。
 
 /// 当前时间戳（ms）
 fn now_ms() -> u64 {
@@ -3634,14 +6322,16 @@ fn diag_log(msg: &str) {
 /// 时钟：**单调钟** `policy_now_ms()`（读写在 ControlsActivity / ControlsExit /
 /// controls_tick 三处，全部统一），间隔测量不能走墙钟（回拨会让差值饱和成 0 →
 /// 判定"刚交互过"→ 控制条永不自动隐藏）。
-static CONTROLS_LAST_ACTIVE_AT: AtomicU64 = AtomicU64::new(0);
-
+///
+/// **实例字段**（`controls_last_active_at`）：进程级 static 下，在 A 窗口移动
+/// 鼠标会刷新时间戳，B 窗口的 `controls_tick` 读到 `idle < 3s` → B 的控制条
+/// （190 alpha 黑底那一层）**永不自动隐藏**。
 // ⚠️ 多窗口共享状态清单（本项目允许同时开多个播放窗口，见
 // `open_player_window` 注释——旧版"单播放窗口"约束已随新版 reactor 删除）。
 // 判据是"进程级复用会不会破坏**功能或判定**"：会的一律挪进 `PlayerWindow`
 // 实例字段，不会的（只是观感/节流）保留 static。
 //
-// **已挪进实例字段的**（进程级会让两个窗口互相破坏功能）：
+// **已挪进实例字段的**（进程级会让两个窗口互相破坏功能或判定）：
 //   - `poll_last_key`：进程级会让两个窗口互相压制 `play_state` 写入；
 //   - `prev_playing`：进程级会让第二个窗口永不写 `source_opened_at_ms` →
 //     `since_open_sec` 恒 0 → 自动策略（换 host / 升降档 / 慢网提示）对该
@@ -3653,33 +6343,38 @@ static CONTROLS_LAST_ACTIVE_AT: AtomicU64 = AtomicU64::new(0);
 //     重置另一个窗口的冷却；
 //   - `last_preload_dl` / `last_preload_growth_ms` / `last_preload_switch_ms`：
 //     预载期停滞自愈的同款基线；
-//   - `ended_marked`：进程级会让第二个窗口的"播放结束"被吞（不弹结束横幅）。
+//   - `ended_marked`：进程级会让第二个窗口的"播放结束"被吞（不弹结束横幅）；
+//   - `controls_last_active_at`：进程级会让一个窗口的鼠标移动把另一个窗口的
+//     控制条**按在屏幕上永不隐藏**；
+//   - `last_value_at` / `last_shown_pos` / `drag_active` / `last_prog_*` /
+//     `last_seek_*`：**会直接串台执行 seek** —— A 窗口拖进度条后 `value_age`
+//     被压低，B 窗口 tick 读到 `dragging=true` → B 的 `shown_pos` 取 A 的值；
+//     A 松手 600ms 后 `drag_active.swap(false)` 被谁先跑谁消费，于是可能**对 B
+//     执行 `seek(A 的位置)`**；
+//   - `last_report_at` / `last_progress_save_ms`：15s 服务端上报与 5s 本地
+//     心跳的节流锚点被对方重置 → 同时开两个窗口时只有一个能上报 →
+//     **另一个视频在 B 站云历史里的进度缺失**（正是这条上报要修的"我的页
+//     历史永远空"）；
+//   - `fps_last_*` / `ui_frames` / `tick_us`：两个窗口交替 swap 会偷走彼此的
+//     差分基线 → 后跑的窗口显示"视频 0 fps""0.00 MB/s"。
 //
-// **仍是进程级 static 的**（下面这些进度条/拖拽相关的量 + 各处节流）：
-// 多窗口下只表现为"互相影响观感 / 需重拖一次 / 日志少打几条"——
-// 例如一个窗口拖进度条会把 `DRAG_ACTIVE` / `LAST_VALUE_AT` 置位，另一个窗口的
-// 拖拽检测与自动隐藏跟着改变；`LAST_SHOWN_POS` 也会互相覆盖；`LAST_REPORT_AT`
-// / `LAST_PROGRESS_SAVE_MS` / `LAST_NET_DIAG_AT` / `HOLD_BEATS` / `LAST_SSID_*`
-// 只是节流被对方重置。不破坏判定链，暂不改。
-//
-// 要改就整体挪进 `PlayerWindow` 字段，`Cell` 即可：都只在 UI 线程读写。
-//
-/// 最近一次 Slider 值变化时间戳（ms）。任何 ValueChanged 都刷新——含轮询
-/// 程序刷新（播放中持续刷新抑制 seek）；用户拖拽停止后不再刷新，轮询据此
-/// 检测"松手"再 seek（on_pointer_released 被 Slider 处理，不可依赖）。
-static LAST_VALUE_AT: AtomicU64 = AtomicU64::new(0);
+// **仍是进程级 static 的**（下面这些只剩纯诊断节流，被对方重置只是少打几条
+// 日志、不影响任何判定）：`LAST_NET_DIAG_AT` / `HOLD_BEATS` / `LAST_SSID_*` /
+// `LAST_POLL_STATE` / `LAST_DRAGTIP_LOG_AT`。
 
-/// 全屏切换（全屏按钮共用）：刷新镜像，窗口 presenter 由 `view()` 发布。
+/// 全屏切换（全屏按钮共用）：记一条诊断；窗口 presenter 由 `view()` 发布。
 ///
 /// 真正的系统全屏由 `view()` 里的
 /// `WindowVisuals::presenter(FullScreen / Default)` 声明式下发（全屏状态变化 →
-/// `update` → 重渲染 → reactor 调 `AppWindow.SetPresenter(..)`）；
-/// 本函数只做两件事：刷新 `FULLSCREEN_ON`（回调闭包读不到渲染期快照，控制条/
-/// 渲染路径共用它）+ 记一条诊断。窗口内的布局退让（左右列/信息区行高置 0、
-/// 内外边距清零、隐藏叠加标题栏）由 `render_body` 承担，与 presenter 互补。
+/// `update` → 重渲染 → reactor 调 `AppWindow.SetPresenter(..)`）。
+/// 窗口内的布局退让（左右列/信息区行高置 0、内外边距清零、隐藏叠加标题栏）
+/// 由 `render_body` 承担，与 presenter 互补。
+///
+/// 旧实现还在这里刷新一个进程级 `FULLSCREEN_ON` 镜像，注释宣称"控制条/渲染
+/// 路径共用它"——**该字段全文只有写入点、没有任何读取点**，已删除（全屏状态的
+/// 唯一真源是 `self.fullscreen`）。
 /// `_player` 保留原参数位置（调用点语义不变）。
 fn apply_fullscreen(_player: &Rc<RefCell<Option<Player>>>, on: bool) {
-    FULLSCREEN_ON.store(on, Ordering::Relaxed);
     diag_log(&format!("[fullscreen] apply -> {on} ({}ms)", now_ms()));
 }
 // ===================== 500ms 播放轮询 =====================
@@ -3688,34 +6383,201 @@ fn apply_fullscreen(_player: &Rc<RefCell<Option<Player>>>, on: bool) {
 // （`arm_poll` → `set_timeout` → `update` → `poll_tick` → `arm_poll`），
 // 闭包里的全部状态从 `self` 字段读，状态回写也落回字段。
 
-/// 轮询显示的位置（ms；拖拽期间保持用户拖拽值）
-static LAST_SHOWN_POS: AtomicU64 = AtomicU64::new(0);
-/// 拖拽活跃：值变化停顿 600ms 且目标偏离播放位置 > 0.8s 时判定为松手，seek 一次。
-static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// 最近一次程序更新 Slider 的时间戳（ms）。WinUI 程序设置 Slider.Value 也触发
-/// ValueChanged，且 reconciler 在下一 UI 帧**异步**应用属性——布尔标志会在
-/// set.call 返回后复位、等 on_value_changed 触发时已失效。改用时间戳：
-/// on_value_changed 距最近程序更新 250ms 内的值变化视为程序刷新（忽略），之外
-/// 才是用户真实拖拽。若误判，拖拽判定恒为真，松手后自动 seek 回卡住的显示值 →
-/// 画面反复拉回同一位置（"循环播放"根因）。
-static LAST_PROG_UPDATE_AT: AtomicU64 = AtomicU64::new(0);
-/// 轮询 set position 的目标值（ms）。时间戳判定在 UI 线程繁忙（全屏渲染卡顿）
-/// 时可能失效——reconciler 应用 Slider.Value 延迟 >250ms，on_value_changed 触发
-/// 时距 LAST_PROG_UPDATE_AT 已超 250ms → 轮询刷新被误判为用户拖拽 → 刷新
-/// LAST_VALUE_AT → auto-hide 的 dragging 判定恒真 → 控制条播放中永不自动隐藏。
-/// 值匹配免疫延迟：on_value_changed 收到的值与轮询目标一致 → 必为程序刷新。
-static LAST_PROG_VALUE: AtomicU64 = AtomicU64::new(0);
 /// seek 后进度条位置锁定时长（ms）。seek 命令异步执行、播放器从目标前关键帧
 /// 追赶，期间 position 仍是旧值——锁定显示 seek 目标避免"拖拽跳回"；播放器
 /// 追上目标或超时后解除（超时兜底：seek 失败/慢网络时不会卡死在目标显示）。
 const SEEK_LOCK_MS: u64 = 8000;
+
+/// 拖动进度条后判定「松手」所需的**值变化静止时长**（ms）。
+///
+/// # 为什么这个数字必须是短常量，而不是 600
+///
+/// 旧实现把松手判定完全交给 `poll_tick`（500ms 自唤醒链），判据是"`Slider`
+/// 值变化停顿 > **600ms**"。松手的物理时刻与那条 500ms 链的**相位完全无关**，
+/// 于是"松手 → 真正下发 seek"要等 `600ms + 0~500ms`，**最坏 1.1 秒**。
+///
+/// 真机实测（`[drag]` → `[perf][CLIENT][seek]`，16 次全部一一对应同值）：
+/// 627 / 672 / 673 / 713 / 774 / 810 / 823 / 835 / 880 / 898 / 902 / 932 /
+/// 939 / 954 / 1054 / 1068 / 1073 ms —— **均值 ≈ 880ms**，与理论区间
+/// [600, 1100] 完全重合。这段时间画面完全不动，用户看到的就是
+/// **"松手了还不动"**。
+///
+/// 现在配合 [`PlayerWindow::arm_drag_release`]：每次值变化都续期一个短定时器，
+/// 拖动一停就立刻催一次 `Poll`，判定在同一拍内满足。等待从"随机相位"变成
+/// **有界的 ≈200ms**。
+///
+/// **取 180 而不是更小**：抵消 `Slider` 值流里偶发的重复/回摆（实测
+/// `[drag]` 间隔 p90=45ms），避免把"手指微抖"误判成松手而提前 seek；同时仍远
+/// 小于人的可感知阈值（约 100~200ms 才开始觉得"顿"）。
+///
+/// 注意它**不改变合并语义**：拖动全程依然一次 seek 都不发，只发停稳后的那一次
+/// （与旧行为一致，这是"合并"不是"丢弃"）。
+const DRAG_RELEASE_IDLE_MS: u64 = 180;
+
+/// 「内核就绪探测」的周期（ms）。
+///
+/// # 为什么需要它（而不是复用 500ms 轮询）
+///
+/// 起播链里**等字节**的那一段（open 读流信息 ≈ 0.9MB，seek 回填到目标 ≈ 一个
+/// GOP）都是"要么不动、一动就是几百毫秒到几秒"的整块等待，而把它**发起**的时刻
+/// 却取决于宿主什么时候采样到"内核已 Ready"：
+///
+/// * 旧实现只有 500ms 的 `poll_tick` 一个采样点 → `seek` 平均晚 250ms、最坏
+///   500ms 才交给内核（真机实测"Ready 后先播 0.4s 才纠偏到 69s"就是这一拍）；
+/// * 而这段时间内核**已经没有别的事可做**（Ready 就是"流信息读完、解码器建好"）。
+///
+/// 50ms 是"人手感觉不到的粒度"：比一帧还短、比 500ms 采样相位的期望偏差小一个
+/// 数量级，同时把探测链的代价压到可忽略（每拍只做一次
+/// `try_borrow` + `state()` 读取，`state()` 是一次 mutex 短锁，不碰网络/渲染）。
+///
+/// ⚠️ **不复用 `PlayerMsg::Poll`**：那条 500ms 链上挂着策略采样（ABR 升降档）、
+/// 诊断打点、停滞判定等按**固定周期**取样的逻辑，重排它的相位会让那些采样频率
+/// 翻倍（文件里多处注释都钉着这条约束）。探测链只做一件事：内核一离开
+/// `Opening` 就把续播/播放交给内核，然后自己停掉。
+const OPEN_READY_PROBE_MS: u64 = 50;
+
+/// 起播缓冲门槛的**兜底放行**时长（ms）：窗口始终不够 1 秒码率时，等满这么久
+/// 就按"先播起来"放行（理由与取值见 `resume_when_ready` 的注释——8 秒的旧值
+/// 在真机上换来的是 8 秒黑屏）。
+///
+/// 原是 `poll_tick` 里的局部常量；`resume_when_ready` 抽出来给"就绪探测"共用
+/// 之后，它必须与那段逻辑同处一个作用域，故上移到这里。
+const GATE_FALLBACK_MS: u64 = 2_500;
+
+/// 续播 seek 的**发射判据**（纯函数，单测锁定）。
+///
+/// 三种输入，三种结论：
+/// * `target_ms <= 1000`（首帧附近）→ **不发**：为 1 秒的位移付一次完整的
+///   解码器 flush + 关键帧回退 + 丢帧追帧，得不偿失（与既有语义一致）。
+/// * `force`（播放中纠偏：位置真的落在别处）→ **必须发**，去重让位。
+/// * 本次续播会话里已经为同一个目标发过 `seek` → **不再发**：Erika 的 playback
+///   worker 顺序消费命令（`begin_playback_command_execution` 只丢弃**比已执行
+///   序号更旧**的命令），第二个 seek 不是"去重命中"而是**再排一次队**，会在
+///   第一个的预滚（实测约 5.1s，见父任务归因）跑完之后从头再做一遍。
+fn resume_seek_action(target_ms: u64, already_sent: bool, force: bool) -> bool {
+    target_ms > 1000 && (force || !already_sent)
+}
+
+/// 内核 `Opening` 期间"能不能把 play 直接交给内核"的判据（纯函数，单测锁定）。
+///
+/// `play()` 在 `Opening` 下**不会失败**——Erika 会把它排成 `pending_play`，
+/// bg_open 一完成就**从 0 开播**（core.rs `bg_open_ok` 末尾消费 pending_play）。
+/// 于是有了续播目标时，这一下 play 抢在续播 seek 之前：真机实测 "Ready 后从 0
+/// 播了 0.4s，宿主才 seek 到 69s"，白播的帧数虽然只有 4 帧，**代价却是把 seek
+/// 推后了 0.45s**。
+///
+/// 所以：`Opening` + 有续播目标 → 不能现在 play，改记欠账等就绪（见
+/// [`PlayerWindow::defer_play_until_ready`]）；其余情况（Ready/Paused/Playing/
+/// Error/Stopped，或没有续播目标）照旧立刻 play。
+fn play_dispatch(state: erika::core::PlayerState, resume_target_secs: f64) -> PlayDispatch {
+    if state == erika::core::PlayerState::Opening && resume_target_secs > 1.0 {
+        PlayDispatch::DeferUntilReady
+    } else {
+        PlayDispatch::Now
+    }
+}
+
+/// [`play_dispatch`] 的结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayDispatch {
+    /// 现在就把 play 交给内核
+    Now,
+    /// 内核还在拉流且有续播目标：记欠账，等内核就绪（先 seek 再 play）
+    DeferUntilReady,
+}
+
+/// hover 归属状态迁移（纯函数，单测锁定）：进入 → 归属该卡；离开 → **仅当
+/// 当前归属仍是该卡**才清空，否则保持原样。
+///
+/// 为什么必须带卡身份：指针从 A 卡移到 B 卡时，A 的 `exited` 与 B 的 `entered`
+/// 到达顺序不保证（快速划过时可能 B 先亮、A 的退出事件才到）。不带身份的
+/// 清空（`None` 载荷）会把 B 的新归属误清，表现为"划过一张卡、高亮全灭"。
+fn hover_owner_after(slot: Option<&str>, bvid: &str, hovered: bool) -> Option<String> {
+    if hovered {
+        Some(bvid.to_string())
+    } else if slot == Some(bvid) {
+        None
+    } else {
+        slot.map(str::to_string)
+    }
+}
+
+/// 这张卡当前是否处于 hover（纯函数，单测锁定）：归属 == 本卡 bvid。
+fn card_hovered(slot: Option<&str>, bvid: &str) -> bool {
+    slot == Some(bvid)
+}
+
+/// 卡片列表的稳定 key（纯函数，单测锁定）：key = bvid，**不含列表位置**。
+///
+/// 掺索引的 key（`"{bvid}-{i}"`）在列表项增删时会让后段 key 全变 → 原生控件
+/// 重建、hover 状态跟着抖——正是仓库记过的"索引漂移 → hover 高亮错位"坑。
+/// 唯一性由调用侧的数据去重保证（空 bvid 过滤 + 首次出现保留，见
+/// `related_list` / `ended_overlay`）。
+fn stable_hover_key(bvid: &str) -> String {
+    bvid.to_string()
+}
+
 /// 位置冻结判据：相邻两个 500ms tick 之间位置前进超过此值（ms）即视为
 /// "在播"。150ms/tick ≈ 0.3× 速度以下才算冻结——正常播放每 tick 前进
 /// ≈500ms，低倍速（0.5×）也是 250ms，均不会被误判。
 const STALL_MOVE_MS: u64 = 150;
-/// 最近一次 seek 的时间戳（ms）与目标（ms）。seek 后 shown_pos 据此锁定显示。
-static LAST_SEEK_AT: AtomicU64 = AtomicU64::new(0);
-static LAST_SEEK_TARGET: AtomicU64 = AtomicU64::new(0);
+
+/// 「缓冲中」转圈：播放位置连续冻结多少个 500ms tick 才显示。
+///
+/// 取 2（≈1s）而不是 1（≈500ms）：
+/// · `poll_tick` 的采样分辨率就是 500ms，"冻结 1 tick"只说明真实停顿刚过
+///   500ms，这种量级就把转圈闪出来，观感仍是用户抱怨的"时不时转一下"；
+/// · `stall_last_pos_ms` 的初值（`u64::MAX`）会让播放后的**第一个** tick
+///   记成"没推进"，阈值 2 天然把这笔伪计数过滤掉。
+///
+/// 真的停住时 1s 内即点亮（远快于 policy 的 `REOPEN_FREEZE_TICKS`＝40 tick
+/// / 20s 重开兜底），不会出现"卡住了却没有任何反馈"。
+const BUFFERING_FROZEN_TICKS: u32 = 2;
+
+/// 是否显示「缓冲中」转圈（纯判据，单测直接覆盖）。
+///
+/// **显示**（两条同时成立）：
+/// 1. `playing`：内核状态是 `Playing`——用户暂停 / 已结束 / 未开播一律不转圈
+///    （与内核 `update_source_wait_buffering` 的"暂停不报等待"一致）；
+/// 2. `frozen_ticks >= BUFFERING_FROZEN_TICKS`：播放位置真的不推进了。引擎真的
+///    进入 buffering 时会**暂停播放时钟**（`VideoPlaybackEngine::begin_buffering_at`
+///    → `clock.pause`），宿主读到的 `p.position()`（`Player::current_media_time`
+///    → `playback_clock`）随之冻结——所以"位置冻结"就是"画面真的停了"。
+///
+/// **不显示**：源侧 `transient_wait` 为真但位置仍在推进（预读桶 / 解码队列里
+/// 还有数据，画面照常播）。那只是"某个源槽这次读字节失败、正在重试"，不是卡住；
+/// 每个源槽各自独立（video=0 / audio=1），音频槽等待也不该让整屏转圈。
+fn buffering_spinner_visible(playing: bool, frozen_ticks: u32) -> bool {
+    playing && frozen_ticks >= BUFFERING_FROZEN_TICKS
+}
+
+/// UI 线程在一个采样周期内被渲染 tick 吃掉的百分比（纯函数，单测覆盖）。
+///
+/// # 为什么这个数字是"跟手度"的唯一直接指标
+///
+/// 宿主把视频合成挂在 WinUI 的 `CompositionTarget::Rendering` 回调上
+/// （`reactor\src\native\winui\mod.rs` 的 `CompositionTarget::Rendering` →
+/// `SwapChainPanelEvent::Rendering` → 本文件的渲染观察闭包 → `Player::tick()`）。
+/// 而那个线程**同时**服务窗口消息：`WM_MOVING` / `WM_SIZING` / `WM_NCLBUTTONDOWN`
+/// —— 也就是拖窗口、拖边框缩放、最大化/最小化、以及所有鼠标输入。
+///
+/// 所以"窗口操作跟不跟手"只由这一个比值决定：
+///
+/// ```text
+/// UI占用 = Σ(每拍 tick 耗时) / 采样周期
+///        = tick 次数 × tick 均值 / 1000ms
+/// ```
+///
+/// 经验判读（120Hz 屏，一帧预算 8.33ms）：
+///   * **< 25%**：窗口操作跟手，输入延迟无感；
+///   * **25% ~ 60%**：能感觉到轻微滞后，拖拽边缘不如系统窗口利落；
+///   * **> 80%**：鼠标消息只能挤空隙，拖拽/缩放/最大化明显发涩
+///     —— 真机证据里的 `n=61 avg=15.52ms` 就是 94.6%，正是被投诉的状态。
+///
+/// `tick_count = 0`（暂停、空闲跳过）返回 0，不产生除零。
+fn ui_busy_percent(tick_count: u64, tick_avg_ms: f64) -> f64 {
+    (tick_count as f64 * tick_avg_ms) / 10.0
+}
 
 impl PlayerWindow {
     /// 本 tick 需要在本方法返回后（player 借用释放后）执行的外部动作。
@@ -3724,11 +6586,23 @@ impl PlayerWindow {
     /// 自愈候选耗尽后重拉 play_url 的最小间隔（ms）：见 heal_reload_at 的说明。
 
     fn poll_tick(&mut self, cx: &ComponentContext<Self>) {
-        // 面板尺寸遗留待办：`on_surface_resize` 在内核 Opening 期或借用冲突时会把
-        // 尺寸塞回 `pending_size` 直接返回。没有重试的话交换链会停在创建时的
-        // 960x540（诊断日志 `[size-diag] backbuffer=960x540` 即此症），而视频面板
-        // 实际更大 —— 画面只渲染在左上角一小块 / 被拉伸裁切。轮询里补做（无
-        // pending 时零开销，`on_surface_resize` 内部自己判定是否可执行）。
+        // 弹幕合并设置变更 → 用内存里的原始弹幕重算（改完设置**立刻生效**）。
+        // 必须放在任何 `try_borrow_mut` 之前：下面几处借用冲突时会直接 return，
+        // 把这段塞在后面会让"改完设置没反应"变成随机现象。
+        if self.danmaku_merge_rev.get() != crate::prefs::danmaku::merge_rev() {
+            self.refeed_danmaku(cx);
+        }
+        // 屏蔽规则变更（设置页的规则编辑框）→ 重读磁盘并重下发给内核。与上面
+        // 完全相同的位置约束：必须在任何 `try_borrow_mut` 之前，否则借用冲突
+        // 那一轮会把"改完规则没反应"变成随机现象。
+        if self.danmaku_rule_rev.get() != crate::prefs::danmaku::block_words_rev() {
+            self.apply_danmaku_rules_from_disk();
+        }
+        // 面板尺寸遗留待办：`on_surface_resize` 只在**借用冲突**时会把尺寸塞回
+        // `pending_size` 直接返回（内核状态已不参与判定，见那里的说明）。没有重试
+        // 的话交换链会停在创建时的 960x540（诊断日志 `[size-diag] backbuffer=960x540`
+        // 即此症），而视频面板实际更大 —— 画面只渲染在左上角一小块 / 被拉伸裁切。
+        // 轮询里补做（无 pending 时零开销，`on_surface_resize` 内部自己判定是否可执行）。
         if self.pending_size.get().is_some() {
             self.on_surface_resize();
         }
@@ -3743,6 +6617,31 @@ impl PlayerWindow {
             let Some(p) = guard.as_mut() else {
                 return;
             };
+            // —— 兜底补做欠下的 `resume_rendering()` ——
+            //
+            // `maybe_open` 在 `open_dash` 之前调 `pause_rendering()`，唯一的配对
+            // 恢复在 `open_settled`（100ms 收尾）里。三种情况会让那次恢复被跳过：
+            // ① 收尾时 `try_borrow_mut` 冲突；② `arm_one_shot(OpenSettled)` 注册
+            // 失败（收尾根本不执行）；③ `ReopenFrozen` 的 ResumeRender 定时器
+            // 注册失败。旧代码三种都只是"跳过"——而 `poll_tick` 在 Ready/Playing
+            // 下没有任何 resume，后果是**画面永久冻结**（音频继续走、画面定格）。
+            //
+            // Erika 没有暴露"渲染是否已暂停"的查询接口，所以用我们自己的标志做
+            // 代理：只要还欠着一次 resume、且内核已不在 Opening（说明 open 早已
+            // 结束、该恢复的时机到了）就在这里补做。`resume_rendering` 幂等。
+            if self.pending_render_resume.get() && p.state() != erika::core::PlayerState::Opening {
+                p.resume_rendering();
+                self.pending_render_resume.set(false);
+                crate::core::diag::diag("[render] poll 补做欠下的 resume_rendering（画面冻结兜底）");
+            }
+            // —— open 在飞标记的兜底清理 ——
+            // 内核已给出**非 Opening** 的终态（Ready/Playing/Paused/Error/Stopped）
+            // 说明那次 open 已经有结果了。若 `arm_one_shot(OpenSettled)` 注册失败
+            // 导致收尾从未执行，标记会一直挂着 → 之后所有重开都被守卫挡掉
+            //（切画质、Error 自愈全部静默失效）。这里按内核状态兜底清位。
+            if self.open_in_flight.get() && p.state() != erika::core::PlayerState::Opening {
+                self.open_in_flight.set(false);
+            }
             // 字幕待应用（后台下载完成 → UI 线程加载外部字幕轨）
             if let Some((track_id, vtt_path)) = self.pending_subtitle.lock().unwrap().take() {
                 crate::core::diag::diag(format!("[subtitle] 应用轨 #{track_id}"));
@@ -3767,6 +6666,10 @@ impl PlayerWindow {
             // 零开销（不重建），仅用户样式与实际不一致时才触发 PaintOnly/
             // Layout 生效。每次轮询重设读 ref 实时值，不被调节覆盖。
             p.apply_danmaku_style(&self.danmaku_style_ref.borrow());
+            // 弹幕开关双保险（与上面倍速同理）：`SetDanmakuOn` 若因
+            // `RefCell` 借用冲突没写成内核，这里对齐。值一致时只剩一次
+            // `danmaku_config()` 读取，零开销；不一致才下发（那是真的丢了）。
+            p.sync_danmaku_enabled(self.danmaku_enabled.get());
             // 自愈：用户点过播放 + open 失败（state=Error）→ 按序换源重开。
             // open 是异步的（后台拉流），bg_open 失败（URL 404/网络）后 Erika
             // state=Error、play() 被拒（Error→Playing 非法转换）。重新 open
@@ -3777,13 +6680,14 @@ impl PlayerWindow {
             // —— 内核状态机转换打点（[perf][KERNEL]）——Erika 状态
             // 快照即内核真实状态：Opening=拉流/缓冲中、Ready=缓冲
             // 完成、Playing=播放中、Error=内核故障。仅在变化时输出
-            // （本处 500ms 轮询天然去重，静态位记住上一状态），用于
+            // （本处 500ms 轮询天然去重，字段记住上一状态），用于
             // 对齐「卡顿发生时内核处于什么状态」。哨兵初值（u8::MAX）
             // 使首个采样不输出（窗口刚开/换视频重置后的首态无对比意义）。
+            // 上一状态是**实例字段**：进程级 static 下两个窗口会把彼此的
+            // 状态转换吞掉（A 的转换被 B 覆盖，打点缺失或串台）。
             {
-                static LAST_POLL_STATE: AtomicU8 = AtomicU8::new(u8::MAX);
                 let code = perf_state_code(p_state);
-                let prev = LAST_POLL_STATE.swap(code, Ordering::Relaxed);
+                let prev = self.poll_state_code.replace(code);
                 if prev != code && prev != u8::MAX {
                     crate::core::diag::event(
                         crate::core::diag::Source::Kernel,
@@ -3837,16 +6741,57 @@ impl PlayerWindow {
                     let mut next: Option<(usize, String, Option<String>)> = None;
                     {
                         let sources = self.retry_sources.lock().unwrap();
-                        loop {
-                            let idx = self.retry_index.fetch_add(1, Ordering::Relaxed);
-                            let Some(cand) = sources.get(idx).cloned() else {
-                                break;
-                            };
-                            if current_src == Some(cand.0.as_str()) {
-                                continue; // 跳过刚失败的那个源
+                        // —— 阶梯一：先给**刚失败的那个源**一次重开机会 ——
+                        //
+                        // 实测（`docs/research/bili-rs-source-paths-audit.md`）：一次
+                        // 会话里 4 轮自愈、8 次开流，host 在三个镜像之间轮换，而其中
+                        // 3 次 fatal 是 `avcodec Invalid data` —— **数据问题，换任何源
+                        // 都一样**。PiliPlus 的恢复动作只有一个：同一个 URL 重开 +
+                        // 保位置续播（`plugin/pl_player/controller.dart:964-1017` 的
+                        // `stream.error` 监听 → `refreshPlayer()`；后者用
+                        // `media.copyWith(start: state.position)` 保住位置），它的
+                        // 前提是"失败多半是这条连接坏了，而不是这个源坏了"。
+                        //
+                        // 换 host 要丢缓冲、丢时钟、还要新建连接（在限速场景下可能
+                        // 触发更严的限制）；而 Error 态下缓冲本来就已经没用了——重开
+                        // 同一 URL 的代价近乎为零。
+                        //
+                        // **阶梯一：先重开刚失败的那个 URL**——不推进 `retry_index`、
+                        // 不消耗候选链。只有它再失败，才落回下面的候选循环。
+                        //
+                        // 旧实现用"全局一次性"的 `allow_same` 开关去控制候选循环里
+                        // 的"跳过已失败源"判断，语义并不是"每个源各重试一次"：它只在
+                        // 第一次 Error 时为真，之后 `retry_index` 单调前进，于是
+                        // sources[1]/[2] 一旦失败就被**永久跳过**（第二轮复核实测：
+                        // 三候选下第 4 次 Error 直接 `get(3)=None` → 候选链提前耗尽）。
+                        // 现在把"同 URL 重开"从候选循环里独立出来，循环只负责换源。
+                        if !self.same_url_retried.swap(true, Ordering::Relaxed)
+                            && let Some(cur) = p.opened_url().map(String::from)
+                        {
+                            let mut it = cur.splitn(2, '#');
+                            let v = it.next().unwrap_or_default().to_string();
+                            let a = it.next().map(String::from);
+                            if !v.is_empty() {
+                                crate::core::diag::diag(
+                                    "[self-heal] 阶梯1：同 URL 重开（不换源、不推进候选游标）",
+                                );
+                                next = Some((self.retry_index.load(Ordering::Relaxed), v, a));
                             }
-                            next = Some((idx, cand.0, cand.1));
-                            break;
+                        }
+                        if next.is_none() {
+                            loop {
+                                let idx = self.retry_index.fetch_add(1, Ordering::Relaxed);
+                                let Some(cand) = sources.get(idx).cloned() else {
+                                    break;
+                                };
+                                // 该源就是刚失败的那个（且阶梯一已用尽）→ 跳过它，
+                                // 取下一个候选
+                                if current_src == Some(cand.0.as_str()) {
+                                    continue;
+                                }
+                                next = Some((idx, cand.0, cand.1));
+                                break;
+                            }
                         }
                     }
                     if let Some((idx, v, a)) = next {
@@ -3855,10 +6800,22 @@ impl PlayerWindow {
                             if wants_play { "点播" } else { "预载" }
                         ));
                         p.resume_rendering();
+                        // 换源重开同样要按画质档算 read-ahead（见 `video_qn` 注释）：
+                        // 换的是 host 不是画质，所以沿用当前 `video_qn` 即可。
+                        let open_qn = self.video_qn.load(Ordering::Relaxed);
                         let r = match &a {
-                            Some(audio) => p.open_dash(&v, audio),
-                            None => p.open(&v),
+                            Some(audio) => p.open_dash_for_qn(&v, audio, open_qn),
+                            None => p.open_for_qn(&v, open_qn),
                         };
+                        if r.is_ok() {
+                            // 提交成功 → 记在飞（`open_settled`/poll 兜底清位）
+                            self.open_in_flight.set(true);
+                            // **两级状态一起复位**：新流已经建立，之前那串失败与它
+                            // 无关了。不复位的话下一次 Error 会从高位游标继续 →
+                            // 候选链被提前耗尽（第二轮复核指出的问题）。
+                            self.retry_index.store(0, Ordering::Relaxed);
+                            self.same_url_retried.store(false, Ordering::Relaxed);
+                        }
                         if r.is_err() {
                             crate::core::diag::diag(format!("[self-heal] 重试 open 提交失败: {r:?}"));
                         }
@@ -3877,22 +6834,26 @@ impl PlayerWindow {
                             } else {
                                 self.heal_resume_pos_ms.store(0, Ordering::Relaxed);
                             }
+                            // 新的一条流：上一轮那条流的 seek 记账作废（见
+                            // `resume_seek_sent`）
+                            self.resume_seek_sent.set(false);
                             self.resume_after_heal.store(true, Ordering::Relaxed);
-                            self.play_state = PlayState {
-                                is_playing: false,
-                                buffering: true, // 换源重试中，反馈"缓冲中"而非黑屏
-                                ..Default::default()
-                            };
+                            // 只改这两个字段（同 open_settled 的说明）：整份重建会
+                            // 让音量/倍速/弹幕开关/时长在换源瞬间跳回默认。
+                            //
+                            // **不要把 `is_playing` 置 false**：那是"用户按了暂停"
+                            // 的视觉语义——自动换源因此看起来像"播放中自己暂停了"
+                            //（用户 2026-09-14 反馈："甚至自己就自动暂停了"）。
+                            // 用户的播放意图没有改变，这里只是暂时没有画面，用
+                            // `buffering` 如实表达即可（控制条显示转圈）。
+                            self.play_state.buffering = true; // 换源重试中，反馈"缓冲中"而非黑屏
                         } else {
                             // 预载：换源后等 Ready 补发 preload。重新 open 会清
                             // Erika 的 pending_preload（bg_open_ok 置 None），
                             // 不能依赖排队自动执行 → 置标记由下方分支补发。
                             self.preload_pending.store(true, Ordering::Relaxed);
-                            self.play_state = PlayState {
-                                is_playing: false,
-                                buffering: false,
-                                ..Default::default()
-                            };
+                            self.play_state.is_playing = false;
+                            self.play_state.buffering = false;
                         }
                     } else {
                         self.heal_exhausted.store(true, Ordering::Relaxed);
@@ -3989,11 +6950,14 @@ impl PlayerWindow {
                             ndp.audio.prefetch_in_flight,
                         ));
                         p.resume_rendering();
+                        // 见上一处换源重开：画质档不变，沿用 `video_qn`。
+                        let open_qn = self.video_qn.load(Ordering::Relaxed);
                         let r = match &a {
-                            Some(audio) => p.open_dash(&v, audio),
-                            None => p.open(&v),
+                            Some(audio) => p.open_dash_for_qn(&v, audio, open_qn),
+                            None => p.open_for_qn(&v, open_qn),
                         };
                         if r.is_ok() {
+                            self.open_in_flight.set(true);
                             self.last_preload_switch_ms.set(now_ms);
                             self.source_opened_at_ms.store(now_ms, Ordering::Relaxed);
                             self.last_preload_growth_ms.set(now_ms);
@@ -4011,83 +6975,24 @@ impl PlayerWindow {
                 && wants_play
                 && p_state == erika::core::PlayerState::Ready
             {
-                // 换源续播：新源 Ready → seek 回换源前位置 + play。
-                // 不加此分支用户只能看到 Ready 停住（"需重新点播放"），
-                // 且从 0 重播（进度归零）。**必须先 seek 再 play**：
-                // play/seek 都是异步命令，`seek()` 发送时读 `inner.state`
-                // 决定 resume_after_seek——若先 play，此刻 state 仍是 Ready
-                //（play 尚未被 worker 处理）→ resume_after_seek=false →
-                // worker 执行 seek 后引擎转 Paused，续播失效、新源从头播。
-                // 先 seek（Ready→Paused，时钟落在目标位）再 play（Paused→
-                // Playing，从目标位继续）与画质/分P切换的 resume 顺序一致。
-                // seek 只对 >1s 位置生效（首帧附近不 seek，避免无谓重新拉流）。
+                // 换源/起播续播：新源 Ready → seek 回目标位 + play。
+                // 实现收拢在 [`Self::resume_when_ready`]（与 50ms 就绪探测链
+                // **共用同一段代码**：探测链负责"内核就绪的那一拍"，
+                // 这里是兜底——探测链注册失败/被借用冲突挡掉时照样能续播）。
                 //
-                // **不能要求 `!p.is_playing()`**：切档/换源的 open 在 Erika
-                // Opening 状态时排队 play（core.rs：Opening → pending_play，
-                // Ready 后自动播放）——bg_open 完成后 is_playing 已是 true，
-                // 原条件直接跳过 seek → 新源从头播（"播一小段跳回开头重播"
-                // 的根因：降档重开后没 seek 回位置）。无论 Erika 是否已自动
-                // 播放，都要 seek 归位；未播（切档前暂停）则补 play。
-                // —— 起播缓冲门槛（第一段要猛，用户定规）——
-                // 点播放后内核从空窗起步，直接开播=边播边从零爬坡：
-                // 供给爬坡期跟不上消费就冻帧干等（实测最差体验）。
-                // 窗口 <1MB 时：先 seek 到续播位（暂停态持续拉流，并行预取
-                // ×3 生效），攒够或 8s 兜底到点再 seek+play——等待期 UI 显示
-                // "缓冲中"转圈。
-                let gate_nd = p.network_diag();
-                let gate_window = gate_nd.video.cache_end.saturating_sub(gate_nd.video.cache_start);
-                let gate_wall = now_ms();
-                let gate_deadline = self.start_gate_deadline_ms.load(Ordering::Relaxed);
-                let gate_open = gate_deadline != 0 && gate_wall >= gate_deadline;
-                // 起播水位按画质分级（8s 码率）：4K≈6MB / 1080P≈2.9MB
-                // / 720P≈1.9MB / 480P≈1MB——第一段缓冲要猛（用户定规）
-                let gate_qn = self
-                    .detail
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|d| d.current_qn)
-                    .unwrap_or(80);
-                let gate_start_at = (policy::qn_demand_bps(gate_qn) as u64).max(512 * 1024);
-                if gate_window < gate_start_at && !gate_open {
-                    if gate_deadline == 0 {
-                        self.start_gate_deadline_ms
-                            .store(gate_wall + 8_000, Ordering::Relaxed);
-                        let pos_ms0 = self.heal_resume_pos_ms.load(Ordering::Relaxed);
-                        if pos_ms0 > 1000 {
-                            p.seek(pos_ms0 as f64 / 1000.0);
-                        }
-                        // **不调用 p.preload**：UI 路径上的 preload 与
-                        // 播放内核锁互斥（实测整窗冻结）。窗口由 demux
-                        // worker 暂停态自然预读增长（并行预取仍生效）。
-                        crate::core::diag::diag(format!(
-                            "[start-gate] 窗口 {:.2}MB <1MB → 等待自然预读，8s 兜底放行",
-                            gate_window as f64 / 1024.0 / 1024.0
-                        ));
-                    }
-                    self.play_state.buffering = true;
-                } else {
-                    self.start_gate_deadline_ms.store(0, Ordering::Relaxed);
-                    self.resume_after_heal.store(false, Ordering::Relaxed);
-                    let pos_ms = self.heal_resume_pos_ms.load(Ordering::Relaxed);
-                    let was_playing = p.is_playing();
-                    if pos_ms > 1000 {
-                        p.seek(pos_ms as f64 / 1000.0);
-                    }
-                    if !was_playing {
-                        p.play();
-                    }
-                    crate::core::diag::diag(format!(
-                        "[self-heal] 换源 Ready → 续播 @{:.1}s（{}）",
-                        pos_ms as f64 / 1000.0,
-                        if was_playing { "Erika 已自动播，seek 归位" } else { "补 play" }
-                    ));
-                    self.play_state = PlayState {
-                        is_playing: true,
-                        buffering: false,
-                        ..Default::default()
-                    };
-                }
+                // 旧实现把这段内联在这里，于是续播的机会**只存在于 500ms 采样
+                // 点**：内核 Ready 之后平均白等 250ms、最坏 500ms 才交出 seek，
+                // 而 seek 之前那段"等回填字节"才是起播延迟的大头（实测 4.98s /
+                // 5.10s）——越早交出，越早开始等。
+                Self::resume_when_ready(
+                    p,
+                    &self.start_gate_deadline_ms,
+                    &self.detail,
+                    &self.heal_resume_pos_ms,
+                    &self.resume_after_heal,
+                    &self.resume_seek_sent,
+                    &mut self.play_state,
+                );
             }
             let pos = p.position();
             let playing = p.is_playing();
@@ -4115,20 +7020,22 @@ impl PlayerWindow {
             }
             // —— 续播纠偏：heal/降档重开期间用户又点了播放 → Erika 的
             // pending_play 在 Ready 后从 0 自动开播，抢在续播 seek 之前
-            //（实测"播两三秒跳回从零"鬼打墙）。在播但明显低于续播目标
-            // 位 → 立即 seek 纠偏；到达/超过目标位 → 续播完成清标记。
+            //（实测"播两三秒跳回从零"鬼打墙）。在播但明显低于续播目标位 →
+            // 立即 seek 纠偏；到达/超过目标位 → 续播完成清标记。
+            //
+            // 实现收拢在 [`Self::resume_correct_if_playing`]（与 50ms 就绪探测链
+            // 共用）；**主路径已经不该走到这里**——`play_dispatch` 从源头上不
+            // 允许在 `Opening` 期间排 `pending_play`，所以"内核自行从 0 开播"
+            // 只在下面的残存场合出现：用户手动 play / 弹幕输入框关闭后恢复播放。
+            // 留着它是**兜底**，不是主流程。
             if self.resume_after_heal.load(Ordering::Relaxed) && playing {
-                let resume_target = self.heal_resume_pos_ms.load(Ordering::Relaxed) as f64 / 1000.0;
-                if resume_target > 1.0 && pos < resume_target - 5.0 {
-                    p.seek(resume_target);
-                    crate::core::diag::diag(format!(
-                        "[resume] 播放中纠偏 {pos:.1}s → {resume_target:.1}s（pending_play 抢跑）"
-                    ));
-                } else {
-                    self.resume_after_heal.store(false, Ordering::Relaxed);
-                    self.heal_resume_pos_ms.store(0, Ordering::Relaxed);
-                    self.start_gate_deadline_ms.store(0, Ordering::Relaxed);
-                }
+                Self::resume_correct_if_playing(
+                    p,
+                    &self.heal_resume_pos_ms,
+                    &self.resume_after_heal,
+                    &self.start_gate_deadline_ms,
+                    &self.resume_seek_sent,
+                );
             }
             // ===== 空降助手：片段跳过（赞助/推广/过场等）=====
             // 每 tick 检查当前位置是否落在片段内，按类别动作处理：
@@ -4234,10 +7141,11 @@ impl PlayerWindow {
             // 没有本客户端看过的视频 → 我的页历史记录永远是空的。
             // 未登录/失败静默（report_watch_progress 内部处理）。
             if playing && pos > 1.0 {
-                static LAST_REPORT_AT: AtomicU64 = AtomicU64::new(0);
+                // 节流锚点是**实例字段**：进程级 static 下同时开两个播放窗口时
+                // 15s 内只有一个能上报 → 另一个视频在 B 站云历史里的进度缺失。
                 let rep_now = now_ms();
-                if rep_now.saturating_sub(LAST_REPORT_AT.load(Ordering::Relaxed)) >= 15_000 {
-                    LAST_REPORT_AT.store(rep_now, Ordering::Relaxed);
+                if rep_now.saturating_sub(self.last_report_at.get()) >= 15_000 {
+                    self.last_report_at.set(rep_now);
                     let meta = self.detail.lock().unwrap().as_ref().map(|d| (d.aid, d.cid));
                     if let Some((aid, cid)) = meta {
                         crate::api::video::report_watch_progress(aid, cid, pos.max(0.0) as u64);
@@ -4247,10 +7155,25 @@ impl PlayerWindow {
             // 卡住诊断：playing 只反映 is_playing（state==Playing）。卡住时
             // pos 冻结但 state 可能仍是 Playing（worker 阻塞）或已变
             // Paused/Seeking——打完整 state 区分两种"卡住"。
-            crate::core::diag::diag(format!(
-                "[poll] pos={pos:.2} dur={dur:.2} playing={playing} state={:?}",
-                p.state()
-            ));
+            //
+            // **必须节流到 5s**：本方法每 500ms 跑一次，无条件 `format!` + 投递
+            // 日志通道会在 UI 线程产生持续分配——这正是同一方法下方（policy 心跳
+            // 段）把另一处降到 5s 的理由，此处旧代码自相矛盾地留着每 tick 打一条。
+            // 有真实状态变化（`last_poll_state_code` 变）才额外立即打印，保证
+            // "卡住发生在哪一刻"仍然可查。
+            {
+                let code = perf_state_code(p.state());
+                let changed = self.last_poll_state_code.get() != code;
+                let due = policy_now_ms().saturating_sub(self.last_poll_log_at.get()) >= 5_000;
+                if changed || due {
+                    self.last_poll_log_at.set(policy_now_ms());
+                    self.last_poll_state_code.set(code);
+                    crate::core::diag::diag(format!(
+                        "[poll] pos={pos:.2} dur={dur:.2} playing={playing} state={}",
+                        perf_state_name(code)
+                    ));
+                }
+            }
             // 首次进入播放态 → 标记"已播放过"（暂停时 overlay 保留最后一帧、
             // 不再回封面）。ever_ref 防重复置位（只触发一次重渲染）。
             if playing && !self.ever_played_ref.load(Ordering::Relaxed) {
@@ -4275,6 +7198,27 @@ impl PlayerWindow {
             // 策略全程用单调时钟：所有策略锚点的间隔测量都靠它，
             // 墙钟跳变会被放大成误判（见 policy_now_ms 注释）。
             let now_ms = policy_now_ms();
+            // —— 过渡提示的兜底淡出（与网络状态无关）——
+            // `switch_notice` 是渲染期的悬浮提示（黑底、`is_hit_test_visible(false)`
+            // 不吃点击、**没有任何自带计时**，只有显式置 None 才消失）。详见字段
+            // 注释：弱网下"供给已恢复"可能长时间不成立，提示会永久挂屏——用户
+            // 2026-09-14 反馈的"提示一小段文字然后在那里卡住不动"。
+            // 这里给它一个 6 秒硬上限，与网络状态解耦。
+            {
+                const NOTICE_AUTO_DISMISS_MS: u64 = 6_000;
+                let at = self.notice_set_at_ms.load(Ordering::Relaxed);
+                if self.switch_notice.is_none() {
+                    // 已被别处清掉 → 复位计时，下一条提示重新开始计
+                    self.notice_set_at_ms.store(0, Ordering::Relaxed);
+                } else if at == 0 {
+                    // 新出现的提示 → 打时间戳
+                    self.notice_set_at_ms.store(now_ms, Ordering::Relaxed);
+                } else if now_ms.saturating_sub(at) >= NOTICE_AUTO_DISMISS_MS {
+                    self.switch_notice = None;
+                    self.notice_set_at_ms.store(0, Ordering::Relaxed);
+                    crate::core::diag::diag("[notice] 过渡提示 6s 未自行清除 → 兜底淡出");
+                }
+            }
             // —— 网络变化检测（用户要求）—— 每 30s 读一次 WiFi SSID：
             // 网络名变化 = 网络环境切换 → 打日志 + 重置 ABR 冷却/计数，
             // 让画质按新网络的实测带宽立即重新评估（est_bps 由 Erika
@@ -4307,17 +7251,36 @@ impl PlayerWindow {
                 let v = &nd.video;
                 let a = &nd.audio;
                 crate::core::diag::diag(format!(
-                    "[net] V: speed={:.0}KB/s cache={:.1}/{:.1}MB pref={} dl={}B | A: speed={:.0}KB/s cache={:.1}/{:.1}MB pref={} dl={}B",
+                    "[net] V: speed={:.0}KB/s cache={:.1}/{:.1}MB pref={} dl={}B{} | A: speed={:.0}KB/s cache={:.1}/{:.1}MB pref={} dl={}B{}",
                     v.download_speed_bps / 1024.0,
                     v.cache_end.saturating_sub(v.cache_start) as f64 / 1_048_576.0,
                     v.content_length.unwrap_or(0) as f64 / 1_048_576.0,
                     v.prefetch_in_flight,
                     v.downloaded_bytes,
+                    // **不许把"不需要下载"显示成"没有速度"**：整片下完后
+                    // `speed=0` 是预期，不是故障（真机事故现场）。
+                    if v.whole_file_cached {
+                        "（已完整缓冲：无字节到达属预期）"
+                    } else {
+                        ""
+                    },
                     a.download_speed_bps / 1024.0,
                     a.cache_end.saturating_sub(a.cache_start) as f64 / 1_048_576.0,
                     a.content_length.unwrap_or(0) as f64 / 1_048_576.0,
                     a.prefetch_in_flight,
                     a.downloaded_bytes,
+                    if a.whole_file_cached { "（已完整缓冲）" } else { "" },
+                ));
+                // 升档判据吞吐（**估算值**，由 `policy::link_estimate_label`
+                // 统一标 `≈` + "估算"）：窗口未满时采样实测供给学出，窗口满时供
+                // `policy::effective_supply_bps` 判升档用。这里显示的是**上一拍**
+                // 的估计（本 tick 的观测在下面的策略段才喂进去），诊断够用。
+                let tp_diag = self.link_tp.get();
+                crate::core::diag::diag(format!(
+                    "[net] 升档判据吞吐 {} · 采样 {} 次 · 升档后被证伪 {} 次",
+                    policy::link_estimate_label(tp_diag.estimate_bps()),
+                    tp_diag.samples(),
+                    tp_diag.penalized(),
                 ));
                 // 槽原始快照（诊断"缓存 0%"：区分 槽未 publish / 被 drop 清空）
                 let sv = erika::source::source_diag_snapshot_slot(0);
@@ -4351,9 +7314,10 @@ impl PlayerWindow {
             // 只降档：降档减少需求让缓冲回填，比重开便宜两个数量级。
             let nd2 = p.network_diag();
             // 供给 = 视频+音频源内 est_bps（2s EMA，字节/秒）×8 转 bps。
-            // **绝不用宿主 0.3s 差分**（download_speed_bps）：差分在预取段
-            // 传输期间不动，会把"正在缓慢下载"误判成"无供给"（历史事故：
-            // 无故换源 / 连环降档的根因）。差分仅保留给诊断浮窗观感。
+            // **绝不用宿主字节差分**（`download_speed_bps`；粒度是宿主 1s 的
+            // FPS 采样周期）：差分在预取段传输期间不动，会把"正在缓慢下载"
+            // 误判成"无供给"（历史事故：无故换源 / 连环降档的根因）。差分仅
+            // 保留给诊断浮窗观感。
             let supply_bps = (nd2.video.est_bps + nd2.audio.est_bps) * 8.0;
             let auto_on = self.auto_qn.get();
             // **只取策略需要的 3 个字段，不要 clone 整模型**：
@@ -4380,7 +7344,72 @@ impl PlayerWindow {
                     None => (80, 80, Vec::new()),
                 }
             };
-            let demand_bps = policy::qn_demand_bps(current_qn) + policy::AUDIO_DEMAND_BPS;
+            // —— 当前档位的视频需求：**实测码率优先** ——
+            //
+            // `content_length × 8 / duration` 是这条视频流的真实平均码率。
+            // 估算表把 1080P 记成 3.0Mbps、而 B 站 1080P 实际常在 4~6Mbps，
+            // 偏低的需求会让 `ratio = supply/demand` 与 `buffer_sec` **一起
+            // 虚高**，于是 `policy::is_starving` 的两个条件（ratio<0.6 且缓冲
+            // <2s）同时失效 —— 真饿着的流被判 `Hold`，缓冲在低位反复抖动，
+            // 这正是用户反馈的"一卡一顿"。
+            //
+            // `duration` 取 `play_state`（上一拍写入）而不是再借一次 player：
+            // 它是视频时长常量，晚一拍无影响，也避免与下面的 `nd2` 采集路径
+            // 争 `RefCell` 借用。两个量齐备才用实测，否则回落估算表。
+            let play_dur = self.play_state.duration;
+            let base_demand = policy::qn_demand_bps(current_qn);
+            let measured_video_bps = nd2
+                .video
+                .content_length
+                .zip(if play_dur > 1.0 { Some(play_dur) } else { None })
+                .map(|(len, d)| len as f64 * 8.0 / d)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                // **区间钳制**：`duration` 由内核 `p.duration()` 提供、只在
+                // "位置或播放态变化"时刷新，分P/换视频后若位置短暂冻结，可能拿
+                // **上一个 P 的时长**去配新的 `content_length`，算出离谱的码率。
+                // 钳到估算表的 0.5×~4× 以内（B 站各档真实码率与表值的偏差不会
+                // 超出这个范围），超界就判为输入不可信 → 回落估算表。
+                .filter(|v| *v >= base_demand * 0.5 && *v <= base_demand * 4.0);
+            let demand_bps = measured_video_bps
+                .unwrap_or_else(|| policy::qn_demand_bps(current_qn))
+                + policy::AUDIO_DEMAND_BPS;
+            // —— 前向预读窗口余量（"窗口已满"判定的输入，2026-09-03 顺序长读）——
+            //
+            // 内核把"每 256KB 一个 Range 请求"换成"一条持续的顺序长流 + 环形缓冲
+            // + 背压"之后，**窗口一满读线程就不读 socket**（`StreamBuffer::has_space`
+            // → `sequential_reader_loop` 的背压本体），`est_bps` 的差分随之被钳到
+            // demux 消费速率 ≈ 当前档位需求 —— "链路还有多少余量"从此不再出现在
+            // 任何诊断字段里。于是只靠 `supply ≥ 1.3×demand` 判充裕会把"网络完全
+            // 够用"判成不健康（升档永久不触发）。补法是"窗口满"这条正面证据，
+            // 完整因果见 `policy::is_read_ahead_saturated` / `is_healthy`。
+            //
+            // 口径 = `demux_cache_end（长流窗口终点，绝对字节）− 播放位置换算字节`。
+            // **必须用 demux 窗**：`max_video_cache_end` 掺了整片预载桶
+            // （`cache_end = max(demux_end, 桶 covered_until)`）又是只增不减的单调
+            // 前沿，seek 之后会指到旧位置 → 把"窗口满"判成真、误放行升档。
+            //
+            // 位置→字节用 `pos / duration × 视频总长`（与上面 `measured_video_bps`
+            // 同一套换算；VBR 下有偏差，判据侧留了 10% 余量吸收）。时长未知
+            // （分P 切换空档 / 未开流）→ `None`，该信号不参与判定，不会误判成"满"。
+            //
+            // **换算结果再夹进真实窗口 `[cache_start, demux_cache_end]`**：分P
+            // 切换的短暂空档里 `play_state.duration` 可能还是**上一个 P** 的时长，
+            // 换算出的 `pos_bytes` 会小于窗口起点——那样 `demux_cache_end −
+            // pos_bytes` 会**大于整个已缓冲窗口**，把"只缓存了几 MB"算成"窗口已满"。
+            // 夹取后该量恒 ≤ 窗口字节数：宁可少判满（漏升档），不能多判满。
+            let video_ahead_bytes = nd2
+                .video
+                .content_length
+                .zip(if play_dur > 1.0 { Some(play_dur) } else { None })
+                .map(|(len, d)| {
+                    let pos_bytes = ((pos / d).clamp(0.0, 1.0) * len as f64).clamp(
+                        nd2.video.cache_start as f64,
+                        nd2.video.demux_cache_end as f64,
+                    );
+                    (nd2.video.demux_cache_end as f64 - pos_bytes).max(0.0)
+                })
+                .filter(|v| v.is_finite())
+                .map(|v| v as u64);
             // —— 双流各自的字节增长基准（拆自原合并口径）——
             // 停滞基准取「上次增长时刻」与「本源 open 时刻」的较新者：换
             // host / 重开后字节从 0 重新累计，沿用旧基准会把起速期误判成
@@ -4403,6 +7432,9 @@ impl PlayerWindow {
                 }
             }
             let opened_ms = self.source_opened_at_ms.load(Ordering::Relaxed);
+            // 自适应供给事实（值 + 它针对的 host，成对取出）：单次快照调用，
+            // 保证"值属于谁"与"host 写着谁"不可能对不上。
+            let adaptive_supply = crate::prefs::net_adaptive::supply_snapshot();
             let video_growth_base = self.last_video_growth_ms.get().max(opened_ms);
             let audio_growth_base = self.last_audio_growth_ms.get().max(opened_ms);
             let mut snap = policy::Snapshot {
@@ -4427,7 +7459,20 @@ impl PlayerWindow {
                 // 唯一的（可能健康的）host 记失败分，污染下次开播排序。
                 candidate_count: nd2.video.candidate_count,
                 supply_bps,
+                // 链路吞吐估计由下面的观测块在本 tick 回填（`LinkThroughput`）。
+                link_estimate_bps: None,
+                // **自适应层的线路能力估计**（统一供给事实的第三源）：选路层的
+                // 独立探测结果。⚠️ 它与 `adaptive_host` **成对**填：值必须是那份
+                // 探测针对的那条线路的（`SupplySnapshot::host`），而
+                // `active_host` 是内核当下在用的 host——判据（`policy::supply_sources`）
+                // 会先比对两者，**不同源就拒绝使用**（真机事故：20.29Mbps 的实测
+                // 被一次针对别的 host 的 4.03Mbps 探测压住 → 永不升档）。
+                adaptive_supply_bps: adaptive_supply.probe_bps,
+                adaptive_host: adaptive_supply.host.clone().unwrap_or_default(),
+                active_host: nd2.video.active_host.clone(),
+                adaptive_latency_ms: adaptive_supply.latency_ms,
                 demand_bps,
+                measured_video_demand_bps: measured_video_bps,
                 current_qn,
                 max_qn,
                 qualities,
@@ -4439,12 +7484,23 @@ impl PlayerWindow {
                     est_bps: nd2.video.est_bps,
                     stalled_sec: now_ms.saturating_sub(video_growth_base) as f64 / 1000.0,
                     in_flight: nd2.video.prefetch_in_flight,
+                    // 内核的事实透传（本片已下到文件尾）：策略据此把"不需要下载"
+                    // 从"链路死了"里分出来，见 `policy::StreamSide::whole_file_cached`。
+                    whole_file_cached: nd2.video.whole_file_cached,
                 },
+                // "窗口已满"的两个输入（口径见上面的计算块注释）。read_ahead 必须
+                // 与内核**实际生效**的值一致：内核只在源构造时读一次环境变量，
+                // 见 `playback::video_read_ahead_bytes`。
+                video_ahead_bytes,
+                video_read_ahead_bytes: crate::playback::video_read_ahead_bytes(),
                 audio: policy::StreamSide {
                     window_bytes: nd2.audio.demux_cache_end.saturating_sub(nd2.audio.cache_start),
                     est_bps: nd2.audio.est_bps,
                     stalled_sec: now_ms.saturating_sub(audio_growth_base) as f64 / 1000.0,
                     in_flight: nd2.audio.prefetch_in_flight,
+                    // 音频槽同样透传：它只影响诊断展示与"双流对照"的可解释性，
+                    // 判据里的排除只看**视频**槽（换源/重开的对象是视频流）。
+                    whole_file_cached: nd2.audio.whole_file_cached,
                 },
                 frozen_ticks: 0,
                 starving_ticks: 0,
@@ -4470,8 +7526,31 @@ impl PlayerWindow {
             // —— tick 计数器维护（冻结 / 饥饿 / 充裕）——
             // seek 锁定期不判：seek 后追赶阶段 pos 本来就冻结、供给爬坡失真。
             let seek_lock =
-                now_ms.saturating_sub(LAST_SEEK_AT.load(Ordering::Relaxed)) < SEEK_LOCK_MS;
+                now_ms.saturating_sub(self.last_seek_at.get()) < SEEK_LOCK_MS;
             snap.seek_locked = seek_lock;
+            // —— 链路吞吐估计（治背压钳制：窗口满时 est_bps 只剩消费速率）——
+            //
+            // 只在**窗口未满**时采样 `supply_bps`（那时内核在全力读 socket，
+            // `est_bps` 是真实链路吞吐）；窗口满时不采样（那时的值 ≈ 消费速率，
+            // 会污染估计），只在长时间无采样后过期衰减。采样条件、上行/下行
+            // 系数、衰减与超时的完整理由见 `policy::LinkThroughput`。
+            //
+            // 源身份 = URL + 活跃 host + host 代数：任一变化（换源 / 内核换 host
+            // / 重开）都让旧链路的估计整份失效重学 —— 换 host 时宿主提交的 URL
+            // 可以一个字节不变，所以必须把 `active_host`/`host_epoch` 算进去。
+            {
+                let source_key = policy::source_identity(
+                    p.opened_url(),
+                    &nd2.video.active_host,
+                    nd2.video.host_epoch,
+                );
+                let mut tp = self.link_tp.get();
+                tp.observe(source_key, &snap);
+                // 回填本 tick 的估计：`effective_supply_bps` 在窗口满时读它判升档
+                // （窗口未满时判据仍读实测 `supply_bps`，行为与改造前一致）。
+                snap.link_estimate_bps = tp.estimate_bps();
+                self.link_tp.set(tp);
+            }
             if playing && !seek_lock {
                 // 位置冻结检测：相邻两个 tick 之间位置几乎不动。
                 // 基准**每 tick 都更新**——原写法只在位移足够大时才
@@ -4488,21 +7567,34 @@ impl PlayerWindow {
                 }
                 self.stall_last_pos_ms.store(pos_ms, Ordering::Relaxed);
                 // 饥饿 / 充裕 tick 累计（判定标准见 policy 模块注释）
-                if policy::is_starving(&snap) {
-                    self.starve_ticks.fetch_add(1, Ordering::Relaxed);
+                //
+                // **诊断不可信时清零、不累计**：多窗口 / 直播并存时 Erika 的诊断
+                // 槽里是**别的流**的数字，宿主用 `diag_trusted` 表达这一点，
+                // `decide()` 也会因此在那些 tick 返回 `Hold`——但计数器若照常累加，
+                // 等诊断恢复可信时 `starving_ticks` 已经攒够阈值，**下一个 tick 就会
+                // 立刻拿这条判据触发一次降档**（一次 60s 冷却的整流重开），而它依据
+                // 的是别人的数据。所以不可信时把三个计数一并清零。
+                if snap.diag_trusted {
+                    if policy::is_starving(&snap) {
+                        self.starve_ticks.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.starve_ticks.store(0, Ordering::Relaxed);
+                    }
+                    if policy::is_healthy(&snap) {
+                        self.healthy_ticks.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.healthy_ticks.store(0, Ordering::Relaxed);
+                    }
+                    // 恢复计数（专供清除提示）：判据是「供给够用」而非
+                    // 「有 1.3× 富余」，见 policy::is_recovered
+                    if policy::is_recovered(&snap) {
+                        self.recovered_ticks.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.recovered_ticks.store(0, Ordering::Relaxed);
+                    }
                 } else {
                     self.starve_ticks.store(0, Ordering::Relaxed);
-                }
-                if policy::is_healthy(&snap) {
-                    self.healthy_ticks.fetch_add(1, Ordering::Relaxed);
-                } else {
                     self.healthy_ticks.store(0, Ordering::Relaxed);
-                }
-                // 恢复计数（专供清除提示）：判据是「供给够用」而非
-                // 「有 1.3× 富余」，见 policy::is_recovered
-                if policy::is_recovered(&snap) {
-                    self.recovered_ticks.fetch_add(1, Ordering::Relaxed);
-                } else {
                     self.recovered_ticks.store(0, Ordering::Relaxed);
                 }
             } else {
@@ -4530,8 +7622,15 @@ impl PlayerWindow {
                     true
                 };
                 if emit {
+                    // 供给口径只在这里结算一次：`adopted_supply_label` 是**纯措辞**
+                    // 函数（见它的注释），喂给它的必须是判据实际采用的那个值。
+                    let adopted_bps = policy::effective_supply_bps(&snap);
                     crate::core::diag::diag(format!(
-                        "[policy] ratio={:.2} buf={:.1}s vstall={:.0}s astal={:.0}s frozen={} -> {:?}",
+                        // `片=` 是本行**唯一能把"不需要下载"与"链路死了"分开**的字段：
+                        // 两者在 vstall / ratio / 采用供给上完全同形（真机事故：
+                        // `vstall=606s` + `采用供给0.00Mbps`，而同一条日志的 perf 行
+                        // 写着 `缓冲 前沿18.9/19MB`——其实已经下完了）。
+                        "[policy] ratio={:.2} buf={:.1}s vstall={:.0}s astal={:.0}s frozen={} 片={} 前向窗口{} 链路吞吐{} 自适应估计{} 采用供给{} -> {:?}",
                         if snap.demand_bps > 0.0 {
                             snap.supply_bps / snap.demand_bps
                         } else {
@@ -4539,10 +7638,60 @@ impl PlayerWindow {
                         },
                         // 缓冲秒口径与判据一致：视频 demux 窗 / **视频档**需求
                         // （不能除含音频的总需求，见 policy::buffer_sec 注释）
-                        policy::buffer_sec(&snap.video, policy::qn_demand_bps(snap.current_qn)),
+                        policy::buffer_sec(&snap.video, policy::cur_video_demand_bps(&snap)),
                         snap.video.stalled_sec,
                         snap.audio.stalled_sec,
                         snap.frozen_ticks,
+                        // 「本片已完整缓冲」是**正面事实**，不是"速度 0 的一种"。
+                        // 它为真时 vstall 大、ratio 0、供给 0 全部是预期行为。
+                        if snap.video.whole_file_cached {
+                            "已完整缓冲"
+                        } else {
+                            "下载中"
+                        },
+                        // 窗口满 = 供给信号已被背压钳住，此时升档判据走链路吞吐估计
+                        if policy::is_read_ahead_saturated(&snap) {
+                            "已满"
+                        } else {
+                            "未满"
+                        },
+                        // **估算值必须标 ≈**：`policy::link_estimate_label` 是
+                        // 「估算」字样的唯一实现处（日志/面板共用，不会漂移）
+                        policy::link_estimate_label(snap.link_estimate_bps),
+                        // 自适应层的独立测量（含延迟）：它是判据的**第三源**，
+                        // 与上面的宿主记忆估计互相取小（`policy::effective_supply_bps`）。
+                        // 摆在这里是为了让"为什么升/不升"能从一条日志里对出来。
+                        match snap.adaptive_supply_bps {
+                            Some(v) => format!(
+                                "={:.2}Mbps@{}（延迟 {}）{}",
+                                v / 1_000_000.0,
+                                if snap.adaptive_host.is_empty() {
+                                    "未知host"
+                                } else {
+                                    &snap.adaptive_host
+                                },
+                                snap
+                                    .adaptive_latency_ms
+                                    .map(|ms| format!("{ms:.0}ms"))
+                                    .unwrap_or_else(|| "未知".to_string()),
+                                // **host 校验的可见化**（真机事故的验收点）：与当前
+                                // 活跃 host 不同源时判据**不会**采信它——日志里直接
+                                // 打出"跨线路已忽略"，就能确认压制不再发生。
+                                if crate::prefs::net_adaptive::host_matches(
+                                    &snap.active_host,
+                                    &snap.adaptive_host
+                                ) {
+                                    "·同源"
+                                } else {
+                                    "·跨线路已忽略"
+                                }
+                            ),
+                            None => "=未知（跳过）".to_string(),
+                        },
+                        // 「采用供给」的措辞与判据共用一处实现：
+                        // 整片已缓冲完时它会说「已完整缓冲」，而不是"0.00Mbps"
+                        // （不许把"不需要"显示成"没有了"）。
+                        policy::adopted_supply_label(&snap, adopted_bps),
                         action
                     ));
                 }
@@ -4551,6 +7700,14 @@ impl PlayerWindow {
                 policy::Action::Hold => {}
                 policy::Action::SwitchHost { note_host_error } => {
                     self.last_source_switch_ms.set(now_ms);
+                    // 换 host = 换了一条链路（另一个 CDN 节点/另一条路径）：吞吐
+                    // 估计立即失效，由新 host 的填窗期重新学习。指纹（含
+                    // `active_host`/`host_epoch`）下一 tick 也会得出同一结论，
+                    // 这里显式做一次是为了让"同 tick 内刚换完 host"不可能拿旧
+                    // 链路的速度去判升档。
+                    let mut tp = self.link_tp.get();
+                    tp.reset();
+                    self.link_tp.set(tp);
                     // 视频槽（slot 0）请求内核换 host：只换 URI、缓存零丢失，
                     // 对用户无感知——不置 buffering、不动 PlayState。音频槽
                     // 正常（双流对照成立）才走到这里，音频不动。
@@ -4573,6 +7730,20 @@ impl PlayerWindow {
                 policy::Action::Downshift { to_qn } => {
                     self.abr_last_downshift_ms.store(now_ms, Ordering::Relaxed);
                     self.starve_ticks.store(0, Ordering::Relaxed);
+                    // **「升档过高」的证据 → 立刻下调链路吞吐估计**。
+                    //
+                    // 这次降档要么紧跟在一次升档之后（估计偏高 → 升上去就饿），
+                    // 要么链路整体变差——两种情况下估计都已与实际不符。不在这里
+                    // 打折的话，估计会一直停在偏高的值上，等 20s 升档保护期一过
+                    // 又被拿去判升档 → 升-饿-降乒乓（用户明确担心的抖动）。
+                    //
+                    // 传入**本 tick 的实测供给**作上限依据：降档时窗口必然不满
+                    // （饥饿要求缓冲 <2s，与"窗口满"互斥），此刻 `supply_bps` 是
+                    // 可信的到达速率——`penalize` 用它做上限，一次就把虚高的历史
+                    // 峰值拉回现实（只靠减半要连抖 5~6 次才降到门槛下）。
+                    let mut tp = self.link_tp.get();
+                    tp.penalize(snap.supply_bps);
+                    self.link_tp.set(tp);
                     // 降档同样是全量重开（set_qn）：新源起速期供给低、
                     // 窗口小，必须重置爬坡宽限起点与双流停滞基准，否则
                     // 起速期会被当成「停滞/饥饿」反复误判。与下方
@@ -4593,7 +7764,7 @@ impl PlayerWindow {
                         supply_bps / 1000.0,
                         demand_bps / 1000.0,
                         // 缓冲秒与判据同口径：视频窗 / 视频档需求
-                        policy::buffer_sec(&snap.video, policy::qn_demand_bps(current_qn))
+                        policy::buffer_sec(&snap.video, policy::cur_video_demand_bps(&snap))
                     ));
                     qn_action = to_qn;
                 }
@@ -4607,12 +7778,24 @@ impl PlayerWindow {
                     self.last_video_growth_ms.set(now_ms);
                     self.last_audio_growth_ms.set(now_ms);
                     self.switch_notice = Some("正在切换画质…".to_string());
+                    // 判据吞吐要**如实标注**：窗口满时判据用的是**估算的**填窗
+                    // 吞吐（不是测量值），必须标 `≈`；窗口未满时才是实测供给。
+                    let judge = if policy::is_read_ahead_saturated(&snap) {
+                        format!(
+                            "窗口满→按记忆的填窗吞吐 {} 判",
+                            policy::link_estimate_label(snap.link_estimate_bps)
+                        )
+                    } else {
+                        format!("实测供给 {:.0}Kbps", supply_bps / 1000.0)
+                    };
                     crate::core::diag::diag(format!(
-                        "[policy] 升档 {current_qn} -> {to_qn}（供给 {:.0}Kbps 持续充裕 30s，缓冲 {:.1}s）",
-                        supply_bps / 1000.0,
+                        "[policy] 升档 {current_qn} -> {to_qn}（{judge} 持续充裕 30s，缓冲 {:.1}s）",
                         // 缓冲秒与判据同口径：视频窗 / 视频档需求
-                        policy::buffer_sec(&snap.video, policy::qn_demand_bps(current_qn))
+                        policy::buffer_sec(&snap.video, policy::cur_video_demand_bps(&snap))
                     ));
+                    // 这里**不**重置吞吐估计：升档不是"估计被证伪"的证据（可能
+                    // 只是用户网络真的变好了）。新源重开后若指纹变化会自动失效；
+                    // 若升上去确实饿死，降档路径的 `penalize` 会立刻改口。
                     qn_action = to_qn;
                 }
                 policy::Action::ReopenFrozen => {
@@ -4622,6 +7805,10 @@ impl PlayerWindow {
                     // 与 open-effect 同款时序），100ms 后恢复渲染。
                     self.stall_last_reopen_ms.store(now_ms, Ordering::Relaxed);
                     self.stall_ticks.store(0, Ordering::Relaxed);
+                    // 整流重开 = 全新的连接（可能还是新 host）：吞吐估计失效重学。
+                    let mut tp = self.link_tp.get();
+                    tp.reset();
+                    self.link_tp.set(tp);
                     // 刷新源打开时刻与双流增长基准：重开后新源从 0 重新
                     // 累计下载，沿用旧基准会把起速期误判成停滞 → 又被判
                     // 饥饿 → 转圈循环
@@ -4641,9 +7828,19 @@ impl PlayerWindow {
                     // pause_rendering，直接跳过即可（无需 resume 兜底）
                     if let Some((v, a)) = dash_urls {
                         p.pause_rendering();
-                        match p.open_dash(&v, &a) {
+                        // 与 `maybe_open` 同一套欠账语义：ResumeRender 定时器若注册
+                        // 失败（下面 `if let Ok` 的 else 分支），配对恢复就永远不来
+                        // → 画面冻结；置位后由 `poll_tick` 兜底补做。
+                        self.pending_render_resume.set(true);
+                        // 同上：画质档沿用 `video_qn`（换源不改画质）。
+                        let open_qn = self.video_qn.load(Ordering::Relaxed);
+                        match p.open_dash_for_qn(&v, &a, open_qn) {
                             Ok(()) => {
-                                // 续播标记：新源 Ready 后 poll 补 play + seek
+                                self.open_in_flight.set(true);
+                                // 续播标记：新源 Ready 后补 play + seek（由 50ms
+                                // 就绪探测链在内核就绪那一拍接手，poll 兜底）。
+                                // 新的一条流 → 上一轮的 seek 记账作废。
+                                self.resume_seek_sent.set(false);
                                 self.resume_after_heal.store(true, Ordering::Relaxed);
                                 self.heal_resume_pos_ms
                                     .store((pos.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
@@ -4665,11 +7862,16 @@ impl PlayerWindow {
                                         // 被淘汰的 timer Drop 即取消（`#[must_use]` → 显式丢弃）
                                         let _ = self.one_shot_timers.remove(0);
                                     }
+                                } else {
+                                    crate::core::diag::diag(
+                                        "[policy] ResumeRender 定时器注册失败，resume 转交 poll 补做",
+                                    );
                                 }
                             }
                             Err(e) => {
                                 crate::core::diag::diag(format!("[policy] 重开提交失败: {e}"));
                                 p.resume_rendering();
+                                self.pending_render_resume.set(false);
                             }
                         }
                     }
@@ -4686,9 +7888,15 @@ impl PlayerWindow {
                     } else if !self.net_notice_active.swap(true, Ordering::Relaxed) {
                         // 不暂停（用户定规）：缓冲不足也保持播放态，内核
                         // 缓冲耗尽后自然定格末帧等数据，到位自动续播
+                        // 文案**不再建议"降低画质 / 更换镜像"**：
+                        // ① 自动画质关闭（用户在画质菜单里手选了档位）时降档根本
+                        //    不会执行——条建议等于让用户去点一个我们不会做的动作；
+                        // ② 这两种动作都会触发一次**整流转重开**（丢缓冲、时钟归零、
+                        //    秒级黑屏），比"等几秒缓冲"更伤体验；
+                        // ③ 默认线路策略是跟随 B 站调度，"换镜像"已属高级设置。
+                        // 如实描述状态即可；提示本身有 6s 兜底淡出（见 poll 开头）。
                         self.switch_notice = Some(
-                            "网络较慢，正在缓冲，稍后自动继续播放…可降低画质或更换 CDN 镜像"
-                                .to_string(),
+                            "网络较慢，正在缓冲，稍后自动继续播放…".to_string(),
                         );
                         crate::core::diag::diag("[policy] 显示网络较慢提示");
                     }
@@ -4698,31 +7906,40 @@ impl PlayerWindow {
             // 切视频/关窗时已有进度保存，但崩溃/强杀/断电会丢掉整个
             // 会话的进度；心跳把丢失窗口压到 ≤5s。只在播放中写（暂停
             // 时位置不变，重复写无意义）。
+            // 锚点是**实例字段**：进程级 static 下两个窗口互相重置节流，
+            // 各自的丢失窗口被拉长。
             {
-                static LAST_PROGRESS_SAVE_MS: AtomicU64 = AtomicU64::new(0);
                 let wall_ms = wall_now_ms();
                 if playing
-                    && wall_ms.saturating_sub(LAST_PROGRESS_SAVE_MS.load(Ordering::Relaxed)) >= 5_000
+                    && wall_ms.saturating_sub(self.last_progress_save_ms.get()) >= 5_000
                 {
-                    LAST_PROGRESS_SAVE_MS.store(wall_ms, Ordering::Relaxed);
+                    self.last_progress_save_ms.set(wall_ms);
                     let bvid = self.detail.lock().unwrap().as_ref().map(|d| d.bvid.clone());
                     if pos > 10.0
                         && let Some(bvid) = bvid
                     {
-                        save_progress(&bvid, pos);
+                        // 心跳走**后台落盘**（`queue_progress_save`）：旧实现在
+                        // UI 线程同步 create_dir_all + 写临时文件 + rename，
+                        // 每 5s 一次、磁盘慢时是毫秒级整窗卡顿。
+                        queue_progress_save(&bvid, pos);
                         // 服务端上报由 poll 的 15s 路径负责（见
                         // report_watch_progress 既有调用点），不在此重复
                     }
                 }
             }
-            // LAST_VALUE_AT 由 Slider 回调以墙钟写入（见下方注释），此处
+            // `last_value_at` 由 Slider 回调以墙钟写入（见下方注释），此处
             // 读取必须同用墙钟，不能用策略单调时钟（否则差值错乱、拖拽
-            // 检测失效）。策略锚点（*_GROWTH_MS / LAST_SEEK_AT / 各冷却）
+            // 检测失效）。策略锚点（*_GROWTH_MS / last_seek_at / 各冷却）
             // 都在本方法内以单调时钟读写，互不影响。
-            let value_age = wall_now_ms().saturating_sub(LAST_VALUE_AT.load(Ordering::Relaxed));
+            let value_age = wall_now_ms().saturating_sub(self.last_value_at.get());
             let dragging = value_age < 1200;
+            // seek 未落定（显示位置锁在目标值）＝仍有画面要出：暂停态下渲染
+            // 循环会因"空闲"停表（见 `Player::tick`），这里据此续期。
+            let seek_pending = !dragging
+                && now_ms.saturating_sub(self.last_seek_at.get()) < SEEK_LOCK_MS
+                && (pos * 1000.0) as u64 + 800 < self.last_seek_target.get();
             let shown_pos = if dragging {
-                LAST_SHOWN_POS.load(Ordering::Relaxed) as f64 / 1000.0
+                self.last_shown_pos.get() as f64 / 1000.0
             } else {
                 // seek 后位置锁定：seek 命令异步执行（demux 等预取段）、
                 // 播放器从目标前关键帧追赶，期间 position 仍是旧值。
@@ -4730,67 +7947,159 @@ impl PlayerWindow {
                 // 一段时间内、播放器未追上目标时，显示 seek 目标；
                 // 追上目标或超时后恢复跟随真实位置。
                 let pos_ms = (pos * 1000.0) as u64;
-                let seek_age = now_ms.saturating_sub(LAST_SEEK_AT.load(Ordering::Relaxed));
-                let seek_target = LAST_SEEK_TARGET.load(Ordering::Relaxed);
+                let seek_age = now_ms.saturating_sub(self.last_seek_at.get());
+                let seek_target = self.last_seek_target.get();
                 if seek_age < SEEK_LOCK_MS && pos_ms < seek_target {
                     seek_target as f64 / 1000.0
                 } else {
-                    LAST_SHOWN_POS.store(pos_ms, Ordering::Relaxed);
+                    self.last_shown_pos.set(pos_ms);
                     pos
                 }
             };
-            // 拖拽停止（值变化停顿 600ms）→ 一次性 seek 到最终拖拽位置。
+            // 暂停态续期：拖拽中 / seek 未落定期间不断开渲染窗口，保证新位置
+            // 的画面一定被渲染出来（窗口过期就停表，不会再补帧）。
+            if !playing && (dragging || seek_pending) {
+                p.request_render();
+            }
+            // 拖拽停止 → 一次性 seek 到最终拖拽位置。
             // on_pointer_released 会被 WinUI Slider 标记为已处理而不触发，
             // 不能依赖指针事件——用值变化停顿来判定松手。
-            if value_age > 600 && DRAG_ACTIVE.swap(false, Ordering::Relaxed) {
-                let target_ms = LAST_SHOWN_POS.load(Ordering::Relaxed);
+            //
+            // **主路径已经是 `commit_drag_release`**（值停稳
+            // `DRAG_RELEASE_IDLE_MS` 后由短定时器直接提交，见那里的文档）。
+            // 这一段是**兜底**：万一短定时器被借用冲突挡掉（`commit_drag_release`
+            // 会把 `drag_active` 还原成 true），或拖动结束时刻恰好挨着本 tick，
+            // 就由 500ms 轮询接住。两处共用 `drag_active` 做去重，不会重复 seek。
+            //
+            // 判据阈值与短定时器**必须同一个常量**：曾经这里写死 600，配合
+            // 500ms 轮询相位把"松手 → 下发 seek"拖到最坏 1.1 秒（真机实测均值
+            // 880ms）。阈值调小后即便走兜底路径，等待也有界。
+            if value_age > DRAG_RELEASE_IDLE_MS && self.drag_active.replace(false) {
+                let target_ms = self.last_shown_pos.get();
                 let pos_ms = (pos * 1000.0) as u64;
                 if target_ms.abs_diff(pos_ms) > 800 {
                     let target = target_ms as f64 / 1000.0;
                     // 记录 seek 目标供 shown_pos 进度条锁定（seek 期间
                     // position 仍是旧值，覆盖会导致进度条跳回）
-                    LAST_SEEK_AT.store(now_ms, Ordering::Relaxed);
-                    LAST_SEEK_TARGET.store(target_ms, Ordering::Relaxed);
+                    self.last_seek_at.set(now_ms);
+                    self.last_seek_target.set(target_ms);
                     p.seek(target);
                 }
             }
             let key = (playing as u64) << 63 | (shown_pos as u64);
-            // 键相同 = 播放态与显示位置都没变（暂停中）→ 本 tick 无需重写
-            // `play_state`。注意这是**窗口实例**字段：两个播放窗口各自去重，
-            // 不会互相把对方的 tick 判成"无变化"（进程级 static 的问题见字段注释）。
-            if key == self.poll_last_key.get() {
-                return;
+            // 键相同 = 播放态与显示位置都没变（暂停）→ 本 tick 无需重写
+            // `play_state`（避免无变化的重渲染）。注意这是**窗口实例**字段：
+            // 两个播放窗口各自去重，不会互相把对方的 tick 判成"无变化"。
+            //
+            // ⚠️ **只跳过"状态写入"，绝不能在这里 `return`。**
+            // 本 tick 由 `policy::decide` 产出的画质动作（`qn_action`）要到
+            // 函数尾部才执行，而它的**副作用早已发生**：`abr_last_downshift_ms`
+            // 已记账、`starve_ticks` 已清零、界面上已经弹过"网速不足，自动降到
+            // 「720P」…"。弱网卡顿恰恰就是"位置完全冻结"的场景——键恒定会让
+            // 旧写法每 tick 都在这里 return → `switch_qn_request` **永不执行**
+            // → 提示说降了、画质永远不降，而且 60s 降档冷却内不会再降
+            //（`ReopenFrozen` 只在供给低于死亡阈值时兜底，"慢而未死"的区间
+            // 完全没有兜底）。所以这里改成"跳过写入"而不是"跳过整个 tick"。
+            if key != self.poll_last_key.get() {
+                self.poll_last_key.set(key);
+                let cur = PlayState {
+                    is_playing: playing,
+                    position: shown_pos,
+                    duration: dur,
+                    volume: p.volume(),
+                    // 倍速从 ref 读（默认 PlayState::default() 会把
+                    // rate 重置回 1.0，按钮跳回"1.00x"）
+                    rate: self.rate_ref.get(),
+                    // 弹幕开关尊重用户 toggle（从 ref 读，而非硬编码 true）
+                    danmaku_on: self.danmaku_enabled.get(),
+                    // 缓冲中：open/拉流未就绪（时长未知且未播放）。
+                    // 读最新 opened 值（Cell）——若用快照会永远停在
+                    // 创建时的 false，导致"缓冲中"从不显示
+                    buffering: !playing && dur <= 0.0 && self.opened_once.get(),
+                };
+                // 程序更新 Slider：记录时间戳与目标值。reconciler 在下一 UI 帧
+                // 异步应用 Slider.Value，on_value_changed 那时才触发——布尔标志会
+                // 提前复位，必须用时间戳让回调识别程序刷新（循环播放根因）。
+                // 同时存目标值：全屏渲染卡顿导致应用延迟 >250ms 时时间戳判定
+                // 失效，on_value_changed 用值匹配兜底识别程序刷新。
+                // 两个锚点只在**真正下发新声明值**的 tick 刷新：没下发就没有
+                // 新的 ValueChanged，刷新时间戳/目标值只会让判定窗口白白张开。
+                self.last_prog_update_at.set(now_ms);
+                self.last_prog_value.set((shown_pos * 1000.0) as u64);
+                self.play_state = cur;
             }
-            self.poll_last_key.set(key);
-            let cur = PlayState {
-                is_playing: playing,
-                position: shown_pos,
-                duration: dur,
-                volume: p.volume(),
-                // 倍速从 ref 读（默认 PlayState::default() 会把
-                // rate 重置回 1.0，按钮跳回"1.00x"）
-                rate: self.rate_ref.get(),
-                // 弹幕开关尊重用户 toggle（从 ref 读，而非硬编码 true）
-                danmaku_on: self.danmaku_enabled.get(),
-                // 缓冲中：open/拉流未就绪（时长未知且未播放）。
-                // 读最新 opened 值（Cell）——若用快照会永远停在
-                // 创建时的 false，导致"缓冲中"从不显示
-                buffering: !playing && dur <= 0.0 && self.opened_once.get(),
-            };
-            // 程序更新 Slider：记录时间戳与目标值。reconciler 在下一 UI 帧
-            // 异步应用 Slider.Value，on_value_changed 那时才触发——布尔标志会
-            // 提前复位，必须用时间戳让回调识别程序刷新（循环播放根因）。
-            // 同时存目标值：全屏渲染卡顿导致应用延迟 >250ms 时时间戳判定
-            // 失效，on_value_changed 用值匹配兜底识别程序刷新。
-            LAST_PROG_UPDATE_AT.store(now_ms, Ordering::Relaxed);
-            LAST_PROG_VALUE.store((shown_pos * 1000.0) as u64, Ordering::Relaxed);
-            self.play_state = cur;
+            // —— 「缓冲中」转圈：判据是**画面真的停了**，不是"内核在读字节" ——
+            //
+            // 本段上一版把内核源侧等待信号直接当缓冲显示：
+            //     let transient_wait = slot0.transient_wait || slot1.transient_wait;
+            //     if transient_wait { self.play_state.buffering = true; }
+            // 等于把「某个源槽这次读字节失败」错当成「播放已经停住」。用户
+            // 2026-09-14 反馈的"画面在正常播放，中间时不时转蓝色小圈圈"就是它：
+            // 转圈（在等数据）与位置推进（画面没停）自相矛盾。
+            //
+            // 两者为什么不等价（证据都在 Erika 侧）：
+            // · `HttpRangeSource::read_range_with_transient_wait`：一次读失败就置位，
+            //   然后按 `HTTP_TRANSIENT_RETRY_DELAY`(300ms) 重试，重试成功立刻清位。
+            //   → 任何一次 CDN 抖动都会留下 ≥300ms 的 `transient_wait=true` 窗口，
+            //   与"画面动没动"无关；且重试一成功就清位，表现正是"时不时闪一下"。
+            // · `update_source_wait_buffering` 的文档写明这一路"只发事件、**不动
+            //   时钟**（媒体位置会因音频供不上而自然停住，位置冻结由宿主策略层
+            //   照常观察）"——等待期内播放时钟照走，位置会继续推进。
+            // · 槽是**每个源各自**的（video=0 / audio=1），旧写法 `||` 求或：音频槽
+            //   等待（音频有独立队列、水位足够）也会点亮整屏转圈，而画面正常播。
+            // · 真正"停了"只有一个信号：引擎进入 buffering 时**暂停播放时钟**
+            //   （`VideoPlaybackEngine::begin_buffering_at` → `clock.pause`），宿主
+            //   读到的 `p.position()`（`Player::current_media_time` →
+            //   `playback_clock`）随之冻结。
+            //
+            // 所以判据改为**播放位置真的不推进**：直接读 policy 段每 tick 维护的
+            // `stall_ticks`（位置连续多少个 500ms tick 前进 ≤ `STALL_MOVE_MS`；
+            // 未播放与 seek 锁定期间会被清零，见 `STALL_MOVE_MS` 的说明）。
+            // 判据本身是纯函数 `buffering_spinner_visible`：
+            // · **不显示**：位置在推进（哪怕某个槽在等字节）、未播放/已暂停、
+            //   或冻结不足 `BUFFERING_FROZEN_TICKS`(≈1s)；
+            // · **显示**：播放中且位置冻结达到该阈值（真的卡住）。
+            //
+            // ⚠️ 必须每 tick 采样、不能塞进上面 `key !=` 的去重块：冻结期的表现
+            // 恰恰就是"位置不变 → key 不变"，塞进去等于永不采样；反过来，点亮后
+            // 若只在 key 变化时重算，位置冻结期间那次点亮又会永远关不掉。
+            // 本段与 key 无关，每 tick 独立判定。
+            let frozen_ticks = self.stall_ticks.load(Ordering::Relaxed);
+            if buffering_spinner_visible(playing, frozen_ticks) {
+                if !self.play_state.buffering {
+                    // 只在"熄灭 → 点亮"的跳变上打点（每 500ms 一次 format! + 日志
+                    // 落盘会打扰 UI 线程）。源侧两槽的等待信号只在打点时读一次，
+                    // 用来区分"在等字节"与"时钟已停"——它们**不参与**显示判定。
+                    crate::core::diag::diag(format!(
+                        "[buffer] 位置冻结 {frozen_ticks} tick → 显示缓冲转圈（源等待={} 位置={shown_pos:.1}s）",
+                        erika::source::source_diag_snapshot_slot(0).transient_wait
+                            || erika::source::source_diag_snapshot_slot(1).transient_wait
+                    ));
+                }
+                self.play_state.buffering = true;
+            } else if self.play_state.buffering && playing && dur > 0.0 {
+                // 关灯：位置恢复推进（或冻结不足阈值）时，把本段点亮的转圈灭掉，
+                // 否则会一直转。`playing && dur > 0` 说明这一拍"有得播"，此时上面
+                // `key !=` 块算出的 buffering 必为 false（它要求 `!playing &&
+                // dur <= 0`），所以为真的 buffering 不来自那次重算。
+                //
+                // 同 tick 内 `start-gate`（起播窗口未达门槛）也会置 true，而那时
+                // `playing` 可能已被内核 auto-play 置真——这种边界情况下这里同样会
+                // 灭掉它；无害：下一 tick 若位置真的不推进，本段会立刻重新点亮
+                //（"位置冻结"才是该转圈的判据）。其余 buffering 来源（open/拉流
+                // 未就绪、Error 自愈换源）都发生在 `playing == false` 时，不受影响。
+                self.play_state.buffering = false;
+            }
         }
         drop(guard);
         // 画质动作（policy 降/升档）：换源拉流要拿 `&mut self` 与 cx，
         // 必须等 player 借用释放后再执行。
+        //
+        // 来源必须标成 `QnSource::Policy`：这条路是**策略自己的动作**，
+        // 不等于用户的定规——写成 Manual 就会在第一次自动降档时把自动模式
+        // 关掉，ABR 从此静默停摆（见 `QnSource` 的注释）。
         if qn_action != 0 {
-            self.switch_qn_request(qn_action, cx);
+            self.switch_qn_request(qn_action, QnSource::Policy, cx);
         }
     }
 }
@@ -4815,8 +8124,8 @@ struct PlayerUiData {
     detail_state: ReqState<()>,
     /// 网络诊断快照（每 500ms 轮询写入）
     net: NetworkDiag,
-    /// 内核性能统计快照
-    stats: erika::presenter::PresenterStats,
+    /// 内核性能统计快照（每秒一次；仅在诊断浮层开着时更新，见 `PlayerMsg::Fps`）
+    stats: DiagSnapshot,
     /// 进度条"已缓冲到的位置"（秒；PiliPlus `stream.buffer` 等价）
     buffered_secs: f64,
     /// 主评论列表（`Arc` 快照：写侧整体替换内层 Arc，渲染侧只 clone 一次
@@ -4857,15 +8166,19 @@ impl PlayerWindow {
     ///    右 = 相关视频/评论 tab），叠加层 = 标题栏 / FPS 面板 / 流诊断大浮窗 /
     ///    空降助手 Toast / 手动跳过按钮。
     fn render_body(&self, cx: &mut ViewContext<Self>) -> View {
-        // 详情快照：**只深拷贝一次**（`Arc::new(模型.clone())`），之后
-        // `PlayerUiData.detail` 与下面的 `detail_data` 共享同一份数据。
-        // 旧实现 `self.detail.lock().unwrap().clone()` 拿一份，`detail` 字段又
-        // `.clone()` 一份，最后 `detail_snapshot.expect(..)` 再拆出第三份所有权
-        // ——同一个大模型每帧深拷贝两次（见 `PlayerUiData::detail` 注释）。
-        let detail_snapshot: Option<Arc<VideoDetailModel>> = {
-            let guard = self.detail.lock().unwrap();
-            guard.as_ref().map(|d| Arc::new(d.clone()))
-        };
+        // 缓冲前沿推进（单调峰值，视频 + 音频）：控制条缓存条、诊断小浮窗与大
+        // 面板共用同一口径，必须先于 `PlayerUiData` 构造。
+        self.advance_cache_frontier();
+        // 详情快照：**只 `Arc::clone`（O(1)）**，绝不深拷贝模型——渲染期每帧
+        // （播放中 4~6 次/s）都要拿一份，模型含 `related`/`pages`/`collection`/
+        // `qualities`，深拷贝是 40~80 次堆分配。写侧整体替换（`update_detail`
+        // 写时复制），所以拿到手的 `Arc` 一定是完整一致的快照。
+        let detail_snapshot: Option<Arc<VideoDetailModel>> = self
+            .detail
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(Arc::clone);
         // ===================== 渲染 =====================
         // detail 未就绪：**立即进播放页**（PiliPlus 式——点击卡片直接看到播放器，
         // 加载全程在后台，不做"正在加载视频"转圈页）。**版式与正常布局完全一致**
@@ -4877,12 +8190,13 @@ impl PlayerWindow {
             net: self.diag_net.clone(),
             stats: self.diag_stats.clone(),
             buffered_secs: {
-                // 已缓冲位置（秒）＝ 缓存字节末尾/总字节 × 总时长（PiliPlus
-                // `stream.buffer` 等价）。控制条据此画进度条上的缓存条。
+                // 已缓冲位置（秒）＝ **单调缓冲前沿** / 总字节 × 总时长
+                //（与 PiliPlus `stream.buffer` 同义）。控制条据此画缓存条。
                 let v = &self.diag_net.video;
                 let dur = self.play_state.duration;
+                let frontier_v = self.max_video_cache_end.get();
                 match v.content_length {
-                    Some(t) if t > 0 && dur > 0.0 => (v.cache_end as f64 / t as f64) * dur,
+                    Some(t) if t > 0 && dur > 0.0 => (frontier_v as f64 / t as f64) * dur,
                     _ => 0.0,
                 }
             },
@@ -4909,24 +8223,51 @@ impl PlayerWindow {
             let detail_fail_reason = data.detail_state.error().map(|e| e.to_string());
             let body: View = if self.detail_error || detail_fail_reason.is_some() {
                 StackPanel::new()
-                    .spacing(8.0)
+                    .spacing(12.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
                         crate::ui::kit::text_block("加载失败")
                             .font_size(18.0)
                             .font_weight(FontWeight::BOLD)
-                            .foreground(TEXT_PRIMARY),
+                            .foreground(kit::text_primary()),
                         crate::ui::kit::text_block(
                             detail_fail_reason.as_deref().unwrap_or("请检查网络后重试"),
                         )
-                        .foreground(TEXT_SECONDARY)
+                        .foreground(kit::text_secondary())
                         .text_wrapping(TextWrapping::Wrap),
+                        // **必须重新拉 detail**（`ReloadDetail` → `load_detail`），
+                        // 不能只"再 open 一次"：签名过期 / CDN 换源 / bvid 无效都要
+                        // 靠重拉解决，复用详情里那份旧 URL 只会让用户点多少次失败
+                        // 多少次（与 live.rs 的 `Retry` 同款理由）。
+                        Button::new()
+                            .on_click(cx.message(PlayerMsg::ReloadDetail))
+                            .content("重试"),
                     ))
                     .into()
             } else {
-                // 纯黑播放器区占位（无转圈无文字——PiliPlus 直进播放页）
-                View::empty()
+                // **加载中必须有可见反馈**：旧实现这里是纯黑 `View::empty()`，
+                // 用户看到一片黑会以为程序卡死（详情要打一次 view 接口，慢网/
+                // 风控下可能十几秒）。改为转圈 + 文案（同 live.rs 的加载态样板），
+                // 背景仍是播放器区黑底，版式不变。
+                StackPanel::new()
+                    .spacing(14.0)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        ProgressRing::new()
+                            .is_active(true)
+                            .is_indeterminate(true)
+                            .width(32.0)
+                            .height(32.0),
+                        crate::ui::kit::text_block("正在加载视频信息…")
+                            .font_size(14.0)
+                            .foreground(kit::text_secondary()),
+                        crate::ui::kit::text_block("网络较慢时可能需要几秒")
+                            .font_size(12.0)
+                            .foreground(kit::text_secondary()),
+                    ))
+                    .into()
             };
             // 主布局：左列（播放器 STAR + 简介区占位）+ 右列 400 占位，与正常
             // 布局相同的 rows/cols/padding（播放器区高度 = 正常播放页的高度）。
@@ -4981,22 +8322,35 @@ impl PlayerWindow {
         // `&detail_data` 也能直接传给要 `&VideoDetailModel` 的函数）。
         let detail_data: Arc<VideoDetailModel> = detail_snapshot.expect("checked");
 
+        // 诊断浮层总开关（`prefs::appearance::debug_overlay`，默认关）。
+        //
+        // 它只决定**画不画**，不决定**采不采集**：`fps_tick` 的每秒采样与
+        // 500ms 轮询的流诊断快照照常跑，所以开关一打开就是当前读数，不必等
+        // 采集重新热起来。每帧读一次全局值（`Appearance` 是 `Copy`，代价是
+        // 一次锁 + 拷贝），与 `app.rs` 里读 `content_should_be_transparent()`
+        // 同款——设置页改完会 `appearance::set` 广播，本窗口订阅后重绘即生效。
+        let debug_overlay = crate::prefs::appearance::get().debug_overlay;
+
         // 流诊断小浮窗（叠在视频区左上角）：实时流状态摘要，点击展开大浮窗。
         //
-        // 「缓冲百分比」用 cache_end / content_length（总缓冲进度，单调递增，反映桶覆盖），
-        // 而非旧版的 cache_end - cache_start（demux 滑动窗口，恒定 ~4.3MB，对用户无意义）。
+        // 「缓存 %」用**单调缓冲前沿** / content_length（与控制条缓存条同一口径，
+        // 见 `advance_cache_frontier`）——不能直接用内核 `cache_end`：它是滑动
+        // 窗口前沿，seek 回退时整窗搬家、前沿掉回去，浮窗上就会出现"往回拖进度
+        // 条，缓冲也跟着倒退"（用户 2026-09-15 反馈的离谱现象）。用户的心智模型
+        // 是"缓冲过就是缓冲过"，所以这里取历史最高；真正"能零等待跳到哪"是窗口，
+        // 面板里另立一行（可跳转范围）如实展示。
         let net = data.net.clone();
         let total_mb = net
             .video
             .content_length
             .map(|b| b as f64 / 1_048_576.0)
             .unwrap_or(0.0);
-        // 总缓冲进度：cache_end 已合并桶 covered_until（publish_diag 取 max），代表文件从头到缓冲前沿
         let cache_pct = match net.video.content_length {
-            Some(t) if t > 0 => (net.video.cache_end as f64 / t as f64) * 100.0,
+            Some(t) if t > 0 => (self.max_video_cache_end.get() as f64 / t as f64) * 100.0,
             _ => 0.0,
         };
-        // demux 滑动窗口大小（技术细节，辅助判断预取是否健康）
+        // demux 滑动窗口大小（技术细节，辅助判断预取是否健康；**会随 seek 变化**，
+        // 这是事实——窗口重建后需要重新预取到新位置附近）
         let cache_window_mb =
             (net.video.cache_end.saturating_sub(net.video.cache_start)) as f64 / 1_048_576.0;
         let speed_mb = net.video.download_speed_bps / 1_048_576.0;
@@ -5006,12 +8360,16 @@ impl PlayerWindow {
             None
         };
         let has_media = total_mb > 0.0;
-        let status = if self.play_state.buffering {
+        let status = if self.ended {
+            "● 结束"
+        } else if self.play_state.buffering {
             "● 缓冲"
         } else if self.play_state.is_playing {
             "● 播放"
-        } else {
+        } else if self.opened_once.get() {
             "○ 暂停"
+        } else {
+            "○ 未播放"
         };
         // 多源无缝换 host：浮窗实时显示"当前在用第几个源"，换源时随之跳动，
         // 直观确认"一家死自动切下一家"生效。
@@ -5024,19 +8382,26 @@ impl PlayerWindow {
         } else {
             String::new()
         };
+        // 弹幕合并摘要（小浮窗也带一段）：不展开大浮窗就能看到合并有没有生效。
+        // 还没有统计（弹幕未拉到）时不追加，免得摘要在最左侧就挂一个空段。
+        let dm_brief = self
+            .danmaku_merge_stats
+            .as_ref()
+            .map(|s| format!(" · 弹幕 {}", s.brief()))
+            .unwrap_or_default();
         let diag_summary = if has_media {
             match audio_mb {
                 Some(am) => format!(
-                    "{status} · 缓存 {cache_pct:.1}% · 窗{cache_window_mb:.1}MB{mhost} · 音频 {am:.1}MB · {speed_mb:.1}MB/s · {n}段",
+                    "{status} · 缓存 {cache_pct:.1}% · 窗{cache_window_mb:.1}MB{mhost} · 音频 {am:.1}MB · {speed_mb:.1}MB/s · {n}段{dm_brief}",
                     n = net.video.prefetch_in_flight
                 ),
                 None => format!(
-                    "{status} · 缓存 {cache_pct:.1}% · 窗{cache_window_mb:.1}MB{mhost} · {speed_mb:.1}MB/s · {n}段",
+                    "{status} · 缓存 {cache_pct:.1}% · 窗{cache_window_mb:.1}MB{mhost} · {speed_mb:.1}MB/s · {n}段{dm_brief}",
                     n = net.video.prefetch_in_flight
                 ),
             }
         } else {
-            format!("{status} · 未播放")
+            format!("{status} · 未播放{dm_brief}")
         };
         // 流诊断小浮窗（点击展开大浮窗）：作为叠加层叠在视频区**左上角**。
         // 摘要文本由 `render_body` 算好传进来（它已经算过 net/cache 等指标，
@@ -5087,7 +8452,7 @@ impl PlayerWindow {
                     .row_spacing(12.0)
                     .children((
                         positioned(
-                            self.player_area(cx, &data, diag_summary.clone()),
+                            self.player_area(cx, &data, diag_summary.clone(), debug_overlay),
                             0,
                             None,
                             None,
@@ -5111,16 +8476,42 @@ impl PlayerWindow {
 
         // FPS 面板（右上角叠加，与诊断小浮窗一起挂在窗口右上角）
         // 避开叠加标题栏（extends content 后内容到窗口顶，原 margin 8 会与
-        // 最小化/最大化按钮重叠）；全屏无标题栏恢复 8
+        // 最小化/最大化按钮重叠）；全屏无标题栏恢复 8。
+        //
+        // 受「显示性能诊断浮层」门控（默认关）：关闭时这里只剩一个**没有背景的
+        // 外层定位 Border**（画不出任何东西），读数 `self.fps_text` 仍在每秒刷新
+        // ——开着开关随时能看到当前值，不必等采集重新热起来。
+        //
+        // 为什么拆两层：外层负责定位（对齐 + margin），元素类型恒定；内层负责
+        // 视觉（背景 / 圆角 / 内边距），在"整块角标"与 `View::empty()` 之间切换。
+        // 元素在 Empty 与控件之间切换会触发 reactor 的 mirror 跟踪 bug（见
+        // `player_area` 的文档注释）。内层必须整块跟着门控走：只把文字换成
+        // empty 的话，那层半透明黑底会自己留在画面上。
+        let fps_readout: View = if debug_overlay {
+            Border::new()
+                .background(Color {
+                    a: 140,
+                    r: 0x10,
+                    g: 0x10,
+                    b: 0x14,
+                })
+                .corner_radius(4.0)
+                .padding(Thickness::uniform(6.0))
+                .content(
+                    crate::ui::kit::text_block(&self.fps_text)
+                        .font_size(11.0)
+                        .foreground(Color {
+                            a: 230,
+                            r: 0xFF,
+                            g: 0xFF,
+                            b: 0xFF,
+                        }),
+                )
+                .into()
+        } else {
+            View::empty()
+        };
         let corner: View = Border::new()
-            .background(Color {
-                a: 140,
-                r: 0x10,
-                g: 0x10,
-                b: 0x14,
-            })
-            .corner_radius(4.0)
-            .padding(Thickness::uniform(6.0))
             .margin(Thickness::new(
                 8.0,
                 if fullscreen { 8.0 } else { TITLEBAR_H + 8.0 },
@@ -5129,20 +8520,16 @@ impl PlayerWindow {
             ))
             .horizontal_alignment(HorizontalAlignment::Right)
             .vertical_alignment(VerticalAlignment::Top)
-            .content(
-                crate::ui::kit::text_block(&self.fps_text)
-                    .font_size(11.0)
-                    .foreground(Color {
-                        a: 230,
-                        r: 0xFF,
-                        g: 0xFF,
-                        b: 0xFF,
-                    }),
-            )
+            .content(fps_readout)
             .into();
 
         // 流诊断大浮窗（点击小浮窗展开）：覆盖播放区中央，显示完整流状态。
         // 外层固定 border（内容 Empty ↔ 面板），避免 overlay 结构切换触发 mirror bug。
+        //
+        // 与门控同源：`diag_open` 只在小浮窗点击时才置 true，而小浮窗本身受
+        // `debug_overlay` 门控——所以关掉开关就等于"大浮窗也关"，即使它此前
+        // 被点开过（用户关的是"诊断浮层"这整块，不该留一个孤儿浮窗）。
+        // `SetDiagOpen` 的消息链路保持不变：开关打开后，小浮窗仍是大浮窗的入口。
         let diag_overlay = Border::new()
             .background(Color {
                 a: 0,
@@ -5152,7 +8539,7 @@ impl PlayerWindow {
             })
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
-            .content(if self.diag_open {
+            .content(if debug_overlay && self.diag_open {
                 self.diagnostic_panel(cx, &data)
             } else {
                 View::empty()
@@ -5166,7 +8553,7 @@ impl PlayerWindow {
                     g: 0x12,
                     b: 0x16,
                 })
-                .border_brush(BILI_PINK())
+                .border_brush(kit::accent())
                 .border_thickness(Thickness::uniform(1.0))
                 .corner_radius(6.0)
                 .padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
@@ -5208,7 +8595,7 @@ impl PlayerWindow {
                         g: 0x12,
                         b: 0x16,
                     })
-                    .border_brush(BILI_PINK())
+                    .border_brush(kit::accent())
                     .border_thickness(Thickness::uniform(1.0))
                     .corner_radius(8.0)
                     .padding(Thickness::new(12.0, 8.0, 12.0, 8.0))
@@ -5246,8 +8633,10 @@ impl PlayerWindow {
         // ⚠️ 能力缺口：新版 `AcceleratorKey` 只暴露 Add/Decimal/Divide/Down/
         // Enter/Left/Multiply/N/NumberPad0-9/P/R/Right/Space/Subtract/Up
         // （见 public-api.txt），**没有 F / M / Escape**。因此原来的
-        // F（全屏切换）、ESC（退出全屏）、M（静音）三个快捷键在本版无法注册，
-        // 对应功能仍可用控制条上的按钮完成（全屏/静音按钮），仅快捷键缺失。
+        // F（全屏切换）、ESC（退出全屏）、M（静音）三个快捷键在本版无法注册。
+        // 全屏仍可用控制条按钮完成；**静音没有替代按钮**——它随 `ToggleMute`
+        // 消息一起在本次清理中删除了（该消息从未被构造过），要静音请用控制条的
+        // 音量滑块拉到 0（或按 ↓ 把音量减到底）。
         // 音量快捷键的步进目标**不在渲染期算**：`cx.callback` 的映射闭包要求
         // `'static`（捕获不了 `&self`），而加速键只在重渲染时重建——把
         // `volume ± 0.1` 算好 move 进闭包，同一渲染帧内连按两下发出的都是同一个
@@ -5305,35 +8694,479 @@ impl PlayerWindow {
             .into()
     }
 }
+/// 写时复制地修改详情模型（自由函数版：后台线程的切档/换源/自愈重拉闭包用，
+/// 它们拿不到 `&PlayerWindow`）。返回 `false` = 当前没有详情（未加载/已切走），
+/// 什么都没做。语义与 [`PlayerWindow::update_detail`] 完全一致。
+fn update_detail_slot(
+    slot: &Mutex<Option<Arc<VideoDetailModel>>>,
+    f: impl FnOnce(&mut VideoDetailModel),
+) -> bool {
+    let mut guard = slot.lock().unwrap();
+    let Some(cur) = guard.as_ref() else {
+        return false;
+    };
+    let mut next = (**cur).clone();
+    f(&mut next);
+    *guard = Some(Arc::new(next));
+    true
+}
+
 // ===================== 诊断面板 =====================
 
-/// 诊断面板一行（标签左、值右，值超出宽度换行）。
+/// 指针移动回调（视频区 / 控制条共用）：**不排队消息**的节流版
+/// `ControlsActivity`。
+///
+/// 语义与旧版（每次移动都排队 `ControlsActivity`）保持一致的三件事：
+/// 1. 刷新 `controls_last_active_at`（3s 静止自动隐藏的锚点）——这里直接写，
+///    与 `update` 里那份写的是同一个 `Cell`；
+/// 2. 若控制条当前隐藏 → 排队一次 `ControlsActivity` 把它唤出来
+///   （`update` 会置可见并重新起 `arm_controls` 的 1s 自唤醒链）；
+/// 3. 若已可见 → 只刷新时间戳，**不**触发整窗重渲染（旧版这才是主要开销）。
+///
+/// 节流窗口 120ms：事件频率再高也最多 ~8 次/s 唤醒（远低于每帧数十次），
+/// 而自动隐藏判定的时间精度只需 <3s，120ms 的粒度完全够。
+fn controls_pointer_moved(
+    sender: LocalSender<PlayerMsg>,
+    ping_at: Rc<Cell<u64>>,
+    visible: Rc<Cell<bool>>,
+    last_active: Cell<u64>,
+) -> Callback<PointerEventInfo> {
+    /// 指针活动节流窗口（ms）。
+    const POINTER_PING_THROTTLE_MS: u64 = 120;
+    Callback::new(move |_info: PointerEventInfo| {
+        // **单调钟**（`policy_now_ms`）：节流是"过去了多久"的测量，墙钟被
+        // 回拨/校时会让差值饱和成 0 → 永久落在节流窗口内 → 指针再也唤不醒
+        // 控制条（本项目对间隔测量的既有约定，见 `controls_last_active_at`）。
+        let now = policy_now_ms();
+        // 时间戳刷新同样受限：3s 静止判定不需要 120ms 以内的精度，而每次事件
+        // 都写一次 Cell 在数百 Hz 的指针事件下并不免费。
+        if now.saturating_sub(ping_at.get()) < POINTER_PING_THROTTLE_MS {
+            return;
+        }
+        ping_at.set(now);
+        last_active.set(now);
+        if visible.get() {
+            return; // 已可见：没有任何需要重渲染的变化
+        }
+        let _ = sender.send(PlayerMsg::ControlsActivity);
+    })
+}
+
+/// 诊断面板一行（标签左、值右，值超宽按 `Wrap` 折行）。
+///
+/// **两列 Grid + `Wrap`** 是排版约束，**不是**裁切的解药：`Wrap` 只在**排布约束**
+/// 有限时才会折行，而 `Wrap` 只在"折行后的最终宽度"上生效——两者必须一致。
+/// 本面板把一致性做在**内容根**上：滚动区内容根是 `Border::width(content_w)`
+/// （见 `diagnostic_panel`），于是每一行的可用宽度都是确定值 `content_w`，
+/// 标签列取确定的 `DIAG_LABEL_W`，值列 `Star` 解析出的剩余宽也就是确定值
+/// （`content_w − DIAG_LABEL_W − DIAG_LABEL_GAP`）。**没有"解析值恰好落在文本
+/// 自然宽度附近"这种情形**，因此不会出现"文本按更宽的约束排好行、再按更窄的最终
+/// 宽度被裁掉尾部"。
+///
+/// 这条约束不是凭空的。真机截图（150% 缩放，像素级测量）：`tick 分解` 一行的值被硬切
+/// ——文字 ink 止于 584 px，**下一个亮像素是 630 px 的视频画面**，中间没有第二行；
+/// 裁剪边界距内容区右缘 15 DIP（≈ 覆盖式滚动条展开时的宽度）。而同一行的 `Star`
+/// 列实测**有界**（330 DIP = 内容列 388 − 标签 49 − 间距 8，用 `Slider::on_size_changed`
+/// 读出的真实布局宽），同一串文本在 314/300/224 DIP 的列里又确实折成两行。三条放在
+/// 一起：**行宽不是"无限大"，而是"最终生效的宽度比排版时用的宽度窄"**——外层按更宽的
+/// 约束把文本排成一行，再按更窄的最终宽度把溢出部分裁掉。把宽度**显式钉死**
+/// （内容根定宽 + 标签列定宽 + 值列因此确定）就是针对这条：排布约束 == 最终宽度，
+/// 没有任何"解析值恰好落在文本自然宽度附近"的窗口期。
+///
+/// 标签列用**固定宽度**（`DIAG_LABEL_W`）而不是 `Auto`：全表标签列等宽 → 各行的
+/// 数值起点一致，整块面板成为一张可逐列扫读的表。
 fn diag_row(label: &str, value: String) -> View {
-    StackPanel::new()
-        .orientation(Orientation::Horizontal)
-        .spacing(8.0)
+    Grid::new()
+        .columns([GridLength::Auto, GridLength::Star(1.0)])
+        .column_spacing(DIAG_LABEL_GAP)
         .children((
             crate::ui::kit::text_block(label)
-                .font_size(12.0)
-                .foreground(TEXT_SECONDARY),
+                .font_size(13.0)
+                .foreground(kit::text_secondary())
+                // 标签过长时折行（而不是挤压/溢出值列）；正常标签（≤118 DIP）只有一行
+                .text_wrapping(TextWrapping::Wrap)
+                .width(DIAG_LABEL_W)
+                .grid_column(0),
             crate::ui::kit::text_block(value)
-                .font_size(12.0)
-                .foreground(TEXT_PRIMARY)
-                .text_wrapping(TextWrapping::Wrap),
+                .font_size(13.0)
+                .foreground(kit::text_primary())
+                .text_wrapping(TextWrapping::Wrap)
+                .grid_column(1),
         ))
         .into()
 }
 
+/// 数值表行：标签 + 若干「名称 / 数值（右对齐、等宽数字）」列。
+///
+/// 为什么不让一行塞一个长串（`tick 0.38 · 泵v 0.00 · 弹幕 0.01 · …`）：
+/// 1. **逐列可比**：同一位置的数字在不同秒之间上下对齐，读者做的是"扫一列"，
+///    而不是"在一串里找第几个数"；
+/// 2. **列内右对齐 + 等宽字体（Consolas）**：数字宽度随位数变化（`9.99` → `10.00`），
+///    右对齐把变化吸收在列内，行内其它列纹丝不动；等宽数字让小数点也站在同一竖线上；
+/// 3. **名称在数值上方**：列是自解释的，不必靠位置记忆（也不损失任何一项数据）。
+///
+/// **整块紧跟标签列（`Left`），不贴面板右缘**：数值与它的标签必须读作同一行——
+/// 把整块推到右边缘会在标签和数值之间留下上百 DIP 的空档，眼睛要横跨空白去找
+/// "这行到底是什么数"，反而更差；留白应该留在**行尾**（右侧），而不是夹在标签与
+/// 数值中间。列内仍然是右对齐的（第 2 条），所以"数字对齐"这件事一点没丢。
+fn diag_metric_row(label: &str, cells: Vec<(String, &'static str)>) -> View {
+    Grid::new()
+        .columns([GridLength::Auto, GridLength::Star(1.0)])
+        .column_spacing(DIAG_LABEL_GAP)
+        .children((
+            crate::ui::kit::text_block(label)
+                .font_size(13.0)
+                .foreground(kit::text_secondary())
+                .text_wrapping(TextWrapping::Wrap)
+                .width(DIAG_LABEL_W)
+                .grid_column(0),
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(DIAG_NUM_GAP)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .grid_column(1)
+                .keyed_children(
+                    cells
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (value, unit))| {
+                            KeyedView::new(index as u64, diag_metric_cell(value, unit))
+                        }),
+                ),
+        ))
+        .into()
+}
+
+/// 数值表里的一列：名称（小号、次级色）+ 数值（右对齐、等宽字体）+ 单位。
+///
+/// 宽度全部**显式**给出（`DIAG_NUM_W`）：横向 `StackPanel` 给子元素的是无限宽，
+/// 但这一列里每个元素都自带确定宽度，所以既不需要父级约束、也不会因内容变化而抖动。
+fn diag_metric_cell(value: String, unit: &'static str) -> View {
+    StackPanel::new()
+        .spacing(2.0)
+        .children((
+            TextBlock::new()
+                .text(unit)
+                .font_size(10.5)
+                .foreground(kit::text_secondary())
+                .width(DIAG_NUM_W)
+                .horizontal_alignment(HorizontalAlignment::Left),
+            // 数值框定宽 + 右对齐（TextBlock 没有 TextAlignment 槽，用"定宽容器 +
+            // 右对齐子元素"等价实现：子元素按期望宽贴右缘，数字右端即对齐）。
+            Border::new().width(DIAG_NUM_W).content(
+                TextBlock::new()
+                    .text(value)
+                    .font_size(13.0)
+                    .font_family(DIAG_NUM_FONT)
+                    .foreground(kit::text_primary())
+                    .horizontal_alignment(HorizontalAlignment::Right),
+            ),
+        ))
+        .into()
+}
+
+/// 面板分组标题：强调色标题 + 一条极淡的分隔线，把 ~20 行分成可扫读的段。
+///
+/// 上边距 8：与面板内容区 6 DIP 的行距合起来，**组间 14 / 组内 6**——两个数字
+/// 全程不变（同一份常量），所以"分组之间留白一致"是结构保证，不是手感。
+fn diag_section(title: &str) -> View {
+    let heading: View = crate::ui::kit::text_block(title)
+        .font_size(12.5)
+        .font_weight(FontWeight::SEMI_BOLD)
+        .foreground(kit::accent())
+        .into();
+    let divider: View = Border::new()
+        .height(1.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .background(Color {
+            a: DIAG_DIVIDER_ALPHA,
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+        })
+        .into();
+    StackPanel::new()
+        .spacing(6.0)
+        .margin(Thickness::new(0.0, DIAG_SECTION_GAP, 0.0, 0.0))
+        .children((heading, divider))
+        .into()
+}
+
+// ── 数值格文本（纯函数，可单测）────────────────────────────────────────
+//
+// 为什么抽出来：这几格的**边界**（没有采样 / 帧统计不可用）比正常路径更容易
+// 出错，而它们的错误形态都是"显示了一个看起来完全合理的数字"——在面板上与
+// 真值无法区分。抽成纯函数后，这两条边界由 `diag_metric_text_tests` 钉住。
+
+/// 没有采样时的占位文本（与面板其它行同一个字面量，避免"有的行写 `—`、有的
+/// 行写 `暂无`"）。
+const DIAG_NO_SAMPLE: &str = "—";
+
+/// `GetFrameStatistics` 不可用时的占位文本。
+///
+/// 不可用时内核**不再更新**这三格（保持上一次读数），所以**不能显示数字**：
+/// 那会让"上一次的 120Hz"冒充"现在跑在 120Hz"，而这几格存在的意义恰恰就是
+/// 分辨"现在几 Hz"。
+const DIAG_FRAME_STATS_UNAVAILABLE: &str = "(不可用)";
+
+/// 毫秒文本：两位小数（`0.41` / `14.55`）；≥ 1000ms 收成整数。
+///
+/// 52 DIP 的数值列只放得下约 6 个 Consolas 字符：`1000.00`（7 字符）会被裁掉
+/// 尾数，而**被裁掉的数字看着仍像一个真数字**。1000ms 以上的单次 present 判读
+/// 只需要量级（"UI 线程被卡住了"），整数够用。
+fn ms_text(ms: f64) -> String {
+    if ms >= 1000.0 {
+        format!("{ms:.0}")
+    } else {
+        format!("{ms:.2}")
+    }
+}
+
+/// 计数值文本：≤ 999999 原样（`117` / `216000`）；更大时缩写成 `1.7M` / `999M`。
+///
+/// 这些计数都是**累计值**（进程启动至今），长会话必然越过 6 位 —— 52 DIP 的列
+/// 放不下就会裁掉末位，**被裁掉的数字看着仍像一个真数字**。判读关心的是量级与
+/// 增长（"这一秒涨了多少"），缩写不影响结论。
+fn count_text(n: u64) -> String {
+    if n < 1_000_000 {
+        return n.to_string();
+    }
+    let (value, suffix) = if n < 1_000_000_000 {
+        (n as f64 / 1_000_000.0, "M")
+    } else if n < 1_000_000_000_000 {
+        (n as f64 / 1_000_000_000.0, "G")
+    } else {
+        (n as f64 / 1_000_000_000_000.0, "T")
+    };
+    if value < 100.0 {
+        format!("{value:.1}{suffix}")
+    } else {
+        format!("{value:.0}{suffix}")
+    }
+}
+
+/// `Present1` **均值**（毫秒）= 累计耗时 ÷ 累计次数。
+///
+/// `calls == 0` → [`DIAG_NO_SAMPLE`]，**绝不能给 `0.00`**：`present` 计数只在
+/// 真的发生 `Present1` 时增长，暂停/未上屏时会读到 0 次；此时 `0.00ms` 会被
+/// 读成"present 快到不花时间"，与事实相反（**没有调用 ≠ 调用很快**）。
+fn present_mean_ms_text(calls: u64, total: Duration) -> String {
+    if calls == 0 {
+        return DIAG_NO_SAMPLE.to_string();
+    }
+    ms_text(total.as_secs_f64() * 1000.0 / calls as f64)
+}
+
+/// 单次 `Present1` **最长**耗时（毫秒，两位小数）。无采样时同
+/// [`present_mean_ms_text`]：一次调用都没有，就没有"最长的一次"。
+fn present_max_ms_text(calls: u64, max: Duration) -> String {
+    if calls == 0 {
+        return DIAG_NO_SAMPLE.to_string();
+    }
+    ms_text(max.as_secs_f64() * 1000.0)
+}
+
+/// 显示器 vblank 速率（**毫赫兹** ÷ 1000 → Hz，一位小数）。
+///
+/// 一位小数是有意的：数值列宽 52 DIP（`DIAG_NUM_W`）只放得下约 6 个 Consolas
+/// 字符，`120.000`（7 字符）会被裁掉尾数——**被裁掉的数字比少一位小数的数字
+/// 危险得多**（前者看着仍像一个真数字）。而这一格的判读只有两档：≈120（正常）
+/// 与 ≈60（面板/系统切到了 60Hz，实测得出），一位小数够分。
+fn refresh_hz_text(milli_hz: u32) -> String {
+    format!("{:.1}", milli_hz as f64 / 1000.0)
+}
+
+/// 每 vblank 的帧数（**千分比** ÷ 1000，三位小数：`1.000` / `0.500`）。
+fn per_refresh_text(milli: u32) -> String {
+    format!("{:.3}", milli as f64 / 1000.0)
+}
+
+/// 帧统计三格的可用性门禁：不可用 → 占位文本（**而不是数字**）。
+fn frame_stats_readout(value: String, available: bool) -> String {
+    if available {
+        value
+    } else {
+        DIAG_FRAME_STATS_UNAVAILABLE.to_string()
+    }
+}
+
+/// 「present 分布」一行的数值格：均值 / 最大 / `>1ms` / `>8ms` / 总次数。
+fn present_dist_cells(bd: &TickBreakdown) -> Vec<(String, &'static str)> {
+    vec![
+        (
+            present_mean_ms_text(bd.present_calls, bd.present_total),
+            "均值 ms",
+        ),
+        (
+            present_max_ms_text(bd.present_calls, bd.present_max),
+            "最大 ms",
+        ),
+        (count_text(bd.present_over_1ms), ">1ms 次"),
+        (count_text(bd.present_over_8ms), ">8ms 次"),
+        (count_text(bd.present_calls), "总次数"),
+    ]
+}
+
+/// 「面板 / 合成」一行的数值格：面板 Hz / 每 vblank 提交 / 每 vblank 上屏。
+///
+/// 列名用 `提交/vbl`（而不是 `每vblank提交`）：列名框宽同样只有 52 DIP，
+/// `vblank` 6 个 ASCII 加 3 个 CJK 会溢出被裁——**列名被裁读者就不知道这一格
+/// 是什么**（任务里"数字被裁"的两种形态之一）。
+fn panel_sync_cells(bd: &TickBreakdown) -> Vec<(String, &'static str)> {
+    vec![
+        (
+            frame_stats_readout(
+                refresh_hz_text(bd.display_refresh_hz_milli),
+                bd.frame_stats_available,
+            ),
+            "面板 Hz",
+        ),
+        (
+            frame_stats_readout(
+                per_refresh_text(bd.presents_per_refresh_milli),
+                bd.frame_stats_available,
+            ),
+            "提交/vbl",
+        ),
+        (
+            frame_stats_readout(
+                per_refresh_text(bd.shown_frames_per_refresh_milli),
+                bd.frame_stats_available,
+            ),
+            "上屏/vbl",
+        ),
+    ]
+}
+
+/// 叠加上传量的文本：**自适应单位**（`B` / `K` / `M` / `G` / `T`），整串
+/// ≤ 6 个字符。
+///
+/// 为什么不像相邻行那样把单位提到列名上：这一格的量级会跨十几个数量级（静态
+/// 字幕期间几 MB；"跳过"失效时按"每帧一个平面"累计，几十分钟就到 TB 级），
+/// 固定单位必然在某一段冲出 52 DIP 的列宽 —— 被裁掉的数字看着仍像真数字。
+/// 判读只需要量级（"几乎不动" vs "随每帧膨胀"），单位跟着数字走也就不会出现
+/// "列名说 MB、数字其实是 GB"这种错配。
+fn overlay_upload_amount_text(bytes: u64) -> String {
+    const UNITS: [(&str, f64); 5] = [
+        ("P", 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        ("T", 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        ("G", 1024.0 * 1024.0 * 1024.0),
+        ("M", 1024.0 * 1024.0),
+        ("K", 1024.0),
+    ];
+    if bytes == 0 {
+        return "0B".to_string();
+    }
+    let value = bytes as f64;
+    for (suffix, scale) in UNITS {
+        if value >= scale {
+            let v = value / scale;
+            return if v < 10.0 {
+                format!("{v:.2}{suffix}")
+            } else if v < 100.0 {
+                format!("{v:.1}{suffix}")
+            } else {
+                format!("{v:.0}{suffix}")
+            };
+        }
+    }
+    format!("{bytes}B")
+}
+
+/// 「叠加上传」一行的数值格：上传次数 / 上传量 / 跳过次数。
+fn overlay_upload_cells(bd: &TickBreakdown) -> Vec<(String, &'static str)> {
+    vec![
+        (count_text(bd.overlay_plane_uploads), "上传 次"),
+        (
+            overlay_upload_amount_text(bd.overlay_plane_upload_bytes),
+            "上传量",
+        ),
+        (count_text(bd.overlay_plane_upload_skips), "跳过 次"),
+    ]
+}
+
+/// 「最近换源原因」行的**标签**（面板与单测共用一份字面量：单测要能断言
+/// "用户看到的正是这一行"，标签散在构造点里就断言不了）。
+const SWITCH_REASON_LABEL: &str = "最近换源原因";
+
+/// 「最近换源原因」行的值：**内核原文**（空串 = 本轮还没换过 → `None`，整行不渲染）。
+///
+/// 为什么不给默认文案：内核侧约定"空串 = 还没换过"，而面板上「本轮换源 0 次」
+/// 已经把这件事说清楚了；再补一句"尚未换源/未知"只是噪声，还会让"没换过"与
+/// "换过但没记上原因"看起来一样。为什么原样透传：原因文本由内核生成
+/// （`erika::source::SourceDiagSnapshot::last_host_switch_reason`，形如
+/// `a.bilivideo.com → b.bilivideo.com：starving(前向0.8s<2.0s 持续3.2s)`），
+/// 宿主自己再拼一套说法就会出现"内核日志一个原因、面板另一个原因"。
+fn switch_reason_text(reason: &str) -> Option<String> {
+    let trimmed = reason.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// 字节数 → MB 文本；`None`（总长未知：HEAD 未回/源未就绪）→ "未知"。
+///
+/// 旧写法一律 `unwrap_or(0)`，于是"文件大小 视频 0.0 + 音频 0.0 MB"、
+/// "缓冲前沿 x / 0 MB（0.0%）"在元信息还没拿到时**看着像真的**（用户以为
+/// 文件是空的）。诊断面板宁缺勿假：拿不到就写"未知"。
+fn mb_text(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(b) => format!("{:.1}", b as f64 / 1_048_576.0),
+        None => "未知".to_string(),
+    }
+}
+
 impl PlayerWindow {
+    /// 推进"已缓冲前沿"的单调峰值（视频 + 音频）。
+    ///
+    /// **必须单调**（用户反馈"往前拖拽时缓冲也跟着倒退，很离谱"）：内核的
+    /// `cache_end` 是**滑动窗口的前沿**——seek 回退会重建窗口（`reset_cache`），
+    /// 前沿随之掉回新位置附近；而用户的心智模型是"缓冲过就是缓冲过"。真正
+    /// "拖过去零等待"的范围是窗口本身，面板里单列一行（可跳转范围）如实展示，
+    /// 这里只保存历史最高，保证进度条上的缓存条与浮窗百分比不会倒退。
+    ///
+    /// **只在诊断可信时推进**：`diag_net` 来自 Erika 的**进程级** 2 槽，多窗口
+    /// 并存时可能是别的流的数字；单调值一旦被别人的 `cache_end` 抬高就
+    /// **不可逆**（真实前沿之后追不上，缓冲条会一直虚高）。
+    ///
+    /// 推进点放在渲染期（每帧读一次快照）：缓冲前沿只在数据到达时前进，正常
+    /// 帧率足够采样到每一次前进，又不必给 500ms 轮询再加一次 `network_diag()`。
+    fn advance_cache_frontier(&self) {
+        if !crate::playback::diag_trusted() {
+            return;
+        }
+        let v = self.diag_net.video.cache_end;
+        if v > self.max_video_cache_end.get() {
+            self.max_video_cache_end.set(v);
+        }
+        let a = self.diag_net.audio.cache_end;
+        if a > self.max_audio_cache_end.get() {
+            self.max_audio_cache_end.set(a);
+        }
+    }
+
     /// 流诊断大浮窗（点击视频区左上角小浮窗展开）：完整流状态 + 内核统计。
+    ///
+    /// 每一项的存在理由见报告；三条口径约定（都直接回应用户"数据要真实"）：
+    /// 1. **已缓冲 = 单调前沿**（`max_*_cache_end`，与控制条缓存条同源）——
+    ///    `cache_end` 是滑动窗口前沿，seek 回退会掉回去，直接展示会让人以为
+    ///    "缓冲倒退了"；真实可跳转范围单列一行（可跳转范围）；
+    /// 2. **下载速度同时给两个口径**：差分（突发，慢网段传输中会长时间为 0）
+    ///    与 `est_bps`（源内 2s EMA，策略判定用的可信值）；
+    /// 3. **帧率优先给"每秒速率"**：累计计数（旧版）在播放中看不出当前状况。
     fn diagnostic_panel(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
         let detail = match &data.detail {
             Some(d) => d,
             None => return View::empty(),
         };
+        // 面板尺寸：按**视频区实测尺寸**（`surface_size`，`on_surface` 每次 Metrics
+        // 都写；首帧还是 0 → 取下限）算外框，再拆出滚动区高与内容列宽。
+        let (area_w, area_h) = self.surface_size.get();
+        let (panel_width, panel_height) = diag_panel_size(area_w, area_h);
+        let scroll_height = diag_scroll_height(panel_height);
         let play = &self.play_state;
         let net = &data.net;
-        let stats = &data.stats;
+        let snap = &data.stats;
+        let stats = &snap.stats;
+        let rates = &snap.rates;
         let pos = play.position;
         let dur = play.duration;
         let pos_pct = if dur > 0.0 {
@@ -5343,20 +9176,14 @@ impl PlayerWindow {
         };
         let v = &net.video;
         let a = &net.audio;
-        let total_mb_v = v.content_length.unwrap_or(0) as f64 / 1_048_576.0;
-        let total_mb_a = a.content_length.unwrap_or(0) as f64 / 1_048_576.0;
-        let cache_v_mb = (v.cache_end.saturating_sub(v.cache_start)) as f64 / 1_048_576.0;
-        let cache_a_mb = (a.cache_end.saturating_sub(a.cache_start)) as f64 / 1_048_576.0;
-        // 缓冲前沿 = 缓存窗口终点在文件中的绝对位置（MB）——进度条与"前沿 %"
-        // 都指它，避免"已缓冲 X MB（缓存到 Y%）"里窗口大小与文件位置两个概念
-        // 挤一行互相打架（用户反馈"数字对不上号"）。
-        let frontier_v_mb = v.cache_end as f64 / 1_048_576.0;
-        let frontier_a_mb = a.cache_end as f64 / 1_048_576.0;
+        // 单调缓冲前沿（历史最高）——与控制条缓存条同一口径，见 `advance_cache_frontier`。
+        let frontier_v = self.max_video_cache_end.get();
+        let frontier_a = self.max_audio_cache_end.get();
         let cache_v_pct = v
             .content_length
             .map(|t| {
                 if t > 0 {
-                    (v.cache_end as f64 / t as f64 * 100.0).min(100.0)
+                    (frontier_v as f64 / t as f64 * 100.0).min(100.0)
                 } else {
                     0.0
                 }
@@ -5366,7 +9193,7 @@ impl PlayerWindow {
             .content_length
             .map(|t| {
                 if t > 0 {
-                    (a.cache_end as f64 / t as f64 * 100.0).min(100.0)
+                    (frontier_a as f64 / t as f64 * 100.0).min(100.0)
                 } else {
                     0.0
                 }
@@ -5374,20 +9201,47 @@ impl PlayerWindow {
             .unwrap_or(0.0);
         let speed_v_mb = v.download_speed_bps / 1_048_576.0;
         let speed_a_mb = a.download_speed_bps / 1_048_576.0;
+        let est_v_mb = v.est_bps / 1_048_576.0;
+        let est_a_mb = a.est_bps / 1_048_576.0;
         let downloaded_v_mb = v.downloaded_bytes as f64 / 1_048_576.0;
         let downloaded_a_mb = a.downloaded_bytes as f64 / 1_048_576.0;
+        // 「平均每个请求收回多少字节」= 请求画像的两个**同口径**进程级单调量
+        // 相除（**不能**拿 `downloaded_bytes` 去除——那是源级计数，换源即归零，
+        // 会把商拖成伪均值，理由见 `StreamDiag::http_request_bytes`）。
+        // 请求数还是 0（本条流一次 Range 请求都没发过）时显式给 "—"：用 0 做
+        // 分母只会得到假 0 KB，比留空更容易被读成"每请求 0 字节"。
+        let avg_request_text = |bytes: u64, requests: u64| -> String {
+            if requests == 0 {
+                return "—".to_string();
+            }
+            let kb = bytes as f64 / requests as f64 / 1024.0;
+            if kb >= 1024.0 {
+                format!("{:.2} MB/请求", kb / 1024.0)
+            } else {
+                format!("{kb:.0} KB/请求")
+            }
+        };
         let qn_text = detail
             .qualities
             .iter()
             .find(|(q, _)| *q == detail.current_qn)
             .map(|(_, s)| s.clone())
             .unwrap_or_else(|| "未知".to_string());
-        let status_text = if play.buffering {
-            "缓冲中"
+        // 状态：旧版只有"缓冲中/播放中/已暂停"三态——没开流、已结束、open 失败
+        // 都显示"已暂停"，与事实不符（用户按"反映真实情况"提的就是这类）。
+        let status_text = if self.ended {
+            "已结束".to_string()
+        } else if play.buffering {
+            "缓冲中".to_string()
         } else if play.is_playing {
-            "播放中"
+            "播放中".to_string()
+        } else if let Some(e) = self.open_error.as_deref() {
+            // open 失败的原因（网络/风控/权限/登录）比"已暂停"有用得多
+            format!("打开失败：{e}")
+        } else if self.opened_once.get() {
+            "已暂停".to_string()
         } else {
-            "已暂停"
+            "未开始播放".to_string()
         };
         // 流类型：DASH 双流（video+audio m4s）优先；全无时显示具体失败原因
         // （网络/风控/权限/登录），诊断面板可直接定位
@@ -5400,26 +9254,51 @@ impl PlayerWindow {
                 .map(|e| format!("无播放地址：{e}"))
                 .unwrap_or_else(|| "无播放地址".to_string())
         };
-        let video_host = detail
-            .dash_video_url
-            .as_deref()
-            .and_then(|u| url::Url::parse(u).ok())
-            .and_then(|u| u.host_str().map(str::to_string))
-            .unwrap_or_else(|| "-".to_string());
-        let audio_host = detail
-            .dash_audio_url
-            .as_deref()
-            .and_then(|u| url::Url::parse(u).ok())
-            .and_then(|u| u.host_str().map(str::to_string))
-            .unwrap_or_else(|| "-".to_string());
-        // 源策略（设置页 CDN 选择）：default=官方直链 / backup=备用优先 /
-        // 具体镜像名=host 替换。展示当前生效模式，与视频/音频源 host 对照可
-        // 直接看出"选的镜像是否真的在用"。
-        let source_policy = match crate::api::cdn::current_name().as_str() {
-            "default" => "官方直链（B站自动分配）".to_string(),
-            "backup" => "备用 URL 优先".to_string(),
-            other => format!("镜像 {other}"),
+        // 当前源：**以内核诊断槽为准**（= 真正在拉流的 host）。旧版另有两行
+        // 「视频源 / 音频源」读的是 `detail` 里的**请求 URL** host——换源之后
+        // 那里还是最初那一个，与"当前源"互相打架，已删。
+        let host_of_stream = |s: &crate::playback::StreamDiag| -> String {
+            if !s.active {
+                return "未开流".to_string();
+            }
+            let host = if s.active_host.is_empty() {
+                "-"
+            } else {
+                s.active_host.as_str()
+            };
+            if s.candidate_count > 1 {
+                format!(
+                    "{}（{}/{} 候选 · 自动换源）",
+                    host,
+                    s.active_idx + 1,
+                    s.candidate_count
+                )
+            } else {
+                format!("{host}（单源）")
+            }
         };
+        // 源策略（设置页 CDN 选择）：default=官方直链 / backup=备用优先 /
+        // 具体镜像名=host 替换。展示当前生效模式，与当前源 host 对照可
+        // 直接看出"选的镜像是否真的在用"。
+        // 源策略（设置页 CDN 选择）：**自适应模式优先判**——那模式下
+        // `current_name()` 返回的是"自适应当下选中的那条线路"，直接按名字分支会
+        // 把它显示成"镜像 xxx"，让人以为用户在手动指定。
+        let source_policy = if crate::api::cdn::is_auto() {
+            "自适应（推荐，软件自动挑）".to_string()
+        } else {
+            match crate::api::cdn::current_name().as_str() {
+                "default" => "手动：官方直链（B站自动分配）".to_string(),
+                "backup" => "手动：备用 URL 优先".to_string(),
+                other => format!("手动：镜像 {other}"),
+            }
+        };
+        // 策略当前动作：过渡提示（换源/降档/网络较慢）就是策略在界面上的投影，
+        // 面板把它显式化，省得用户去猜"现在到底在干什么"。
+        let notice_text = self
+            .switch_notice
+            .clone()
+            .unwrap_or_else(|| "无".to_string());
+        let has_audio = detail.dash_audio_url.is_some();
         let white = Color {
             a: 255,
             r: 0xFF,
@@ -5427,10 +9306,8 @@ impl PlayerWindow {
             b: 0xFF,
         };
 
-        // 诊断面板行。音频行仅在存在独立音频源时显示（DASH 双流）：
-        // 慢网下音频源可能"已就绪（head 拿到元信息）但尚未缓冲到数据"——
-        // 此时显示"缓冲 0%"（如实反映），而非误导性的"无音频"或恒 0。
         let mut diag_body: Vec<View> = vec![
+            diag_section("播放"),
             diag_row(
                 "进度",
                 format!(
@@ -5440,45 +9317,92 @@ impl PlayerWindow {
                     pos_pct
                 ),
             ),
-            diag_row("状态", status_text.to_string()),
+            diag_row("状态", status_text),
             diag_row("画质", qn_text),
             diag_row("流类型", stream_type),
-            diag_row("源策略", source_policy),
-            diag_row(
-                "当前源（视频）",
-                if v.candidate_count > 1 {
-                    format!(
-                        "{}（{}/{} 候选 · 自动换源）",
-                        if v.active_host.is_empty() {
-                            "-".to_string()
-                        } else {
-                            v.active_host.clone()
-                        },
-                        v.active_idx + 1,
-                        v.candidate_count
-                    )
-                } else {
-                    format!(
-                        "{}（单源）",
-                        if v.active_host.is_empty() {
-                            "-".to_string()
-                        } else {
-                            v.active_host.clone()
-                        }
-                    )
-                },
-            ),
-            diag_row("视频源", video_host),
-            diag_row("音频源", audio_host),
             diag_row("倍速", format!("×{:.2}", play.rate)),
-            diag_row(
-                "文件大小",
-                format!("视频 {total_mb_v:.1} + 音频 {total_mb_a:.1} MB"),
+            diag_row("本轮换源", format!("{} 次", v.host_epoch)),
+        ];
+        // 「本轮换源 N 次」下面紧跟**内核给的原因**（用户截图里的缺口：只看到
+        // "换源 14 次"，看不到为什么换——只有计数没有原因本身就是缺陷）。
+        // **原样展示内核字符串**（不解析、不改写成第二套说法，避免"内核说一套、
+        // 宿主说一套"）；内核约定空串 = 本轮还没换过 → 整行不渲染。
+        if let Some(reason) = switch_reason_text(&v.switch_reason) {
+            diag_body.push(diag_row(SWITCH_REASON_LABEL, reason));
+        }
+        diag_body.extend([
+            diag_row("提示", notice_text),
+            diag_section("源"),
+            diag_row("源策略", source_policy),
+            diag_row("当前源（视频）", host_of_stream(v)),
+        ]);
+        if has_audio {
+            diag_body.push(diag_row("当前源（音频）", host_of_stream(a)));
+        }
+        // ---- 自适应选路（**看得见它在做什么**）----
+        //
+        // 这一节回应用户最核心的抱怨："我分不清你实际用的是好还是坏"。行文本与
+        // 数据口径全部由 `prefs::net_adaptive` 提供（那里是测量的唯一真源），
+        // 这里只负责摆出来：自适应选中的线路、它快在哪（速度/延迟/评分）、
+        // 备选、以及评分口径与探测流量（**全部是真实测量值，不是配置回显**）。
+        diag_body.push(diag_section("自适应选路"));
+        // 模式行 + **切换按钮**（用户要求"面板里也提供自适应选项"）：播放中直接
+        // 切，不必跑设置页。按钮只调 `cdn::switch_mode`——真源是
+        // `cdn_route_mode.json` / `cdn::Mode`，与设置页的模式下拉走同一个映射
+        // （`cdn::mode_selection_input`），面板里不另存状态、也不触发探测。
+        let route_mode = crate::api::cdn::mode();
+        diag_body.push(diag_row(
+            "选路方式",
+            format!("{}（当前）", route_mode.label()),
+        ));
+        diag_body.push(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .children((
+                    crate::ui::kit::text_block(route_mode.explain())
+                        .font_size(12.0)
+                        .foreground(kit::text_secondary())
+                        .text_wrapping(TextWrapping::Wrap),
+                    Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .on_click(cx.message(PlayerMsg::RouteModeChanged(route_mode.toggled())))
+                        .content(route_mode.switch_action_label()),
+                ))
+                .into(),
+        );
+        for (label, value) in crate::prefs::net_adaptive::diag_rows() {
+            diag_body.push(diag_row(&label, value));
+        }
+        // 统一供给口径（给"缓冲/画质/选路读同一个数"用的那一份事实）：
+        // `未知` 必须原样显示成"未知"——它**不是**"充裕"（见 net_adaptive 模块头）。
+        diag_body.push(diag_row(
+            "供给口径（统一）",
+            crate::prefs::net_adaptive::supply_line(),
+        ));
+        diag_body.push(diag_row(
+            "文件大小",
+            format!(
+                "视频 {} + 音频 {} MB",
+                mb_text(v.content_length),
+                if a.active || has_audio {
+                    mb_text(a.content_length)
+                } else {
+                    "-".to_string()
+                }
             ),
-            // 缓冲前沿 = 已下载到的文件位置；条形图即它在整个文件中的百分比
+        ));
+        // 缓冲：**前沿单调**（= 已缓冲过 / 已下载过的最高位置，与控制条缓存条
+        // 同一口径），条形图即它在整个文件中的百分比。
+        diag_body.extend([
+            diag_section("缓冲"),
             diag_row(
-                "缓冲前沿（视频）",
-                format!("{frontier_v_mb:.1} / {total_mb_v:.0} MB（{cache_v_pct:.1}%）"),
+                "已缓冲（视频）",
+                format!(
+                    "{cache_v_pct:.1}%（前沿 {:.1} / {} MB）",
+                    frontier_v as f64 / 1_048_576.0,
+                    mb_text(v.content_length)
+                ),
             ),
             ProgressBar::new()
                 .value(cache_v_pct)
@@ -5486,42 +9410,343 @@ impl PlayerWindow {
                 .maximum(100.0)
                 .height(4.0)
                 .into(),
-            diag_row("缓冲窗宽（视频）", format!("{cache_v_mb:.2} MB")),
-        ];
-        if detail.dash_audio_url.is_some() {
-            diag_body.push(diag_row(
-                "缓冲前沿（音频）",
-                format!("{frontier_a_mb:.1} / {total_mb_a:.0} MB（{cache_a_pct:.1}%）"),
-            ));
-            diag_body.push(
+            // 可跳转范围 = 内核 demux 窗口 [cache_start, cache_end]：**这才是
+            // "拖过去零等待"的真实范围**（窗口会随 seek 重建，所以它确实会移动
+            // /变小，这是事实；而"已缓冲"那行是历史最高，不会倒退）。
+            diag_row(
+                "可跳转范围（视频）",
+                format!(
+                    "{:.1} – {:.1} MB（窗 {:.1} MB）",
+                    v.cache_start as f64 / 1_048_576.0,
+                    v.cache_end as f64 / 1_048_576.0,
+                    (v.cache_end.saturating_sub(v.cache_start)) as f64 / 1_048_576.0
+                ),
+            ),
+        ]);
+        if has_audio {
+            diag_body.extend([
+                diag_row(
+                    "已缓冲（音频）",
+                    format!(
+                        "{cache_a_pct:.1}%（前沿 {:.1} / {} MB）",
+                        frontier_a as f64 / 1_048_576.0,
+                        mb_text(a.content_length)
+                    ),
+                ),
                 ProgressBar::new()
                     .value(cache_a_pct)
                     .minimum(0.0)
                     .maximum(100.0)
                     .height(4.0)
                     .into(),
-            );
-            diag_body.push(diag_row("缓冲窗宽（音频）", format!("{cache_a_mb:.2} MB")));
+                diag_row(
+                    "可跳转范围（音频）",
+                    format!(
+                        "{:.1} – {:.1} MB（窗 {:.1} MB）",
+                        a.cache_start as f64 / 1_048_576.0,
+                        a.cache_end as f64 / 1_048_576.0,
+                        (a.cache_end.saturating_sub(a.cache_start)) as f64 / 1_048_576.0
+                    ),
+                ),
+            ]);
         }
+        // 下载速度两个口径都要给（用户问"下载速度是否可信"）：
+        // · 突发 = 宿主字节差分（**实际粒度 = 宿主 1s 的 FPS 采样周期**：`fps_tick`
+        //   由 `PlayerMsg::Fps` 的 1s 链驱动，那里的 `dt_s >= 0.3` 只是"别在
+        //   同秒内重复采样"的下限守卫，并不存在"0.3s 差分"）——灵敏，但
+        //   `downloaded_bytes` 只在**段完成**时累加，慢网下传输期恒 0（源内注释
+        //   明确警告"不可用于策略判定"）；
+        // · 均值 = 内核 est_bps（2s 滑动 EMA）——跨 poll 平滑，策略判定的真值。
         diag_body.extend([
-            diag_row("下载速度（视频）", format!("{speed_v_mb:.2} MB/s")),
-            diag_row("下载速度（音频）", format!("{speed_a_mb:.2} MB/s")),
-            diag_row("预取 in-flight（视频）", format!("{} 段", v.prefetch_in_flight)),
-            diag_row("预取 in-flight（音频）", format!("{} 段", a.prefetch_in_flight)),
+            diag_row(
+                "下载速度（视频）",
+                if v.whole_file_cached {
+                    // **不许把"不需要下载"显示成"没有了"**：整片下完后突发与均值
+                    // 必然都是 0，直接打 `0.00 MB/s` 会让用户以为断网、去换源。
+                    "已完整缓冲（本片已下完，无需再下载）".to_string()
+                } else {
+                    format!("突发 {speed_v_mb:.2} · 均值 {est_v_mb:.2} MB/s")
+                },
+            ),
+            // 升档判据吞吐：**估算值，不是测量值**（文案统一由
+            // `policy::link_estimate_label` 给，带 `≈` 与"估算"字样）。
+            //
+            // 为什么面板必须单独给这一行：窗口满时 `est_bps` 被背压钳到消费
+            // 速率（上一条"均值"也随之失真），**升档判据此时读的不是它**，
+            // 而是宿主在"窗口未满"时段记住的真实链路吞吐。不摆出来，用户就
+            // 无法理解"为什么下载速度只有 3Mbps 还给我升到 1080P60"。
+            diag_row("升档判据吞吐", {
+                let tp = self.link_tp.get();
+                let mut text = format!(
+                    "{} · 采样 {} 次",
+                    policy::link_estimate_label(tp.estimate_bps()),
+                    tp.samples()
+                );
+                if tp.penalized() > 0 {
+                    text.push_str(&format!(" · 升档后被证伪 {} 次", tp.penalized()));
+                }
+                text
+            }),
+            diag_row("预取段（视频）", format!("{} 段", v.prefetch_in_flight)),
             diag_row("累计下载（视频）", format!("{downloaded_v_mb:.1} MB")),
-            diag_row("累计下载（音频）", format!("{downloaded_a_mb:.1} MB")),
-            diag_row("解码帧", stats.decoded_video_frames.to_string()),
-            diag_row("渲染帧", stats.rendered_video_frames.to_string()),
-            diag_row("背压丢弃", stats.video_frame_backpressure_drops.to_string()),
-            diag_row("渲染失败", stats.render_failures.to_string()),
-            diag_row("音频欠载", stats.audio_failures.to_string()),
+            // HTTP 请求画像（把"是不是被 CDN 限速"变成可实测数字）：
+            // · 次数 = 内核累计**已发出**的 Range 请求数（含重试与断点续传）；
+            // · 均 KB/请求 = 累计已收字节 ÷ 请求数（两个同口径进程级单调量）；
+            // · 次/秒 = 宿主 1s 采样差分（口径见 `StreamDiag::http_req_per_s`）。
+            // 三个数要配着「预取段（视频）」读：请求速率长期贴着并发上限而
+            // 均值贴着段上限 → 流水线已满、瓶颈在链路；速率明显低于
+            // 在飞/段耗时 → 流水线空转（补充逻辑问题，加并发无用）。
+            diag_row(
+                "HTTP 请求（视频）",
+                format!(
+                    "{} 次 · 均 {} · ≈{:.1} 次/秒",
+                    v.http_requests,
+                    avg_request_text(v.http_request_bytes, v.http_requests),
+                    v.http_req_per_s
+                ),
+            ),
         ]);
-        let body: View = StackPanel::new().spacing(8.0).keyed_children(
-            diag_body
-                .into_iter()
-                .enumerate()
-                .map(|(i, v)| (format!("diag{i}"), v)),
-        );
+        if a.active || has_audio {
+            diag_body.extend([
+                diag_row(
+                    "下载速度（音频）",
+                    if a.whole_file_cached {
+                        "已完整缓冲（音频已下完，无需再下载）".to_string()
+                    } else {
+                        format!("突发 {speed_a_mb:.2} · 均值 {est_a_mb:.2} MB/s")
+                    },
+                ),
+                diag_row("预取段（音频）", format!("{} 段", a.prefetch_in_flight)),
+                diag_row("累计下载（音频）", format!("{downloaded_a_mb:.1} MB")),
+            ]);
+        }
+        // 渲染耗时细分：**"tick 多少 ms 花在哪"只有这里能回答**。
+        // 数据是内核 `PresenterRuntimeSnapshot` 里同一次 `render_tick` 的五段
+        // `Instant` 差值（原样搬，不重算）——`tick` 与宿主的 `tick_avg` 是同一
+        // 件事，其余四项是它的构成项。真机现象：Playing 时 `tick` 从 `0.05ms`
+        // 跳到 `11ms`（UI 120fps → 60fps），这一栏能一眼分出是谁：
+        //   · `泵v` 大 → 视频帧取走/上传（配合右侧帧计数看是否走了 CPU 回退）；
+        //   · `弹幕` 大 → 弹幕计划/字形；
+        //   · `render` 大而 `gpu` 小 → CPU 侧提交慢；两者同量级 → GPU 真慢。
+        diag_body.push(diag_section("渲染耗时（每帧）"));
+        // 数值表（而不是一行塞 5 个数字的长串）：每项一列、列宽固定、数字右对齐 +
+        // 等宽字体，名称在数值上方。理由见 `diag_metric_row` 的注释；**五项数据一项
+        // 不少**（tick / 泵v / 弹幕 / render / gpu，单位 ms 提到列名上）。
+        let tick_ms = |d: std::time::Duration| format!("{:.2}", d.as_secs_f64() * 1000.0);
+        diag_body.push(diag_metric_row(
+            "tick 分解",
+            vec![
+                (tick_ms(self.diag_stats.tick_breakdown.tick), "tick ms"),
+                (tick_ms(self.diag_stats.tick_breakdown.pump_video), "泵v ms"),
+                (tick_ms(self.diag_stats.tick_breakdown.danmaku), "弹幕 ms"),
+                (tick_ms(self.diag_stats.tick_breakdown.render), "render ms"),
+                (tick_ms(self.diag_stats.tick_breakdown.gpu), "gpu ms"),
+            ],
+        ));
+        diag_body.push(diag_metric_row(
+            "视频帧导入路径",
+            vec![
+                (
+                    self.diag_stats.tick_breakdown.zero_copy_frames.to_string(),
+                    "零拷贝",
+                ),
+                (
+                    self.diag_stats.tick_breakdown.hardware_frames.to_string(),
+                    "硬解",
+                ),
+                (
+                    self.diag_stats
+                        .tick_breakdown
+                        .cpu_fallback_frames
+                        .to_string(),
+                    "CPU 回退",
+                ),
+            ],
+        ));
+        // `present 分布`：**单点采样不代表这一秒的水平**。`present` 字段是
+        // **最后一次**调用的耗时（一秒只留一个采样），真机 498 秒摊开是
+        // p50=0.41ms / p90=1.11ms / p99=14.55ms —— 单点既可能报 0.32ms
+        // （看着很好）也可能报 1.88ms（看着很糟），都不代表这一秒的真实水平。
+        // 这一行给的是**累计量**的分布：
+        //   · `均值` = 累计耗时 ÷ 累计次数（不是"最后一次"）；
+        //   · `>8ms` 持续增长 = **"在等合成器一帧"**（8ms ≈ 120Hz 的一帧预算
+        //     8.33ms；这条判读是实测得出的）。它增长时，继续优化我们自己的
+        //     计算没有意义；
+        //   · `总次数` 是均值的分母，也是"这一秒到底有没有采样"的判据 —— 为 0
+        //     时均值/最大显示 `—`（`0.00ms` 会被读成"很快"，见
+        //     `present_mean_ms_text`）。
+        diag_body.push(diag_metric_row(
+            "present 分布",
+            present_dist_cells(&self.diag_stats.tick_breakdown),
+        ));
+        // `面板 / 合成`：**"面板现在跑在几 Hz"的直接读数**，也是分辨两种
+        // "60fps"的唯一一行：
+        //   · `面板 Hz` 掉到 60 附近 = 面板/系统**真的切到了 60Hz**（vblank
+        //     本身变慢；结构体文档注明这条为实测判读）；
+        //   · 若 `面板 Hz` 仍接近 120 而 `提交/vbl`≈0.500，则是合成器在我们
+        //     这条链上按 60Hz 消费 —— 与上一条成因不同、修法也不同；
+        //   · `上屏/vbl` 与 `提交/vbl` 不等即存在"提交了但没上屏"的帧。
+        // 三格全部过 `GetFrameStatistics` 可用性门禁：不可用时显示 `(不可用)`
+        // 而不是数字（内核对这三项**保持上次读数**，照数字显示就是拿旧值冒充
+        // 当前值）。
+        diag_body.push(diag_metric_row(
+            "面板 / 合成",
+            panel_sync_cells(&self.diag_stats.tick_breakdown),
+        ));
+        // `叠加上传`：**"跳过内容未变的上传"是否真的生效**的直接证据。
+        //   · `上传 次` = 叠加层平面**真正执行**上传的累计次数；
+        //   · `上传量` = 上传总字节数（单位跟着数字走：`0B` / `7.91M` / `1.63T`）；
+        //   · `跳过 次` = 因内容与上次**逐字节相同**而跳过上传的累计次数。
+        // 判读（静态字幕期间）：`跳过`持续增长而 `上传` 基本不动 —— 这就是跳过
+        // 生效；字幕换句时 `上传` 跳一次。若跳过失效，三格会一起涨（`上传量`
+        // 随每帧上传膨胀），"只涨跳过"的形态消失。
+        diag_body.push(diag_metric_row(
+            "叠加上传",
+            overlay_upload_cells(&self.diag_stats.tick_breakdown),
+        ));
+        // 弹幕合并（`core::danmaku_merge` 引擎，宿主层在喂内核之前跑）：
+        // 数字全部来自真实合并前后的条数，**任何视频上都能看到这一行**——
+        // 没有重复弹幕时也会显示"无重复"，否则用户会以为功能没生效（这正是
+        // 这一整套反馈存在的理由：不必专门去找刷屏视频才能验证）。
+        diag_body.push(diag_section("弹幕"));
+        diag_body.push(diag_row(
+            "合并前后",
+            self.danmaku_merge_stats
+                .as_ref()
+                .map(|s| s.summary())
+                .unwrap_or_else(|| "尚未拉到弹幕".to_string()),
+        ));
+        diag_body.push(diag_row(
+            "合并参数",
+            self.danmaku_merge_stats
+                .as_ref()
+                .map(|s| s.params.clone())
+                .unwrap_or_else(|| "—".to_string()),
+        ));
+        // 字号放大：pakku 的"合并后把簇代表放大"是合并最看得见的效果之一，但它
+        // **只在簇大小达到门槛时**才发生。不把这条统计摆出来，用户看到"字号没变"
+        // 就无法区分"这个视频的弹幕没密到门槛"和"放大功能没生效"——这两件事的
+        // 表象完全一样。文案由 `DanmakuMergeStats::enlarge_summary()` 给，它在
+        // 没有放大时会说明原因（而不是留空）。
+        diag_body.push(diag_row(
+            "字号放大",
+            self.danmaku_merge_stats
+                .as_ref()
+                .map(|s| s.enlarge_summary())
+                .unwrap_or_else(|| "尚未拉到弹幕".to_string()),
+        ));
+        // 弹幕屏蔽（内核 `danmaku::rules` + `dfm_core::filters`）：**内核实际拦掉了
+        // 多少条、分别因为什么**。数据来自 `runtime_snapshot().current_danmaku_prepared`
+        // （`DanmakuPreparedStats.filter_breakdown`），所以能回答"我配的屏蔽词到底
+        // 生效没有"——没有任何屏蔽时这行会显示"屏蔽 0 / N"，而不是消失（0 本身也
+        // 是用户要的信息：它把"没配规则"和"配了但不命中"区分开了）。
+        diag_body.push(diag_row(
+            "屏蔽命中",
+            self.diag_stats.danmaku_prepared.filter_summary(),
+        ));
+        diag_body.push(diag_row(
+            "屏蔽规则",
+            self.danmaku_style.rule_summary(),
+        ));
+        // 规则写错（正则语法错误 / 类型名不认识）时**不会生效也不会报错**，用户看到
+        // 的现象是"配了不管用"。这一行只在真的出错时出现，且给出条数。
+        if self.diag_stats.danmaku_rule_errors > 0 {
+            diag_body.push(diag_row(
+                "规则错误",
+                format!(
+                    "{} 条未生效（正则语法错误或类型名不认识）",
+                    self.diag_stats.danmaku_rule_errors
+                ),
+            ));
+        }
+        // 内核：**每秒速率优先**（累计计数在播放中不反映当前状况）。三档帧率必须
+        // 分清，它们来自三个不同的计数字段（Erika `PresenterStats`）：
+        //   · 解码 = `decoded_video_frames`——内核解出了多少视频帧；
+        //   · 上屏 = `presented_video_frames`——真的把**新的**视频帧画上屏的次数，
+        //     这才是"视频帧率"，可以与解码帧率直接对比；
+        //   · 合成 = `rendered_video_frames`——提交渲染的次数，**跟随显示器合成
+        //     帧率**（30fps 视频在 120Hz 屏上 ≈120/s，含没换帧的重复 present）。
+        // 以前把「合成」标成"上屏 fps"、把累计的渲染提交次数标成"上屏帧数"：那是
+        // 把合成提交当视频帧率，Erika 字段文档明确警告过会得到远高于解码帧率的
+        // 假数字。
+        diag_body.extend([
+            diag_section("内核"),
+            // 三档帧率 = 三列（列名即口径），数值右对齐 + 等宽字体：每秒刷新时
+            // 数字位数变化只会吸收在自己列内，整行不抖。单位 fps 提到列名上。
+            diag_metric_row(
+                "帧率（每秒）",
+                vec![
+                    (format!("{:.0}", rates.decode_fps), "解码 fps"),
+                    (format!("{:.0}", rates.presented_fps), "上屏 fps"),
+                    (format!("{:.0}", rates.render_fps), "合成 fps"),
+                ],
+            ),
+            diag_metric_row(
+                "帧计数（累计）",
+                vec![
+                    (stats.decoded_video_frames.to_string(), "解码"),
+                    (stats.presented_video_frames.to_string(), "上屏"),
+                    (stats.rendered_video_frames.to_string(), "合成"),
+                ],
+            ),
+            diag_row(
+                "背压丢弃",
+                format!("本秒 +{}（累计 {}）", rates.drop_delta, stats.video_frame_backpressure_drops),
+            ),
+            diag_row(
+                "渲染失败 / 空闲跳过",
+                format!("{} / {}/s", stats.render_failures, rates.skip_delta),
+            ),
+            // 音频两个数各有来源、含义不同，**拆成两行**（曾经把 `audio_failures`
+            // 显示成"音频欠载"——那数的是输出操作失败，与"供不上数据"无关）：
+            //   · 欠载（下溢）帧 = `audio_output_underflow_frames`，与每秒日志行的
+            //     "音频下溢累计"同源；
+            //   · 输出失败 = `PresenterStats::audio_failures`，即 `pause` /
+            //     `configure` / `push` / `start` / `stop` 返回 `Err` 的次数。
+            diag_row(
+                "音频欠载(帧)",
+                snap.audio_underflow_frames.to_string(),
+            ),
+            diag_row("音频输出失败", stats.audio_failures.to_string()),
+        ]);
+        // 面板内容几乎一定超过滚动区高度——套 `ScrollViewer`，滚动条按需出现。
+        //
+        // **内容根显式定宽**（`diag_content_width`）而不是让 `ScrollViewer` 去"解析"：
+        // ① 每一行的可用宽度成了确定值 → `Wrap` 的排布约束 == 最终宽度，不会出现
+        //    "按更宽的约束排好行、再按更窄的宽度被裁掉尾部"（`diag_row` 注释里有实测）；
+        // ② 内容右缘比滚动区右缘内缩 `DIAG_SCROLLBAR_GUTTER`，**覆盖式滚动条
+        //    （展开时约 12~16 DIP）永远压在留白上**，不压文字；
+        // ③ `horizontal_alignment(Left)` 让这条留白整块留在右侧（`Stretch` + 显式宽度
+        //    会退化成居中，留白被劈成左右各 8，等于没留）。
+        let content_width = diag_content_width(panel_width);
+        let body: View = Border::new()
+            .width(content_width)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .content(
+                StackPanel::new()
+                    .spacing(6.0)
+                    .keyed_children(
+                        diag_body
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| (format!("diag{i}"), v)),
+                    ),
+            )
+            .into();
+        let body_scroll: View = ScrollViewer::new()
+            // 竖向滚动条按需出现；横向显式 Disabled。这不是"少设一个属性"的补救：
+            // WinUI 的 `ScrollViewer.HorizontalScrollBarVisibility` 默认值**就是**
+            // `Disabled`（Windows App SDK 元数据 `Microsoft.UI.Xaml.xml`：
+            // "The default value is Disabled."），实测显式设置后内容列宽一字不差
+            // （330 DIP）——写出来是为了把"这个滚动器只做竖向滚动"钉成代码里的意图，
+            // 而不是依赖默认值（微软文档 "Scroll viewer controls"：竖向滚动的
+            // ScrollViewer 就是"竖向三者之一 + 横向 Disabled"）。
+            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .height(scroll_height)
+            .content(body)
+            .into();
 
         let header = Grid::new()
             .columns([GridLength::Star(1.0), GridLength::Auto])
@@ -5531,7 +9756,9 @@ impl PlayerWindow {
                     .font_weight(FontWeight::BOLD)
                     .foreground(white)
                     .grid_column(0)
-                    .horizontal_alignment(HorizontalAlignment::Left),
+                    .horizontal_alignment(HorizontalAlignment::Left)
+                    .vertical_alignment(VerticalAlignment::Center),
+                // 关闭按钮右侧留 2 DIP：Subtle 按钮的 hover 底会在边缘处贴到面板描边上
                 Button::new()
                     .style(ButtonStyle::Subtle)
                     .on_click(cx.message(PlayerMsg::SetDiagOpen(false)))
@@ -5539,6 +9766,23 @@ impl PlayerWindow {
                     .horizontal_alignment(HorizontalAlignment::Right)
                     .content("✕ 关闭"),
             ));
+        // 标题下的分隔线：把"标题区"与"数据区"分开（视觉层级，不额外占高度——
+        // 它就落在标题与滚动区之间的 12 DIP 间距里）。
+        let header_divider: View = Border::new()
+            .height(1.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .background(Color {
+                a: DIAG_DIVIDER_ALPHA,
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            })
+            .into();
+        let header_view: View = header.into();
+        let header_block: View = StackPanel::new()
+            .spacing(10.0)
+            .children((header_view, header_divider))
+            .into();
 
         Border::new()
             .background(Color {
@@ -5549,29 +9793,156 @@ impl PlayerWindow {
             })
             .border_brush(Color {
                 a: 255,
-                r: 0x2A,
-                g: 0x2D,
-                b: 0x34,
+                r: 0x33,
+                g: 0x37,
+                b: 0x40,
             })
             .border_thickness(Thickness::uniform(1.0))
-            .corner_radius(10.0)
-            .padding(Thickness::uniform(16.0))
-            .width(400.0)
+            .corner_radius(12.0)
+            .padding(Thickness::uniform(DIAG_PANEL_PAD))
+            .width(panel_width)
             .content(
                 StackPanel::new()
-                    .spacing(10.0)
-                    .children((header, body)),
+                    .spacing(12.0)
+                    .children((header_block, body_scroll)),
             )
             .into()
     }
 }
-// ===================== 播放器区 / 控制条（_old_player_window_ref.rs 迁移）=====================
+
+// ───────────────────── 流诊断浮窗：尺寸 / 对齐常量（自适应，见 `diag_panel_size`）─────────────────────
+//
+// 尺寸不再写死：面板浮在**视频区**之上，就按视频区的实测尺寸（`surface_size`，
+// `on_surface` 每次 Metrics 都写入，单位 DIP）算，并把结果钳在上下限内。
+
+/// 面板外框宽度上下限（DIP）。
+///
+/// 下限 560 的理由是一条**可复算**的宽度账：标签列 118 + 间距 12 + 最宽的数值组
+/// （`tick 分解`：5 列 × 52 + 4 × 6 = 284）+ 左右内边距 36 + 滚动条沟槽 16 = 466，
+/// 560 还留 ~94 的余量；再算上 `帧率（每秒）` 这类带单位的列也放得下。
+/// 上限 880：再宽只是把"标签 → 数值"的读数动线拉长（同屏可读性变差），没有信息增益。
+const DIAG_PANEL_MIN_W: f64 = 560.0;
+const DIAG_PANEL_MAX_W: f64 = 880.0;
+/// 面板外框高度上下限（DIP）。下限 420 ≈ 标题 + 一屏 5~6 行（旧版固定值换算成
+/// 面板整体是 456，所以"小窗口不更差"）；上限 980（1080 高的屏幕上仍留出上下边距）。
+const DIAG_PANEL_MIN_H: f64 = 420.0;
+const DIAG_PANEL_MAX_H: f64 = 980.0;
+/// 面板与视频区边缘的最小间距（DIP）：浮窗贴边会显得像"贴纸"，也让"浮在画面上"
+/// 的层次感消失。
+const DIAG_PANEL_MARGIN: f64 = 16.0;
+/// 面板内边距（DIP）。
+const DIAG_PANEL_PAD: f64 = 18.0;
+/// 面板"外壳"（非滚动部分）高度：上下内边距 36（`DIAG_PANEL_PAD` × 2）+ 标题行 32
+/// （WinUI `Button` 的最小高 32 决定标题行高度）+ 标题分隔线 1 + 标题块内间距 10
+/// + 标题块与滚动区间距 12 = 91 → 取 92（留 1 DIP 余量）。
+const DIAG_PANEL_CHROME_H: f64 = 92.0;
+/// 滚动区最小高度（DIP）：再挤也要能看到标题 + 两行。
+const DIAG_SCROLL_MIN_H: f64 = 180.0;
+/// 滚动条沟槽（DIP）。WinUI 的竖向滚动条是**覆盖式**的：它不占布局宽度，展开时
+/// 盖住内容右缘约 12~16 DIP。本面板主动在右侧留出 16，文本行终点永远落在滚动条
+/// 内侧（与评论区 `inner_shell` 的 16 是同一口径、同一个理由）。
+///
+/// 真机证据：用户截图里 `tick 分解` 的值被硬切成 `… gpu 0.00 m`，裁剪边界距内容区
+/// 右缘 15 DIP（= 覆盖式滚动条的宽度，像素级测量见报告）；同一张图里所有行都没有
+/// 越过这条边界。
+const DIAG_SCROLLBAR_GUTTER: f64 = 16.0;
+/// 内容列宽下限（DIP）。
+const DIAG_CONTENT_MIN_W: f64 = 240.0;
+/// 标签列宽（DIP）：等宽标签列 → 全表数值起点一致。118 覆盖最长标签
+/// 「供给口径（统一）」（8 个 CJK ≈ 104）；更长的标签（`net_adaptive` 动态标签）
+/// 折行，不挤压值列、也不被裁。
+const DIAG_LABEL_W: f64 = 118.0;
+/// 标签与值之间的横向间距（DIP）。
+const DIAG_LABEL_GAP: f64 = 12.0;
+/// 数值列宽（DIP）：Consolas 13 的单字符步进 ≈ 7.9 → `15.37`（5 字符）≈ 40，
+/// 52 给符号与三位整数留余量。
+const DIAG_NUM_W: f64 = 52.0;
+/// 数值列之间的间距（DIP）：列里上方是名字（10.5px，"render ms" ≈ 48 DIP）、下方是
+/// 数值，12 DIP 让相邻两列的名字不贴在一起。
+const DIAG_NUM_GAP: f64 = 12.0;
+/// 数值字体：Consolas —— 系统自带、等宽，数字逐位对齐（比例字体里 `1` 与 `8`
+/// 宽度不同，每秒刷新时会看到整列左右微抖）。
+const DIAG_NUM_FONT: &str = "Consolas";
+/// 分组标题的上边距（DIP）：与内容区 6 DIP 行距合起来 = 组间 14 / 组内 6。
+const DIAG_SECTION_GAP: f64 = 8.0;
+/// 分组分隔线的 alpha（0~255）：极淡的一条白线，只用于分组，不抢文字。
+const DIAG_DIVIDER_ALPHA: u8 = 28;
+
+/// 诊断浮窗外框尺寸（DIP）：随视频区尺寸自适应。
+///
+/// 公式与理由：
+/// * 宽 = `clamp(视频区宽 × 0.56, 560, 880)`，再不超过 `视频区宽 − 2×16`
+///   （**小窗口不溢出**：面板永远比视频区窄 32 以上）。
+/// * 高 = `clamp(视频区高 × 0.72, 420, 980)`，再不超过 `视频区高 − 2×16`。
+/// * 尺寸还没测出来（0，首帧）→ 取**下限**：560 × 420，比旧版 420 × 456 更宽。
+///
+/// 取 0.56 / 0.72 的依据（而不是"拍脑袋"）：面板要盖住视频区一块面积，但又不能
+/// 把画面挡到看不出内容。56% 宽 × 72% 高 ≈ 40% 的画面被遮住，剩下的四边仍能看到
+/// 画面运动与构图；而 560 DIP 的下限保证"数值表一行放得下"这条硬要求。
+///
+/// **可用宽/可用高不设下限**（可以小到 0）：面板宁可被压进视频区，也不能反过来溢出
+/// 视频区（早期版本给可用宽加了 320 的下限，结果 320 宽的视频区里会放下 320 宽的面板
+/// ——`panel_grows_with_the_video_area_and_stays_inside_it` 测出了这个反向溢出）。
+/// 极矮的视频区（低于 `DIAG_PANEL_CHROME_H + DIAG_SCROLL_MIN_H + 2×间距` = 304 DIP）
+/// 里，面板已经到"标题 + 两行"的最小可用体量，这一档由视频区自身的边界收尾
+/// （再压就没有可读性可言）；宽度方向没有这个问题——宽度永远 ≤ 视频区宽 − 32。
+///
+/// 尺寸表（视频区 → 面板外框 → 滚动区高，DIP，全部由上面两个公式算出）：
+///
+/// | 视频区     | 面板外框   | 滚动区高 |
+/// |------------|------------|----------|
+/// | 700×400    | 560×368    | 276      |
+/// | 960×540    | 560×420    | 328      |
+/// | 1280×720   | 717×518    | 426      |
+/// | 1600×900   | 880×648    | 556      |
+/// | 1920×1080  | 880×778    | 686      |
+/// | 0×0（首帧）| 560×420    | 328      |
+///
+/// 对照：改前是固定 `420 宽`、滚动区 `380`（面板整体 ≈ 456）——宽度 +33%~+110%、
+/// 高度在小窗口不变差、大窗口明显更舒展。
+fn diag_panel_size(area_w: f64, area_h: f64) -> (f64, f64) {
+    let avail_w = (area_w - 2.0 * DIAG_PANEL_MARGIN).max(0.0);
+    let avail_h = (area_h - 2.0 * DIAG_PANEL_MARGIN).max(0.0);
+    let width = if area_w > 0.0 {
+        (area_w * 0.56)
+            .clamp(DIAG_PANEL_MIN_W, DIAG_PANEL_MAX_W)
+            .min(avail_w)
+    } else {
+        DIAG_PANEL_MIN_W
+    };
+    let height = if area_h > 0.0 {
+        (area_h * 0.72)
+            .clamp(DIAG_PANEL_MIN_H, DIAG_PANEL_MAX_H)
+            .min(avail_h)
+    } else {
+        DIAG_PANEL_MIN_H
+    };
+    (width, height)
+}
+
+/// 滚动区高度（DIP）= 面板外框高 − 外壳高（标题/内边距/间距），下限
+/// `DIAG_SCROLL_MIN_H`：矮窗口下靠区内滚动，标题与关闭按钮永远在可视区内。
+fn diag_scroll_height(panel_h: f64) -> f64 {
+    (panel_h - DIAG_PANEL_CHROME_H).max(DIAG_SCROLL_MIN_H)
+}
+
+/// 滚动区**内容列宽**（DIP）= 面板宽 − 左右内边距 − 滚动条沟槽。
+///
+/// 这个值会被写进内容根的 `.width(...)`（见 `diagnostic_panel`）：内容不再是
+/// "由 `ScrollViewer` 解析出来的宽"，而是一个**确定值**——`Wrap` 的排布约束与最终
+/// 宽度因此永远一致（本文件 `diag_row` 的注释里写了为什么这是不裁切的前提）。
+fn diag_content_width(panel_w: f64) -> f64 {
+    (panel_w - 2.0 * DIAG_PANEL_PAD - DIAG_SCROLLBAR_GUTTER).max(DIAG_CONTENT_MIN_W)
+}
+// ===================== 播放器区 / 控制条（由已删除的 `_old_player_window_ref.rs` 迁移而来）=====================
 //
 // 迁移范围（旧 → 新）：
 //   fn player_area(4587-5203)            → fn player_area(&self, cx, data) -> View
 //   fn control_bar(5396-5813)            → fn control_bar(&self, cx, data) -> View
 //   fn quality_combo(5815-5869)          → fn quality_combo(...)
-//   fn subtitle_combo(5873-5897)         → fn subtitle_combo(...)
+//   fn subtitle_combo(5873-5897)         → fn subtitle_button(...)
+//                                          （2026-09-15 起：PiliPlus 形态的 CC
+//                                           图标按钮 + 菜单，不再是 ComboBox）
 //   fn style_slider_row(5899-5925)       → fn style_slider_row(...)
 //   fn subtitle_style_panel(5927-6130)   → fn subtitle_style_panel(...)
 //   fn color_picker_view(6132-6190)      → fn color_picker_view(...)
@@ -5605,11 +9976,14 @@ impl PlayerWindow {
     /// danmaku_input 六层始终存在）——overlay 元素类型在 Empty/Image/border 间
     /// 切换会触发 reactor 的 mirror 跟踪 bug（render fault：positional reconcile
     /// out of mirror bounds，破坏组件树 → cleanup 失效 → 关闭窗口仍在播）。
+    /// 「诊断浮层默认关闭」因此不是"少挂一层"：`diag_float` 那层照样挂，只是
+    /// 内容在 Button 与 `View::empty()` 之间切（见下方 `diag_float_content`）。
     fn player_area(
         &self,
         cx: &mut ViewContext<Self>,
         data: &PlayerUiData,
         diag_summary: String,
+        debug_overlay: bool,
     ) -> View {
         // 渲染期快照：旧实现从 HookRef/参数取，这里从组件字段与 `data` 取。
         let detail = match data.detail.as_ref() {
@@ -5644,16 +10018,25 @@ impl PlayerWindow {
             .vertical_alignment(VerticalAlignment::Stretch)
             .into();
 
-        let show_play_error = !is_playing && !ever_played && detail.play_error.is_some();
+        // 播放失败的可见原因：详情自带的 `play_error`（网络/风控/权限/登录）
+        // 优先，其次是自己记下的 `open_error`（"没有 DASH 流""内核未创建"——
+        // 这两条以前只进日志，用户只能对着黑屏封面发呆）。
+        let play_fail_reason: Option<String> = detail
+            .play_error
+            .clone()
+            .or_else(|| self.open_error.clone());
+        let show_play_error = !is_playing && !ever_played && play_fail_reason.is_some();
         let overlay_content: View = if is_ended {
             // 播放结束推荐横幅：由 `ended_overlay` 实现（不在本文件范围）。点击
             // 推荐卡片 → `PlayerMsg::SetBvid`；「复位结束态」由 `switch_bvid` 内
             // 的 `ended = false` 承担（旧 `set_ended.call(false)` 的等价物）。
             self.ended_overlay(cx, data)
         } else if show_play_error {
-            // 无播放地址：展示具体原因（网络/风控/权限/登录），比黑屏封面可操作
+            // 无播放地址：展示具体原因（网络/风控/权限/登录），比黑屏封面可操作。
+            // 补上"重试"（走 `ReloadDetail` 重新拉详情，而不是复用可能已过期的
+            // 直链——签名过期 / CDN 换源都只能靠重拉解决）。
             StackPanel::new()
-                .spacing(8.0)
+                .spacing(12.0)
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .vertical_alignment(VerticalAlignment::Center)
                 .children((
@@ -5666,22 +10049,27 @@ impl PlayerWindow {
                             b: 0xFF,
                         }),
                     crate::ui::kit::text_block(
-                        detail.play_error.as_deref().unwrap_or("未获取到播放地址"),
+                        play_fail_reason.as_deref().unwrap_or("未获取到播放地址"),
                     )
                     .font_size(12.5)
+                    .text_wrapping(TextWrapping::Wrap)
                     .foreground(Color {
                         a: 255,
                         r: 0xCC,
                         g: 0xCC,
                         b: 0xCC,
                     }),
+                    Button::new()
+                        .on_click(cx.message(PlayerMsg::ReloadDetail))
+                        .content("重试"),
                 ))
         } else if play_state.buffering {
             // 缓冲中：中央小转圈（PiliPlus 式克制反馈，不盖满屏文字）。缓冲
             // 进度由进度条缓存条实时体现；视频最后一帧保留（遮罩很淡，见下方）。
-            // 切画质/换流时叠加"正在切换画质…"过渡提示（用户要求：黑屏要有
-            // 明确反馈，否则只看到黑屏）。open 完成后提示清除。
-            let mut rows: Vec<(String, View)> = vec![(
+            // 「正在切换画质… / 网络较慢…」提示**不在这里渲染**：见下方
+            // `overlay_content` 的提示浮层（旧实现把 notice 塞在本分支里，
+            // 于是"播放中卡顿"的提示永远不显示——那时 buffering 是 false）。
+            let rows: Vec<(String, View)> = vec![(
                 "spinner".to_string(),
                 ProgressRing::new()
                     .is_active(true)
@@ -5690,26 +10078,12 @@ impl PlayerWindow {
                     .height(26.0)
                     .into(),
             )];
-            if let Some(notice) = switch_notice.as_deref() {
-                rows.push((
-                    "notice".to_string(),
-                    crate::ui::kit::text_block(notice)
-                        .font_size(13.0)
-                        .foreground(Color {
-                            a: 255,
-                            r: 0xE8,
-                            g: 0xE8,
-                            b: 0xEC,
-                        })
-                        .into(),
-                ));
-            }
             StackPanel::new()
                 .spacing(10.0)
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .vertical_alignment(VerticalAlignment::Center)
                 // 旧 `vstack(rows)`：动态 Vec → `keyed_children`（key 用固定字面量，
-                // 每帧稳定：spinner / notice）；布局属性须在 `.keyed_children()`
+                // 每帧稳定：spinner）；布局属性须在 `.keyed_children()`
                 // 之前施加（它返回 `View`，`View` 上没有 `LayoutControl`）。
                 .keyed_children(rows.into_iter().map(|(k, v)| (k, v)))
         } else if !is_playing {
@@ -5767,7 +10141,7 @@ impl PlayerWindow {
                         .resource_overrides(
                             ResourceOverrides::new()
                                 .set("ControlCornerRadius", CornerRadius::uniform(24.0))
-                                .set("ButtonBorderBrush", BILI_PINK())
+                                .set("ButtonBorderBrush", kit::accent())
                                 .set("ButtonBorderThemeThickness", Thickness::uniform(2.0)),
                         )
                         .on_click(cx.message(PlayerMsg::RequestPlay))
@@ -5805,6 +10179,52 @@ impl PlayerWindow {
         } else {
             View::empty()
         };
+        // —— 「网络较慢… / 正在切换画质… / 网速不足，自动降到…」提示浮层 ——
+        //
+        // **必须独立于 `play_state.buffering`**：这些提示全都发生在**播放中**
+        // （`buffering == false`）——弱网卡顿时 policy 选择"降档"而不是"缓冲"，
+        // 提示正是给用户解释"刚才为什么糊了一下"的唯一可见反馈。旧实现把 notice
+        // 的渲染塞在 `else if play_state.buffering` 分支里，于是**该显示的时候
+        // 永远不显示**（而 buffering 时反倒显示一条空转圈旁边的旧提示）。
+        // 现在只要 notice 有值就浮在视频底部（胶囊 + 淡遮罩，不参与 hit test），
+        // 与缓冲转圈、结束横幅等覆盖态互不排斥。
+        let overlay_content: View = if let Some(notice) = switch_notice.as_deref() {
+            let notice_el: View = Border::new()
+                .background(Color {
+                    a: 200,
+                    r: 0x10,
+                    g: 0x10,
+                    b: 0x14,
+                })
+                .corner_radius(6.0)
+                .padding(Thickness::new(12.0, 6.0, 12.0, 6.0))
+                // 让开**两行**控制条（见 `CONTROL_BAR_CLEARANCE`）
+                .margin(Thickness::new(0.0, 0.0, 0.0, CONTROL_BAR_CLEARANCE))
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Bottom)
+                // 提示不该吃掉视频区的点击（点一下仍然要能暂停/播放）
+                .is_hit_test_visible(false)
+                .content(
+                    crate::ui::kit::text_block(notice)
+                        .font_size(13.0)
+                        .foreground(Color {
+                            a: 255,
+                            r: 0xE8,
+                            g: 0xE8,
+                            b: 0xEC,
+                        }),
+                )
+                .into();
+            Grid::new()
+                .rows([GridLength::Star(1.0)])
+                .columns([GridLength::Star(1.0)])
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .children((overlay_content, notice_el))
+                .into()
+        } else {
+            overlay_content
+        };
         let overlay: View = Border::new()
             .background(Color {
                 // 缓冲时用很淡的遮罩（40 vs 结束/错误 160）：保留视频最后一帧可见，
@@ -5832,9 +10252,18 @@ impl PlayerWindow {
             // 离开视频区 → 延迟确认后隐藏（跨界到控制条不闪）。
             // 新版：`ensure_controls_hide_timer` / `schedule_controls_exit_delay`
             // 已由 `arm_controls`（1s 静止检查）+ `arm_one_shot` 的 200ms 离开
-            // 延迟确认承担（update 里的 ControlsActivity / ControlsExit），
-            // 事件回调只需排队消息。
-            .on_pointer_moved(cx.callback(|_info: PointerEventInfo| PlayerMsg::ControlsActivity))
+            // 延迟确认承担（update 里的 ControlsActivity / ControlsExit）。
+            //
+            // ⚠️ 这里**不能用 `cx.callback`**：它每次事件都排队一条消息，而
+            // 有消息 → reactor 必重跑 `view()`（整棵树重建）。指针移动的事件
+            // 频率是每帧数十次，等于把整窗重渲染挂在鼠标上。改普通闭包 +
+            // 手动节流，见 `controls_ping_at` / `controls_visible_cell` 注释。
+            .on_pointer_moved(controls_pointer_moved(
+                cx.sender(),
+                self.controls_ping_at.clone(),
+                self.controls_visible_cell.clone(),
+                self.controls_last_active_at.clone(),
+            ))
             .on_pointer_exited(cx.callback(|_info: PointerEventInfo| PlayerMsg::ControlsExit))
             // 点击视频区 = 播放/暂停 toggle（用户要求"随便点一下随时暂停"）。
             // 渲染期不碰播放器内核（只读快照），按快照分流后排队消息：
@@ -5889,7 +10318,13 @@ impl PlayerWindow {
             // 控制条自身也是热点：移动 → 显示 + 刷新交互时间戳（与视频区共用
             // CONTROLS_LAST_ACTIVE_AT，跨界不闪烁）；离开 → 延迟确认后隐藏。
             // opacity 0 时 WinUI 不参与 hit test，鼠标点会穿透到 overlay 由视频区接管。
-            .on_pointer_moved(cx.callback(|_info: PointerEventInfo| PlayerMsg::ControlsActivity))
+            // 指针移动同视频区：走节流版（见 `controls_pointer_moved`）。
+            .on_pointer_moved(controls_pointer_moved(
+                cx.sender(),
+                self.controls_ping_at.clone(),
+                self.controls_visible_cell.clone(),
+                self.controls_last_active_at.clone(),
+            ))
             .on_pointer_exited(cx.callback(|_info: PointerEventInfo| PlayerMsg::ControlsExit))
             .content(
                 StackPanel::new()
@@ -5902,36 +10337,15 @@ impl PlayerWindow {
         // 字幕样式；都关时空（透明背景高度 0，不拦截视频区点击）。
         // 打开时在控制条上方（Bottom+margin 110px）展示。
         let style_panel_content: View = if self.color_picker_open {
-            Self::color_picker_view(
-                &subtitle_style,
-                cx.callback(|s: crate::prefs::subtitle::SubtitleStyle| {
-                    PlayerMsg::SetSubtitleStyle(Box::new(s))
-                }),
-                cx.message(PlayerMsg::SetColorPickerOpen(false)),
-            )
+            self.color_picker_view(&subtitle_style, cx)
         } else if self.danmaku_style_open {
-            Self::danmaku_style_panel(
-                &danmaku_style,
-                cx.callback(|s: crate::prefs::danmaku::DanmakuStyle| {
-                    PlayerMsg::SetDanmakuStyle(Box::new(s))
-                }),
-                cx.message(PlayerMsg::SetDanmakuStyleOpen(false)),
-            )
+            self.danmaku_style_panel(&danmaku_style, cx)
         } else if self.style_open {
             // 旧：on_close = set_style_open(false)；
             //     on_open_color = { set_style_open(false); set_color_picker(true) }
-            // 新版渲染期不能"一次排两条消息"（`cx.message` 一次只带一条），
-            // 「打开调色板」用 `SetColorPickerOpen(true)`，由 `update` 里的
-            // 互斥分支保证样式面板同时关闭（SetColorPickerOpen 与 SetStyleOpen
-            // 在 update 中是互斥的）。
-            Self::subtitle_style_panel(
-                &subtitle_style,
-                cx.callback(|s: crate::prefs::subtitle::SubtitleStyle| {
-                    PlayerMsg::SetSubtitleStyle(Box::new(s))
-                }),
-                cx.message(PlayerMsg::SetStyleOpen(false)),
-                cx.message(PlayerMsg::SetColorPickerOpen(true)),
-            )
+            // 「打开调色板」由面板内按钮排 `SetColorPickerOpen(true)`，
+            // `update` 里的互斥分支保证样式面板同时关闭。
+            self.subtitle_style_panel(&subtitle_style, cx)
         } else {
             View::empty()
         };
@@ -5959,7 +10373,9 @@ impl PlayerWindow {
             })
             .horizontal_alignment(HorizontalAlignment::Right)
             .vertical_alignment(VerticalAlignment::Bottom)
-            .margin(Thickness::new(0.0, 0.0, 12.0, 68.0))
+            // 让开两行控制条（见 `CONTROL_BAR_CLEARANCE`），比过渡提示再高 8px
+            // ——它自己还有一行输入框。
+            .margin(Thickness::new(0.0, 0.0, 12.0, CONTROL_BAR_CLEARANCE + 8.0))
             .content(if self.danmaku_input_open {
                 self.danmaku_input_panel(cx)
             } else {
@@ -5970,13 +10386,27 @@ impl PlayerWindow {
         // 大浮窗（`diagnostic_panel`）。叠在视频区**左上角**、控制条之上。
         // 摘要文本由 `render_body` 算好传进来（它已经算过 net/cache 等指标，
         // 不重复计算）；点击走 `PlayerMsg::SetDiagOpen`。
-        let diag_float: View = Button::new()
-            .style(ButtonStyle::Subtle)
-            .on_click(cx.message(PlayerMsg::SetDiagOpen(!self.diag_open)))
+        //
+        // 受「显示性能诊断浮层」门控（默认关）：关闭时只剩一个**没有背景的外层
+        // 定位 Border**（画不出任何东西），小浮窗与它这条"点开大浮窗"的入口一起
+        // 消失。**保留** `diag_open` 链路——开关打开后，小浮窗就是大浮窗的入口。
+        //
+        // 同样是外层固定元素类型 + 内层在 Button 与 `View::empty()` 之间切换：
+        // 元素类型切换会触发 reactor 的 mirror 跟踪 bug（见本函数文档注释）。
+        let diag_float_content: View = if debug_overlay {
+            Button::new()
+                .style(ButtonStyle::Subtle)
+                .on_click(cx.message(PlayerMsg::SetDiagOpen(!self.diag_open)))
+                .content(diag_summary)
+        } else {
+            View::empty()
+        };
+        let diag_float: View = Border::new()
             .margin(Thickness::uniform(8.0))
             .horizontal_alignment(HorizontalAlignment::Left)
             .vertical_alignment(VerticalAlignment::Top)
-            .content(diag_summary);
+            .content(diag_float_content)
+            .into();
 
         // surface 固定结构（surface/overlay/control_bar/diag_float/style_panel/
         // danmaku_input 始终存在，不触发 mirror bug）。control_bar 用 Bottom 对齐
@@ -6005,14 +10435,109 @@ impl PlayerWindow {
             .into()
     }
 
-    /// 控制栏：播放/暂停、进度、音量、倍速、弹幕开关、画质、字幕、全屏
-    /// 控制条按钮的统一样式资源：圆角 8px。
+    /// 控制条全体控件（按钮 + 下拉框）的圆角，单位 DIP。
     ///
-    /// WinUI 默认 `ControlCornerRadius` 只有 4px，控制条上一整排按钮看起来接近
-    /// 直角，与卡片/浮层（8-24px 圆角）风格割裂（用户反馈"这些控件怎么都变成
-    /// 直角了，而其他的控件则是圆角"）。
+    /// **第一级**：同一排里的**每一个**控件都必须取这个值——按钮、下拉框、以及
+    /// 面板里的按钮（它们与这一排是同一套"按钮"语言）。
+    ///
+    /// 抽成常量是为了让**两条机制不同**的路径不可能漂移——它们必须同值。
+    const CONTROL_RADIUS_PX: f64 = 6.0;
+
+    /// 浮层底板（字幕样式面板 / 调色板 / 弹幕样式面板）的圆角，单位 DIP。
+    ///
+    /// **第二级**：底板是"面板容器"，不是"排在一排里的控件"，比控件大一档才不
+    /// 至于像一颗被拉长的按钮；10 也大于卡片（8px），让浮层明确"浮在卡片之上"。
+    /// 控制条那一排**只有** [`Self::CONTROL_RADIUS_PX`] 这一档——分级只在这里。
+    const PANEL_RADIUS_PX: f64 = 10.0;
+
+    /// 进度条上"已缓冲"细条的圆角，单位 DIP。
+    ///
+    /// **第三级**，但**不是控件档**：它是 4px 高的指示条，半径不能超过高度的一半，
+    /// 否则圆角把条吃掉、看起来像断成两截。2px 正好是"两端半圆"的胶囊。
+    /// 与 [`Self::CONTROL_RADIUS_PX`] 同屏但不同类，所以不复用 6px。
+    const BUFFER_BAR_RADIUS_PX: f64 = 2.0;
+
+    /// 把 `ControlCornerRadius` 写进控件**自己的**资源字典（与 `.corner_radius()` 配对）。
+    ///
+    /// 取 6px 的理由：WinUI 默认的 4px 在一整排按钮上看起来接近直角，与卡片
+    /// （8px）/ 头像（50%）/ 浮层底板（10px）风格割裂（用户原话："这些控件怎么
+    /// 都变成直角了，而其他的控件则是圆角"）；8px 又太圆——控制条按钮是**紧凑
+    /// 行高**（模板自带 `MinHeight = 32`），8px 在 32px 高的按钮上已接近胶囊，
+    /// 与同一行的进度条手柄对不上。6px 是"看得出圆角、又不失方形"的一档。
+    ///
+    /// **依据是 WinUI 自己的 `generic.xaml`（本机可读，非推测）**：
+    /// `%USERPROFILE%\.nuget\packages\microsoft.windowsappsdk.winui\2.3.6\lib\
+    /// net6.0-windows10.0.17763.0\Microsoft.WinUI\Themes\generic.xaml`
+    /// （这个 workspace 钉的 WindowsAppSDK 2.4.0 依赖的 WinUI 2.3.6；
+    /// `crates/tools/reactor/src/winui.toml` 里记的就是这个路径）——
+    /// - `:2345` / `:5142` / `:7957`（三套主题字典各一份）
+    ///   `<CornerRadius x:Key="ControlCornerRadius">4,4,4,4</CornerRadius>`；
+    /// - `:27623` `DefaultButtonStyle`（`TargetType="Button"`）：
+    ///   `<Setter Property="CornerRadius" Value="{ThemeResource ControlCornerRadius}" />`，
+    ///   模板里 `ContentPresenter ... CornerRadius="{TemplateBinding CornerRadius}"`；
+    /// - `:34587` `DefaultComboBoxStyle`：同一个 Setter 写法。
+    ///
+    /// 于是有**两条都生效**的路径（不要以为其中一条是装饰）：
+    /// 1. `.corner_radius(..)` —— 写控件自己的 `Control.CornerRadius` DP。reactor 的
+    ///    `Button` / `ComboBox` / `ToggleButton` / `Slider` 都有该字段
+    ///    （`windows-rs/crates/libs/reactor/src/generated.rs`），native 侧落到
+    ///    `IControl::SetCornerRadius`（`native/winui/generated.rs` 的
+    ///    `PropertyId::{Button,ComboBox,ToggleButton,Slider}CornerRadius` 分支）。
+    ///    **元素级赋值优先级高于 Style setter** → 它直接赢过上面那条 Setter。
+    /// 2. `resource_overrides(Self::control_corner())`（本函数）—— 把同名键写进
+    ///    该控件的 `FrameworkElement.Resources`。路径已核到 native：
+    ///    `native/winui/mod.rs:564` 的 `is_resource_overrides_property` 把
+    ///    `ButtonResources` / `ComboBoxResources` / `ToggleButtonResources` /
+    ///    `SliderResources` 等列进白名单，写属性时**先**走
+    ///    `WinUiRuntime::set_resource_overrides`（`mod.rs:2951-2957`），不会被生成的
+    ///    `Err(UnsupportedKind)` 分支拦下——那张 `UnsupportedKind` 只是给
+    ///    `FrameworkElement.Resources` 这种"没有 setter 的属性"留的生成器兜底。
+    ///    于是 `{ThemeResource ControlCornerRadius}` 的求值结果同样变成 6。
+    ///
+    /// 两条一起写不是冗余：第 1 条管**控件自身**（模板里 `TemplateBinding` 的那份），
+    /// 第 2 条管**模板里按资源键取值的那些元素**（`ComboBox` 下拉弹出的
+    /// `ComboBoxItem`、`Slider` 的 `FocusBorder` 等，它们的 `ThemeResource` 查找会
+    /// 沿父链落到这个字典上）。只写一条都会留下"一部分圆、一部分方"。
+    ///
+    /// ⚠️ 全局注入不可用：`App::theme_resources` 写入的**应用级**
+    /// `ControlCornerRadius` 已因启动即崩被停用（`SerializeEffectDescription
+    /// → MsgBlobCreateShared → CoreUICallSend`，`HRESULT 0x80040111`，见
+    /// `src/app.rs::run` 的长注释）。停用后任何**没有**显式设圆角的控件都会吃到
+    /// 模板默认的 **4px**（上面第一条依据），这正是"同一排里有的圆有的方"的来源。
+    /// 所以每个控件都要走上面两条路径，不能指望全局。
+    ///
+    /// 音量 `Slider` **不参与**这一档（本轮不动）：它的模板是
+    /// `:31925` `DefaultSliderStyle` = `<Setter Property="CornerRadius"
+    /// Value="{ThemeResource SliderTrackCornerRadius}" />`，而
+    /// `:31917` `<CornerRadius x:Key="SliderTrackCornerRadius">2</CornerRadius>`、
+    /// `:31918` `SliderThumbCornerRadius = 10`；轨道矩形
+    /// （`Rectangle#HorizontalTrackRect` / `#HorizontalDecreaseRect`）用
+    /// `{Binding CornerRadius, RelativeSource={RelativeSource TemplatedParent}}` 读它。
+    /// 也就是说：**给 `Slider` 设 `corner_radius(6)` 动的是轨道**（不是焦点框），
+    /// 会换掉滑块自身的既有视觉语言（2px 扁轨道）——所以本轮只统一"按钮类"控件，
+    /// 滑块保持原样。早期版本这里写的"Slider 的元素级覆盖无效、是库侧限制"对
+    /// `corner_radius()` **不成立**，已删。
     fn control_corner() -> ResourceOverrides {
-        ResourceOverrides::new().set("ControlCornerRadius", CornerRadius::uniform(6.0))
+        ResourceOverrides::new().set(
+            "ControlCornerRadius",
+            CornerRadius::uniform(Self::CONTROL_RADIUS_PX),
+        )
+    }
+
+    /// 面板按钮（样式面板 / 调色板 / 弹幕样式 / 发弹幕输入框）的统一圆角与内边距。
+    ///
+    /// 与那一排控制条按钮**取同一档** [`Self::CONTROL_RADIUS_PX`]：这些按钮虽然
+    /// 不在控制条上，但它们是同一种"按钮"语言，用户在同一屏里同时看得到两者
+    /// （面板就浮在控制条上方）。此前它们**一个都没设圆角** → 停在
+    /// `DefaultButtonStyle` 的 `{ThemeResource ControlCornerRadius}` = 4px，
+    /// 与 6px 的控制条割裂（用户看到的"直角"里，有一批就是它们）。
+    ///
+    /// 两条路径都保留，理由见 [`Self::control_corner`]：元素级管控件自身、
+    /// 资源覆盖管模板里按资源键取值的元素。
+    fn panel_button(btn: Button) -> Button {
+        btn.corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+            .resource_overrides(Self::control_corner())
+            .padding(Thickness::xy(12.0, 6.0))
     }
 
     /// （旧 `fn control_bar(...) -> Element`）。
@@ -6021,7 +10546,22 @@ impl PlayerWindow {
         let rate = self.play_state.rate;
         let volume = self.play_state.volume;
         let danmaku_on = self.play_state.danmaku_on;
-        let position = self.play_state.position;
+        // —— 进度条声明值必须"跟手" ——
+        //
+        // `SliderValue` 是**受控属性**（`native/winui/generated.rs` 里
+        // `SliderValue → SliderValueChanged` 是 Normalized 受控反馈）：声明值
+        // 与原生当前值不一致时，下一次 reconcile 必然把滑块**拨回声明值**。
+        // 而 `self.play_state.position` 只在 500ms 的 `poll_tick` 里更新 ——
+        // 用户拖拽期间它最多落后半秒，于是每次拖拽触发的重渲染都会把滑块拨回
+        // 旧位置（"拖不动 / 来回弹"的根因之一）。
+        //
+        // 拖拽窗口内（`last_value_at` 的 1200ms 约定，与 poll 的 dragging 判据
+        // 同源）改用用户当前拖到的位置作为声明值，让声明值与原生值一致。
+        let position = if now_ms().saturating_sub(self.last_value_at.get()) < 1200 {
+            self.last_shown_pos.get() as f64 / 1000.0
+        } else {
+            self.play_state.position
+        };
         let duration = self.play_state.duration;
         let is_fullscreen = self.fullscreen;
         let buffered_secs = data.buffered_secs;
@@ -6060,13 +10600,29 @@ impl PlayerWindow {
         //   `on_pointer_entered/exited`（指针事件随子元素冒泡上来），进入/离开
         //   排队 `PlayerMsg::SetSliderHover` → 指针停在进度条上也显示 tooltip
         //   （旧实现是滑块局部 `hovering` 状态，语义一致）。
-        let dragging_tip = now_ms().saturating_sub(LAST_VALUE_AT.load(Ordering::Relaxed)) < 600;
+        let dragging_tip = now_ms().saturating_sub(self.last_value_at.get()) < 600;
+        // 进度条实际宽度（DIP）：`Slider::on_size_changed` 回调实测（见下方
+        // slider_elem 的 `.on_size_changed(..)`），首帧尚未回调时退回兜底常量。
+        // **提前到 tip_ms 之前**：hover 换算（"鼠标放哪指哪"）需要它。
+        let slider_w: f64 = {
+            let w = self.slider_width.get();
+            if w > 1.0 { w } else { SLIDER_W_EST }
+        };
         // tooltip 时刻：拖拽中 = 用户正在拖的位置（on_value_changed 更新）；
-        // 仅 hover（未拖拽）= 当前播放位置（LAST_SHOWN_POS，poll 每 500ms 更新）。
+        // 仅 hover（未拖拽）= 指针所在位置换算（`x / 宽度 × 时长`——任务 ② 的
+        // hover 跟随）；都没有 = 当前播放位置（`last_shown_pos`，poll 每 500ms 更新）。
         let tip_ms = if dragging_tip {
             self.drag_tip_ms as u64
+        } else if self.slider_hover {
+            hover_secs_at(
+                self.slider_hover_pos.unwrap_or(0.0),
+                slider_w,
+                duration,
+            )
+            .map(|s| (s * 1000.0) as u64)
+            .unwrap_or(self.last_shown_pos.get())
         } else {
-            LAST_SHOWN_POS.load(Ordering::Relaxed)
+            self.last_shown_pos.get()
         };
         let show_drag_tip = dragging_tip || self.slider_hover;
         // thumb 中心 x（DIP）= value/max × 进度条宽度。Slider 轨道自带
@@ -6078,12 +10634,6 @@ impl PlayerWindow {
             0.0
         };
         const TIP_W: f64 = 52.0;
-        // 进度条实际宽度（DIP）：`Slider::on_size_changed` 回调实测（见下方
-        // slider_elem 的 `.on_size_changed(..)`），首帧尚未回调时退回兜底常量。
-        let slider_w: f64 = {
-            let w = self.slider_width.get();
-            if w > 1.0 { w } else { SLIDER_W_EST }
-        };
         let thumb_x = ratio * slider_w;
         let tip_left = (thumb_x - TIP_W / 2.0).clamp(0.0, slider_w.max(TIP_W) - TIP_W);
         // 诊断：tooltip 时刻与定位。**必须节流**：本函数每次重渲染都跑，
@@ -6101,6 +10651,82 @@ impl PlayerWindow {
                 ));
             }
         }
+        // ── 画面预览（任务 ②）──
+        // 预览帧的显示高度：DPI 缩放 27×scale 起步，下限 60（缩略图可辨），
+        // 上限不超过视频区高度的 40%（大窗口不顶穿、小窗口不越出视频区）。
+        // 宽度按雪碧图单格宽高比（实测 160×90 = 16:9）等比。
+        let sprite_img_h = (27.0 * self.surface_scale.get() as f64)
+            .clamp(60.0, 60.0f64.max(self.surface_size.get().1 * 0.4));
+        // 当前目标帧：LRU 命中才出图；未命中（后台解码在飞 / 失败 / 无计划）
+        // → `None`，气泡保持纯时间文字（**解码请求只发生在 update，渲染期只读**）。
+        let sprite_img_view: Option<View> = (|| {
+            if !show_drag_tip {
+                return None;
+            }
+            let plan = self.sprite_plan.as_ref()?;
+            let (frame, page, _x, _y) = sprite_target(Some(plan.as_ref()), tip_ms as f64 / 1000.0)?;
+            let png = self
+                .sprite_frames
+                .try_borrow_mut() // 渲染期借 mut 用 try：失败（理论不可达）降级纯文字
+                .ok()?
+                .get((page, frame))?;
+            let ratio = if plan.img_y_size > 0 {
+                plan.img_x_size as f64 / plan.img_y_size as f64
+            } else {
+                16.0 / 9.0
+            };
+            let w = (sprite_img_h * ratio).max(1.0);
+            Some(
+                Border::new()
+                    .corner_radius(CornerRadius::uniform(4.0))
+                    .background(Color {
+                        a: 255,
+                        r: 0x10,
+                        g: 0x10,
+                        b: 0x14,
+                    })
+                    .width(w)
+                    .height(sprite_img_h)
+                    .content(
+                        Image::new()
+                            .source_data(EncodedImage::new(png))
+                            .stretch(Stretch::UniformToFill),
+                    ),
+            )
+        })();
+        // [viewpoint] 诊断：目标格 / LRU 命中 / 解码耗时。**节流同 [dragtip]
+        // （1s 一条）**：渲染热路径上不逐帧 format!。
+        if show_drag_tip && self.sprite_plan.is_some() {
+            static LAST_SPRITE_VIEW_LOG_AT: AtomicU64 = AtomicU64::new(0);
+            let tip_now = now_ms();
+            if tip_now.saturating_sub(LAST_SPRITE_VIEW_LOG_AT.load(Ordering::Relaxed)) >= 1_000 {
+                LAST_SPRITE_VIEW_LOG_AT.store(tip_now, Ordering::Relaxed);
+                if let Some((frame, page, _, _)) =
+                    sprite_target(self.sprite_plan.as_deref(), tip_ms as f64 / 1000.0)
+                {
+                    let hit = self
+                        .sprite_frames
+                        .try_borrow_mut()
+                        .ok()
+                        .map(|mut c| c.get((page, frame)).is_some())
+                        .unwrap_or(false);
+                    let decode_ms = self
+                        .sprite_decode_started_at
+                        .map(|t| tip_now.saturating_sub(t))
+                        .unwrap_or(0);
+                    crate::core::diag::diag(format!(
+                        "[viewpoint] 拖动 t={:.1}s → 格#{} (图#{}) · LRU命中={} · 解码{}ms",
+                        tip_ms as f64 / 1000.0,
+                        frame,
+                        page,
+                        hit,
+                        decode_ms
+                    ));
+                }
+            }
+        }
+        // 气泡上移量：带图 = 图片高 + 文字/内边距余量（动态）；纯时间 = 旧值 40。
+        let tip_up = drag_tip_up(if sprite_img_view.is_some() { Some(sprite_img_h) } else { None });
         let drag_tip: View = Border::new()
             .background(Color {
                 a: 210,
@@ -6108,7 +10734,10 @@ impl PlayerWindow {
                 g: 0x10,
                 b: 0x14,
             })
-            .corner_radius(4.0)
+            // 与控制条同一档（6px）：它是控制条区域里的浮层，与同一屏的按钮/下拉
+            // 框同语言。旧值 4px 在 24px 高的气泡上几乎看不出圆角，也是"有的圆
+            // 有的方"的一处来源。
+            .corner_radius(Self::CONTROL_RADIUS_PX)
             .padding(Thickness::uniform(6.0))
             .opacity(if show_drag_tip { 1.0 } else { 0.0 })
             .opacity_transition(Duration::from_millis(120))
@@ -6117,27 +10746,45 @@ impl PlayerWindow {
             // 忽略子元素 Stretch，Slider 宽度会塌缩成窄条（进度条拖拽失效、
             // 固定在开始位置）。Grid 保留 Stretch，drag_tip 用 margin 偏移
             // 叠在 Slider 上方（负 top 溢出显示，Grid 默认不裁剪）。
-            .margin(Thickness::new(tip_left, -40.0, 0.0, 0.0))
+            .margin(Thickness::new(tip_left, -tip_up, 0.0, 0.0))
             .horizontal_alignment(HorizontalAlignment::Left)
             .vertical_alignment(VerticalAlignment::Top)
-            .content(
+            .content({
                 // tip_ms 是毫秒，jiff 版 fmt_duration_ms 直接吃毫秒——
                 // 单位错误从源头消除（手写 /1000 转秒曾把 188000ms 显示成 52 小时）
-                crate::ui::kit::text_block(fmt_duration_ms(tip_ms))
+                let time_text = crate::ui::kit::text_block(fmt_duration_ms(tip_ms))
                     .font_size(11.0)
                     .foreground(Color {
                         a: 255,
                         r: 0xFF,
                         g: 0xFF,
                         b: 0xFF,
-                    }),
-            );
+                    });
+                if let Some(img) = sprite_img_view {
+                    // 有帧可显示：预览图在上、时间文字在下（垂直排布）
+                    StackPanel::new()
+                        .orientation(Orientation::Vertical)
+                        .spacing(4.0)
+                        .children((img, time_text))
+                } else {
+                    // 无帧可显示（无计划 / 未命中 / 解码中 / 失败）：纯时间文字
+                    time_text.into()
+                }
+            });
         // 进度条宽度实测：`Slider::on_size_changed` 现在带**新的布局宽度（DIP）**
         // 作为载荷（windows-reactor 本轮补上了这个载荷，见其 `SliderEvents::on_size_changed`
         // 与原生 `SliderSizeChanged` 的说明）——旧实现正是靠它把自绘 tooltip
         // 精确定位到 thumb 上方、并按实际宽度画缓存条。写进 `Rc<Cell>`（回调是
         // `Fn`，只能共享访问），下次渲染读它。
         let slider_w_cell = self.slider_width.clone();
+        // 进度条的两个回调是 `'static` 闭包（捕获不了 `&self`），拖拽锚点必须
+        // clone 成 `Rc<Cell>` 句柄带进去 —— 同时它们也是**每窗口一份**的
+        //（进程级 static 会让两个窗口互相串台、对另一个窗口执行 seek）。
+        let v_last_value_at = self.last_value_at.clone();
+        let v_last_shown_pos = self.last_shown_pos.clone();
+        let v_drag_active = self.drag_active.clone();
+        let v_last_prog_update_at = self.last_prog_update_at.clone();
+        let v_last_prog_value = self.last_prog_value.clone();
         let slider_elem: View = Slider::new()
             .value(position)
             .minimum(0.0)
@@ -6152,31 +10799,36 @@ impl PlayerWindow {
                 // 宽度变化本身不改其它状态；tooltip 位置在下一次渲染读新宽度。
                 PlayerMsg::Noop
             }))
-            .on_value_changed(cx.callback(|v: f64| {
+            .on_value_changed(cx.callback(move |v: f64| {
                 let now_ms = now_ms();
                 let v_ms = (v * 1000.0) as u64;
-                // 程序刷新识别：时间近 或 值与轮询目标一致。
+                // 程序刷新识别：时间近 或 值与轮询刚下发的目标值一致。
                 // 全屏渲染卡顿致 reconciler 应用 Slider.Value 延迟
                 // >250ms 时，时间戳判定失效、轮询刷新被误判为用户
-                // 拖拽 → 刷新 LAST_VALUE_AT → auto-hide 的 dragging
+                // 拖拽 → 刷新 `last_value_at` → auto-hide 的 dragging
                 // 恒真 → 控制条播放中永不隐藏。值匹配免疫延迟。
                 let recent_prog =
-                    now_ms.saturating_sub(LAST_PROG_UPDATE_AT.load(Ordering::Relaxed)) < 250;
-                let matches_prog = v_ms.abs_diff(LAST_PROG_VALUE.load(Ordering::Relaxed)) < 500;
+                    now_ms.saturating_sub(v_last_prog_update_at.get()) < 250;
+                // **值匹配必须是精确相等，不能开 ±500ms 窗口。**
+                //
+                // 旧实现用 `abs_diff < 500` 当"宽容窗口"，而 `last_prog_value`
+                // 会在**每次** poll 写值时刷新（播放中每 500ms 重新武装一次）、
+                // 且 `step_frequency(1.0)` 让点击落点恒为整秒 —— 于是播放中
+                // **单击进度条**只产生一次 ValueChanged，落点必然在"当前位置
+                // ±0.5s"以内，被判成程序刷新直接丢弃：滑杆随即被拨回，用户感受
+                // 是"点了没反应 / 第一下拖不动，再拖才行"。
+                // 收窄成精确相等后，只有"值恰好等于本次下发的声明值"才算程序刷新；
+                // 停顿 >250ms 的延迟应用仍由 `recent_prog` 兜住。
+                let matches_prog = v_ms == v_last_prog_value.get();
                 // **消费即失效**：一次程序写值最多只能吞掉一次 ValueChanged。
                 //
-                // `LAST_PROG_VALUE` 只在 poll 真正写值时刷新，而 poll 在 `poll_last_key`
-                // 相同时会提前返回（暂停时 playing/position 都不变 → 键恒定）——
-                // 于是该值**永久停在"当前播放位置"**。用户在该位置 ±500ms 内开始的
-                // 任何拖拽都会被值匹配判成"程序刷新"直接忽略：不置 `DRAG_ACTIVE`、
-                // 不写 `LAST_SHOWN_POS`、不发 `SetDragTip` → 拖不动，松手后进度条
-                // 又被声明值拨回（用户反馈的"进度条拖不动/被拨回"根因）。
-                //
-                // 判定命中后立刻写 `u64::MAX`（不可能是任何真实位置）：这一次回调仍
-                // 被当成程序刷新（语义不变），但同一个陈旧值再也匹配不上——拖拽的
-                // 后续采样一律按用户输入处理。无需新状态机。
+                // `last_prog_value` 只在 poll 真正写值时刷新，而来回拨动的
+                // ValueChanged 由 reconciler 异步应用、可能重复上报同值。
+                // 判定命中后立刻写 `u64::MAX`（不可能是任何真实位置）：这一次
+                // 回调仍被当成程序刷新（语义不变），但同一个值再也匹配不上——
+                // 用户紧接着在同一位置开始的拖拽一律按用户输入处理。
                 if matches_prog {
-                    LAST_PROG_VALUE.store(u64::MAX, Ordering::Relaxed);
+                    v_last_prog_value.set(u64::MAX);
                 }
                 if recent_prog || matches_prog {
                     // 程序刷新（轮询写值触发的 ValueChanged）：什么都不做，
@@ -6188,9 +10840,9 @@ impl PlayerWindow {
                 crate::core::diag::diag(format!(
                     "[drag] v={v:.2}s v_ms={v_ms} recent_prog={recent_prog} matches_prog={matches_prog}"
                 ));
-                LAST_SHOWN_POS.store(v_ms, Ordering::Relaxed);
-                LAST_VALUE_AT.store(now_ms, Ordering::Relaxed);
-                DRAG_ACTIVE.store(true, Ordering::Relaxed);
+                v_last_shown_pos.set(v_ms);
+                v_last_value_at.set(now_ms);
+                v_drag_active.set(true);
                 // 更新拖拽 tooltip 显示位置（时间点）
                 PlayerMsg::SetDragTip(v_ms as u32)
             }))
@@ -6222,7 +10874,7 @@ impl PlayerWindow {
                 g: 0x72,
                 b: 0x99,
             })
-            .corner_radius(2.0)
+            .corner_radius(Self::BUFFER_BAR_RADIUS_PX)
             .margin(Thickness::uniform(0.0))
             .horizontal_alignment(HorizontalAlignment::Left)
             .vertical_alignment(VerticalAlignment::Center)
@@ -6247,12 +10899,16 @@ impl PlayerWindow {
             .children((slider_elem, buffered_bar, drag_tip));
         // 指针 hover 探测层：`Slider` 没有指针事件，`Border` 有
         // `on_pointer_entered/exited`——包一层挂事件（子元素 Slider 的指针事件会
-        // 冒泡到 Border），进入/离开排队 `PlayerMsg::SetSliderHover`。
+        // 冒泡到 Border），进入/离开排队 `PlayerMsg::SetSliderHover`，移动排队
+        // `SetSliderHoverPos(info.x)`（任务 ② 的 hover 跟随：气泡时间点随指针走）。
         let slider_hover_layer: View = Border::new()
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
             .on_pointer_entered(cx.callback(|_info: PointerEventInfo| {
                 PlayerMsg::SetSliderHover(true)
+            }))
+            .on_pointer_moved(cx.callback(|info: PointerEventInfo| {
+                PlayerMsg::SetSliderHoverPos(info.x)
             }))
             .on_pointer_exited(cx.callback(|_info: PointerEventInfo| {
                 PlayerMsg::SetSliderHover(false)
@@ -6264,7 +10920,7 @@ impl PlayerWindow {
         // 回调排队 `TogglePlay`（update 里 `p.pause()` / `p.play()` 真正改内核
         // 状态，500ms 轮询读回一致）；未 open 过则由 `TogglePlay` 内部走完整 open。
         let play_pause_btn: View = Button::new()
-            .background(BILI_PINK())
+            .background(kit::accent())
             .foreground(Color {
                 a: 255,
                 r: 0xFF,
@@ -6272,8 +10928,9 @@ impl PlayerWindow {
                 b: 0xFF,
             })
             .padding(Thickness::xy(12.0, 6.0))
-            .corner_radius(CornerRadius::uniform(6.0))
+            .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
             .resource_overrides(Self::control_corner())
+            .grid_row(1)
             .grid_column(0)
             .on_click(cx.callback({
                 let playing = is_playing;
@@ -6291,18 +10948,35 @@ impl PlayerWindow {
                 "▶ 播放"
             }));
 
-        // col2 右侧控制组（时间/倍速/弹幕/音量/画质/全屏，靠右排）
+        // col1（第二行）右侧控制组：时间/倍速/弹幕/音量/画质/字幕/样式/全屏。
+        //
+        // **这一组是 `Auto` 列、不可压缩**，实测 10 个控件的固有宽度合计约
+        // 900px（"画质 自动(1080P)" 最长）。用户 2026-09-14 反馈"窗口比较小的
+        // 时候右侧这几个按钮会被切到窗口外边去，看不到"——就是它把 `Auto` 列
+        // 撑到超过窗口宽度。本轮的处理是**逐项缩短文案**（去掉动作前缀与 emoji：
+        // emoji 在当前字体栈下不渲染，截图里只剩纯文字），并把弹幕开关这类
+        // "图标＋短词"化；仍不足以在 1120 宽窗口下放满时，低优先级项由后续的
+        // 宽度分级接手（reactor 无 `WrapPanel`/`AdaptiveTrigger`，分级需要
+        // `cx.on_window_size`，见 `docs/research/reactor-capability-audit.md` §4）。
         let right_group = StackPanel::new()
             .orientation(Orientation::Horizontal)
-            .spacing(10.0)
-            .grid_column(2)
+            // 6px（原 10）：图标化之后每个按钮的内容都比中文标签窄得多，
+            // 再用 10px 间距会显得松散、不成组（用户 2026-09-14 反馈
+            // "排列不够整齐、不够靠近、显得太乱"）。
+            .spacing(6.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            // **靠右对齐**：它坐在 `Star` 列里，不声明就会贴着左边缘，与
+            // "右侧控制组"的语义（以及旧版单行布局下它在窗口右侧的观感）不符。
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .grid_row(1)
+            .grid_column(1)
             .children((
-                crate::ui::kit::text_block(pos_text)
-                    .font_size(12.0)
-                    .foreground(TEXT_SECONDARY),
+                // 时间文本不在这里了：它属于进度条那一行（见 `slider_slot`），
+                // 留在控件组里会白吃约 100px 宽度。
                 // 倍速（B站风格：下拉选档位，显示当前倍速）
                 {
-                    const RATES: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+                    // 3.0 是用户点名的档位（2026-09-14：看录播/网课常用）
+                    const RATES: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
                     let current_idx = RATES
                         .iter()
                         .position(|r| (*r - rate).abs() < 0.01)
@@ -6313,6 +10987,12 @@ impl PlayerWindow {
                     // `.slots()`；`selected_index` 是 `Option<usize>`（None = 清空
                     // 选择）；`on_selection_changed` 给 `Option<usize>`。
                     ComboBox::new()
+                        // 圆角：与控制条其余控件同一档（6px）。**必须显式设**——
+                        // 全局 `ControlCornerRadius` 注入已因启动即崩停用（见
+                        // `src/app.rs::run` 的长注释），不设就吃模板默认的 4px，
+                        // 与同排 6px 的按钮割裂。机制与依据见 `control_corner`。
+                        .corner_radius(Self::CONTROL_RADIUS_PX)
+                        .resource_overrides(Self::control_corner())
                         .items_source(items)
                         .selected_index(Some(current_idx))
                         // 旧回调：写 rate_ref（真实源）+ `p.set_rate` + 更新 play_state。
@@ -6322,26 +11002,40 @@ impl PlayerWindow {
                             let r = idx.and_then(|i| RATES.get(i)).copied().unwrap_or(1.0);
                             PlayerMsg::SetRate(r)
                         }))
-                        .header(crate::ui::kit::caption("倍速").foreground(TEXT_SECONDARY))
+                        // **不挂 `header`**：那"倍速"两个字会把整个 ComboBox 撑得
+                        // 比同排的画质/字幕宽，且与它们对不齐（用户 2026-09-14：
+                        // "加了'倍速'两个字就导致不能一行、不平齐了，去掉就行"）。
+                        // 倍速的语义由控件自身显示的 "1.00x" 自明，不需要标题。
                 },
-                // 弹幕开关（接 Erika set_danmaku_enabled；真实源写 danmaku_enabled，
-                // 供轮询/喂入读取——否则 500ms 轮询重建会把开关覆盖回开）。
-                // 新版 `ToggleButton`：`.is_checked(..)` +
+                // 弹幕开关（接 Erika `set_danmaku_enabled`；真实源写
+                // `danmaku_enabled`，供轮询/喂入读取——否则 500ms 轮询重建会把
+                // 开关覆盖回开）。新版 `ToggleButton`：`.is_checked(..)` +
                 // `.on_is_checked_changed(..)` + `.content(..)`，回调排队
-                // `PlayerMsg::SetDanmakuOn`（update 里写 danmaku_enabled +
-                // play_state + 内核）。
+                // `PlayerMsg::SetDanmakuOn`（update 里同时写 danmaku_enabled +
+                // play_state + **内核**）。
+                //
+                // 图标化：中文长文案是控制条在窄窗下被撑爆的主因之一
+                //（PiliPlus 的底部条上一个中文长文案都没有，见
+                // `docs/research/piliplus-player-ui.md` §1），文字改由 tooltip 承担。
                 ToggleButton::new()
                     .is_checked(danmaku_on)
                     .on_is_checked_changed(
                         cx.callback(|on: bool| PlayerMsg::SetDanmakuOn(on)),
                     )
-                    .corner_radius(CornerRadius::uniform(6.0))
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
                     .resource_overrides(Self::control_corner())
-                    .content("弹幕"),
+                    // `ToggleButton` **没有暴露 `padding`**（只有 `Button` 有），
+                    // 所以改不掉模板默认的左右 11px 内边距——只能把外框放宽
+                    // （40 + 约两倍内边距）去补偿，让图标的**可视尺寸**与旁边那几颗
+                    // 40×32 的 Button 对齐；高度 32 与它们同基线。
+                    .width(52.0)
+                    .height(32.0)
+                    .content(SymbolIcon::new().symbol(Symbol::Message))
+                    .tooltip("弹幕开关"),
                 // 发弹幕（点击弹出输入框浮层，控制条上方）。与两个样式面板互斥。
                 {
                     let label = if danmaku_input_open {
-                        "✎ 发弹幕"
+                        "关闭弹幕输入框"
                     } else {
                         "发弹幕"
                     };
@@ -6356,9 +11050,13 @@ impl PlayerWindow {
                             let _ = (style_open, danmaku_style_open);
                             PlayerMsg::SetDanmakuInputOpen(!danmaku_input_open)
                         }))
-                        .corner_radius(CornerRadius::uniform(6.0))
+                        .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
                         .resource_overrides(Self::control_corner())
-                        .content(label)
+                        .width(40.0)
+                        .height(32.0)
+                        .padding(Thickness::uniform(0.0))
+                        .content(SymbolIcon::new().symbol(Symbol::Edit))
+                        .tooltip(label)
                 },
                 // 音量（旧 `Slider::new(volume).range(0.0, 1.0).step(0.05)`）；
                 // 回调排队 `PlayerMsg::SetVolume(v)`（v 已是 0..1，与旧
@@ -6368,61 +11066,124 @@ impl PlayerWindow {
                     .minimum(0.0)
                     .maximum(1.0)
                     .step_frequency(0.05)
-                    .width(100.0)
+                    // 72px（原 100）：控制条在窄窗下最缺的就是横向空间，
+                    // 而音量是这条上唯一"不需要精确读数"的连续量。
+                    .width(72.0)
+                    .vertical_alignment(VerticalAlignment::Center)
                     .on_value_changed(cx.callback(|v: f64| PlayerMsg::SetVolume(v))),
                 // 画质（菜单式下拉，"自动"档 + 会员档置灰）
-                Self::quality_combo(detail, auto_qn, cx),
-                // 字幕（PiliPlus 式：关闭 + 轨道列表，AI 字幕已标（AI））
-                Self::subtitle_combo(
-                    &subtitle_list,
-                    subtitle_current,
-                    cx.callback(|sel: usize| PlayerMsg::SubtitleSelect(sel)),
-                ),
+                self.quality_combo(detail, auto_qn, cx),
+                // 字幕「CC」按钮（PiliPlus `BottomControlType.subtitle` 形态：
+                // 纯图标按钮 + 弹出"关闭字幕 / 轨道列表"菜单；人工与 AI 字幕
+                // 同在列表里，AI 已标（AI））。
+                //
+                // **无任一轨（含 AI）→ 直接不显示**（用户补充需求：字幕为空白时
+                // 不显示字幕按钮这个控件）。`View::empty()` 是零尺寸 Fragment，
+                // StackPanel 不为其布局 → 其余按钮自然平移、不留空洞。
+                if subtitle_button_visible(subtitle_list.len()) {
+                    self.subtitle_button(&subtitle_list, subtitle_current)
+                } else {
+                    View::empty()
+                },
                 // 字幕样式（打开调节面板；无字幕轨道也可先调好，作用于之后选中的字幕）。
                 // 与弹幕面板互斥：开字幕面板先关弹幕面板。
                 Button::new()
                     .on_click(cx.callback(move |_: ()| {
                         PlayerMsg::SetStyleOpen(!style_open)
                     }))
-                    .corner_radius(CornerRadius::uniform(6.0))
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
                     .resource_overrides(Self::control_corner())
-                    .content("⚙ 样式"),
+                    .width(40.0)
+                    .height(32.0)
+                    .padding(Thickness::uniform(0.0))
+                    .content(SymbolIcon::new().symbol(Symbol::Font))
+                    .tooltip("字幕样式"),
                 // 弹幕样式（打开调节面板：字号/透明度/描边/阴影）。与字幕面板互斥。
                 Button::new()
                     .on_click(cx.callback(move |_: ()| {
                         PlayerMsg::SetDanmakuStyleOpen(!danmaku_style_open)
                     }))
-                    .corner_radius(CornerRadius::uniform(6.0))
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
                     .resource_overrides(Self::control_corner())
-                    .content("弹幕样式"),
-                // 全屏（按钮切换；文案里的 F / Esc 只是提示）
+                    .width(40.0)
+                    .height(32.0)
+                    .padding(Thickness::uniform(0.0))
+                    .content(SymbolIcon::new().symbol(Symbol::FontSize))
+                    .tooltip("弹幕样式"),
+                // 全屏（按钮切换）
                 // `AcceleratorKey` 只暴露 Add/Decimal/Divide/Down/Enter/Left/
                 // Multiply/N/NumberPad0-9/P/R/Right/Space/Subtract/Up，**没有
                 // F / M / Escape**，因此全屏（F）、退出全屏（Esc）、静音（M）
-                // 三个快捷键无法注册，全屏/静音只能点按钮完成（见 `accelerators`
-                // 段落）。点击走 `PlayerMsg::SetFullscreen`。
+                // 三个快捷键无法注册，全屏只能点按钮完成；静音无替代按钮（用
+                // 音量滑块，见 `accelerators` 段落）。点击走 `PlayerMsg::SetFullscreen`。
+                //
+                // ⚠️ 按钮文案**不要再写键位**：旧文案是
+                // `"⛶ 全屏 (F)"` / `"⤢ 退出全屏 (F / Esc)"`，而实际上按 F / Esc
+                // 完全没反应（库没暴露这两个键，native 映射表里也没有）——
+                // 文案在向用户承诺一个不存在的功能。要真快捷键得改 windows-rs
+                // 的 AcceleratorKey，不在本仓库范围。此处只如实写动作名。
                 Button::new()
                     .on_click(cx.message(PlayerMsg::SetFullscreen(!is_fullscreen)))
-                    .corner_radius(CornerRadius::uniform(6.0))
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
                     .resource_overrides(Self::control_corner())
-                    .content(if is_fullscreen {
-                        "⤢ 退出全屏 (F / Esc)"
+                    .width(40.0)
+                    .height(32.0)
+                    .padding(Thickness::uniform(0.0))
+                    .content(SymbolIcon::new().symbol(Symbol::FullScreen))
+                    .tooltip(if is_fullscreen {
+                        "退出全屏"
                     } else {
-                        "⛶ 全屏 (F)"
+                        "全屏"
                     }),
             ));
 
         // 进度条 cell 的列定位：`slider_hover_layer` 已是 `View`（不能再调
         // `grid_column`）→ 外面套一层单格 Grid 承载定位。
+        // 第一行 = 进度条（Star，吃掉除时间外的全部宽度）+ 时间文本（Auto）。
+        // 时间放在这里而不是控件组：它本来就描述进度，且控件组那边每秒都缺
+        // 约 100px 宽度（见上面 right_group 的注释）。
         let slider_slot: View = Grid::new()
-            .columns([GridLength::Star(1.0)])
-            .grid_column(1)
-            .children((slider_hover_layer,));
+            .columns([GridLength::Star(1.0), GridLength::Auto])
+            .column_spacing(10.0)
+            .grid_row(0)
+            .grid_column(0)
+            .grid_column_span(2)
+            .children((
+                Grid::new()
+                    .columns([GridLength::Star(1.0)])
+                    // **必须显式声明列**：reactor 只在子元素显式声明了
+                    // `grid_column` 时才下发 `Grid.SetColumn`（见
+                    // `windows-rs/crates/libs/reactor/src/element.rs` 的
+                    // `GridChildExt` 实现），不声明就全部落在第 0 列——那样
+                    // 时间文本会压在进度条上面、`Auto` 列恒为 0 宽。
+                    .grid_column(0)
+                    .children((slider_hover_layer,)),
+                crate::ui::kit::text_block(pos_text)
+                    .font_size(12.0)
+                    .foreground(kit::text_secondary())
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(1),
+            ));
 
-        // PiliPlus 式控制条布局：grid 三列让整行占满——
-        // col0 播放/暂停 | col1 进度条（STAR 弹性占满）| col2 其余控制（靠右）。
+        // 控制条布局：**两行**。
+        //
+        // 旧版是单行三列 `[Auto, Star(1.0), Auto]`（播放 | 进度条 | 其余控件），
+        // 进度条吃"剩余宽度"。问题出在 reactor 的 `GridLength` 只有
+        // Auto / Pixel / Star 三种、**没有 MinWidth**（`reactor-capability-audit.md`
+        // §4），而右列是 `Auto`、**永不被压缩**：右侧控件的固有宽度一旦超过
+        // 窗口，Star 列就被压到 0 —— 用户截图里"整个进度条就看不见了"即此
+        //（slider 内已有 `if w > 1.0` 兜底，说明作者早预期宽度可能 <1px，
+        //  但兜底只是不画，并没有让进度条活下来）；同时超出的部分溢出到
+        // 窗口外被裁 —— "右侧这几个按钮会被切到窗口外边去，看不到"。
+        //
+        // 现在把进度条抬到**独立一行并跨满两列**：它永远拿得到整窗宽度，
+        // 与右侧控件组占多宽再无关系（PiliPlus 的控制条在窄窗下进度条仍铺满，
+        // 见 `docs/research/piliplus-player-ui.md` §2）。第二行只剩"播放键 +
+        // 控件组"，可用宽度比旧版单行多出一个进度条的空间。
         Grid::new()
-            .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+            .rows([GridLength::Auto, GridLength::Auto])
+            .row_spacing(6.0)
+            .columns([GridLength::Auto, GridLength::Star(1.0)])
             .column_spacing(10.0)
             .children((play_pause_btn, slider_slot, right_group))
     }
@@ -6436,12 +11197,32 @@ impl PlayerWindow {
     /// MenuItem::disabled(key, label)], cb)` + `Button::menu(menu)`（`MenuExt`）。
     /// **回调拿到的是 label（显示文本）而不是 key**（reactor 在
     /// `native/winui/mod.rs` 的 `MenuFlyoutItem::Click` 里派发 `label`，`key`
-    /// 不参与派发）——所以这里按 label 反查档位，别再用 key 编码下标。
-    fn quality_combo(detail: &VideoDetailModel, auto_qn: bool, cx: &mut ViewContext<Self>) -> View {
+    /// 不参与派发）——所以解析必须走 label，但**不能拿显示文本当业务值**（见
+    /// 下面 label 里编入下标的那段说明）。
+    ///
+    /// ⚠️ 菜单回调**必须用 `self.quality_pick_cb`（实例字段里缓存的那一个）**，
+    /// 不能在这里现造：`Menu` 的相等性依赖回调相等，而捕获型闭包的 `Callback`
+    /// identity 恒为 `None`（`core/component/mod.rs` 的
+    /// `ComponentContext::callback`，1033-1041 行只给
+    /// `size_of::<F>() == 0` 的无捕获闭包发稳定 identity），只能靠
+    /// `Rc::ptr_eq` —— 每帧新建必然不等 → `planner/view.rs` 的 `Menu` 分支没有
+    /// 相等短路 → 引擎无条件 `revision += 1` → 原生侧 `SetFlyout(None)` 后
+    /// **重建 MenuFlyout**（`native/winui/mod.rs`）→ 播放页每 500ms 轮询重渲染，
+    /// **菜单刚弹出就被自己关掉**，而且 `core/pump/native_work.rs` 对 revision
+    /// 不匹配的点击**直接丢弃（无诊断）** → 用户"点了没反应"。
+    /// 缓存同一个 `Rc`（每帧 clone）→ `ptr_eq` 成立 → 帧间相等 → 不再重建。
+    fn quality_combo(&self, detail: &VideoDetailModel, auto_qn: bool, cx: &mut ViewContext<Self>) -> View {
+        let _ = cx;
         if detail.qualities.is_empty() {
+            // 无档位（详情还没回来 / 拉取失败）：同样是**禁用态 + 圆角**，
+            // 不能退回 WinUI 模板默认的 4px（那是同一排 6px 之外的第二种圆角）。
             return Button::new()
                 .is_enabled(false)
+                .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                .resource_overrides(Self::control_corner())
+                .padding(Thickness::xy(12.0, 6.0))
                 .content("画质 自动")
+                .tooltip("档位表未就绪")
                 .into();
         }
         let cur_desc = detail
@@ -6458,88 +11239,173 @@ impl PlayerWindow {
                     (*qn, desc.clone(), *qn <= detail.max_available_qn)
                 }))
                 .collect();
+        // **把快照写进共享槽**：回调不捕获快照（那样每帧一份新闭包 —— 见函数
+        // 文档），而是读这个槽，所以每次渲染都要刷新它，保证点击时反查的是
+        // "当前这支视频的档位表"。
+        *self.quality_menu_state.borrow_mut() = snapshot.clone();
         let items: Vec<MenuItem> = snapshot
             .iter()
             .enumerate()
             .map(|(idx, (_qn, desc, enabled))| {
                 if *enabled {
+                    // label **就是档位描述本身**。
+                    //
+                    // 旧实现是把下标编进 label 尾部（`{desc}\u{200b}{idx}`），指望
+                    // 零宽空格不可见——但它在 WinUI 菜单里会被渲染成一段可见空隙，
+                    // 于是用户看到的是"自动0 / 超清 4K1 / 高清 1080P+2"这种带
+                    // 数字尾巴的怪东西（用户 2026-09-14 两次反馈："为什么要弄个
+                    // 12345 加后边，没有必要，按原样显示就行"）。
+                    //
+                    // 现在按**描述**反查，不再需要下标：`desc` 来自 B 站返回的
+                    // 档位表（`detail.qualities`），同一支视频内不会重复；而禁用项
+                    // 多了"（会员）"后缀、且不会派发点击，污染不到匹配。
                     MenuItem::item(format!("q{idx}"), desc.clone())
                 } else {
+                    // disabled 项不派发点击，不需要编下标。
                     MenuItem::disabled(format!("q{idx}"), format!("{desc}（会员）"))
                 }
             })
             .collect();
-        let cb_snapshot = snapshot.clone();
+        let cb = self.quality_pick_cb.clone();
         Button::new()
-            .content(format!(
-                "画质 {}",
-                // 自动模式也显示当前实际档位（用户要求：不能只显示"自动"让用户
-                // 猜当前分辨率）——"自动(1080P)"随 ABR 升降档实时变化。
+            // 圆角：与控制条其余控件同一档（6px）。**这一处此前漏了**——画质是
+            // 这条栏上唯一没有显式设圆角的按钮，于是停在 `DefaultButtonStyle`
+            // 模板默认的 `ControlCornerRadius`（4px），在整排 6px 里就是用户
+            // 说的"直角"。元素级 `Control.CornerRadius` DP 是生效路径（native
+            // `SetCornerRadius`），理由与依据见 `control_corner` 的文档。
+            .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+            .resource_overrides(Self::control_corner())
+            // 内边距显式对齐播放键（`Thickness::xy(12.0, 6.0)`），不再吃模板
+            // 默认的 `ButtonPadding`（11,5,11,6）——同一排的文字按钮同高同留白。
+            .padding(Thickness::xy(12.0, 6.0))
+            .content(
+                // **不写"画质"两个字**（用户 2026-09-14："按钮里直接显示 4K /
+                // 1080P / 720P 就行，不需要写'画质'"）。自动模式仍把当前实际档位
+                // 带上——"自动(高清 1080P)"，免得用户只看到"自动"还得去猜分辨率。
                 if auto_qn {
                     format!("自动({cur_desc})")
                 } else {
                     cur_desc
-                }
-            ))
-            // `.menu()` 来自 `MenuExt`（`Into<View>` 的扩展 trait），返回 `View`
-            // → 必须**最后**调用（`.content()` 消费 builder 并返回 `View`）。
-            .menu(Menu::new(
-                items,
-                cx.callback(move |label: String| {
-                    // ⚠️ 回调拿到的是 **label（显示文本）**，**不是 key**——
-                    // reactor 的 `MenuFlyoutItem::Click` 派发的是
-                    // `EventPayload::String(label)`，而 `MenuItem::Item { label,
-                    // enabled, .. }` 把 `key` 忽略掉了（gallery 样例的闭包参数
-                    // 同样叫 label）。旧代码按 key 解析（`strip_prefix('q')`），
-                    // 于是**每次点击都落到 `unwrap_or(AUTO_QN)`** → 选 720P/4K
-                    // 一律变成"自动"，画面与按钮都不变（用户反馈的"点了没反应"）。
-                    // 这里按 label 反查：label 在 snapshot 内唯一（同一视频的
-                    // 画质描述不重复），disabled 项本来也不触发回调。
-                    let qn = cb_snapshot
-                        .iter()
-                        .find(|(_, desc, _)| *desc == label)
-                        .map(|(qn, _, _)| *qn)
-                        .unwrap_or(AUTO_QN);
-                    PlayerMsg::SetQn(qn)
-                }),
-            ))
+                },
+            )
+            // `.menu()` 来自 `MenuExt`（`Into<View>` 的扩展 trait）；新版本返回
+            // `AttachedView<Self>`，必须**最后**调用（`.content()` 消费 builder 并
+            // 返回 `View`），再用 `.into()` 解回 `View`（`From<AttachedView<T>>`）。
+            .menu(Menu::new(items, cb))
+            .into()
     }
 
-    /// 字幕下拉（PiliPlus 式：第一项"关闭字幕"，其后为轨道列表，AI 字幕已标（AI））。
-    /// 无字幕轨道时禁用（button 文案提示"字幕 无"）。
-    fn subtitle_combo(
-        tracks: &[SubtitleTrackModel],
-        current: usize,
-        on_subtitle_select: Callback<usize>,
-    ) -> View {
-        if tracks.is_empty() {
-            return Button::new().is_enabled(false).content("字幕 无").into();
+    /// 字幕「CC」按钮（PiliPlus `BottomControlType.subtitle` 形态）。
+    ///
+    /// **上游依据**（`D:\Projects\PiliPlus`；fork `D:\Projects\PiliNara` 同结构）：
+    /// - 按钮本体：`plugin/pl_player/view/view.dart:730-744` —— 是
+    ///   `SizedBox(width: widgetWidth, height: 30).child(Icon(.., size: 22, color:
+    ///   Colors.white))`，**纯图标**按钮、**没有任何文字**；`val == 0`（关闭）与
+    ///   选中态各用一颗 `closed_caption_off_*` 图标变体。
+    /// - 点开的菜单：同文件 `:696-729` 的 `PopupMenuButton<int>` —— 第一项固定
+    ///   `value: 0`、文案 `"关闭字幕"`（`:703-714`），其后
+    ///   `subtitles.mapIndexed` 每轨一项、label 取 `e.lanDoc ?? e.lan`
+    ///   （`:715-727`）。人工字幕与 AI 字幕**同在这一个 `subtitles` 列表里**
+    ///   （AI 只是在 `lan_doc` 上带"（AI）"后缀，`models_new/video/video_play_info/
+    ///   subtitle.dart:15-21`）。
+    /// - 无轨道：`:747` 返回 `SizedBox.shrink()`（整颗按钮消失）。
+    ///
+    /// 与上游的**有意差异**（都更强，不是降级）：
+    /// 1. 无轨道时**整颗按钮消失**（`subtitle_button_visible` 判据 + 本函数开头
+    ///    的防御；与上游 `SizedBox.shrink()` 同语义）。中间版本是"禁用态灰 CC"
+    ///    （2026-09-14 临时处理），用户 2026-09 复核时明确要求改回不显示——
+    ///    挂载点用的是 `View::empty()`（零尺寸，StackPanel 其余按钮自然平移，
+    ///    不留空洞）。
+    /// 2. 有轨道时按钮**小一号**（32×28，同排其它按钮 40×32）：用户原话——
+    ///    人工字幕 / AI 字幕互为补充、都存在的，按钮"可以变小一点"。
+    /// 3. **开启时整颗点亮**（accent 底 + 白图标）：上游靠两颗几乎同形的
+    ///    `closed_caption_off_outlined` / `_rounded` 区分开/关，实机辨识度低；
+    ///    "CC 亮起 = 字幕开着"也是常规客户端（B站 App / YouTube）的语言。
+    /// 4. 菜单项带**单选勾选态**（`MenuItem::radio` → 原生
+    ///    `RadioMenuFlyoutItem`，见 `native/winui/mod.rs:701-713`）：上游的
+    ///    `PopupMenuButton` 用 `initialValue` 高亮当前项，语义相同。
+    fn subtitle_button(&self, tracks: &[SubtitleTrackModel], current: usize) -> View {
+        // 防御（挂载点已判）：无任一轨 → 不渲染任何控件（零尺寸占位）
+        if !subtitle_button_visible(tracks.len()) {
+            return View::empty();
         }
-        let items: Vec<String> = std::iter::once("关闭字幕".to_string())
-            .chain(tracks.iter().map(|t| t.lan_doc.clone()))
+        let items = subtitle_menu_labels(tracks, current);
+        // 快照槽每帧刷新：回调不捕获快照（理由见 `subtitle_pick_cb` 字段注释），
+        // 反查的是"当前这支视频的轨道表"。`subtitle_menu_labels` 保证 label 逐项
+        // 唯一，所以下标反查是可靠的。
+        *self.subtitle_menu_state.borrow_mut() = items.iter().map(|i| i.label.clone()).collect();
+        // 同一个 radio 组：菜单里同时只有一项带勾。
+        const RADIO_GROUP: &str = "subtitle-track";
+        let menu_items: Vec<MenuItem> = items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                MenuItem::radio(
+                    format!("sub{i}"),
+                    it.label.clone(),
+                    RADIO_GROUP,
+                    it.checked,
+                )
+            })
             .collect();
-        // `ComboBox` 表头标签：`.items_source(items)` +
-        // `SlotView::new(ComboBoxSlot::Header, ..)`；`selected_index` 是
-        // `Option<usize>`；回调 `Option<usize>`（None = 清空选择 → 忽略，保持旧
-        // `idx >= 0` 的守卫语义）。
-        ComboBox::new()
-            .items_source(items)
-            .selected_index(Some(current))
-            .on_selection_changed(Callback::new(move |idx: Option<usize>| {
-                // 旧回调 `move |idx: i32| if idx >= 0 { on_subtitle_select(idx as usize) }`。
-                // 新版给 `Option<usize>`（None = 清空选择）→ 保持"仅有效选择才回传"
-                // 的守卫语义（0=关闭字幕，≥1=轨道第 idx-1 项）。
-                if let Some(i) = idx {
-                    on_subtitle_select.call(i);
+        let (enabled, active, tip) = subtitle_button_state(tracks.len(), current);
+        Button::new()
+            .is_enabled(enabled)
+            // 底色/前景：开启态整颗点亮（同排唯一"有状态"的按钮），关闭态透明
+            // ——后者与 PiliPlus 那颗纯图标按钮同观感。
+            .background(if active {
+                kit::accent()
+            } else {
+                Color {
+                    a: 0,
+                    r: 0,
+                    g: 0,
+                    b: 0,
                 }
-            }))
-            .header(crate::ui::kit::caption("字幕").foreground(TEXT_SECONDARY))
+            })
+            .foreground(if active {
+                Color {
+                    a: 255,
+                    r: 0xff,
+                    g: 0xff,
+                    b: 0xff,
+                }
+            } else {
+                kit::text_primary()
+            })
+            .width(SUBTITLE_BTN_W)
+            .height(SUBTITLE_BTN_H)
+            .padding(Thickness::uniform(0.0))
+            // 圆角：与控制条其余控件同一档（6px；两条路径的机制与 generic.xaml
+            // 依据见 `control_corner`）。
+            .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+            .resource_overrides(Self::control_corner())
+            // 图标照搬上游语义：`Symbol::ClosedCaption` 是 WinUI 官方的"CC"字形
+            // （native 映射 `crate::Symbol::ClosedCaption => bindings::Symbol::ClosedCaption`，
+            // 见 `windows-rs/crates/libs/reactor/src/native/winui/generated.rs:3216`；
+            // 该枚举值 = `57744` = `0xE190`，见同目录 `bindings.rs:33713`）。
+            // **实测**：把 `0xE190` 分别用 `Segoe MDL2 Assets`（`segmdl2.ttf`）与
+            // `Segoe Fluent Icons`（`SegoeIcons.ttf`）渲染成图，两套字体在该码点
+            // 都是"方框内 CC"字形 —— 即用户要的那个 CC 按钮的图案。
+            .content(SymbolIcon::new().symbol(Symbol::ClosedCaption))
+            .tooltip(tip)
+            // `.menu()` 来自 `MenuExt`（`Into<View>` 的扩展 trait）；新版本返回
+            // `AttachedView<Self>` → 必须**最后**调用（`.content()` 消费 builder 并
+            // 返回 `View`），再用 `.into()` 解回 `View`（`From<AttachedView<T>>`）。
+            // 注意：之前的 `.tooltip()` 同样返回 `AttachedView`，链尾是
+            // `AttachedView<AttachedView<View>>`——一次 `.into()` 即可全部解开。
+            .menu(Menu::new(menu_items, self.subtitle_pick_cb.clone()))
             .into()
     }
 
     /// 字幕样式面板的一行：标签 + Slider + 数值（字号/描边/阴影/位置共用）。
     ///
     /// 新版滑块方向是显式属性：`Slider::orientation(Orientation::Horizontal)`。
+    ///
+    /// `on_value` 直接收 `Callback<f64>`（而不是 `impl Fn(f64)`）：调用点传进来的
+    /// 是 `cx.callback(|v: f64| PlayerMsg::Xxx(v))` 这种**无捕获**映射，identity
+    /// 跨帧稳定；旧签名强制在函数内置 `Callback::new(move |v| on_value(v))`，
+    /// 每帧新建 → 每帧都不相等（理由见 `subtitle_pick_cb` 处注释）。
     fn style_slider_row(
         label: &str,
         min: f64,
@@ -6547,8 +11413,17 @@ impl PlayerWindow {
         step: f64,
         value: f64,
         format_value: impl Fn(f64) -> String + 'static,
-        on_value: impl Fn(f64) + 'static,
+        on_value: Callback<f64>,
     ) -> View {
+        // **声明值必须 clamp 到 [min, max]**：`minimum` / `maximum` / `value`
+        // 都是会下发的受控属性，越界的声明值会被原生控件 clamp，于是
+        // "原生值 ≠ 声明值"永远成立 → 每帧重新下发 →
+        // `SetValue → clamp → ValueChanged → observation → 重渲染` 的高频自激
+        // 循环（表现为滑块拖不动 + 面板闪烁 + UI 线程忙）。
+        // 持久化值来自 JSON（`prefs::subtitle::load`），其合法域比这里的 UI 域宽
+        // （如 `font_scale` 0.25~4.0 vs 面板 0.5~2.0），旧版本写入或手改过的值
+        // 完全可能越界。两头都夹：这里兜住 UI 域，prefs 的 load 再兜一层。
+        let value = value.clamp(min, max);
         let slider: View = Slider::new()
             .value(value)
             .minimum(min)
@@ -6556,9 +11431,7 @@ impl PlayerWindow {
             .step_frequency(step)
             .orientation(Orientation::Horizontal)
             .width(130.0)
-            // 旧 `on_value_changed(on_value)`（Fn(f64)）；新版要求
-            // `IntoPayloadCallback<f64>` → 包成 `Callback::new(..)`。
-            .on_value_changed(Callback::new(move |v: f64| on_value(v)))
+            .on_value_changed(on_value)
             .into();
         StackPanel::new()
             .orientation(Orientation::Horizontal)
@@ -6567,7 +11440,7 @@ impl PlayerWindow {
             .children((
                 crate::ui::kit::text_block(label)
                     .font_size(12.0)
-                    .foreground(TEXT_SECONDARY)
+                    .foreground(kit::text_secondary())
                     .width(44.0),
                 slider,
                 crate::ui::kit::text_block(format_value(value))
@@ -6577,45 +11450,31 @@ impl PlayerWindow {
     }
 
     /// 字幕样式调节面板（控制条"⚙ 样式"按钮弹出，视频区右下、控制条上方）：
-    /// 字号缩放 / 颜色预设 / 描边 / 粗体 / 阴影 / 底部位置。调节即时触发
-    /// `on_change`（调用方接住：排队 `PlayerMsg::SetSubtitleStyle` → 写播放器 +
-    /// 持久化 + 更新渲染状态）。
+    /// 字号缩放 / 颜色预设 / 描边 / 粗体 / 阴影 / 底部位置。
+    ///
+    /// **所有回调都是"只排队一条消息"的无捕获映射**（`cx.callback(|v: f64|
+    /// PlayerMsg::SubtitleFontScale(v))`），样式构造收拢在 `update`。
+    /// 旧实现把"克隆 style 快照 → 改字段 → `on_change.call(新 style)`"整段写在
+    /// 捕获了快照的闭包里：`Callback` 的相等性靠 `Rc::ptr_eq`（捕获型闭包
+    /// identity 恒为 None，`core/component/mod.rs` 的
+    /// `ComponentContext::callback`（1033-1041 行）），每帧新建就每帧都不
+    /// 相等 → 面板打开期间每个滑块/开关/色块每次重渲染都要重走一遍事件状态校对
+    /// 与回调表替换（纯性能开销；播放页每 500ms 轮询重渲染，成本被放大）。
+    /// 无捕获闭包带稳定 identity，帧间相等 → 这部分开销消失。
     fn subtitle_style_panel(
+        &self,
         style: &crate::prefs::subtitle::SubtitleStyle,
-        on_change: Callback<crate::prefs::subtitle::SubtitleStyle>,
-        on_close: Callback<()>,
-        on_open_color: Callback<()>,
+        cx: &mut ViewContext<Self>,
     ) -> View {
-        // 回调对象按"每个事件处理器一份克隆"分配：`Callback` 是 Arc 语义，
-        // clone 廉价；`on_change` 会被多个 slider/按钮的 `move` 闭包分别捕获，
-        // 直接捕获同一份会因"值被移动两次"编译失败 → 每处先 clone 再 move。
-        let cb_font_scale = on_change.clone();
-        let cb_outline = on_change.clone();
-        let cb_bold = on_change.clone();
-        let cb_shadow = on_change.clone();
-        let cb_pos = on_change.clone();
-        let cb_reset = on_change.clone();
-        // 文本色预设：白/黄/青/绿/粉/橙。字节序 0xRRGGBBAA（Erika 解析
-        // to_be_bytes → [R,G,B,A]）。色块背景=颜色，文字深浅按亮度自适应；
-        // 选中粉色描边。
-        let color_presets: &[(u32, &str)] = &[
-            (0xffff_ffff, "白"),
-            (0xfff0_00ff, "黄"),
-            (0x00c0_ffff, "青"),
-            (0x00cc_00ff, "绿"),
-            (0xff66_b2ff, "粉"),
-            (0xff99_33ff, "橙"),
-        ];
-        // 色块：`Border` + `on_tapped`（Tapped 路由事件）切换字幕主色；
-        // 回调经 `Callback::new(..)` 包成 `Callback<()>`。
-        let color_cells: Vec<(String, View)> = color_presets
+        // 色块：`Border` + `on_tapped`（Tapped 路由事件）切换字幕主色。
+        // 回调**必须用实例字段里预构造的那组**（`self.subtitle_color_cbs`）：
+        // 每个色块都要捕获自己的色值 → 闭包天然是捕获型 → 只能靠"每帧 clone
+        // 同一个 Rc"拿稳定 identity（理由同 `quality_combo`）。
+        let color_cells: Vec<(String, View)> = SUBTITLE_COLOR_PRESETS
             .iter()
             .enumerate()
             .map(|(i, (rgba, name))| {
                 let cur = style.primary_color_rgba == *rgba;
-                let target = *rgba;
-                let on_change = on_change.clone();
-                let base = style.clone();
                 let (r, g, b) = (
                     ((rgba >> 24) & 0xff) as u8,
                     ((rgba >> 16) & 0xff) as u8,
@@ -6637,8 +11496,15 @@ impl PlayerWindow {
                         b: 0xff,
                     }
                 };
+                let cb = self.subtitle_color_cbs.get(i).cloned().unwrap_or_else(|| {
+                    // 理论上不会发生（构造长度 = 预设长度）；兜底给一条什么都不做
+                    // 的回调，绝不让渲染 panic。
+                    cx.callback(|()| PlayerMsg::Noop)
+                });
                 let view: View = Border::new()
-                    .corner_radius(6.0)
+                    // 色块与面板里的按钮同一档（6px）：它是"按钮"性质的色卡
+                    // （可点、有选中描边），不是浮层底板。
+                    .corner_radius(Self::CONTROL_RADIUS_PX)
                     .background(Color { a: 255, r, g, b })
                     .padding(Thickness::uniform(4.0))
                     .border_brush(if cur {
@@ -6657,11 +11523,7 @@ impl PlayerWindow {
                         }
                     })
                     .border_thickness(Thickness::uniform(2.0))
-                    .on_tapped(Callback::new(move |()| {
-                        let mut s = base.clone();
-                        s.primary_color_rgba = target;
-                        on_change.call(s);
-                    }))
+                    .on_tapped(cb)
                     .content(crate::ui::kit::text_block(*name).font_size(11.0).foreground(fg));
                 (format!("preset{i}"), view)
             })
@@ -6686,31 +11548,24 @@ impl PlayerWindow {
             preview = preview.font_weight(FontWeight::BOLD);
         }
 
-        // 关闭按钮（旧 `button("✕").on_click(move || on_close())`）
-        let close_btn: View = Button::new()
-            .on_click(Callback::new({
-                let on_close = on_close.clone();
-                move |_: ()| { on_close.call(()); }
-            }))
-            .content("✕");
-        let custom_color_btn: View = Button::new()
-            .on_click(Callback::new({
-                let on_open_color = on_open_color.clone();
-                move |_: ()| { on_open_color.call(()); }
-            }))
-            .content("自定义…");
-        let reset_btn: View = Button::new()
-            .on_click(Callback::new({
-                let on_change = cb_reset.clone();
-                move |_: ()| { on_change.call(crate::prefs::subtitle::SubtitleStyle::default()); }
-            }))
-            .content("重置");
-        let close2_btn: View = Button::new()
-            .on_click(Callback::new({
-                let on_close = on_close.clone();
-                move |_: ()| { on_close.call(()); }
-            }))
-            .content("关闭");
+        // 面板按钮：全部走无捕获映射（`cx.callback(|_| PlayerMsg::Xxx)`），
+        // 跨帧 identity 稳定；点击语义与旧实现一致（关闭 / 开调色板 / 重置）。
+        let close_btn: View = Self::panel_button(
+            Button::new().on_click(cx.callback(|_: ()| PlayerMsg::SetStyleOpen(false))),
+        )
+        .content("✕");
+        let custom_color_btn: View = Self::panel_button(
+            Button::new().on_click(cx.callback(|_: ()| PlayerMsg::SetColorPickerOpen(true))),
+        )
+        .content("自定义…");
+        let reset_btn: View = Self::panel_button(
+            Button::new().on_click(cx.callback(|_: ()| PlayerMsg::ResetSubtitleStyle)),
+        )
+        .content("重置");
+        let close2_btn: View = Self::panel_button(
+            Button::new().on_click(cx.callback(|_: ()| PlayerMsg::SetStyleOpen(false))),
+        )
+        .content("关闭");
 
         let content = StackPanel::new()
             .spacing(10.0)
@@ -6738,15 +11593,7 @@ impl PlayerWindow {
                     0.05,
                     style.font_scale,
                     |v| format!("{:.0}%", v * 100.0),
-                    {
-                        let on_change = cb_font_scale.clone();
-                        let base = style.clone();
-                        move |v| {
-                            let mut s = base.clone();
-                            s.font_scale = v;
-                            on_change.call(s);
-                        }
-                    },
+                    cx.callback(|v: f64| PlayerMsg::SubtitleFontScale(v)),
                 ),
                 preview,
                 // 文本色：预设色块 + 自定义（ColorPicker 子视图任意选色）
@@ -6756,7 +11603,7 @@ impl PlayerWindow {
                     .children((
                         crate::ui::kit::text_block("颜色")
                             .font_size(12.0)
-                            .foreground(TEXT_SECONDARY)
+                            .foreground(kit::text_secondary())
                             .width(44.0),
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
@@ -6772,15 +11619,7 @@ impl PlayerWindow {
                     0.5,
                     style.outline_width,
                     |v| format!("{v:.1}"),
-                    {
-                        let on_change = cb_outline.clone();
-                        let base = style.clone();
-                        move |v| {
-                            let mut s = base.clone();
-                            s.outline_width = v;
-                            on_change.call(s);
-                        }
-                    },
+                    cx.callback(|v: f64| PlayerMsg::SubtitleOutlineWidth(v)),
                 ),
                 // 粗体
                 StackPanel::new()
@@ -6790,19 +11629,11 @@ impl PlayerWindow {
                     .children((
                         crate::ui::kit::text_block("粗体")
                             .font_size(12.0)
-                            .foreground(TEXT_SECONDARY)
+                            .foreground(kit::text_secondary())
                             .width(44.0),
-                        {
-                            let on_change = cb_bold.clone();
-                            let base = style.clone();
-                            ToggleSwitch::new()
-                                .is_on(style.bold)
-                                .on_toggled(Callback::new(move |on: bool| {
-                                    let mut s = base.clone();
-                                    s.bold = on;
-                                    on_change.call(s);
-                                }))
-                        },
+                        ToggleSwitch::new()
+                            .is_on(style.bold)
+                            .on_toggled(cx.callback(|on: bool| PlayerMsg::SubtitleBold(on))),
                     )),
                 // 阴影
                 Self::style_slider_row(
@@ -6812,15 +11643,7 @@ impl PlayerWindow {
                     0.5,
                     style.shadow_depth,
                     |v| format!("{v:.1}"),
-                    {
-                        let on_change = cb_shadow.clone();
-                        let base = style.clone();
-                        move |v| {
-                            let mut s = base.clone();
-                            s.shadow_depth = v;
-                            on_change.call(s);
-                        }
-                    },
+                    cx.callback(|v: f64| PlayerMsg::SubtitleShadowDepth(v)),
                 ),
                 // 底部位置
                 Self::style_slider_row(
@@ -6830,15 +11653,7 @@ impl PlayerWindow {
                     4.0,
                     style.margin_vertical as f64,
                     |v| format!("{v:.0}"),
-                    {
-                        let on_change = cb_pos.clone();
-                        let base = style.clone();
-                        move |v| {
-                            let mut s = base.clone();
-                            s.margin_vertical = v.round() as i32;
-                            on_change.call(s);
-                        }
-                    },
+                    cx.callback(|v: f64| PlayerMsg::SubtitleMarginV(v)),
                 ),
                 // 底部按钮：重置默认 / 关闭
                 StackPanel::new()
@@ -6847,8 +11662,8 @@ impl PlayerWindow {
                     .children((reset_btn, close2_btn)),
             ));
         Border::new()
-            .corner_radius(10.0)
-            .background(POPUP_BG)
+            .corner_radius(Self::PANEL_RADIUS_PX)
+            .background(kit::panel_bg())
             .width(300.0)
             .content(content)
     }
@@ -6856,11 +11671,7 @@ impl PlayerWindow {
     /// 字幕文本色自定义选择子视图：拖动色相/饱和度/明度或输 HEX 即时应用
     /// （字幕实时变色）；"完成/✕"关闭回到样式面板。
     /// 弹幕无全局颜色（数据自带）不做选择。
-    fn color_picker_view(
-        style: &crate::prefs::subtitle::SubtitleStyle,
-        on_change: Callback<crate::prefs::subtitle::SubtitleStyle>,
-        on_close: Callback<()>,
-    ) -> View {
+    fn color_picker_view(&self, style: &crate::prefs::subtitle::SubtitleStyle, cx: &mut ViewContext<Self>) -> View {
         // 当前文本色（0xRRGGBBAA）→ Color（新版 `Color { a, r, g, b }` 字面量）；
         // 取色器为 `ColorPicker::new().color(c).on_color_changed(|c: Color| ..)`
         // （回调收到 `Color`，字段直读）。
@@ -6871,36 +11682,22 @@ impl PlayerWindow {
             g: ((rgba >> 16) & 0xff) as u8,
             b: ((rgba >> 8) & 0xff) as u8,
         };
-        let reset_btn: View = Button::new()
-            .on_click(Callback::new({
-                let on_change = on_change.clone();
-                move |_: ()| { on_change.call(crate::prefs::subtitle::SubtitleStyle::default()); }
-            }))
-            .content("重置");
-        let done_btn: View = Button::new()
-            .on_click(Callback::new({
-                let on_close = on_close.clone();
-                move |_: ()| { on_close.call(()); }
-            }))
-            .content("完成");
+        // 同 `subtitle_style_panel`：全部改为无捕获映射，样式构造在 update 里做。
+        let reset_btn: View = Self::panel_button(
+            Button::new().on_click(cx.callback(|_: ()| PlayerMsg::ResetSubtitleStyle)),
+        )
+        .content("重置");
+        let done_btn: View = Self::panel_button(
+            Button::new().on_click(cx.callback(|_: ()| PlayerMsg::SetColorPickerOpen(false))),
+        )
+        .content("完成");
         let picker: View = ColorPicker::new()
             .color(argb)
-            .on_color_changed(Callback::new({
-                let on_change = on_change.clone();
-                let base = style.clone();
-                move |c: Color| {
-                    let mut s = base.clone();
-                    s.primary_color_rgba = ((c.r as u32) << 24)
-                        | ((c.g as u32) << 16)
-                        | ((c.b as u32) << 8)
-                        | (c.a as u32);
-                    on_change.call(s);
-                }
-            }))
+            .on_color_changed(cx.callback(|c: Color| PlayerMsg::SubtitleColorRgba(c)))
             .into();
         Border::new()
-            .corner_radius(10.0)
-            .background(POPUP_BG)
+            .corner_radius(Self::PANEL_RADIUS_PX)
+            .background(kit::panel_bg())
             .padding(Thickness::uniform(14.0))
             .content(
                 StackPanel::new()
@@ -6915,12 +11712,10 @@ impl PlayerWindow {
                                     .font_size(13.0)
                                     .font_weight(FontWeight::BOLD),
                                 crate::ui::kit::text_block("").width(140.0),
-                                Button::new()
-                                    .on_click(Callback::new({
-                                        let on_close = on_close.clone();
-                                        move |_: ()| { on_close.call(()); }
-                                    }))
-                                    .content("✕"),
+                                Self::panel_button(Button::new().on_click(
+                                    cx.callback(|_: ()| PlayerMsg::SetColorPickerOpen(false)),
+                                ))
+                                .content("✕"),
                             )),
                         picker,
                         StackPanel::new()
@@ -6933,14 +11728,15 @@ impl PlayerWindow {
 
     /// 弹幕样式调节面板（控制条"弹幕样式"按钮弹出）：字号 / 透明度 / 描边 /
     /// 阴影。B站弹幕无全局颜色（每条弹幕颜色由数据自带），样式只覆盖外观。
-    /// 调节即时触发 `on_change`（调用方接住：排队 `PlayerMsg::SetDanmakuStyle` →
-    /// 写播放器 + 持久化 + 更新渲染状态）。
+    ///
+    /// 回调纪律同 `subtitle_style_panel`：**全部无捕获映射**（`cx.callback(|v|
+    /// PlayerMsg::DanmakuFontSize(v))`），样式构造收拢到 `update`。
     /// Erika `set_danmaku_config` 增量应用：字号变化 Layout 重建、透明/描边
     /// PaintOnly 刷新、相同配置零开销。
     fn danmaku_style_panel(
+        &self,
         style: &crate::prefs::danmaku::DanmakuStyle,
-        on_change: Callback<crate::prefs::danmaku::DanmakuStyle>,
-        on_close: Callback<()>,
+        cx: &mut ViewContext<Self>,
     ) -> View {
         // 阴影样式下拉：无/柔和/中等/强（对应 Erika DanmakuShadowStyle code 0-3）
         // `ComboBox` 条目走 `.items_source(..)`；`selected_index` 是 `usize` 的
@@ -6949,39 +11745,30 @@ impl PlayerWindow {
         let shadow_items: [&str; 4] = ["无", "柔和", "中等", "强"];
         let shadow_idx = style.shadow.clamp(0, 3) as usize;
         let shadow_combo: View = ComboBox::new()
+            // 圆角同上：显式 6px，理由与依据见 `control_corner`。
+            .corner_radius(Self::CONTROL_RADIUS_PX)
             .items_source(shadow_items)
             .selected_index(Some(shadow_idx))
-            .on_selection_changed(Callback::new({
-                let on_change = on_change.clone();
-                let base = style.clone();
-                move |idx: Option<usize>| {
-                    if let Some(i) = idx.filter(|i| (0..=3).contains(i)) {
-                        let mut s = base.clone();
-                        s.shadow = i as i32;
-                        on_change.call(s);
-                    }
-                }
+            .on_selection_changed(cx.callback(|idx: Option<usize>| match idx
+                .filter(|i| (0..=3).contains(i))
+            {
+                Some(i) => PlayerMsg::DanmakuShadowDepth(i as i32),
+                None => PlayerMsg::Noop,
             }))
             .into();
 
-        let close_btn: View = Button::new()
-            .on_click(Callback::new({
-                let on_close = on_close.clone();
-                move |_: ()| { on_close.call(()); }
-            }))
-            .content("✕");
-        let reset_btn: View = Button::new()
-            .on_click(Callback::new({
-                let on_change = on_change.clone();
-                move |_: ()| { on_change.call(crate::prefs::danmaku::DanmakuStyle::default()); }
-            }))
-            .content("重置");
-        let close2_btn: View = Button::new()
-            .on_click(Callback::new({
-                let on_close = on_close.clone();
-                move |_: ()| { on_close.call(()); }
-            }))
-            .content("关闭");
+        let close_btn: View = Self::panel_button(
+            Button::new().on_click(cx.callback(|_: ()| PlayerMsg::SetDanmakuStyleOpen(false))),
+        )
+        .content("✕");
+        let reset_btn: View = Self::panel_button(
+            Button::new().on_click(cx.callback(|_: ()| PlayerMsg::ResetDanmakuStyle)),
+        )
+        .content("重置");
+        let close2_btn: View = Self::panel_button(
+            Button::new().on_click(cx.callback(|_: ()| PlayerMsg::SetDanmakuStyleOpen(false))),
+        )
+        .content("关闭");
 
         let content = StackPanel::new()
             .spacing(10.0)
@@ -7006,15 +11793,7 @@ impl PlayerWindow {
                     1.0,
                     style.font_size,
                     |v| format!("{v:.0}"),
-                    {
-                        let on_change = on_change.clone();
-                        let base = style.clone();
-                        move |v| {
-                            let mut s = base.clone();
-                            s.font_size = v.round();
-                            on_change.call(s);
-                        }
-                    },
+                    cx.callback(|v: f64| PlayerMsg::DanmakuFontSize(v)),
                 ),
                 // 透明度
                 Self::style_slider_row(
@@ -7024,15 +11803,7 @@ impl PlayerWindow {
                     0.05,
                     style.opacity,
                     |v| format!("{:.0}%", v * 100.0),
-                    {
-                        let on_change = on_change.clone();
-                        let base = style.clone();
-                        move |v| {
-                            let mut s = base.clone();
-                            s.opacity = v;
-                            on_change.call(s);
-                        }
-                    },
+                    cx.callback(|v: f64| PlayerMsg::DanmakuOpacity(v)),
                 ),
                 // 描边
                 Self::style_slider_row(
@@ -7042,15 +11813,7 @@ impl PlayerWindow {
                     0.5,
                     style.outline_width,
                     |v| format!("{v:.1}"),
-                    {
-                        let on_change = on_change.clone();
-                        let base = style.clone();
-                        move |v| {
-                            let mut s = base.clone();
-                            s.outline_width = v;
-                            on_change.call(s);
-                        }
-                    },
+                    cx.callback(|v: f64| PlayerMsg::DanmakuOutlineWidth(v)),
                 ),
                 // 阴影（无/柔和/中等/强）
                 StackPanel::new()
@@ -7060,7 +11823,7 @@ impl PlayerWindow {
                     .children((
                         crate::ui::kit::text_block("阴影")
                             .font_size(12.0)
-                            .foreground(TEXT_SECONDARY)
+                            .foreground(kit::text_secondary())
                             .width(44.0),
                         shadow_combo,
                     )),
@@ -7071,8 +11834,8 @@ impl PlayerWindow {
                     .children((reset_btn, close2_btn)),
             ));
         Border::new()
-            .corner_radius(10.0)
-            .background(POPUP_BG)
+            .corner_radius(Self::PANEL_RADIUS_PX)
+            .background(kit::panel_bg())
             .width(300.0)
             .padding(Thickness::uniform(14.0))
             .content(content)
@@ -7088,7 +11851,7 @@ impl PlayerWindow {
     ///   包成 `KeyAccelerators::new([..])` 挂到 `Grid::key_accelerators`（只有 Grid 有）。
     /// - `Button::subtle()` → 用 `ButtonStyle::Subtle` 的 `.style(..)`。
     /// - `MutationState` 换成本地 `ReqState`；`Loading` → `.is_enabled(false)`。
-    /// - 输入框**非受控**（同 live_window.rs 的弹幕输入框）：打字只写组件
+    /// - 输入框**非受控**（同 window/live.rs 的弹幕输入框）：打字只写组件
     ///   `danmaku_input`（`DanmakuTyped`，不触发重渲染/不打断 IME），key 只在
     ///   "输入已被发送清空"（`danmaku_input_rev` 自增）时变化 → `KeyedView`
     ///   换 key 触发 reconciler 重建空框。
@@ -7126,18 +11889,22 @@ impl PlayerWindow {
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .children((
                 input,
-                Button::new()
-                    // 旧 `on_send` 闭包 = 读 danmaku_input + 写 pending + req+1；
-                    // 新版 `send_danmaku` 已实现同一套（乐观回显 + 清输入 + 收弹窗）
-                    // → 直接 `cx.message(PlayerMsg::SendDanmaku)`。
-                    .is_enabled(!loading)
-                    .on_click(cx.message(PlayerMsg::SendDanmaku))
-                    .content(btn_text),
+                Self::panel_button(
+                    Button::new()
+                        // 旧 `on_send` 闭包 = 读 danmaku_input + 写 pending + req+1；
+                        // 新版 `send_danmaku` 已实现同一套（乐观回显 + 清输入 + 收弹窗）
+                        // → 直接 `cx.message(PlayerMsg::SendDanmaku)`。
+                        .is_enabled(!loading)
+                        .on_click(cx.message(PlayerMsg::SendDanmaku)),
+                )
+                .content(btn_text),
                 // 旧 `button("取消").subtle()` → `ButtonStyle::Subtle`
-                Button::new()
-                    .style(ButtonStyle::Subtle)
-                    .on_click(cx.message(PlayerMsg::SetDanmakuInputOpen(false)))
-                    .content("取消"),
+                Self::panel_button(
+                    Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .on_click(cx.message(PlayerMsg::SetDanmakuInputOpen(false))),
+                )
+                .content("取消"),
             ));
         // Enter 加速键：`key_accelerators` 只有 `Grid` 有 → 外层套一个单格 Grid
         //（visual 上等价：Grid 不引入内边距/间距，Border 直接填满该格）。
@@ -7148,7 +11915,8 @@ impl PlayerWindow {
                 g: 0x1c,
                 b: 0x22,
             })
-            .corner_radius(6.0)
+            // 与控制条同一档（6px）：这个输入框就贴在控制条正上方，两者同屏。
+            .corner_radius(Self::CONTROL_RADIUS_PX)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .content(row);
         Grid::new()
@@ -7166,8 +11934,8 @@ impl PlayerWindow {
 // ============================================================================
 // _port_b.rs —— PlayerWindow 右侧栏 / 信息区 / 评论区 UI 迁移产出（子任务 B）
 //
-// 本文件内容整体属于 `impl PlayerWindow { .. }` 内部（**不要**再包 impl 头），
-// 由父任务合并进 `src/player_window.rs`。文件里除「辅助自由函数」一节外，
+// 本文件内容整体属于 `impl PlayerWindow { .. }` 内部（**不要**再包 impl 头）——
+// 它是从旧拆分文件合并进 `src/window/player.rs` 的。文件里除「辅助自由函数」一节外，
 // 其余全部是 `PlayerWindow` 的方法。
 //
 // 旧 → 新 API 要点（迁移时逐条落实）：
@@ -7190,7 +11958,7 @@ impl PlayerWindow {
 //   `.selectable()` → `.is_text_selection_enabled(true)`。
 // - `Thickness { left, top, right, bottom }` → `Thickness::new(l, t, r, b)`。
 //
-// ⚠️ 本文件**不**定义 `PlayerUiData`（由 `player_window.rs` 顶部提供，
+// ⚠️ 本文件**不**定义 `PlayerUiData`（由 `src/window/player.rs` 顶部提供，
 // 由 `render_body` 构建后以 `&PlayerUiData` 传入）。本文件只读它的字段。
 // ============================================================================
 
@@ -7228,7 +11996,7 @@ fn info_section(
         Border::new()
             .width(36.0)
             .height(36.0)
-            .background(TEXT_SECONDARY)
+            .background(kit::text_secondary())
             .corner_radius(18.0)
             .content(View::empty())
     } else {
@@ -7256,7 +12024,7 @@ fn info_section(
     //
     // ⚠️ 新 reactor 只在**具体控件类型**上开放 `grid_column` 等修饰：旧写法的
     // `hstack(..).on_tapped(..)` 返回 `Element`，不能再设 grid 位置 → 改为
-    // `Border` 承载点击 + `grid_column(0)`（项目内 ui/search.rs 同款做法）。
+    // `Border` 承载点击 + `grid_column(0)`（项目内 ui/page/search.rs 同款做法）。
     let up_mid = detail.up_mid;
     let up_row = Grid::new()
         .columns([GridLength::Auto, GridLength::Star(1.0)])
@@ -7282,20 +12050,20 @@ fn info_section(
                                     crate::ui::kit::text_block(&detail.up_name)
                                         .font_size(14.0)
                                         .font_weight(FontWeight::BOLD)
-                                        .foreground(TEXT_PRIMARY),
+                                        .foreground(kit::text_primary()),
                                     crate::ui::kit::caption(format!(
                                         "{}播放 · {}弹幕",
                                         fmt_count(detail.view),
                                         fmt_count(detail.danmaku)
                                     ))
-                                    .foreground(TEXT_SECONDARY),
+                                    .foreground(kit::text_secondary()),
                                     // 第二行：发布时间 + 实时在线人数（x/player/online/total）
                                     crate::ui::kit::caption(format!(
                                         "{} 发布 · {} 人正在看",
                                         fmt_pubdate(detail.pubdate),
                                         fmt_count(detail.online)
                                     ))
-                                    .foreground(TEXT_SECONDARY),
+                                    .foreground(kit::text_secondary()),
                                     // 旧 `.selectable()` → `is_text_selection_enabled(true)`
                                     //（AV/BV 号可选中复制，方便分享/排查）
                                     crate::ui::kit::text_block(format!(
@@ -7304,7 +12072,7 @@ fn info_section(
                                     ))
                                     .font_size(11.0)
                                     .is_text_selection_enabled(true)
-                                    .foreground(TEXT_SECONDARY),
+                                    .foreground(kit::text_secondary()),
                                 )),
                         )),
                 ),
@@ -7349,7 +12117,7 @@ fn info_section(
             crate::ui::kit::text_block("收藏到收藏夹")
                 .font_size(14.0)
                 .font_weight(FontWeight::BOLD)
-                .foreground(TEXT_PRIMARY)
+                .foreground(kit::text_primary())
                 .into(),
         );
         // 加载中/失败/有列表三分支：加载态用渲染快照 `data.fav_loading`
@@ -7358,14 +12126,14 @@ fn info_section(
         if data.fav_loading {
             rows.push(
                 crate::ui::kit::text_block("加载收藏夹中…")
-                    .foreground(TEXT_SECONDARY)
+                    .foreground(kit::text_secondary())
                     .font_size(13.0)
                     .into(),
             );
         } else if let ReqState::Error(e) = &self.fav_state {
             rows.push(
                 crate::ui::kit::text_block(format!("加载失败: {}", e.trim()))
-                    .foreground(TEXT_SECONDARY)
+                    .foreground(kit::text_secondary())
                     .font_size(13.0)
                     .into(),
             );
@@ -7393,7 +12161,7 @@ fn info_section(
             if folder_rows.is_empty() {
                 rows.push(
                     crate::ui::kit::text_block("暂无收藏夹")
-                        .foreground(TEXT_SECONDARY)
+                        .foreground(kit::text_secondary())
                         .font_size(13.0)
                         .into(),
                 );
@@ -7417,7 +12185,7 @@ fn info_section(
         // 内边距直接给 `StackPanel`（`StackPanel::padding` 可用）。
         Border::new()
             .corner_radius(8.0)
-            .background(POPUP_BG)
+            .background(kit::panel_bg())
             .width(240.0) // 固定宽度，浮窗尺寸稳定
             .content(
                 StackPanel::new()
@@ -7432,15 +12200,17 @@ fn info_section(
             )
     };
 
-    // 分享浮窗内容（居中模态显示；参考 PiliPlus actionShareVideo showDialog +
-    // SimpleDialog 列表项）。本地操作反馈到浮窗内文字。
+    // 分享面板的**内容**（它不再是自绘浮窗：整块内容是挂在"分享"按钮上的原生
+    // `Flyout` 的 content —— 位置由框架按真实控件几何计算，见分享按钮处注释）。
+    // 布局参考 PiliPlus actionShareVideo 的对话框列表项；本地操作结果
+    //（"已复制"之类）反馈到面板内文字。
     let share_popup_content = {
         let mut rows: Vec<View> = Vec::new();
         rows.push(
             crate::ui::kit::text_block("分享")
                 .font_size(14.0)
                 .font_weight(FontWeight::BOLD)
-                .foreground(TEXT_PRIMARY)
+                .foreground(kit::text_primary())
                 .into(),
         );
         for (label, act) in [
@@ -7460,14 +12230,14 @@ fn info_section(
         if let Some(fb) = &self.share_feedback {
             rows.push(
                 crate::ui::kit::text_block(fb)
-                    .foreground(TEXT_SECONDARY)
+                    .foreground(kit::text_secondary())
                     .font_size(12.0)
                     .into(),
             );
         }
         Border::new()
             .corner_radius(8.0)
-            .background(POPUP_BG)
+            .background(kit::panel_bg())
             .width(240.0) // 固定宽度，浮窗尺寸稳定
             .content(
                 Border::new().padding(Thickness::uniform(12.0)).content(
@@ -7484,17 +12254,15 @@ fn info_section(
     };
 
     // ---- 浮窗层：锚定在收藏/分享按钮上方的浮窗 + 点击关闭遮罩 ----
-    // 旧实现是全屏居中模态（透明 CARD_BG → "寂寞"空窗）。改为：浮窗内容
-    // 不透明底板（POPUP_BG），Bottom 对齐到 info_section 底部 + margin_bottom
+    // 旧实现是全屏居中模态（透明 kit::card_bg() → "寂寞"空窗）。改为：浮窗内容
+    // 不透明底板（kit::panel_bg()），Bottom 对齐到 info_section 底部 + margin_bottom
     // 使浮窗底贴在按钮上方（高度自适应向上展开，溢出到视频区由 Grid 不裁剪
     // 承载）；遮罩负 margin 扩大覆盖到上方视频区，点击关闭。浮窗与遮罩都在
     // 同一 grid：遮罩(z 中) 高于操作栏、浮窗(z 高) 高于遮罩可交互。
-    let popup_mask: View = if self.share_open || self.fav_open {
-        // 点击关闭遮罩：旧实现只有一个 `on_close_popup`（同时关收藏 + 分享）；
-        // 新版没有"关全部浮窗"的消息 → 两个浮窗各自发自己的关闭消息
-        //（`SetShareOpen(false)` / `ToggleFav`），点空白处两个面板都会收起。
+    // 遮罩只服务**收藏面板**了：分享面板已改用挂在按钮上的原生 `Flyout`，
+    // 它的 light-dismiss（点空白关闭）由框架负责，不需要手搓遮罩层。
+    let popup_mask: View = if self.fav_open {
         let mask_sender = cx.sender();
-        let mask_share_open = self.share_open;
         let mask_fav_open = self.fav_open;
         // 遮罩用 Border + on_pointer_released，不用 Button：WinUI Button 有
         // PointerOver 视觉状态，鼠标移到遮罩（浮窗外视频区）会整体变亮；
@@ -7510,9 +12278,6 @@ fn info_section(
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
             .on_pointer_released(move |_info: PointerEventInfo| {
-                if mask_share_open {
-                    mask_sender.send(PlayerMsg::SetShareOpen(false));
-                }
                 if mask_fav_open {
                     mask_sender.send(PlayerMsg::ToggleFav);
                 }
@@ -7522,12 +12287,15 @@ fn info_section(
         View::empty()
     };
 
-    // 按钮水平位置（估算 x）：like/coin/fav 宽 + 累计 spacing（操作栏无 padding）。
+    // 收藏面板的水平锚点（估算 x）：like/coin 宽 + 累计 spacing（操作栏无 padding）。
+    //
+    // **这是估算、不是测量**：reactor 除 `Slider` 外没有任何元素级几何观测，
+    // 拿不到按钮的真实宽度（`docs/research/reactor-capability-audit.md` §3/§4）。
+    // 分享按钮已改用原生 `Flyout` 摆脱这条估算链；收藏面板暂时仍用（把它也
+    // 改成 Flyout 要重做"点遮罩关闭"的语义，另立一轮）。
     let like_w = est_btn_w(&format!("👍 {}", fmt_count(detail.like)));
     let coin_w = est_btn_w(&format!("投币 {}", fmt_count(detail.coin)));
-    let fav_w = est_btn_w(&fav_btn_label);
     let cur_fav_x = like_w + coin_w + 16.0; // +2×spacing(8)
-    let cur_share_x = like_w + coin_w + fav_w + 24.0; // +3×spacing(8)
 
     // 浮窗垂直锚点：浮窗层 grid_row_span(2) 覆盖整个左列，浮窗 Bottom 对齐
     // 左列底部 + margin_bottom = INFO_AREA_H - 40。按钮距左列底 = player_area
@@ -7554,21 +12322,19 @@ fn info_section(
     } else {
         View::empty()
     };
-    let share_floating: View = if self.share_open {
-        Border::new()
-            .vertical_alignment(VerticalAlignment::Bottom)
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .margin(Thickness::new(
-                self.popup_anchor_x.get().1,
-                0.0,
-                0.0,
-                popup_anchor_bottom,
-            ))
-            .content(share_popup_content)
-    } else {
-        View::empty()
-    };
-
+    // 操作栏（点赞/投币/收藏/分享/稍后再看）的**统一圆角**。
+    //
+    // 这五个按钮此前都没有声明圆角，于是吃 WinUI 模板默认的
+    // `ControlCornerRadius = 4px`；而同一窗口里控制条按钮是 6px
+    // （`PlayerWindow::control_corner`）、卡片与浮层底板 8px、头像 50%。
+    // 用户 2026-09-14 反馈"这几个按钮都是直角的，但分享和收藏按钮又是圆角的，
+    // 并列放一排就很割裂"——差异不来自这一排内部，而来自**这一排与同页其它
+    // 控件的圆角档位不同**。这里统一到控制条那一档（6px）。
+    //
+    // 已知相邻缺口：同排若有 `ComboBox`/`Slider`，它们的圆角**宿主设不了**
+    // （reactor 只对 Button/ToggleButton/NavigationView 开放
+    // `resource_overrides`，且这三个以外的控件没有 `corner_radius()`），
+    // 需库侧统一形状 token，见 `docs/research/reactor-capability-audit.md` §1。
     let action_bar = Grid::new()
         .rows([GridLength::Star(1.0)])
         .columns([GridLength::Star(1.0)])
@@ -7584,11 +12350,13 @@ fn info_section(
                         .children((
                             // 点赞：has_like（relation 查询）→ accent 高亮；点击 toggle（取消赞）
                             {
-                                let mut like_btn = Button::new().style(if self.has_like {
-                                    ButtonStyle::Accent
-                                } else {
-                                    ButtonStyle::Default
-                                });
+                                let mut like_btn = Button::new()
+                                    .style(if self.has_like {
+                                        ButtonStyle::Accent
+                                    } else {
+                                        ButtonStyle::Default
+                                    })
+                                    .resource_overrides(PlayerWindow::control_corner());
                                 like_btn = like_btn
                                     .is_enabled(logged_in)
                                     // `on_click` 收 `Callback<()>`（无参事件），
@@ -7605,11 +12373,13 @@ fn info_section(
                             },
                             // 投币：has_coin → accent 高亮（已投过币）
                             {
-                                let mut coin_btn = Button::new().style(if self.has_coin {
-                                    ButtonStyle::Accent
-                                } else {
-                                    ButtonStyle::Default
-                                });
+                                let mut coin_btn = Button::new()
+                                    .style(if self.has_coin {
+                                        ButtonStyle::Accent
+                                    } else {
+                                        ButtonStyle::Default
+                                    })
+                                    .resource_overrides(PlayerWindow::control_corner());
                                 coin_btn = coin_btn
                                     .is_enabled(logged_in)
                                     .on_click(
@@ -7631,11 +12401,13 @@ fn info_section(
                                 // `sender.send(..)` 自行排队（等价旧 `on_click` 里
                                 // `anchor.borrow_mut().0 = fx; on()` 两句）。
                                 let fav_anchor = self.popup_anchor_x.clone();
-                                let mut fav_btn = Button::new().style(if self.has_fav {
-                                    ButtonStyle::Accent
-                                } else {
-                                    ButtonStyle::Default
-                                });
+                                let mut fav_btn = Button::new()
+                                    .style(if self.has_fav {
+                                        ButtonStyle::Accent
+                                    } else {
+                                        ButtonStyle::Default
+                                    })
+                                    .resource_overrides(PlayerWindow::control_corner());
                                 fav_btn = fav_btn.is_enabled(logged_in).on_click(
                                     cx.callback(move |_: ()| {
                                         let (_, sy) = fav_anchor.get();
@@ -7645,25 +12417,33 @@ fn info_section(
                                 );
                                 fav_btn.content(fav_btn_label)
                             },
-                            // 分享：本地弹窗（复制链接/精确分享/浏览器打开），无需登录
-                            // 同样先记录按钮 x 再开合面板（旧实现两句话，新版合一）。
-                            {
-                                let share_anchor = self.popup_anchor_x.clone();
-                                let share_open = self.share_open;
-                                Button::new()
-                                    .on_click(cx.callback(move |_: ()| {
-                                        let (sx, _) = share_anchor.get();
-                                        share_anchor.set((sx, cur_share_x));
-                                        PlayerMsg::SetShareOpen(!share_open)
-                                    }))
-                                    .content(if share_open {
-                                        "分享 ▾".to_string()
-                                    } else {
-                                        format!("🔗 {}", fmt_count(detail.share))
-                                    })
-                            },
+                            // 分享：**原生 `Flyout` 锚定在这一颗按钮上**。
+                            //
+                            // 旧实现是手搓的绝对定位浮层：x 靠"按字符宽度估算按钮
+                            // 宽度"（`est_btn_w`）、y 靠常量 `popup_anchor_bottom`，
+                            // 两者都不是测量值。用户 2026-09-14 反馈"点击分享按钮，
+                            // 这个弹窗都飞到上面去啦，很远的地方"——估算出来的 y
+                            // 比真实按钮顶高出约 60px，且随窗口高度与按钮文案变化
+                            // 继续漂。换成 `Flyout` 后位置由框架按**真实控件几何**
+                            // 计算，不再依赖估算。
+                            //
+                            // 副作用（有意接受）：`Flyout` 没有 IsOpen 读数/事件，
+                            // 因此面板开关不再进宿主 state（`share_open` 字段与
+                            // `SetShareOpen` 消息已随之删除），遮罩也交还框架的
+                            // light-dismiss。面板内各动作按钮点完不会自动收起
+                            //（`Flyout` 的语义如此；`MenuFlyout` 才会自动关，
+                            // 但菜单项拿不到图标且键位派发有坑，见审计报告 §5）。
+                            Button::new()
+                                .resource_overrides(PlayerWindow::control_corner())
+                                .content(format!("🔗 {}", fmt_count(detail.share)))
+                                .flyout_with(
+                                    Flyout::rich(share_popup_content).placement(
+                                        FlyoutPlacement::BottomEdgeAlignedLeft,
+                                    ),
+                                ),
                             // 稍后再看：真实接口（historytoview add_toview）；mutation 状态反馈
                             Button::new()
+                                .resource_overrides(PlayerWindow::control_corner())
                                 .is_enabled(logged_in)
                                 .on_click(cx.message(PlayerMsg::Toview))
                                 .content(match &self.toview_state {
@@ -7678,7 +12458,7 @@ fn info_section(
                     // （PlayArea 在 grid Star 行，简介在 Auto 行；Auto 行高度锁死就不会挤压播放器）。
                     Border::new()
                         .corner_radius(8.0)
-                        .background(CARD_BG)
+                        .background(kit::card_bg())
                         .padding(Thickness::uniform(12.0))
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .content(
@@ -7695,7 +12475,7 @@ fn info_section(
                                     .text_wrapping(TextWrapping::Wrap)
                                     // 鼠标选中复制（旧 `.selectable()` → 新库改名）
                                     .is_text_selection_enabled(true)
-                                    .foreground(TEXT_PRIMARY)
+                                    .foreground(kit::text_primary())
                                     .font_size(13.0)
                                     .horizontal_alignment(HorizontalAlignment::Stretch),
                                 ),
@@ -7713,10 +12493,9 @@ fn info_section(
         .columns([GridLength::Star(1.0)])
         .children((
             popup_mask,
+            // 分享面板不在这层了：它是挂在"分享"按钮上的原生 `Flyout`。
             if self.fav_open {
                 fav_floating
-            } else if self.share_open {
-                share_floating
             } else {
                 View::empty()
             },
@@ -7778,7 +12557,7 @@ fn side_panel(
     // ⚠️ 必须用**横向 StackPanel**承载：`keyed_fragment` 是一个"片段"（内含多个
     // tab），放进没有列定义的 `Grid` 时所有 tab 会被塞进**同一个单元格**而完全
     // 重叠（用户反馈"评论 / 相关视频两个 tab 叠在一起"）。StackPanel 会把片段的
-    // 子元素依次横向排开（`ui/search.rs` 的 tab 条同款写法）。
+    // 子元素依次横向排开（`ui/page/search.rs` 的 tab 条同款写法）。
     let tabs_row: View = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(8.0)
@@ -7814,24 +12593,61 @@ fn related_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
     let Some(detail) = data.detail.as_ref() else {
         return View::empty();
     };
-    let cards = detail.related.iter().map(|item| {
+    // ⚠️ **keyed key 必须唯一且非空，否则整个应用退出** —— 这不是"某张卡片
+    // 显示不出来"那种小事：reactor 在**运行期**发现重复 key 会走它自己的
+    // `app/mod.rs` 兜底 `exit_ui_thread()`，**整个应用直接退出**；声明期
+    // （同一次声明里重复）则拒绝整棵声明并 shutdown 该窗口的 pump。
+    //
+    // 相关视频列表原本直接拿 bvid 当 key，既不校验非空也不去重——B 站返回的
+    // 列表里 bvid 重复或为空并不罕见（评论区那边专门做过 rpid 去重、并把这
+    // 个后果写进了注释，这里漏了）。两道防线：
+    //   ① 数据侧（根治）：过滤空 bvid + 按 bvid 去重，保留首次出现；
+    //   ② key 侧：`stable_hover_key(bvid)` = bvid 本身 —— 唯一性与非空由 ①
+    //      保证；**不掺列表位置**（掺索引会让列表项增删时后段 key 全变，
+    //      控件重建、hover 状态跟着抖，见下方卡片处的注释）。
+    let mut seen: HashSet<String> = HashSet::new();
+    let cards = detail.related.iter().enumerate().filter_map(|(_, item)| {
         // 先把要用的字段取成局部量：闭包会整体捕获 `item`，与同一表达式里
         // 其它元素对 `item` 的字段借用会冲突（先克隆最稳）。
         let bvid = item.bvid.clone();
+        if bvid.is_empty() || !seen.insert(bvid.clone()) {
+            return None;
+        }
         let cover = item.cover.clone();
         let title = item.title.clone();
         let duration_secs = item.duration_secs;
         let view = item.view;
-        (
-            // key 用 bvid：相关视频顺序稳定，reconciler 按 bvid 复用原生控件
-            bvid.clone(),
+        let hovered = card_hovered(self.related_hover.as_deref(), &bvid);
+        Some((
+            // 数据侧去重（见上方注释）已保证 bvid 在本列表内唯一且非空：
+            // key 直接用 bvid（`stable_hover_key`），**不掺列表位置**——掺索引
+            // 会让列表项增删时后段 key 全变（控件重建、hover 状态跟着抖），
+            // 正是仓库记过的"索引漂移 → hover 高亮错位"坑。key 只用于
+            // reconciler 复用原生控件，与业务语义无关。
+            stable_hover_key(&bvid),
             Border::new()
                 .corner_radius(8.0)
                 .padding(Thickness::uniform(8.0))
-                .on_pointer_released({
+                // hover「激活动画」：同 `ui/card.rs` 的唯一实现点
+                //（`CardHover::hover_lift`：上浮 + 轻微放大，未 hover 显式回原位）
+                .hover_lift(hovered)
+                .on_tapped(cx.message(PlayerMsg::SetBvid(bvid.clone())))
+                .on_pointer_entered(cx.callback({
                     let bvid = bvid.clone();
-                    cx.callback(move |_info: PointerEventInfo| PlayerMsg::SetBvid(bvid.clone()))
-                })
+                    // `Fn` 约束：消息载荷里的 bvid 必须在闭包体内 clone
+                    //（按值移入会让闭包退化成 `FnOnce`，编译不过）
+                    move |_info: PointerEventInfo| PlayerMsg::SetRelatedHover {
+                        bvid: bvid.clone(),
+                        hovered: true,
+                    }
+                }))
+                .on_pointer_exited(cx.callback({
+                    let bvid = bvid.clone();
+                    move |_info: PointerEventInfo| PlayerMsg::SetRelatedHover {
+                        bvid: bvid.clone(),
+                        hovered: false,
+                    }
+                }))
                 .content(
                     Grid::new()
                         .columns([GridLength::Pixel(130.0), GridLength::Star(1.0)])
@@ -7855,30 +12671,37 @@ fn related_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                                 .grid_column(1)
                                 .children((
                                     // 标题 STAR 列有界宽：2 行上限省略号截断 + 悬停看全名
-                                    row_title(&title, 13.0, TEXT_PRIMARY, true, None, true),
+                                    row_title(&title, 13.0, kit::text_primary(), true, None, true),
                                     crate::ui::kit::caption(format!(
                                         "{} · {}播放",
                                         fmt_duration(duration_secs),
                                         fmt_count(view)
                                     ))
-                                    .foreground(TEXT_SECONDARY)
+                                    .foreground(kit::text_secondary())
                                     .font_size(11.0),
                                 )),
                         )),
                 ),
-        )
+        ))
     });
 
     Border::new()
         .corner_radius(8.0)
-        .background(CARD_BG)
+        .background(kit::card_bg())
         .padding(Thickness::uniform(12.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
         .content(
-            // 卡片多时内部滚动；Stretch 填满右列剩余高度。内容根包 border：
-            // ScrollViewer 内容无界宽，vstack Stretch 也拿不到有界宽 → 卡片
-            // 文本被右缘裁切（同评论区修复）。
+            // 卡片多时内部滚动；Stretch 填满右列剩余高度。内容根包 border 是为了
+            // 给内容一个**显式宽度**。
+            //
+            // ⚠️ 这条注释此前写作"ScrollViewer 内容无界宽，vstack Stretch 也拿不到
+            // 有界宽 → 卡片文本被右缘裁切"——**该说法已被实测否定**，不要再照抄：
+            // reactor 的 `ScrollViewer` 没有任何测量/排布代码（`winui.toml` 里只有
+            // 2 个属性 + 1 个事件），排布由 WinUI 的 `ScrollContentPresenter` 完成，
+            // 而它的内容列**确是有界的**——`diag_row` 处用真实 WinUI 探针量到值列
+            // 布局宽 330.0 DIP，且同一串文本在 314/300/224 DIP 的列里都正常折行。
+            // 所以这层 border 的正当理由是"给内容定宽"，而不是"内容本来无界"。
             ScrollViewer::new()
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .vertical_alignment(VerticalAlignment::Stretch)
@@ -7930,10 +12753,7 @@ fn collection_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
                 } else {
                     Color { a: 0, r: 0, g: 0, b: 0 }
                 })
-                .on_pointer_released({
-                    let bvid = bvid.clone();
-                    cx.callback(move |_info: PointerEventInfo| PlayerMsg::SetBvid(bvid.clone()))
-                })
+                .on_tapped(cx.message(PlayerMsg::SetBvid(bvid.clone())))
                 .content(
                     Border::new()
                         .padding(Thickness::new(10.0, 8.0, 10.0, 8.0))
@@ -7949,9 +12769,9 @@ fn collection_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
                                     crate::ui::kit::text_block(format!("{}", i + 1))
                                         .font_size(12.0)
                                         .foreground(if is_cur {
-                                            TEXT_PRIMARY
+                                            kit::text_primary()
                                         } else {
-                                            TEXT_SECONDARY
+                                            kit::text_secondary()
                                         })
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .grid_column(0),
@@ -7963,14 +12783,14 @@ fn collection_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
                                         .children((row_title(
                                             &title,
                                             13.0,
-                                            if is_cur { BILI_PINK() } else { TEXT_PRIMARY },
+                                            if is_cur { kit::accent() } else { kit::text_primary() },
                                             false,
                                             None,
                                             false,
                                         ),)),
                                     crate::ui::kit::text_block(fmt_duration(duration_secs))
                                         .font_size(11.0)
-                                        .foreground(TEXT_SECONDARY)
+                                        .foreground(kit::text_secondary())
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .grid_column(2),
                                 )),
@@ -7993,7 +12813,7 @@ fn collection_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
             ))
             .font_size(14.0)
             .font_weight(FontWeight::BOLD)
-            .foreground(TEXT_PRIMARY),
+            .foreground(kit::text_primary()),
         );
     let list: View = Border::new()
         .grid_row(1)
@@ -8063,9 +12883,7 @@ fn playlist_panel(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vie
             } else {
                 Color { a: 0, r: 0, g: 0, b: 0 }
             })
-            .on_pointer_released({
-                cx.callback(move |_info: PointerEventInfo| PlayerMsg::SetPage(cid))
-            })
+            .on_tapped(cx.message(PlayerMsg::SetPage(cid)))
             .content(
                 Border::new().padding(Thickness::uniform(8.0)).content(
                     Grid::new()
@@ -8075,9 +12893,9 @@ fn playlist_panel(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vie
                             crate::ui::kit::text_block(format!("P{}", p.index))
                                 .font_size(12.0)
                                 .foreground(if selected {
-                                    BILI_PINK()
+                                    kit::accent()
                                 } else {
-                                    TEXT_SECONDARY
+                                    kit::text_secondary()
                                 })
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .grid_column(0),
@@ -8094,7 +12912,7 @@ fn playlist_panel(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vie
                                 ),)),
                             crate::ui::kit::text_block(fmt_duration(p.duration_secs))
                                 .font_size(10.0)
-                                .foreground(TEXT_SECONDARY)
+                                .foreground(kit::text_secondary())
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .grid_column(2),
                         )),
@@ -8134,18 +12952,31 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
         g: 0xFF,
         b: 0xFF,
     };
-    let cards = detail.related.iter().take(4).map(|item| {
-        // 先把要用的字段取成局部量（闭包整体捕获 `item` 会与其它字段借用冲突）
-        let bvid = item.bvid.clone();
-        let cover_uri = item.cover.clone();
-        let title = item.title.clone();
-        let view = item.view;
-        let duration = fmt_duration(item.duration_secs);
+    // keyed key 唯一性同 `related_list`（重复 key 会让**整个应用退出**）：
+    // 这里取前 4 条，空 bvid / 重复 bvid 同样要挡住；key = bvid 本身
+    //（`stable_hover_key`，数据侧去重后唯一非空，不掺列表位置）。
+    let mut seen: HashSet<String> = HashSet::new();
+    let cards = detail
+        .related
+        .iter()
+        .take(4)
+        .enumerate()
+        .filter_map(|(_, item)| {
+            // 先把要用的字段取成局部量（闭包整体捕获 `item` 会与其它字段借用冲突）
+            let bvid = item.bvid.clone();
+            if bvid.is_empty() || !seen.insert(bvid.clone()) {
+                return None;
+            }
+            let cover_uri = item.cover.clone();
+            let title = item.title.clone();
+            let view = item.view;
+            let duration = fmt_duration(item.duration_secs);
+            let hovered = card_hovered(self.ended_hover.as_deref(), &bvid);
         // 封面（grid 叠放：图片 + 右下角时长角标）
         // `.decode_width(360)`：只解码 360px，配合 Stretch + 显式高度。
         // 时长角标位置：外层 `Border::padding(6.0)` + 角标 Right/Bottom 对齐
         // 顶出右下角内缩（负 margin 也可行，这里沿用 padding 方案，与
-        // ui/search.rs 时长角标同款）。
+        // ui/page/search.rs 时长角标同款）。
         let cover: View = Grid::new()
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .children((
@@ -8181,8 +13012,9 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
                             ),
                     ),
             ));
-        (
-            bvid.clone(),
+        Some((
+            // 稳定 key（同 related_list：bvid 数据侧去重后唯一非空，不掺索引）
+            stable_hover_key(&bvid),
             Border::new()
                 .corner_radius(8.0)
                 .background(Color {
@@ -8192,10 +13024,23 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
                     b: 0x18,
                 })
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .on_pointer_released({
+                // hover「激活动画」：同 `ui/card.rs` 的唯一实现点
+                .hover_lift(hovered)
+                .on_tapped(cx.message(PlayerMsg::SetBvid(bvid.clone())))
+                .on_pointer_entered(cx.callback({
                     let bvid = bvid.clone();
-                    cx.callback(move |_info: PointerEventInfo| PlayerMsg::SetBvid(bvid.clone()))
-                })
+                    move |_info: PointerEventInfo| PlayerMsg::SetEndedHover {
+                        bvid: bvid.clone(),
+                        hovered: true,
+                    }
+                }))
+                .on_pointer_exited(cx.callback({
+                    let bvid = bvid.clone();
+                    move |_info: PointerEventInfo| PlayerMsg::SetEndedHover {
+                        bvid: bvid.clone(),
+                        hovered: false,
+                    }
+                }))
                 .content(
                     // 内边距直接给 `StackPanel`（`StackPanel::padding` 可用）。
                     StackPanel::new()
@@ -8210,11 +13055,11 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
                                 .foreground(white)
                                 .horizontal_alignment(HorizontalAlignment::Stretch),
                             crate::ui::kit::caption(format!("{}播放", fmt_count(view)))
-                                .foreground(TEXT_SECONDARY)
+                                .foreground(kit::text_secondary())
                                 .font_size(10.0),
                         )),
                 ),
-        )
+        ))
     });
     // 每列最多 2 个 → 2×2 四格；不足时少列
     let cols: Vec<(String, View)> = cards
@@ -8223,8 +13068,11 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
         .enumerate()
         .map(|(i, chunk)| {
             (
-                // key 用该列首张卡的 bvid（列内顺序固定、bvid 稳定）
-                chunk.first().map(|(k, _)| k.clone()).unwrap_or_default(),
+                // **列 key 用列序号，不要用"首张卡的 bvid"**：旧写法
+                // `chunk.first().map(..).unwrap_or_default()` 在 bvid 为空串时
+                // 会产出空 key —— 两列同时为空就是重复 key → 整个应用退出。
+                // 列 key 本来只需要"每列稳定且互不相同"，序号天然满足。
+                format!("col-{i}"),
                 StackPanel::new()
                     .spacing(8.0)
                     .grid_column(i as i32)
@@ -8301,7 +13149,7 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
         crate::ui::kit::text_block(format!("评论 · {}", fmt_count(data.comment_total)))
             .font_size(14.0)
             .font_weight(FontWeight::BOLD)
-            .foreground(TEXT_PRIMARY)
+            .foreground(kit::text_primary())
             .into();
     let title_row = StackPanel::new()
         .orientation(Orientation::Horizontal)
@@ -8370,7 +13218,7 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
             None => "暂无评论".to_string(),
         })
         .font_size(13.0)
-        .foreground(TEXT_SECONDARY)
+        .foreground(kit::text_secondary())
         .into()
     } else {
         StackPanel::new()
@@ -8450,20 +13298,20 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
                 ),
                 // `.into()` 的目标类型由 `children` 的 `IntoViews` 推断不出来
                 //（多个 `View` 候选）→ 显式 `View::from(..)`。
-                View::from(crate::ui::kit::caption("加载中…").foreground(TEXT_SECONDARY)),
+                View::from(crate::ui::kit::caption("加载中…").foreground(kit::text_secondary())),
             ))
             .into()
     } else if !data.comments.is_empty()
         && data.comments.len() as u64 >= data.comment_total
     {
         crate::ui::kit::caption("· 已到底 ·")
-            .foreground(TEXT_SECONDARY)
+            .foreground(kit::text_secondary())
             .into()
     } else if data.comments.len() >= COMMENTS_CAP {
         // 内存上限触发的停止加载（is_end 已置位不再拉取）——明示用户原因，
         // 否则表现为"滚到底没反应"
         crate::ui::kit::caption(format!("· 已加载上限 {} 条 ·", COMMENTS_CAP))
-            .foreground(TEXT_SECONDARY)
+            .foreground(kit::text_secondary())
             .into()
     } else {
         // 手动兜底：滚动自动加载（见上方 observe_scroll_offsets）之外的显式入口
@@ -8482,7 +13330,7 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
     // 滚动到底自动加载见上方 `observe_scroll_offsets`（`list` 已绑 element_ref）。
     Border::new()
         .corner_radius(8.0)
-        .background(CARD_BG)
+        .background(kit::card_bg())
         .padding(Thickness::uniform(12.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
@@ -8550,7 +13398,7 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
                 ))
                 .font_size(14.0)
                 .font_weight(FontWeight::BOLD)
-                .foreground(TEXT_PRIMARY),
+                .foreground(kit::text_primary()),
             ),
             Button::new()
                 .is_enabled(!loading && !is_end)
@@ -8593,12 +13441,12 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
                     crate::ui::kit::text_block(&root.uname)
                         .font_size(13.0)
                         .font_weight(FontWeight::BOLD)
-                        .foreground(TEXT_PRIMARY),
+                        .foreground(kit::text_primary()),
                     crate::ui::kit::text_block(soft_wrap_column(&root.message, 48))
                         .font_size(13.0)
                         .text_wrapping(TextWrapping::Wrap)
                         .is_text_selection_enabled(true)
-                        .foreground(TEXT_PRIMARY),
+                        .foreground(kit::text_primary()),
                     StackPanel::new()
                         .orientation(Orientation::Horizontal)
                         .spacing(10.0)
@@ -8607,9 +13455,9 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
                                 "👍 {}",
                                 fmt_count(root.like.max(0) as u64)
                             ))
-                            .foreground(TEXT_SECONDARY),
+                            .foreground(kit::text_secondary()),
                             crate::ui::kit::caption(fmt_comment_time(root.ctime))
-                                .foreground(TEXT_SECONDARY),
+                                .foreground(kit::text_secondary()),
                             Button::new()
                                 .style(ButtonStyle::Subtle)
                                 .on_click({
@@ -8649,7 +13497,7 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
     let replies_fragment: View = if reply_len == 0 && !loading {
         crate::ui::kit::text_block(if is_end { "暂无回复" } else { "" })
             .font_size(13.0)
-            .foreground(TEXT_SECONDARY)
+            .foreground(kit::text_secondary())
             .into()
     } else {
         StackPanel::new()
@@ -8673,12 +13521,12 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
                         .width(12.0)
                         .height(12.0),
                 ),
-                View::from(crate::ui::kit::caption("加载中…").foreground(TEXT_SECONDARY)),
+                View::from(crate::ui::kit::caption("加载中…").foreground(kit::text_secondary())),
             ))
             .into()
     } else if is_end && reply_len > 0 {
         crate::ui::kit::caption("· 已到底 ·")
-            .foreground(TEXT_SECONDARY)
+            .foreground(kit::text_secondary())
             .into()
     } else {
         View::empty()
@@ -8730,7 +13578,7 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
             .content(inner_shell),));
     Border::new()
         .corner_radius(8.0)
-        .background(CARD_BG)
+        .background(kit::card_bg())
         .padding(Thickness::uniform(12.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
@@ -8756,22 +13604,21 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     let like_n = c.like.max(0) as u64;
     let ctime = c.ctime;
     let reply_count = c.reply_count;
-    let reply_input_value = {
-        let guard = self.reply_input.lock().unwrap();
-        guard.clone()
-    };
     // 楼中楼下钻入口：只有存在回复才显示（"查看 N 条回复"）。无回复时
     // 只保留右侧"回复"按钮——避免两个"回复"按钮并列混淆（用户反馈）。
     // ⚠️ 旧 `.with_key(rpid)` 已删除 → 新版 key 由列表渲染侧 `keyed_children` /
-    //    `KeyedView` 提供（`comment_section` 里已按 rpid 挂 key，reconciler 据此
-    //    复用 native 控件：不变化的卡片跳过 diff 与 remount，避免整片重解码头像
-    //    + 重新挂事件，首页 feed_card 同款）。
+    //    `KeyedView` 提供（`comment_section` 里已按 rpid 挂 key，reconciler 据此把
+    //    同一 rpid 的节点复用成同一个 native 控件：**不被 remount**，头像位图与事件
+    //    订阅都接着用，不重解码、不重挂。首页 feed_card 同款）。
+    //    口径注意：复用的是"节点 ↔ 控件"的绑定，**不是"跳过 diff"** —— reactor 里
+    //    没有 `can_skip_update` / "未变化子树跳过 reconcile" 这类机制，组件收到消息
+    //    一律重跑 `view()` 并全量 reconcile。
     let thread_btn: View = if reply_count > 0 {
         Button::new()
             .style(ButtonStyle::Subtle)
             .on_click({
                 let item = c.clone();
-                cx.callback(move |_| PlayerMsg::OpenThread(item.clone()))
+                cx.callback(move |_| PlayerMsg::OpenThread(Box::new(item.clone())))
             })
             .content(format!("💬 查看 {} 条回复", fmt_count(reply_count.max(0) as u64)))
     } else {
@@ -8784,7 +13631,12 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
         .map(|(r, p, _)| *r == rpid && *p == 0)
         .unwrap_or(false);
     let reply_box: View = if reply_is_open {
-        reply_input_box(cx, format!("回复 @{uname}"), reply_input_value.clone())
+        // **只在真正展开的那一条里取草稿**：旧写法在函数开头无条件 clone 一次
+        // 全局 `reply_input`，而主评论列表上限 300 条、播放中每 500ms 必然重渲染
+        // 一次 —— 用户每次敲键触发的重渲染都要做 300 次 String clone（全是白费，
+        // 因为最多只有一条回复框是打开的）。
+        let text = self.reply_input.lock().unwrap().clone();
+        reply_input_box(cx, format!("回复 @{uname}"), text)
     } else {
         View::empty()
     };
@@ -8822,7 +13674,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
                     crate::ui::kit::text_block(&uname)
                         .font_size(13.0)
                         .font_weight(FontWeight::BOLD)
-                        .foreground(TEXT_PRIMARY),
+                        .foreground(kit::text_primary()),
                     // soft_wrap_column：按右列文本域实际宽度提前换行。列宽节奏：
                     // 440 − padding 24 − 头像 32 − 间距 6 − **滚动条 12+边距 8** ≈ 358px
                     // ≈ 55 ASCII 列（13px 字）。按 48 折行保证行终点落在滚动条内侧。
@@ -8831,16 +13683,16 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
                         .font_size(13.0)
                         .text_wrapping(TextWrapping::Wrap)
                         .is_text_selection_enabled(true)
-                        .foreground(TEXT_PRIMARY),
+                        .foreground(kit::text_primary()),
                     // 元信息行：👍 + 时间（只两个小部件，绝无溢出）
                     StackPanel::new()
                         .orientation(Orientation::Horizontal)
                         .spacing(10.0)
                         .children((
                             crate::ui::kit::caption(format!("👍 {}", fmt_count(like_n)))
-                                .foreground(TEXT_SECONDARY),
+                                .foreground(kit::text_secondary()),
                             crate::ui::kit::caption(fmt_comment_time(ctime))
-                                .foreground(TEXT_SECONDARY),
+                                .foreground(kit::text_secondary()),
                         )),
                     // 操作行（第二行）：回复 / 查看回复——**单独一行**。按钮与时间
                     // 挤一行时总宽 > 右列内容宽（WinUI Button 最小宽），整体溢出被
@@ -8886,17 +13738,15 @@ fn comment_reply_item(
     let message = r.message.clone();
     let like_n = r.like.max(0) as u64;
     let ctime = r.ctime;
-    let reply_input_value = {
-        let guard = self.reply_input.lock().unwrap();
-        guard.clone()
-    };
     let reply_is_open = self
         .reply_target
         .as_ref()
         .map(|(rt, p, _)| *rt == root && *p == rpid)
         .unwrap_or(false);
     let reply_box: View = if reply_is_open {
-        reply_input_box(cx, format!("回复 @{uname}"), reply_input_value.clone())
+        // 同上：只在展开的那一条里取草稿（楼中楼列表同样整表重渲染）
+        let text = self.reply_input.lock().unwrap().clone();
+        reply_input_box(cx, format!("回复 @{uname}"), text)
     } else {
         View::empty()
     };
@@ -8933,20 +13783,20 @@ fn comment_reply_item(
                             crate::ui::kit::text_block(&uname)
                                 .font_size(12.0)
                                 .font_weight(FontWeight::BOLD)
-                                .foreground(TEXT_PRIMARY),
+                                .foreground(kit::text_primary()),
                             crate::ui::kit::text_block(soft_wrap_column(&message, 48))
                                 .font_size(12.5)
                                 .text_wrapping(TextWrapping::Wrap)
                                 .is_text_selection_enabled(true)
-                                .foreground(TEXT_PRIMARY),
+                                .foreground(kit::text_primary()),
                             StackPanel::new()
                                 .orientation(Orientation::Horizontal)
                                 .spacing(8.0)
                                 .children((
                                     crate::ui::kit::caption(format!("👍 {}", fmt_count(like_n)))
-                                        .foreground(TEXT_SECONDARY),
+                                        .foreground(kit::text_secondary()),
                                     crate::ui::kit::caption(fmt_comment_time(ctime))
-                                        .foreground(TEXT_SECONDARY),
+                                        .foreground(kit::text_secondary()),
                                     Button::new()
                                         .style(ButtonStyle::Subtle)
                                         .on_click({
@@ -9041,7 +13891,7 @@ fn positioned(
     cell.children((content,)).into()
 }
 //
-// 说明（回执同步）：合并时请确认这些名字在 `src/player_window.rs` 里**没有**
+// 说明（回执同步）：合并时请确认这些名字在 `src/window/player.rs` 里**没有**
 // 重复定义（移入时实测该文件的自由函数区里 soft_wrap_column / sort_chip /
 // fmt_comment_time / fmt_pubdate / civil_from_days / est_btn_w / err_summary
 // 都**不存在**，所以本文件把它们一并移植进来）：
@@ -9049,9 +13899,9 @@ fn positioned(
 //   `sort_chip` / `fmt_comment_time` / `fmt_pubdate` / `civil_from_days` /
 //   `est_btn_w` / `err_summary`。
 // - 已存在、直接用：`fmt_count` / `fmt_duration` / `fmt_duration_ms`（model）、
-//   `COMMENTS_CAP` / `DESC_AREA_HEIGHT` / `INFO_AREA_H` / `POPUP_BG` / `CARD_BG` /
-//   `TEXT_PRIMARY` / `TEXT_SECONDARY` / `BILI_PINK`。
-// - `diag_row` / `diagnostic_panel` 由他人负责（已在 player_window.rs 里），
+//   `COMMENTS_CAP` / `DESC_AREA_HEIGHT` / `INFO_AREA_H` / `kit::panel_bg()` / `kit::card_bg()` /
+//   `kit::text_primary()` / `kit::text_secondary()` / `kit::accent()`。
+// - `diag_row` / `diagnostic_panel` 由他人负责（已在 `src/window/player.rs` 里），
 //   本文件不定义、不调用。
 
 /// 列表行标题：**单行省略号截断 + 悬停 Tooltip 显示全名**（移开即消失，
@@ -9086,7 +13936,9 @@ fn row_title(
     if wrap {
         tb = tb.text_wrapping(TextWrapping::Wrap);
     }
-    tb.tooltip(text)
+    // 新版 `.tooltip()` 返回 `AttachedView<TextBlock>`（`TooltipExt`），函数要返回
+    // `View` → `.into()` 解回（`From<AttachedView<T>> for View`）。
+    tb.tooltip(text).into()
 }
 
 /// 账号操作按钮文字：按请求状态 + 当前请求动作给出反馈。
@@ -9142,7 +13994,7 @@ fn soft_wrap_column(text: &str, col_width: usize) -> String {
 fn sort_chip(cx: &mut ViewContext<PlayerWindow>, label: &str, selected: bool, idx: u32) -> View {
     Border::new()
         .background(if selected {
-            BILI_PINK()
+            kit::accent()
         } else {
             Color {
                 a: 40,
@@ -9165,7 +14017,7 @@ fn sort_chip(cx: &mut ViewContext<PlayerWindow>, label: &str, selected: bool, id
                         b: 0xFF,
                     }
                 } else {
-                    TEXT_SECONDARY
+                    kit::text_secondary()
                 }),
         )
 }
@@ -9229,9 +14081,13 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 /// 估算按钮渲染宽度（DIP）：13px 字体 + Button 默认 padding。
-/// 浮窗要锚定在收藏/分享按钮上方，但按钮文案随计数/状态变化（如
-/// "⭐ 789" ↔ "★ 已收藏 123"），无法拿到精确坐标，用字符宽度估算水平
-/// 位置（误差 ~10px，浮窗 240 宽足以覆盖按钮区域）。
+///
+/// **现在只服务收藏面板**：分享面板已改用原生 `Flyout`（位置由框架按真实控件
+/// 几何计算，不需要估算）。收藏面板仍需要一个水平锚点，而按钮文案随计数/状态
+/// 变化（"⭐ 789" ↔ "★ 已收藏 123"），宿主又拿不到元素级几何（reactor 除
+/// `Slider` 外没有尺寸观测，见 `docs/research/reactor-capability-audit.md` §3/§4），
+/// 只能用字符宽度估算（误差 ~10px，面板 240 宽足以覆盖按钮区域）。
+/// 等库侧补上元素位置观测后，这几处估算可以整体删掉。
 fn est_btn_w(s: &str) -> f64 {
     const PAD: f64 = 26.0; // 默认 Button 水平 padding 合计
     let mut w = PAD;
@@ -9261,5 +14117,884 @@ fn err_summary(e: &str) -> String {
     } else {
         let head: String = trimmed.chars().take(88).collect();
         format!("失败: {head}")
+    }
+}
+
+/// 「最近换源原因」诊断行的单测。
+///
+/// 这行存在的理由就是用户发的那张截图：「本轮换源 14 次」旁边什么原因都没有。
+/// 两种状态都必须正确：**有原因** → 原样透传内核字符串（不改写成第二套说法）；
+/// **没换过**（内核约定空串）→ 整行不渲染，不用"未知/0"占位。
+#[cfg(test)]
+mod switch_reason_tests {
+    use super::*;
+
+    #[test]
+    fn reason_is_passed_through_verbatim() {
+        let kernel = "a.bilivideo.com → b.bilivideo.com：starving(前向0.8s<2.0s 持续3.2s)";
+        assert_eq!(
+            switch_reason_text(kernel).as_deref(),
+            Some(kernel),
+            "必须原样展示内核给的原因（宿主不拼第二套说法）"
+        );
+        // 用户会看到的那一行（人工核对文案用：
+        // `cargo test --bin bili-rs switch_reason -- --nocapture`）
+        println!(
+            "{SWITCH_REASON_LABEL}    {}",
+            switch_reason_text(kernel).unwrap_or_default()
+        );
+        // 首尾空白（内核理论上不会给，但配置/日志拼接过就可能）清掉，中间不动
+        assert_eq!(
+            switch_reason_text("  a → b：stalled  ").as_deref(),
+            Some("a → b：stalled")
+        );
+    }
+
+    #[test]
+    fn no_reason_renders_no_row() {
+        // 内核："空串 = 本轮还没换过" → 不渲染（「本轮换源 0 次」已说明这件事）
+        assert_eq!(switch_reason_text(""), None);
+        assert_eq!(switch_reason_text("   "), None);
+        assert_eq!(switch_reason_text("\r\n\t"), None);
+        // 标签本身也钉住：单测要能断言"用户看到的就是这一行"
+        assert_eq!(SWITCH_REASON_LABEL, "最近换源原因");
+        println!("（未换源时该节只有「本轮换源    0 次」，不出现「{SWITCH_REASON_LABEL}」行）");
+    }
+}
+
+/// 「缓冲中」转圈判据的单测。
+///
+/// 覆盖用户 2026-09-14 反馈的两个方向：源侧等待**一闪即过**（读失败 → 300ms 后
+/// 重试成功，画面一直在推进）必须**不**显示转圈；位置**持续冻结**（真的卡住）
+/// 必须显示——不能为了消掉闪烁把"真的缓冲"一起屏蔽掉。
+#[cfg(test)]
+mod ui_busy_percent_tests {
+    use super::*;
+
+    /// **锚定真机证据**：`[perf][CLIENT][1s]` 里被投诉的那一秒是
+    /// `n=61 avg=15.52ms`，对应 UI 线程一秒内被 tick 吃掉
+    /// `61 × 15.52 = 946.7ms` → **94.7%**。
+    ///
+    /// 这条断言把"跟手度"这个词钉死在一个可复算的数字上：以后任何人改了这个
+    /// 公式（例如误把除 1000 写成别的），测试立刻失败，而不是等到用户再体感
+    /// 一轮才发现诊断面板上的百分比是假的。
+    #[test]
+    fn matches_recorded_field_sample() {
+        let pct = ui_busy_percent(61, 15.52);
+        assert!(
+            (pct - 94.672).abs() < 0.01,
+            "n=61 avg=15.52ms 必须算成 94.67%，实际 {pct}"
+        );
+    }
+
+    /// 修复的**目标形态**：视频 25fps 时，若每帧栅栏回到亚毫秒级，
+    /// 60fps 满频下每拍约 1.5ms → UI 占用约 9%，远低于 25% 的"跟手"线。
+    ///
+    /// 这条断言固定了"修好了长什么样"，避免把"改善"误当"修好"。
+    #[test]
+    fn healthy_after_fence_fix() {
+        // 修复后设想：60 拍/秒，每拍 1.5ms（含栅栏 <1ms）。
+        let pct = ui_busy_percent(60, 1.5);
+        assert!((pct - 9.0).abs() < 1e-9);
+        assert!(pct < 25.0, "修复后应 comfortably 落在跟手区间");
+
+        // 120Hz 屏满频：120 拍 × 1.5ms = 180ms/s = 18%，一帧预算 8.33ms 仍有余量。
+        let pct_120 = ui_busy_percent(120, 1.5);
+        assert!(pct_120 < 25.0);
+    }
+
+    /// 回归指纹：修复前那种"每拍撞 15.625ms 时钟粒度"的形态必须被判为饱和。
+    #[test]
+    fn poll_style_fence_shows_as_saturated() {
+        // 60 拍全慢：几乎整秒被吃掉。
+        assert!(ui_busy_percent(60, 15.5) > 90.0);
+        // 30fps 素材 + 每帧一次 15.5ms 栅栏：30 × 15.5 = 465ms → 46.5%，
+        // 已经越过"能感觉到滞后"的线。
+        assert!(ui_busy_percent(30, 15.5) > 25.0);
+    }
+
+    /// 空闲/暂停时 `take_ticks()` 可能给出 0 拍，不得除零、不得报负数。
+    #[test]
+    fn idle_sample_is_zero() {
+        assert_eq!(ui_busy_percent(0, 0.0), 0.0);
+        assert_eq!(ui_busy_percent(0, 15.0), 0.0);
+    }
+
+    /// 松手判据必须落在"有界延迟"区间里。
+    ///
+    /// 这条守卫的是**松手 seek 延迟**：旧实现写死 `value_age > 600` 且只靠
+    /// 500ms 轮询链判定，松手到真正下发 seek 的等待 = `600ms + 0~500ms 相位`
+    /// （真机实测 16 次，均值 880ms，最坏 1073ms）。现在改为短定时器 +
+    /// 同一个常量，任何一边失效都会让实测延迟重新变长。
+    #[test]
+    fn drag_release_latency_is_bounded() {
+        assert!(
+            DRAG_RELEASE_IDLE_MS < 300,
+            "超过 300ms 就回到'松手后能明显感到停顿'的区间（旧值是 600）"
+        );
+        assert!(
+            DRAG_RELEASE_IDLE_MS >= 120,
+            "过小会把 Slider 值流里的重复/回摆（实测 [drag] 间隔 p90=45ms）误判成松手"
+        );
+    }
+}
+
+#[cfg(test)]
+mod buffering_spinner_tests {
+    use super::*;
+
+    /// 按 `poll_tick` policy 段的规则，把一串「本 tick 位置是否推进」采样折成
+    /// `stall_ticks` 的取值：推进即清零，未推进累加。
+    fn fold_frozen(moves: &[bool]) -> u32 {
+        moves
+            .iter()
+            .fold(0u32, |frozen, moved| if *moved { 0 } else { frozen + 1 })
+    }
+
+    #[test]
+    fn transient_wait_blip_keeps_spinner_hidden() {
+        // `transient_wait` 一闪即过时位置一直在推进 → 冻结计数恒 0 → 不显示转圈。
+        let moves = [true, true, true, true, true, true];
+        assert_eq!(fold_frozen(&moves), 0);
+        assert!(!buffering_spinner_visible(true, fold_frozen(&moves)));
+    }
+
+    #[test]
+    fn single_frozen_tick_stays_below_threshold() {
+        // 只冻结 1 个 tick（≈500ms，低于 BUFFERING_FROZEN_TICKS）就恢复 → 不显示；
+        // 阈值下沿必须仍然沉默，否则用户看到的还是"时不时闪一下"。
+        assert_eq!(fold_frozen(&[true, false, true]), 0); // 恢复推进 → 清零
+        assert_eq!(fold_frozen(&[true, false]), 1); // 冻结 1 tick
+        assert!(!buffering_spinner_visible(true, 1));
+        assert!(!buffering_spinner_visible(true, BUFFERING_FROZEN_TICKS - 1));
+    }
+
+    #[test]
+    fn sustained_stall_shows_spinner() {
+        // 位置持续不推进（真的卡住）→ 达到阈值 → 显示，并且一直显示到恢复推进。
+        let moves = [true, false, false, false];
+        let frozen = fold_frozen(&moves);
+        assert_eq!(frozen, 3);
+        assert!(buffering_spinner_visible(true, frozen));
+        assert!(buffering_spinner_visible(true, u32::MAX));
+    }
+
+    #[test]
+    fn paused_or_unstarted_never_shows_spinner() {
+        // 暂停 / 未开播时位置本来就不推进，但不能转圈（恢复推进由上面判据管）。
+        assert!(!buffering_spinner_visible(false, 0));
+        assert!(!buffering_spinner_visible(false, u32::MAX));
+    }
+}
+
+/// `auto_qn`（自动画质模式）**来源隔离**的单测。
+///
+/// 固化的是这个缺陷：policy 的自动降档与"用户手动选档"共用一条写 `auto_qn`
+/// 的路径，而那条路径无条件 `set(false)` → **自动降一次档就把自动模式关掉**，
+/// `policy::decide` 第 3/4 步的 `auto_quality` 门禁自此全部失效，ABR 静默停摆
+/// （用户可见：自动降过一次画质后就再也不自动了，网络恢复也不升回去）。
+///
+/// 判据本体是纯函数 [`auto_qn_after_request`]（唯一的写入决策点），这里把它与
+/// `policy::decide` 串起来断言端到端语义。
+#[cfg(test)]
+mod auto_qn_tests {
+    use super::*;
+    use crate::playback::policy;
+
+    /// 基准快照：1080P（3.0M + 0.256M 音频）、供给≈需求、缓冲 5s、窗口未满。
+    /// 与 `policy::tests::base()` 同口径；policy 的快照字段变动时这里会一起
+    /// 编译失败（强制同步），不要改成 `..Default::default()` 之类的宽松写法。
+    fn snap() -> policy::Snapshot {
+        let demand = policy::qn_demand_bps(80) + policy::AUDIO_DEMAND_BPS;
+        let side = |window_bytes: u64, est_bps: f64| policy::StreamSide {
+            window_bytes,
+            est_bps,
+            stalled_sec: 0.5,
+            in_flight: 1,
+            // 基准 = 「还在下载中」（见 policy 测试里同名字段的注释）。
+            whole_file_cached: false,
+        };
+        policy::Snapshot {
+            playing: true,
+            seek_locked: false,
+            diag_trusted: true,
+            auto_quality: true,
+            notice_active: false,
+            since_open_sec: 30.0,
+            candidate_count: 3,
+            supply_bps: demand,
+            link_estimate_bps: None,
+            adaptive_supply_bps: None,
+            adaptive_host: String::new(),
+            active_host: String::new(),
+            adaptive_latency_ms: None,
+            demand_bps: demand,
+            measured_video_demand_bps: None,
+            current_qn: 80,
+            max_qn: 116,
+            qualities: vec![
+                (116, "1080P60".into()),
+                (80, "1080P".into()),
+                (64, "720P".into()),
+                (32, "480P".into()),
+                (16, "360P".into()),
+            ],
+            video: side(2_000_000, 350.0 * 1024.0),
+            video_ahead_bytes: Some(2_000_000),
+            video_read_ahead_bytes: 32 * 1024 * 1024,
+            audio: side(1_500_000, 32.0 * 1024.0),
+            frozen_ticks: 0,
+            starving_ticks: 0,
+            healthy_ticks: 0,
+            recovered_ticks: 0,
+            since_switch_ms: u64::MAX,
+            since_downshift_ms: u64::MAX,
+            since_upshift_ms: u64::MAX,
+            since_reopen_ms: u64::MAX,
+        }
+    }
+
+    /// 弱网快照：供给 100KB/s、视频缓冲 0.27s → `policy` 必判降档。
+    fn weak_snapshot() -> policy::Snapshot {
+        let mut s = snap();
+        s.supply_bps = 100.0 * 1024.0;
+        s.video.window_bytes = 100_000;
+        s.starving_ticks = policy::STARVE_TICKS;
+        s
+    }
+
+    /// **核心断言**：policy 的来源一律不改 `auto_qn`（`None` = 保持原值）；
+    /// 只有用户的显式选择才改写它。
+    #[test]
+    fn policy_action_never_touches_auto_mode() {
+        assert_eq!(
+            auto_qn_after_request(64, QnSource::Policy),
+            None,
+            "policy 自动降档不得改动自动模式"
+        );
+        assert_eq!(
+            auto_qn_after_request(116, QnSource::Policy),
+            None,
+            "policy 自动升档同样不得改动"
+        );
+        assert_eq!(
+            auto_qn_after_request(64, QnSource::Manual),
+            Some(false),
+            "用户手动选具体档位 = 用户定规：关自动"
+        );
+        assert_eq!(
+            auto_qn_after_request(AUTO_QN, QnSource::Manual),
+            Some(true),
+            "用户点「自动」→ 进自动模式"
+        );
+    }
+
+    /// **核心断言（端到端）**：policy 自动降档之后 `auto_qn` 仍为 true，且网络
+    /// 恢复后**仍能继续自动升档**（修复前：降档把 `auto_qn` 置 false → 永不升档）。
+    #[test]
+    fn after_policy_downshift_abr_still_upshifts() {
+        // ① 宿主当前处于自动模式（来自设置页/菜单，与 policy 无关）
+        let mut auto_qn = true;
+        // ② 弱网 → policy 产出降档 → 按 Policy 来源应用（不得改动 auto_qn）
+        let weak = weak_snapshot();
+        match policy::decide(&weak) {
+            policy::Action::Downshift { .. } => {}
+            other => panic!("弱网应产出降档，got {other:?}"),
+        }
+        if let Some(next) = auto_qn_after_request(64, QnSource::Policy) {
+            auto_qn = next;
+        }
+        assert!(auto_qn, "policy 自动降档后必须仍在自动模式（否则 ABR 静默停摆）");
+        // ③ 网络恢复：用同一份 auto_qn → 升档必须**仍然发生**
+        let mut healthy = snap();
+        healthy.auto_quality = auto_qn;
+        healthy.supply_bps = 20.0 * 1_000_000.0;
+        healthy.video.window_bytes = 8 * 1024 * 1024;
+        healthy.healthy_ticks = policy::HEALTHY_TICKS;
+        healthy.since_downshift_ms = 150_000;
+        match policy::decide(&healthy) {
+            policy::Action::Upshift { to_qn } => assert_eq!(to_qn, 116),
+            other => panic!("自动模式仍在 → 后续升档必须发生，got {other:?}"),
+        }
+        // 对照组：这行就是修复前的行为——自动模式一被关掉，升档立刻消失。
+        healthy.auto_quality = false;
+        assert_eq!(
+            policy::decide(&healthy),
+            policy::Action::Hold,
+            "自动模式被关 = policy 从此不再动作（这正是要修的缺陷）"
+        );
+    }
+
+    /// 回归：用户手动选具体档位 → `auto_qn` 变 false，且 policy **不再自动改**。
+    #[test]
+    fn manual_pick_disables_auto_and_policy_stops_adjusting() {
+        let mut auto_qn = true;
+        if let Some(next) = auto_qn_after_request(64, QnSource::Manual) {
+            auto_qn = next;
+        }
+        assert!(!auto_qn, "用户手动选档必须关掉自动模式（用户定规，不容许被自动改回）");
+        // 手动档位下：网络再好也不升
+        let mut fast = snap();
+        fast.auto_quality = auto_qn;
+        fast.supply_bps = 20.0 * 1_000_000.0;
+        fast.video.window_bytes = 8 * 1024 * 1024;
+        fast.healthy_ticks = policy::HEALTHY_TICKS;
+        fast.since_downshift_ms = 150_000;
+        assert_eq!(policy::decide(&fast), policy::Action::Hold, "手动档位下不得自动升档");
+        // 网络再差也不降（提示仍可显示，那是另一条判据）
+        let mut weak = weak_snapshot();
+        weak.auto_quality = auto_qn;
+        assert!(
+            !matches!(policy::decide(&weak), policy::Action::Downshift { .. }),
+            "手动档位下不得自动降档"
+        );
+    }
+
+    /// 用户点「自动」→ 重新接管；此后 policy 的动作也不再把它关掉（来源隔离）。
+    #[test]
+    fn manual_auto_selection_reenables_and_policy_resumes() {
+        assert_eq!(auto_qn_after_request(AUTO_QN, QnSource::Manual), Some(true));
+        // 接管后立刻能动作：弱网 → 降档
+        let weak = weak_snapshot();
+        assert!(matches!(
+            policy::decide(&weak),
+            policy::Action::Downshift { .. }
+        ));
+        // 且这次降档（来源 = policy）不会再把自动模式关掉
+        assert_eq!(auto_qn_after_request(32, QnSource::Policy), None);
+    }
+}
+
+/// 诊断浮窗**尺寸与列宽**的单测。
+///
+/// 这一组测试把"面板不小到溢出、也不小到放不下数值表"从"看截图的感觉"变成可复算的
+/// 断言：任何一处常量被改坏（面板下限、滚动条沟槽、数值列宽……）都会立刻失败。
+#[cfg(test)]
+mod diag_panel_layout_tests {
+    use super::*;
+
+    /// 改前的固定尺寸（420 宽 / 滚动区 380）：作为"默认必须更大"的比较基线。
+    const OLD_WIDTH: f64 = 420.0;
+    const OLD_SCROLL_H: f64 = 380.0;
+
+    #[test]
+    fn panel_grows_with_the_video_area_and_stays_inside_it() {
+        // 典型 720p 窗口：比旧版宽 70%，滚动区更高
+        let (w, h) = diag_panel_size(1280.0, 720.0);
+        assert!(w > OLD_WIDTH * 1.3, "面板默认必须明显更宽（{w} vs {OLD_WIDTH}）");
+        assert!(diag_scroll_height(h) > OLD_SCROLL_H, "滚动区默认必须更高");
+        // 宽高都是单调的：窗口变大不会让面板变小
+        let (w2, h2) = diag_panel_size(1600.0, 900.0);
+        assert!(w2 >= w && h2 >= h);
+        assert_eq!((w2, h2), (DIAG_PANEL_MAX_W, 648.0), "宽会先触上限 880");
+        // 首帧（还没测出尺寸）取的下限：仍然比旧版宽
+        let (w0, h0) = diag_panel_size(0.0, 0.0);
+        assert_eq!((w0, h0), (DIAG_PANEL_MIN_W, DIAG_PANEL_MIN_H));
+        assert!(w0 > OLD_WIDTH);
+        // 一排视频区尺寸：面板永远比视频区小 2×间距 → 小窗口不溢出
+        for (area_w, area_h) in [
+            (320.0, 240.0),
+            (700.0, 400.0),
+            (960.0, 540.0),
+            (1280.0, 720.0),
+            (2560.0, 1440.0),
+        ] {
+            let (w, h) = diag_panel_size(area_w, area_h);
+            assert!(
+                w <= area_w - 2.0 * DIAG_PANEL_MARGIN + 1e-9,
+                "{area_w} 宽的视频区里放下 {w} 宽的面板"
+            );
+            // 高度方向的"不溢出"只在视频区放得下最小可用面板时才有意义：
+            // 低于 外壳 92 + 滚动区下限 180 + 2×间距 = 304 DIP 时，面板已经到最小体量。
+            if area_h >= DIAG_PANEL_CHROME_H + DIAG_SCROLL_MIN_H + 2.0 * DIAG_PANEL_MARGIN {
+                assert!(
+                    diag_scroll_height(h) + DIAG_PANEL_CHROME_H
+                        <= area_h - 2.0 * DIAG_PANEL_MARGIN + 1e-9,
+                    "{area_h} 高的视频区里放下 {h} 高的面板"
+                );
+            }
+            assert!(diag_scroll_height(h) >= DIAG_SCROLL_MIN_H);
+        }
+    }
+
+    #[test]
+    fn content_width_reserves_the_overlay_scrollbar_gutter() {
+        // 恒等式：内容列宽 + 滚动条沟槽 + 左右内边距 == 面板宽
+        for panel_w in [DIAG_PANEL_MIN_W, 717.0, DIAG_PANEL_MAX_W] {
+            assert!(
+                (diag_content_width(panel_w) + DIAG_SCROLLBAR_GUTTER + 2.0 * DIAG_PANEL_PAD
+                    - panel_w)
+                    .abs()
+                    < 1e-9,
+                "沟槽必须真的从内容宽度里扣掉（面板 {panel_w}）"
+            );
+        }
+        // 沟槽为 0 就等于"文本可以排到覆盖式滚动条底下"——真机截图里被切的 `ms`
+        // 就是这么来的，所以这里连"常量本身"一起钉住。
+        assert!(DIAG_SCROLLBAR_GUTTER >= 12.0, "覆盖式滚动条展开约 12~16 DIP");
+    }
+
+    #[test]
+    fn widest_metric_row_fits_the_narrowest_panel() {
+        // `tick 分解`：标签列 + 间距 + 5 个数值列 + 4 个列间距
+        let widest_row = DIAG_LABEL_W + DIAG_LABEL_GAP + 5.0 * DIAG_NUM_W + 4.0 * DIAG_NUM_GAP;
+        let narrowest_content = diag_content_width(DIAG_PANEL_MIN_W);
+        assert!(
+            widest_row < narrowest_content,
+            "最宽的数值表（{widest_row}）必须放得进最窄面板的内容列（{narrowest_content}）"
+        );
+        // 留出的余量至少 8%（不是"刚好卡住"——刚好卡住正是旧面板被切的成因）
+        assert!(
+            widest_row <= narrowest_content * 0.92,
+            "余量不足：{widest_row} vs {narrowest_content}"
+        );
+        // 值列（标签之外的可用宽）也不会比数值表窄
+        let value_column = narrowest_content - DIAG_LABEL_W - DIAG_LABEL_GAP;
+        assert!(value_column >= widest_row - DIAG_LABEL_W - DIAG_LABEL_GAP);
+    }
+
+    #[test]
+    fn scroll_height_has_a_floor_and_tracks_the_panel() {
+        assert_eq!(diag_scroll_height(DIAG_PANEL_MIN_H), 328.0);
+        assert_eq!(diag_scroll_height(200.0), DIAG_SCROLL_MIN_H, "再矮也留底");
+        assert!(diag_scroll_height(980.0) > diag_scroll_height(420.0));
+    }
+}
+
+/// 诊断面板**数值格文本**的单测（present 分布 / 面板·合成 / 叠加上传 三行）。
+///
+/// 这一组钉住的是两条"看起来像正常数字"的边界：
+/// * `present_calls == 0` —— 均值/最大**必须**是 `—`，不能是 `0.00`（`0.00` 会被
+///   读成"present 很快"，与"没有采样"是完全相反的两件事）；
+/// * `frame_stats_available == false` —— 三格**必须**是 `(不可用)`，不能是数字
+///   （内核对这三项保持上次读数，当真值看会误导）。
+///
+/// 另外把"文本放得进 52 DIP 的数值列"变成可复算的断言：超宽会被裁掉，而**裁掉
+/// 之后它仍然看着像一个真数字**——这是面板上唯一无法靠肉眼发现的错误形态。
+#[cfg(test)]
+mod diag_metric_text_tests {
+    use super::*;
+
+    /// 数值列放得下的字符数（保守取 6：`DIAG_NUM_W` = 52 DIP，Consolas 13 的
+    /// 单字符步进按注释约 7.9 DIP）。
+    const FIT_CHARS: usize = 6;
+
+    #[test]
+    fn present_readings_need_samples_before_they_show_a_number() {
+        // 没有采样：不给数字（`0.00` 会被读成"很快"）
+        assert_eq!(present_mean_ms_text(0, Duration::ZERO), DIAG_NO_SAMPLE);
+        assert_eq!(present_max_ms_text(0, Duration::ZERO), DIAG_NO_SAMPLE);
+        assert_ne!(present_mean_ms_text(0, Duration::ZERO), "0.00");
+        assert_ne!(present_max_ms_text(0, Duration::ZERO), "0.00");
+        // 有采样：均值 = 累计耗时 ÷ 累计次数（2ms / 4 次 = 0.50ms）
+        assert_eq!(
+            present_mean_ms_text(4, Duration::from_micros(2_000)),
+            "0.50"
+        );
+        assert_eq!(
+            present_max_ms_text(4, Duration::from_micros(14_550)),
+            "14.55"
+        );
+    }
+
+    #[test]
+    fn present_distribution_row_shows_all_five_fields() {
+        // calls == 0：均值/最大是占位，三个计数是真 0（确实是"0 次"，不是无采样）
+        let zero = TickBreakdown::default();
+        let cells = present_dist_cells(&zero);
+        assert_eq!(cells.len(), 5, "均值/最大/>1ms/>8ms/总次数 一项不少");
+        assert_eq!(cells[0].0, DIAG_NO_SAMPLE);
+        assert_eq!(cells[1].0, DIAG_NO_SAMPLE);
+        assert_eq!(cells[2].0, "0");
+        assert_eq!(cells[3].0, "0");
+        assert_eq!(cells[4].0, "0", "总次数就是均值的分母");
+        assert_eq!(cells[4].1, "总次数");
+
+        // 真机 498 秒的量级：均值 0.41 / 最大 14.55 / 117 次超 1ms / 3 次超 8ms
+        let bd = TickBreakdown {
+            present_calls: 498,
+            present_total: Duration::from_micros(204_180), // 498 × 0.410ms
+            present_max: Duration::from_micros(14_550),
+            present_over_1ms: 117,
+            present_over_8ms: 3,
+            ..Default::default()
+        };
+        let cells = present_dist_cells(&bd);
+        assert_eq!(cells[0].0, "0.41");
+        assert_eq!(cells[1].0, "14.55");
+        assert_eq!(cells[2].0, "117");
+        assert_eq!(cells[3].0, "3");
+        assert_eq!(cells[4].0, "498");
+    }
+
+    #[test]
+    fn frame_stats_gate_hides_the_stale_readouts() {
+        // 不可用 → 三格都是占位文本，**一个数字都不许出现**
+        let stale = TickBreakdown {
+            frame_stats_available: false,
+            display_refresh_hz_milli: 120_000,
+            presents_per_refresh_milli: 1_000,
+            shown_frames_per_refresh_milli: 1_000,
+            ..Default::default()
+        };
+        let cells = panel_sync_cells(&stale);
+        assert_eq!(cells.len(), 3);
+        for (value, unit) in &cells {
+            assert_eq!(value, DIAG_FRAME_STATS_UNAVAILABLE, "列 `{unit}` 不能显示旧读数");
+            assert!(
+                !value.chars().any(|c| c.is_ascii_digit()),
+                "不可用时不能出现数字（列 `{unit}`）"
+            );
+        }
+        // 门禁本身
+        assert_eq!(
+            frame_stats_readout("120.0".to_string(), false),
+            DIAG_FRAME_STATS_UNAVAILABLE
+        );
+        assert_eq!(frame_stats_readout("120.0".to_string(), true), "120.0");
+
+        // 可用 → 真读数：120000 毫赫兹 = 120.0Hz、千分比 1000/500 = 1.000/0.500 帧
+        let live = TickBreakdown {
+            frame_stats_available: true,
+            display_refresh_hz_milli: 120_000,
+            presents_per_refresh_milli: 1_000,
+            shown_frames_per_refresh_milli: 500,
+            ..Default::default()
+        };
+        let cells = panel_sync_cells(&live);
+        assert_eq!(cells[0].0, "120.0");
+        assert_eq!(cells[1].0, "1.000");
+        assert_eq!(cells[2].0, "0.500");
+        // 掉到 60Hz 的那一档必须看得出来（实测判读：60000 附近 = 切到 60Hz）
+        assert_eq!(refresh_hz_text(60_000), "60.0");
+        assert_eq!(refresh_hz_text(240_000), "240.0");
+    }
+
+    #[test]
+    fn overlay_upload_row_shows_uploads_amount_and_skips() {
+        // 静态字幕：跳过很多、上传很少（这正是"跳过生效"的形态）
+        let bd = TickBreakdown {
+            overlay_plane_uploads: 12,
+            overlay_plane_upload_bytes: 12_000_000,
+            overlay_plane_upload_skips: 1234,
+            ..Default::default()
+        };
+        let cells = overlay_upload_cells(&bd);
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cells[0].0, "12");
+        assert_eq!(cells[1].0, "11.4M"); // 12_000_000 B ÷ 1024²
+        assert_eq!(cells[2].0, "1234");
+        // 0 次上传（还没上屏过）时量纲仍然自解释
+        assert_eq!(overlay_upload_amount_text(0), "0B");
+        // 跳过失效跑 1 小时：60fps × 3600s × 8.29MB ≈ 1.79TB
+        assert_eq!(overlay_upload_amount_text(1_790_000_000_000), "1.63T");
+    }
+
+    #[test]
+    fn every_metric_text_fits_its_52_dip_column() {
+        // 覆盖设计范围：present 耗时 ≤ 999999ms、vblank 24~480Hz、每 vblank
+        // 0~4000‰、累计计数 ≤ 1e15（≈60fps 跑 5 亿小时，远超任何真实会话）。
+        let samples = [
+            present_mean_ms_text(0, Duration::ZERO),
+            present_mean_ms_text(1, Duration::from_micros(1)),
+            present_mean_ms_text(1, Duration::from_millis(999)),
+            present_mean_ms_text(1, Duration::from_millis(999_999)),
+            present_max_ms_text(1, Duration::from_millis(999_999)),
+            refresh_hz_text(24_000),
+            refresh_hz_text(60_000),
+            refresh_hz_text(120_000),
+            refresh_hz_text(480_000),
+            per_refresh_text(0),
+            per_refresh_text(500),
+            per_refresh_text(1_000),
+            per_refresh_text(4_000),
+            count_text(0),
+            count_text(117),
+            count_text(999_999),
+            count_text(1_000_000),
+            count_text(999_999_999),
+            count_text(1_000_000_000_000),
+            overlay_upload_amount_text(0),
+            overlay_upload_amount_text(1),
+            overlay_upload_amount_text(8_294_400),
+            overlay_upload_amount_text(1_790_000_000_000),
+            overlay_upload_amount_text(u64::MAX),
+            DIAG_NO_SAMPLE.to_string(),
+            DIAG_FRAME_STATS_UNAVAILABLE.to_string(),
+        ];
+        for text in samples {
+            assert!(
+                text.chars().count() <= FIT_CHARS,
+                "`{text}` 放不进 {DIAG_NUM_W} DIP 的数值列（≤ {FIT_CHARS} 字符）"
+            );
+        }
+        // 列名同样要放得下：列名字号 10.5（不是数值的 13/Consolas），
+        // ASCII ≈ 5.5 DIP、CJK ≈ 10.5 DIP —— 按 2 个 ASCII 宽计。
+        let empty = TickBreakdown::default();
+        for (_, unit) in present_dist_cells(&empty)
+            .into_iter()
+            .chain(panel_sync_cells(&empty))
+            .chain(overlay_upload_cells(&empty))
+        {
+            let units: usize = unit
+                .chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum();
+            assert!(
+                units as f64 * 5.5 <= DIAG_NUM_W,
+                "列名 `{unit}` 宽约 {:.1} DIP，放不进 {DIAG_NUM_W} DIP",
+                units as f64 * 5.5
+            );
+        }
+        // 三行都不得超过"最宽数值表行"的列数（5 列，布局测试按它算宽度）
+        assert!(present_dist_cells(&empty).len() <= 5);
+        assert!(panel_sync_cells(&empty).len() <= 5);
+        assert!(overlay_upload_cells(&empty).len() <= 5);
+    }
+}
+
+/// 续播/起播时机的两个纯判据（任务 A 第 2/3/4 处收拢点）的单测。
+///
+/// 固化的缺陷：
+/// * `play_dispatch` —— 旧实现只在 500ms 轮询采样点才把续播 seek/play 交出去
+///   （内核 Ready 后平均白等 250ms），且在 `Opening` 期间把 play 交给内核会被
+///   排成 `pending_play` 从 0 开播，抢在续播 seek 之前（真机实测"Ready 后先播
+///   0.4s、宿主 0.45s 后才 seek 到 69s"）。判据只在「内核还在拉流 **且** 有
+///   续播目标」时推迟并记欠账，其余一切场合照旧立即 play。
+/// * `resume_seek_action` —— 同一续播会话里重复发 seek 不是"去重命中"而是
+///   在 playback worker 里**再排一次队**（预滚 5s 之后从头再来一遍）。
+#[cfg(test)]
+mod resume_dispatch_tests {
+    use super::*;
+    use erika::core::PlayerState;
+
+    #[test]
+    fn opening_with_resume_target_defers_play() {
+        // 内核还在拉流 + 有续播目标（69s）→ 不能排 pending_play，改记欠账：
+        // 「先播 0.4s 再 seek 到 69s」的白播（代价是把 seek 推后 0.45s）从源头消失。
+        assert_eq!(
+            play_dispatch(PlayerState::Opening, 69.0),
+            PlayDispatch::DeferUntilReady
+        );
+    }
+
+    #[test]
+    fn opening_without_resume_target_plays_now() {
+        // 没有续播目标（首播 / 从 0 开始）→ 立刻 play 无妨：pending_play 从
+        // 0 起跑正是要的语义，不需要欠账。
+        assert_eq!(
+            play_dispatch(PlayerState::Opening, 0.0),
+            PlayDispatch::Now
+        );
+        assert_eq!(
+            play_dispatch(PlayerState::Opening, 1.0),
+            PlayDispatch::Now // 边界：≤1s 视为"没有续播目标"（与 resume_seek_action 同口径）
+        );
+    }
+
+    #[test]
+    fn ready_state_plays_now_even_with_resume_target() {
+        // 内核已就绪：探测链在同一拍先 seek 归位再 play（顺序由
+        // `resume_when_ready` 保证），play 本身不再需要推迟。
+        assert_eq!(
+            play_dispatch(PlayerState::Ready, 69.0),
+            PlayDispatch::Now
+        );
+        assert_eq!(
+            play_dispatch(PlayerState::Paused, 69.0),
+            PlayDispatch::Now
+        );
+    }
+
+    #[test]
+    fn first_seek_is_sent() {
+        assert!(resume_seek_action(69_000, false, false));
+    }
+
+    #[test]
+    fn duplicate_seek_in_same_session_is_skipped() {
+        // 已为同一目标发过 → 不重发：worker 里再排一次队会在第一次的预滚
+        // （实测约 5.1s）跑完之后从头再做一遍。
+        assert!(!resume_seek_action(69_000, true, false));
+    }
+
+    #[test]
+    fn playback_position_correction_forces_duplicate_seek() {
+        // 播放中纠偏（位置真的落在别处）：去重让位，必须发。
+        assert!(resume_seek_action(69_000, true, true));
+    }
+
+    #[test]
+    fn first_frame_near_target_never_seeks_even_forced() {
+        // 目标 ≤ 1s（首帧附近）：为 1 秒的位移付一次完整的解码器 flush +
+        // 关键帧回退 + 丢帧追帧，得不偿失——这处边界连 force 也压不住。
+        assert!(!resume_seek_action(900, true, true));
+        assert!(!resume_seek_action(1_000, false, false));
+        assert!(!resume_seek_action(1_000, true, true));
+    }
+}
+
+/// 两处卡片 hover 接线的状态判据（任务 B）的单测。
+///
+/// 固化的缺陷：
+/// * 不带身份的退出载荷（`None`）会误清新卡的归属——指针从 A 移到 B 时
+///   A 的 `exited` 可能迟于 B 的 `entered` 到达（快速划过），`None` 会把
+///   B 的新归属清掉，表现为"划过一张卡、高亮全灭"。
+/// * 带列表位置的 key（`"{bvid}-{i}"`）在列表项增删时后段 key 全变 →
+///   原生控件重建、hover 状态跟着抖（"索引漂移 → hover 高亮错位"）。
+#[cfg(test)]
+mod hover_state_tests {
+    use super::*;
+
+    #[test]
+    fn entering_a_card_claims_ownership() {
+        assert_eq!(hover_owner_after(None, "BV1", true), Some("BV1".to_string()));
+        // 已有归属时进入另一张卡 → 新卡胜（指针真的在它上面）
+        assert_eq!(
+            hover_owner_after(Some("BV1"), "BV2", true),
+            Some("BV2".to_string())
+        );
+    }
+
+    #[test]
+    fn leaving_the_owned_card_clears_it() {
+        assert_eq!(hover_owner_after(Some("BV1"), "BV1", false), None);
+        assert_eq!(hover_owner_after(None, "BV1", false), None);
+    }
+
+    #[test]
+    fn late_exit_does_not_clear_the_new_owner() {
+        // 核心竞态案例：B 的 entered 先到（归属 → BV2），随后 A 的 exited 才到
+        //（载荷 BV1, false）→ 归属必须**保持** BV2，不能因为"A 离开了"就把
+        // 整列高亮灭掉。
+        assert_eq!(
+            hover_owner_after(Some("BV2"), "BV1", false),
+            Some("BV2".to_string())
+        );
+    }
+
+    #[test]
+    fn hovered_means_ownership_matches_this_card() {
+        assert!(card_hovered(Some("BV1"), "BV1"));
+        assert!(!card_hovered(Some("BV2"), "BV1"));
+        assert!(!card_hovered(None, "BV1"));
+    }
+
+    #[test]
+    fn stable_key_is_bvid_without_position() {
+        // 同一 bvid 无论在第几个位置都是同一个 key（与索引无关）；
+        // 互异 bvid 的 key 互异（数据侧去重后 key 集合即唯一）。
+        assert_eq!(stable_hover_key("BV1"), "BV1");
+        assert_eq!(stable_hover_key("BV1"), stable_hover_key("BV1"));
+        assert_ne!(stable_hover_key("BV1"), stable_hover_key("BV2"));
+    }
+}
+
+/// 任务 ①（字幕按钮显隐）与任务 ②（进度条画面预览）抽出的纯函数单测。
+///
+/// 固化语义：
+/// * **无轨显隐判据**：完全无字幕（连 AI 也没有）→ 不显示按钮（用户补充需求，
+///   替代旧的"禁用态灰 CC"）。
+/// * **秒 → (帧,页,x,y)**：`frame_index_at`（秒→帧）→ `page_xy`（帧→页内坐标）
+///   的组合必须固定，防止两处接线各自实现一遍、语义漂移。
+/// * **hover 换算**：`x / 宽度 × 时长`，越界夹到 [0, duration]（"鼠标放哪指哪"）。
+/// * **气泡上移量**：带图动态（图片高 + 余量），纯时间回退固定 40。
+#[cfg(test)]
+mod sprite_ui_tests {
+    use super::*;
+
+    /// 真实规格的迷你计划：**2 页 × 2×2 网格 = 8 格**，每格 5s。
+    ///
+    /// `index` 长度**必须等于总格数**（`images.len() * img_x_len * img_y_len`）——
+    /// `page_xy` 对越界帧号返回 `None`，`index` 比格子多就会让"末格"那一帧查不到
+    /// 坐标。旧版这里写 10 项（`0..10`）而网格只有 8 格，是**测试数据自身不自洽**，
+    /// 不是实现问题；改为 8 项后 `frame 7 = 页 1 格 (1,1)` 才是真正的末格。
+    fn plan_2x2() -> SpritePlan {
+        SpritePlan {
+            img_x_len: 2,
+            img_y_len: 2,
+            img_x_size: 160,
+            img_y_size: 90,
+            images: vec!["p0".into(), "p1".into()],
+            index: (0..8).map(|i| i * 5).collect(),
+            // 测试计划不降采样：格子尺寸即原图尺寸，无需 CDN 缩放参数。
+            cdn_page_size: None,
+        }
+    }
+
+    // ── 任务 ①：无轨显隐判据 ──
+
+    #[test]
+    fn subtitle_visible_false_when_no_tracks_at_all() {
+        // 完全空白（无人工、无 AI）→ 不显示按钮
+        assert!(!subtitle_button_visible(0));
+    }
+
+    #[test]
+    fn subtitle_visible_true_with_any_track_including_ai_only() {
+        // 只有 AI 字幕也算"有轨"→ 显示（用户：连 AI 字幕都没有才算空白）
+        assert!(subtitle_button_visible(1));
+        assert!(subtitle_button_visible(2)); // 人工 + AI
+        assert!(subtitle_button_visible(10));
+    }
+
+    // ── 任务 ②：秒 → (帧, 页, x, y) 组合 ──
+
+    #[test]
+    fn sprite_target_none_without_plan_or_out_of_range() {
+        assert_eq!(sprite_target(None, 0.0), None, "无计划 → None（降级纯时间）");
+        let plan = plan_2x2();
+        assert_eq!(sprite_target(Some(&plan), -1.0), None, "负秒 < 首格 → None");
+        // 0s → 帧 0 → 页 0 格 (0,0)
+        assert_eq!(sprite_target(Some(&plan), 0.0), Some((0, 0, 0, 0)));
+    }
+
+    #[test]
+    fn sprite_target_maps_secs_through_frame_and_grid() {
+        let plan = plan_2x2();
+        // 5s → 帧 1 → 页 0 格 (1,0)；7.4s 向下取到 5s 的格（不变）
+        assert_eq!(sprite_target(Some(&plan), 5.0), Some((1, 0, 1, 0)));
+        assert_eq!(sprite_target(Some(&plan), 7.4), Some((1, 0, 1, 0)));
+        // 10s → 帧 2 → 页 0 格 (0,1)；20s → 帧 4 → 页 1 格 (0,0)（跨页）
+        assert_eq!(sprite_target(Some(&plan), 10.0), Some((2, 0, 0, 1)));
+        assert_eq!(sprite_target(Some(&plan), 20.0), Some((4, 1, 0, 0)));
+        // 超出末帧（共 8 格，末帧 7 = 页 1 格 (1,1)）→ 钳到最后格（上游行为）
+        assert_eq!(sprite_target(Some(&plan), 99.0), Some((7, 1, 1, 1)));
+    }
+
+    // ── 任务 ②：hover 换算（"鼠标放哪指哪"）──
+
+    #[test]
+    fn hover_secs_maps_x_ratio_to_duration() {
+        // 100s 视频、进度条宽 1000：x=250 → 25s
+        assert_eq!(hover_secs_at(250.0, 1000.0, 100.0), Some(25.0));
+        assert_eq!(hover_secs_at(0.0, 1000.0, 100.0), Some(0.0));
+        assert_eq!(hover_secs_at(1000.0, 1000.0, 100.0), Some(100.0));
+    }
+
+    #[test]
+    fn hover_secs_clamps_out_of_range_x() {
+        assert_eq!(hover_secs_at(-50.0, 1000.0, 100.0), Some(0.0), "左越界夹到 0");
+        assert_eq!(
+            hover_secs_at(5000.0, 1000.0, 100.0),
+            Some(100.0),
+            "右越界夹到 duration"
+        );
+    }
+
+    #[test]
+    fn hover_secs_none_when_geometry_unknown() {
+        // 宽度未知（首帧未回调）/ 时长未知 → None（调用方回退当前播放位置）
+        assert_eq!(hover_secs_at(100.0, 0.0, 100.0), None);
+        assert_eq!(hover_secs_at(100.0, 100.0, 0.0), None);
+    }
+
+    // ── 任务 ②：气泡上移量 ──
+
+    #[test]
+    fn drag_tip_up_scales_with_preview_image() {
+        assert_eq!(drag_tip_up(None), 40.0, "纯时间气泡保持旧上移量");
+        assert_eq!(drag_tip_up(Some(60.0)), 94.0, "带图 = 图片高 + 34 余量");
+        assert_eq!(drag_tip_up(Some(120.0)), 154.0);
     }
 }

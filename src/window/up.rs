@@ -2,7 +2,7 @@
 //!
 //! 自己看自己（`is_self`：内嵌在"我的"页 / 打开自己的空间）时**额外追加**
 //! 历史 / 收藏 / 稍后 三个 Tab（索引 [`TAB_HISTORY`] / [`TAB_FOLDERS`] /
-//! [`TAB_TOVIEW`]）：内容直接复用 [`crate::ui::page::me::private_tabs`]（同一套卡片
+//! [`TAB_TOVIEW`]）：内容直接复用 [`crate::ui::private_tabs::private_tabs`]（同一套卡片
 //! 渲染，不另起一套），数据由 [`UpWindow`] 自己经 `crate::api::fav::*` 拉取
 //! （不依赖 app.rs 的共享槽）。看别人的空间时仍只有 投稿 / 合集 / 动态。
 //!
@@ -28,6 +28,8 @@
 //!   注册观察实现（见 [`up_space_view`] 的注册注释）；[`load_footer`] 的
 //!   「加载更多」按钮保留为显式兜底入口。
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -35,6 +37,7 @@ use windows_reactor::*;
 
 use crate::model::{CommentItem, FavFolderModel, FavVideoModel, HistoryItemModel, ToViewItemModel};
 use crate::api::up::{UpCollection, UpDynamic, UpSpaceModel, UpVideoItem};
+use crate::ui::card::CardHover;
 use crate::ui::kit;
 
 /// 打开播放窗口：直接投递开窗总线请求（`crate::window::player::open_player_window`
@@ -44,44 +47,50 @@ fn request_player(bvid: String) {
     crate::core::window_bus::request(crate::core::window_bus::WindowRequest::Player { bvid });
 }
 
-#[allow(non_snake_case)]
-fn BILI_PINK() -> Color {
-    crate::prefs::theme::accent()
-}
-const TEXT_PRIMARY: Color = Color {
-    a: 255,
-    r: 0xEF,
-    g: 0xEF,
-    b: 0xF3,
-};
-const TEXT_SECONDARY: Color = Color {
-    a: 255,
-    r: 0xA2,
-    g: 0xA7,
-    b: 0xB0,
-};
-const CARD_BG: Color = Color {
-    a: 0,
-    r: 0xF6,
-    g: 0xF7,
-    b: 0xFB,
-};
-const CARD_BORDER: Color = Color {
-    a: 0x80,
-    r: 0xFF,
-    g: 0xFF,
-    b: 0xFF,
-};
+// 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
+// 本文件此前自带一份拷贝，浅色主题下就是白底白字——不要再复制回来。
 
 // ===== 自己空间专属 Tab（历史 / 收藏 / 稍后）的编号 =====
 // 既有 Tab 用 0/1/2（投稿/合集/动态），3 留空不用，新增的从 4 起编号，避免与
 // 任何历史版本（旧版 extra_tabs 私密 Tab）冲突。
-/// 观看历史（内容由 [`crate::ui::page::me::private_tabs`] 渲染）
+/// 观看历史（内容由 [`crate::ui::private_tabs::private_tabs`] 渲染）
 const TAB_HISTORY: u8 = 4;
 /// 收藏夹列表
 const TAB_FOLDERS: u8 = 5;
 /// 稍后再看
 const TAB_TOVIEW: u8 = 6;
+
+// ===== 各列表的硬上限 =====
+//
+// 为什么必须有：这四个列表的翻页判据原先只有接口给的 `is_end` / `has_more`，本
+// 文件里没有任何条数约束。而接口只会一直告诉你"还有更多"——投稿最多能到 5000 条
+// （每项含 bvid/标题/封面 URL，实测量级 ≈1.2MB 常驻字符串），合集、动态、动态评论
+// 同理。本项目的既有口径是"给列表设内存上限，到顶就不再要"（`window/player.rs`
+// 的 `COMMENTS_CAP=300`、`app.rs` 的 `ME_HISTORY_CAP=3000` / `SEARCH_MAX_ITEMS`,
+// 语义都是**到顶不再请求**，而不是从头部丢弃——头部丢弃会让滚动位置跳动、
+// 并反复触发触底判据）。
+//
+// 达上限时把 `is_end` / `has_more` 置位（视同"到底"），底部状态行据此显示
+// "已加载上限"而不是"已到底"（见 [`load_footer`]）。
+/// 投稿 / 合集内视频的上限
+const UP_VIDEO_CAP: usize = 2000;
+/// 动态 Tab 的上限（每条动态含封面 URL + 正文 + 可选的转发嵌套，比视频条目更重）
+const UP_DYNAMIC_CAP: usize = 2000;
+/// 动态评论的上限（与 `window/player.rs` 的 `COMMENTS_CAP=300` 对齐）
+const UP_COMMENT_CAP: usize = 300;
+/// 自己空间的历史上限（与 `app.rs` 的 `ME_HISTORY_CAP` 取值一致：同一份"观看
+/// 历史"在两条路径上被加载，两个上限不该一宽一窄）
+const ME_HISTORY_CAP: usize = 3000;
+
+/// 追加后按上限截断（**从尾部截**：已加载的前缀一条不动）。
+///
+/// 为什么不是"超了就不追加"：一页 30 条是整页搬回的，到 1990 条时这一页仍要进来，
+/// 只是最后几条留在服务器上不再要——截尾正好表达这个语义。
+fn cap_truncate<T>(list: &mut Vec<T>, cap: usize) {
+    if list.len() > cap {
+        list.truncate(cap);
+    }
+}
 
 /// 打开 UP 主空间独立窗口（mid == 自己 → 标题"我的空间"且不显示关注按钮）。
 ///
@@ -157,10 +166,12 @@ pub struct UpWindow {
     // 重排而漂移，按索引缓存的卡片回调会跟着失效（首页同款教训）。
     hover: Option<String>,
     // 投稿视频卡片事件回调缓存（key = bvid）。此前每次渲染都为每张卡新建三个
-    // 闭包（数百张卡 = 数百次闭包分配 + 事件重挂），是 UP 空间滚动与 hover
-    // 掉帧的主因之一。缓存后跨渲染复用同一 Arc（Callback PartialEq = Arc::ptr_eq）
-    // → 未变化卡片命中 can_skip_update，跳过 diff 与事件重挂。
-    up_video_handlers: Arc<Mutex<std::collections::HashMap<String, crate::ui::page::home::CardHandlers>>>,
+    // 闭包（数百张卡 = 数百次闭包分配 + 每次重渲染的 `SetRoutedCallback` 表替换），
+    // 是 UP 空间滚动与 hover 的主要开销之一。缓存后跨渲染复用同一 Rc（Callback
+    // PartialEq = Rc::ptr_eq 或 identity 相等），构造与表替换双双省掉。
+    // 注意：**不是"跳过 diff"**——reactor 没有 `can_skip_update` / "未变化子树
+    // 跳过 reconcile" 的机制，组件收到消息仍会全量重跑 `view()`。
+    up_video_handlers: Arc<Mutex<std::collections::HashMap<String, crate::ui::card::CardHandlers>>>,
     // —— 关注 / 取关 ——
     follow_loading: bool,
     followed_override: Option<bool>,
@@ -188,7 +199,7 @@ pub struct UpWindow {
     coll_end: Arc<AtomicBool>,
     // 合集 hover 同样改稳定键（coll-{collection_id}），并缓存卡片回调。
     coll_hover: Option<String>,
-    up_coll_handlers: Arc<Mutex<std::collections::HashMap<String, crate::ui::page::home::CardHandlers>>>,
+    up_coll_handlers: Arc<Mutex<std::collections::HashMap<String, crate::ui::card::CardHandlers>>>,
     // —— 动态 Tab ——
     dyn_items: Arc<Mutex<Vec<UpDynamic>>>,
     dyn_offset: Arc<Mutex<Option<String>>>,
@@ -201,9 +212,10 @@ pub struct UpWindow {
     /// 动态「加载更多」失败：只在列表尾部提示，不替换已加载的列表。
     dyn_more_error: Option<String>,
     /// 动态卡「评论 / 播放」入口回调缓存（key = 动态 id）。
-    /// 理由同 [`UpWindow::up_video_handlers`]：闭包跨渲染复用同一 Arc 才能让
-    /// `can_skip_update` 命中；此前动态卡每次渲染都新建闭包，事件每帧重挂，
-    /// 长列表滚动明显更卡。
+    /// 理由同 [`UpWindow::up_video_handlers`]：闭包跨渲染复用同一 Arc 才能省掉
+    /// 每帧的闭包构造与 `SetRoutedCallback` 表替换；此前动态卡每次渲染都新建
+    /// 闭包，长列表滚动明显更卡。（同样地，这不是"跳过 diff"的机制——reactor
+    /// 里没有未变化子树跳过 reconcile 这回事。）
     dyn_card_handlers: Arc<Mutex<std::collections::HashMap<String, Callback<()>>>>,
     // —— 自己空间专属 Tab：历史 / 收藏 / 稍后（仅 is_self 时出现）——
     // 数据由本组件自己拉（`spawn_me_load`），不依赖 app.rs 的共享槽。
@@ -237,6 +249,19 @@ pub struct UpWindow {
     /// `observe_scroll_offsets`，滚动触底（提前 450px）时按当前 Tab 发
     /// `UpMsg::LoadMore*` 入队（旧版 `on_view_changed` 的等价物）。
     viewer: ElementRef<ScrollViewer>,
+    /// 滚动分页的**触发去重状态**（同 `window/player.rs` 的
+    /// `comment_scroll_armed` 思路，但这里有两种触发，所以记一对值）：
+    ///
+    /// - `.0` = 上次判定时是否处于"近底"：只有"不近底 → 近底"的**上升沿**才发
+    ///   `LoadMore*`（滚动中每个像素都会回调，没有它就会每像素排一条请求）；
+    /// - `.1` = 上次**欠填补拉**时的内容高度（`extent_height`）：内容高度变了 =
+    ///   上一轮补的数据到了 → 允许再补一页；没变 = 没有更多内容（或那一页失败）
+    ///   → 停下。初值 `NAN` 与任何高度都不相等，首次必定允许补拉。
+    ///
+    /// 为什么必须有：`observe_scroll_offsets` **订阅时会先按当前 offsets 回调
+    /// 一次**，而 ViewChanged 在滚动中每个像素都触发；没有这两道去重，闸门一
+    /// 翻转（观察重挂）就会立刻又判触底 → 再发一页，形成自激链。
+    scroll_armed: Rc<Cell<(bool, f64)>>,
 }
 
 /// UP 主空间组件消息（需 `Send`：`spawn_background` 要求）。
@@ -476,9 +501,18 @@ impl Component for UpWindow {
     fn create(input: &UpInput, cx: &ComponentContext<Self>) -> Self {
         // 外观变更广播：设置页改完，靠这条消息把独立空间窗口叫醒重绘。
         // 内嵌在"我的"页时由主窗口统一重绘，多订阅一份没有副作用。
+        //
+        // 存活判据用 `is_alive()`，**不能**用 `send()` 的返回值：`false` 还有
+        // 第三种原因"队列瞬时占满"（容量 4096），那时窗口还活着，据此把订阅
+        // 判死会让它此后再也不响应外观变更。详见
+        // `prefs::appearance::subscribe_checked` 的注释。
         let appearance_tx = cx.sender();
-        crate::prefs::appearance::subscribe(move || {
+        crate::prefs::appearance::subscribe_checked(move || {
+            if !appearance_tx.is_alive() {
+                return false;
+            }
             let _ = appearance_tx.send(UpMsg::AppearanceChanged);
+            true
         });
         // 自己看自己（"我的"页内嵌复用 / 打开自己的空间）→ 追加 历史/收藏/稍后
         // 三个 Tab，并由本组件自己拉这三套数据。
@@ -543,6 +577,7 @@ impl Component for UpWindow {
             // 独立窗口固定 1120×720（与 window_visuals 一致）；resize 事件到达后更新
             window_size: (1120.0, 720.0),
             viewer: ElementRef::new(),
+            scroll_armed: Rc::new(Cell::new((false, f64::NAN))),
         };
         // 初始加载（原 up_space_view 的 load_req / 投稿首页两个 effect 等价物）
         win.spawn_space(cx);
@@ -571,10 +606,18 @@ impl Component for UpWindow {
                     return; // 已切排序：丢弃过期结果
                 }
                 let first_len = p.items.len();
-                *self.videos.lock().unwrap() = p.items;
+                {
+                    // 首屏同样过一遍上限：接口只要给得多（例如某些 UP 的"全部投稿"
+                    // 一次性返回），这里就该当场截住，而不是等翻页才管。
+                    let mut list = self.videos.lock().unwrap();
+                    *list = p.items;
+                    cap_truncate(&mut list, UP_VIDEO_CAP);
+                }
                 *self.total.lock().unwrap() = p.total;
                 *self.page.lock().unwrap() = 1;
-                let done = first_len == 0 || first_len < 30;
+                let done = first_len == 0
+                    || first_len < 30
+                    || self.videos.lock().unwrap().len() >= UP_VIDEO_CAP;
                 self.is_end.store(done, Ordering::Relaxed);
                 *self.error.lock().unwrap() = None;
                 self.up_more_error = None;
@@ -598,13 +641,17 @@ impl Component for UpWindow {
                 let known: std::collections::HashSet<String> =
                     list.iter().map(|v| v.bvid.clone()).collect();
                 list.extend(p.items.into_iter().filter(|v| !known.contains(&v.bvid)));
+                // 到上限就截尾（**不动已加载的前缀**，见 UP_VIDEO_CAP）
+                cap_truncate(&mut list, UP_VIDEO_CAP);
                 let mut page = self.page.lock().unwrap();
                 *page += 1;
                 if p.total > 0 {
                     *self.total.lock().unwrap() = p.total;
                 }
                 let total = *self.total.lock().unwrap();
-                let done = got == 0 || (total > 0 && list.len() as u64 >= total);
+                let done = got == 0
+                    || (total > 0 && list.len() as u64 >= total)
+                    || list.len() >= UP_VIDEO_CAP;
                 self.is_end.store(done, Ordering::Relaxed);
                 self.up_more_error = None;
                 self.up_loading = false;
@@ -709,8 +756,12 @@ impl Component for UpWindow {
                 let mut errs: Vec<String> = Vec::new();
                 match b.history {
                     Ok((list, next)) => {
+                        let mut list = list;
+                        cap_truncate(&mut list, ME_HISTORY_CAP);
+                        let capped = list.len() >= ME_HISTORY_CAP;
                         *self.me_history.lock().unwrap() = list;
-                        *self.me_history_max.lock().unwrap() = next;
+                        // 首屏就撞上限：游标直接置 None（视同到底），别让触底再拉
+                        *self.me_history_max.lock().unwrap() = if capped { None } else { next };
                     }
                     Err(e) => errs.push(format!("历史: {e}")),
                 }
@@ -730,6 +781,12 @@ impl Component for UpWindow {
             }
             // 历史「加载更多」：游标追加（不重置已有列表）
             UpMsg::LoadMoreMeHistory => {
+                // 上限守卫放在最前面：连请求都省掉（见 ME_HISTORY_CAP）。
+                // 游标置 None = "已到底"，底部提示随之变"已加载上限"。
+                if self.me_history.lock().unwrap().len() >= ME_HISTORY_CAP {
+                    *self.me_history_max.lock().unwrap() = None;
+                    return;
+                }
                 let has_more = self.me_history_max.lock().unwrap().is_some();
                 if self.me_loading || !has_more {
                     return;
@@ -738,7 +795,7 @@ impl Component for UpWindow {
                 self.spawn_me_history_more(cx);
             }
             UpMsg::MeHistoryMoreLoaded(Ok((list, next))) => {
-                {
+                let capped = {
                     let mut hist = self.me_history.lock().unwrap();
                     // 追加前按 bvid 去重（照抄 `DynMoreLoaded`）：游标分页在"浏览期间
                     // 又看了视频"时会与已加载页重叠，而卡片 keyed key 用业务 id ——
@@ -746,10 +803,14 @@ impl Component for UpWindow {
                     let known: std::collections::HashSet<String> =
                         hist.iter().map(|h| h.bvid.clone()).collect();
                     hist.extend(list.into_iter().filter(|h| !known.contains(&h.bvid)));
-                }
+                    cap_truncate(&mut hist, ME_HISTORY_CAP);
+                    hist.len() >= ME_HISTORY_CAP
+                };
                 // 游标是否延续由服务层按"原始页满页"裁决（list 可能因 archive
                 // 过滤为空，但满页时仍有下一页）——不能按 list.is_empty() 判到底。
-                *self.me_history_max.lock().unwrap() = next;
+                // 唯一例外是撞到内存上限：此时**必须**把游标置 None（视同到底），
+                // 否则下一次触底又会照游标再拉一页（见 ME_HISTORY_CAP）。
+                *self.me_history_max.lock().unwrap() = if capped { None } else { next };
                 self.me_loading = false;
             }
             UpMsg::MeHistoryMoreLoaded(Err(e)) => {
@@ -822,10 +883,16 @@ impl Component for UpWindow {
                     return;
                 }
                 let first_len = p.items.len();
-                *self.coll_videos.lock().unwrap() = p.items;
+                {
+                    let mut list = self.coll_videos.lock().unwrap();
+                    *list = p.items;
+                    cap_truncate(&mut list, UP_VIDEO_CAP);
+                }
                 *self.coll_total.lock().unwrap() = p.total;
                 *self.coll_page.lock().unwrap() = 1;
-                let done = first_len == 0 || first_len < 30;
+                let done = first_len == 0
+                    || first_len < 30
+                    || self.coll_videos.lock().unwrap().len() >= UP_VIDEO_CAP;
                 self.coll_end.store(done, Ordering::Relaxed);
                 self.coll_error = None;
                 self.coll_loading = false;
@@ -845,13 +912,16 @@ impl Component for UpWindow {
                 let known: std::collections::HashSet<String> =
                     list.iter().map(|v| v.bvid.clone()).collect();
                 list.extend(p.items.into_iter().filter(|v| !known.contains(&v.bvid)));
+                cap_truncate(&mut list, UP_VIDEO_CAP);
                 let mut page = self.coll_page.lock().unwrap();
                 *page += 1;
                 if p.total > 0 {
                     *self.coll_total.lock().unwrap() = p.total;
                 }
                 let total = *self.coll_total.lock().unwrap();
-                let done = got == 0 || (total > 0 && list.len() as u64 >= total);
+                let done = got == 0
+                    || (total > 0 && list.len() as u64 >= total)
+                    || list.len() >= UP_VIDEO_CAP;
                 self.coll_end.store(done, Ordering::Relaxed);
                 self.coll_more_error = None;
                 self.coll_loading = false;
@@ -865,9 +935,13 @@ impl Component for UpWindow {
             }
             // 动态
             UpMsg::DynFirstLoaded(Ok((items, next, has_more))) => {
-                *self.dyn_items.lock().unwrap() = items;
+                let mut list = items;
+                cap_truncate(&mut list, UP_DYNAMIC_CAP);
+                let capped = list.len() >= UP_DYNAMIC_CAP;
+                *self.dyn_items.lock().unwrap() = list;
                 *self.dyn_offset.lock().unwrap() = next;
-                self.dyn_has_more.store(has_more, Ordering::Relaxed);
+                // 到上限视同"没有更多"（底部状态行据此停发请求）
+                self.dyn_has_more.store(has_more && !capped, Ordering::Relaxed);
                 self.dyn_loaded.store(true, Ordering::Relaxed);
                 self.dyn_error = None;
                 self.dyn_more_error = None;
@@ -878,14 +952,17 @@ impl Component for UpWindow {
                 self.dyn_loading = false;
             }
             UpMsg::DynMoreLoaded(Ok((items, next, has_more))) => {
-                {
+                let capped = {
                     let mut list = self.dyn_items.lock().unwrap();
                     let known: std::collections::HashSet<String> =
                         list.iter().map(|d| d.id.clone()).collect();
                     list.extend(items.into_iter().filter(|d| !known.contains(&d.id)));
-                }
+                    cap_truncate(&mut list, UP_DYNAMIC_CAP);
+                    list.len() >= UP_DYNAMIC_CAP
+                };
                 *self.dyn_offset.lock().unwrap() = next;
-                self.dyn_has_more.store(has_more, Ordering::Relaxed);
+                self.dyn_has_more
+                    .store(has_more && !capped, Ordering::Relaxed);
                 self.dyn_more_error = None;
                 self.dyn_loading = false;
             }
@@ -905,6 +982,12 @@ impl Component for UpWindow {
                 {
                     return;
                 }
+                // 已达内存上限：视同到底并停发请求（见 UP_VIDEO_CAP）。放在发请求
+                // 之前——闸门只判 is_end，而上限并不改变接口的 is_end。
+                if self.videos.lock().unwrap().len() >= UP_VIDEO_CAP {
+                    self.is_end.store(true, Ordering::Relaxed);
+                    return;
+                }
                 self.up_loading = true;
                 self.up_more_req += 1; // 新请求接管：此前在飞的响应就此过期
                 self.spawn_up_more(cx);
@@ -916,6 +999,10 @@ impl Component for UpWindow {
                 {
                     return;
                 }
+                if self.coll_videos.lock().unwrap().len() >= UP_VIDEO_CAP {
+                    self.coll_end.store(true, Ordering::Relaxed);
+                    return;
+                }
                 self.coll_loading = true;
                 self.coll_more_req += 1;
                 self.spawn_coll_more(cx);
@@ -925,6 +1012,10 @@ impl Component for UpWindow {
                     return;
                 }
                 if !self.dyn_has_more.load(Ordering::Relaxed) {
+                    return;
+                }
+                if self.dyn_items.lock().unwrap().len() >= UP_DYNAMIC_CAP {
+                    self.dyn_has_more.store(false, Ordering::Relaxed);
                     return;
                 }
                 self.dyn_loading = true;
@@ -948,6 +1039,13 @@ impl Component for UpWindow {
             // 失败的那一页；已加载列表原样保留（不再像主 `Retry` 那样重拉首页）。
             UpMsg::RetryUpMore => {
                 if self.up_loading {
+                    return;
+                }
+                // 上限守卫与自动翻页同源：否则用户点「重试」就成了绕过 cap 的后门，
+                // 一步步把列表顶到接口的上千条（见 UP_VIDEO_CAP）。
+                if self.videos.lock().unwrap().len() >= UP_VIDEO_CAP {
+                    self.is_end.store(true, Ordering::Relaxed);
+                    self.up_more_error = None;
                     return;
                 }
                 self.up_more_error = None;
@@ -983,6 +1081,11 @@ impl Component for UpWindow {
                 if self.coll_loading || self.coll_open.is_none() {
                     return; // 正在飞，或已退回列表页（该页错误随之失效）
                 }
+                if self.coll_videos.lock().unwrap().len() >= UP_VIDEO_CAP {
+                    self.coll_end.store(true, Ordering::Relaxed);
+                    self.coll_more_error = None;
+                    return;
+                }
                 self.coll_more_error = None;
                 self.coll_loading = true;
                 self.coll_more_req += 1;
@@ -1000,6 +1103,11 @@ impl Component for UpWindow {
             // 动态翻页重试：`dyn_offset` 未推进，重拉同一段，已加载动态保留。
             UpMsg::RetryDynMore => {
                 if self.dyn_loading {
+                    return;
+                }
+                if self.dyn_items.lock().unwrap().len() >= UP_DYNAMIC_CAP {
+                    self.dyn_has_more.store(false, Ordering::Relaxed);
+                    self.dyn_more_error = None;
                     return;
                 }
                 self.dyn_more_error = None;
@@ -1055,14 +1163,14 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 .children((
                     kit::text_block("登录后查看你的历史记录 · 收藏 · 稍后再看 · 投稿")
                         .font_size(15.0)
-                        .foreground(TEXT_PRIMARY)
+                        .foreground(kit::text_primary())
                         .horizontal_alignment(HorizontalAlignment::Center)
                         .text_wrapping(TextWrapping::Wrap),
                     kit::caption("支持密码登录与扫码登录")
-                        .foreground(TEXT_SECONDARY)
+                        .foreground(kit::text_secondary())
                         .horizontal_alignment(HorizontalAlignment::Center),
                     Button::new()
-                        .background(BILI_PINK())
+                        .background(kit::accent())
                         .foreground(Color {
                             a: 255,
                             r: 0xFF,
@@ -1193,13 +1301,13 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                             kit::text_block(&s.name)
                                 .font_size(20.0)
                                 .font_weight(FontWeight::BOLD)
-                                .foreground(TEXT_PRIMARY),
+                                .foreground(kit::text_primary()),
                             kit::text_block(format!("Lv.{}", s.level))
                                 .font_size(12.0)
-                                .foreground(BILI_PINK())
+                                .foreground(kit::accent())
                                 .vertical_alignment(VerticalAlignment::Bottom),
                         )),
-                    kit::caption(format!("UID: {}", s.mid)).foreground(TEXT_SECONDARY),
+                    kit::caption(format!("UID: {}", s.mid)).foreground(kit::text_secondary()),
                     // 旧 `.wrap()` 在新版改名为 `.text_wrapping(TextWrapping::Wrap)`
                     // （能力等价）；`max_lines(2)` 与字符省略号按原样保留。
                     kit::text_block(if s.sign.is_empty() {
@@ -1208,7 +1316,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                         &s.sign
                     })
                     .font_size(13.0)
-                    .foreground(TEXT_SECONDARY)
+                    .foreground(kit::text_secondary())
                     .text_wrapping(TextWrapping::Wrap)
                     .max_lines(2)
                     .text_trimming(TextTrimming::CharacterEllipsis),
@@ -1221,9 +1329,9 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                         kit::text_block(crate::model::fmt_count(num))
                             .font_size(16.0)
                             .font_weight(FontWeight::BOLD)
-                            .foreground(TEXT_PRIMARY)
+                            .foreground(kit::text_primary())
                             .horizontal_alignment(HorizontalAlignment::Center),
-                        kit::caption(label).foreground(TEXT_SECONDARY),
+                        kit::caption(label).foreground(kit::text_secondary()),
                     ))
             };
             // 自己的空间（或内嵌在"我的"页里 —— 那种情况必然是自己）→ 右上角放
@@ -1245,7 +1353,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     .children((
                         Button::new()
                             .style(ButtonStyle::Subtle)
-                            .foreground(TEXT_SECONDARY)
+                            .foreground(kit::text_secondary())
                             .on_click({
                                 let s = sender.clone();
                                 move || {
@@ -1270,7 +1378,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     "+ 关注".to_string()
                 };
                 // 新版 `Button` 有 `background` / `foreground`：未关注态用强调色实心
-                // 按钮（BILI_PINK 底 + 白字，即旧 `background(BILI_PINK())
+                // 按钮（kit::accent() 底 + 白字，即旧 `background(kit::accent())
                 // .foreground(white)`）；已关注态沿用 `ButtonStyle::Subtle`
                 // （等价旧 `.subtle()`）+ 主文本色前景。
                 let mut btn = Button::new()
@@ -1278,9 +1386,9 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .vertical_alignment(VerticalAlignment::Bottom);
                 btn = if followed_now {
-                    btn.style(ButtonStyle::Subtle).foreground(TEXT_PRIMARY)
+                    btn.style(ButtonStyle::Subtle).foreground(kit::text_primary())
                 } else {
-                    btn.background(BILI_PINK()).foreground(Color {
+                    btn.background(kit::accent()).foreground(Color {
                         a: 255,
                         r: 0xFF,
                         g: 0xFF,
@@ -1329,7 +1437,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 }
             }),
             None => kit::caption("正在加载 UP 主信息…")
-                .foreground(TEXT_SECONDARY)
+                .foreground(kit::text_secondary())
                 .into(),
         },
     };
@@ -1384,7 +1492,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             }
         })
     } else if videos_data.is_empty() {
-        center_hint(kit::caption("TA 还没有投稿视频").foreground(TEXT_SECONDARY).into())
+        center_hint(kit::caption("TA 还没有投稿视频").foreground(kit::text_secondary()).into())
     } else {
         let sort_chip = |label: &str, idx: u8| -> View {
             let s = sender.clone();
@@ -1415,9 +1523,9 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     kit::text_block(label)
                         .font_size(12.5)
                         .foreground(if win.up_sort == idx {
-                            BILI_PINK()
+                            kit::accent()
                         } else {
-                            TEXT_SECONDARY
+                            kit::text_secondary()
                         }),
                 )
         };
@@ -1431,7 +1539,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 })
                 .font_size(15.0)
                 .font_weight(FontWeight::BOLD)
-                .foreground(TEXT_PRIMARY)
+                .foreground(kit::text_primary())
                 .vertical_alignment(VerticalAlignment::Center)
                 .grid_column(0),
                 StackPanel::new()
@@ -1471,7 +1579,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 }
             })
         } else {
-            load_footer(loading, is_end_val, {
+            load_footer(loading, is_end_val, videos_data.len() >= UP_VIDEO_CAP, {
                 let s = sender.clone();
                 move || {
                     let _ = s.send(UpMsg::LoadMoreUp);
@@ -1487,8 +1595,8 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
     // —— 合集 ——
     let collections_body: View = if let Some(opened) = &coll_open_item {
         let back = Border::new()
-            .background(CARD_BG)
-            .border_brush(CARD_BORDER)
+            .background(kit::card_bg())
+            .border_brush(kit::card_border())
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(6.0)
             .padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
@@ -1501,7 +1609,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             .content(
                 kit::text_block("‹ 返回合集列表")
                     .font_size(13.0)
-                    .foreground(TEXT_PRIMARY),
+                    .foreground(kit::text_primary()),
             );
         let title: View = StackPanel::new()
             .orientation(Orientation::Horizontal)
@@ -1515,7 +1623,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 ))
                 .font_size(16.0)
                 .font_weight(FontWeight::BOLD)
-                .foreground(TEXT_PRIMARY),
+                .foreground(kit::text_primary()),
             ));
         let body: View = if coll_loading && coll_videos_data.is_empty() {
             center_hint(
@@ -1537,7 +1645,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 }
             })
         } else if coll_videos_data.is_empty() {
-            center_hint(kit::caption("合集中暂无视频").foreground(TEXT_SECONDARY).into())
+            center_hint(kit::caption("合集中暂无视频").foreground(kit::text_secondary()).into())
         } else {
             let cards: Vec<(String, View)> = coll_videos_data
                 .iter()
@@ -1570,12 +1678,17 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     }
                 })
             } else {
-                load_footer(coll_loading, coll_end_val, {
-                    let s = sender.clone();
-                    move || {
-                        let _ = s.send(UpMsg::LoadMoreColl);
-                    }
-                })
+                load_footer(
+                    coll_loading,
+                    coll_end_val,
+                    coll_videos_data.len() >= UP_VIDEO_CAP,
+                    {
+                        let s = sender.clone();
+                        move || {
+                            let _ = s.send(UpMsg::LoadMoreColl);
+                        }
+                    },
+                )
             };
             StackPanel::new()
                 .spacing(14.0)
@@ -1588,7 +1701,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             .children((title, body))
     } else if let Some(list) = coll_data.as_ref() {
         if list.is_empty() {
-            center_hint(kit::caption("TA 还没有创建合集").foreground(TEXT_SECONDARY).into())
+            center_hint(kit::caption("TA 还没有创建合集").foreground(kit::text_secondary()).into())
         } else {
             let cards: Vec<(String, View)> = list
                 .iter()
@@ -1635,7 +1748,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             }
         })
     } else {
-        center_hint(kit::caption("上滑加载合集…").foreground(TEXT_SECONDARY).into())
+        center_hint(kit::caption("上滑加载合集…").foreground(kit::text_secondary()).into())
     };
 
     // —— 动态（PiliPlus 同款多列网格）——
@@ -1664,7 +1777,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             } else {
                 "上滑加载动态…"
             })
-            .foreground(TEXT_SECONDARY)
+            .foreground(kit::text_secondary())
             .into(),
         )
     } else {
@@ -1690,12 +1803,17 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 }
             })
         } else {
-            load_footer(dyn_loading, !dyn_has_more_val && dyn_loaded_val, {
-                let s = sender.clone();
-                move || {
-                    let _ = s.send(UpMsg::LoadMoreDyn);
-                }
-            })
+            load_footer(
+                dyn_loading,
+                !dyn_has_more_val && dyn_loaded_val,
+                dyn_data.len() >= UP_DYNAMIC_CAP,
+                {
+                    let s = sender.clone();
+                    move || {
+                        let _ = s.send(UpMsg::LoadMoreDyn);
+                    }
+                },
+            )
         };
         StackPanel::new()
             .spacing(14.0)
@@ -1750,7 +1868,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 let _ = s.send(UpMsg::ToggleFavFolder(id));
             }
         };
-        let tabs = crate::ui::page::me::private_tabs(
+        let tabs = crate::ui::private_tabs::private_tabs(
             &me_history_data,
             me_history_more,
             on_load_more,
@@ -1772,7 +1890,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
         tabs.into_iter()
             .nth((win.tab - TAB_HISTORY) as usize)
             .map(|(_, v)| v)
-            .unwrap_or_else(|| kit::caption("暂无内容").foreground(TEXT_SECONDARY).into())
+            .unwrap_or_else(|| kit::caption("暂无内容").foreground(kit::text_secondary()).into())
     } else {
         View::empty()
     };
@@ -1826,6 +1944,9 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
     // dep 携带当前 Tab 与该 Tab 的闸门值：任一变化就重挂观察，闭包因此始终读到最新
     // 状态——旧版是靠 `tab_dyn` / `coll_open_dyn` 等 Arc 镜像动态读来绕开"回调只注册
     // 一次"的限制，新版依赖机制天然解决，那些 Arc 镜像不再需要。
+    // **loading 类状态不进 dep**（2026-09 复核）：它们不是判据，只会让"每加载完一页"
+    // 都重挂一次观察，而重挂会先按当前偏移回调一次 → 立刻又判触底 → 再发一页
+    // （自激链）。触发去重改由回调内的上升沿标记负责（见 `UpWindow::scroll_armed`）。
     let scroller = ScrollViewer::new()
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
         .element_ref(&win.viewer)
@@ -1833,6 +1954,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
     {
         let viewer = win.viewer.clone();
         let sender = sender.clone();
+        let armed = win.scroll_armed.clone();
         let tab = win.tab;
         let coll_open = coll_open_item.is_some();
         let end = is_end_val;
@@ -1841,6 +1963,11 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
         // 历史 Tab 的翻页闸门：还有下一页且当前没有在飞请求（同一观察同时服务
         // 6 个 Tab，各自按 tab 分支取自己的闸门）。
         let me_more = is_self && me_history_more;
+        // dep 放"会改变判据的值"：当前 Tab、各 Tab 的翻页闸门（还有下一页），
+        // 以及 loading 类忙态——**loading 是判据的一部分**（在飞请求未回来时
+        // 不该再发下一页），不是"为了重挂而塞进来"。
+        // 触发去重不靠重挂，靠回调内的 `scroll_armed`（近底上升沿 + 欠填按内容
+        // 高度变化续拉），所以这里的 dep 变化不会造成重复请求。
         cx.use_effect(
             "up-scroll-paging",
             (
@@ -1854,24 +1981,57 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 dyn_loading,
                 me_more,
                 me_loading,
+                is_self,
             ),
             move || {
                 let observation = viewer.observe_scroll_offsets(move |offsets: ScrollOffsets| {
+                    // 首帧 extent/viewport 尚未测量（都是 0）→ 不判任何触发。
+                    if offsets.extent_height <= 0.0 || offsets.viewport_height <= 0.0 {
+                        return;
+                    }
+                    // 本 Tab 的下一页闸门 + 忙态（同一观察服务 6 个 Tab，各自取
+                    // 自己那份）。没有下一页 / 正在加载 → 什么都不做。
+                    let (msg, busy) = match tab {
+                        0 if !end => (UpMsg::LoadMoreUp, loading),
+                        1 if coll_open && !coll_end => (UpMsg::LoadMoreColl, coll_loading),
+                        2 if dyn_has_more => (UpMsg::LoadMoreDyn, dyn_loading),
+                        TAB_HISTORY if me_more => (UpMsg::LoadMoreMeHistory, me_loading),
+                        _ => return,
+                    };
+                    if busy {
+                        // 在飞请求未回来：等它回来（loading 在 dep 里，会重挂重判）。
+                        return;
+                    }
                     // 旧判据 `offset + 450 >= scrollable`（`scrollable` 是
                     // ScrollableHeight = extent - viewport）的等价写法：
                     // ScrollOffsets 给的是 extent_height / viewport_height。
                     let scrollable = offsets.extent_height - offsets.viewport_height;
-                    if scrollable <= 0.0 || offsets.vertical + 450.0 < scrollable {
+                    let (was_near_bottom, filled_extent) = armed.get();
+                    if scrollable <= 0.0 {
+                        // 欠填：内容还不足一屏，**根本没有可滚动空间**，用户永远
+                        // 滚不出"近底"。必须主动补一页——这是无限滚动的必要部分，
+                        // 不是可选优化（否则只有半屏内容时就永远拉不出下一页）。
+                        // 去重：只在上一次补拉的内容**真的到达**（内容高度变了）时
+                        // 才允许再补一次；高度没变 = 没有更多内容（或这一页失败），
+                        // 就此停下，不会自激。
+                        if (filled_extent - offsets.extent_height).abs() < 0.5 {
+                            return;
+                        }
+                        armed.set((false, offsets.extent_height));
+                        let _ = sender.send(msg);
                         return;
                     }
-                    let msg = match tab {
-                        0 if !end => UpMsg::LoadMoreUp,
-                        1 if coll_open && !coll_end => UpMsg::LoadMoreColl,
-                        2 if dyn_has_more => UpMsg::LoadMoreDyn,
-                        TAB_HISTORY if me_more => UpMsg::LoadMoreMeHistory,
-                        _ => return,
-                    };
-                    let _ = sender.send(msg);
+                    // 近底上升沿：从"不近底"进入"近底"才发一次（照抄
+                    // `window/player.rs` 的 comment-scroll）。否则滚动中每个像素
+                    // 都会排一条 LoadMore，且观察重挂时的"先行回调"会直接补发一页。
+                    let near_bottom = offsets.vertical + 450.0 >= scrollable;
+                    if near_bottom == was_near_bottom {
+                        return;
+                    }
+                    armed.set((near_bottom, filled_extent));
+                    if near_bottom {
+                        let _ = sender.send(msg);
+                    }
                 });
                 Some(Box::new(move || drop(observation)))
             },
@@ -1911,7 +2071,7 @@ fn error_box(e: &str, on_retry: impl Fn() + 'static) -> View {
                 .font_size(18.0)
                 .font_weight(FontWeight::BOLD),
             kit::text_block(e)
-                .foreground(TEXT_SECONDARY)
+                .foreground(kit::text_secondary())
                 .text_wrapping(TextWrapping::Wrap),
             Button::new().on_click(on_retry).content("重试"),
         ))
@@ -1942,13 +2102,22 @@ fn card_grid(cards: Vec<(String, View)>, cols: usize) -> View {
         .keyed_children(placed)
 }
 
-/// 列表底部状态行（加载中 / 已到底 / 手动「加载更多」；保持存在防布局跳变）。
+/// 列表底部状态行（加载中 / 已到底 / 已加载上限 / 手动「加载更多」；保持存在防布局跳变）。
 ///
 /// 翻页主路径是滚动触底自动加载（见 [`up_space_view`] 的 `observe_scroll_offsets`
 /// 注册）与 [`dynamic_comments_view`] 的同款注册；此处的按钮是显式兜底入口
 /// （内容不足一屏、无滚动条时仍可翻页），`on_more` 由调用方以对应 Tab 的
 /// `UpMsg::LoadMore*` / `DynCmtMsg::LoadMore` 入队。
-fn load_footer(loading: bool, is_end: bool, on_more: impl Fn() + Clone + 'static) -> View {
+///
+/// `capped` 单独一态：撞到内存上限（如 [`UP_VIDEO_CAP`]）与"接口说到此为止"是
+/// 两件事——都显示"已到底"会让用户以为这个 UP 主真的只有这么多投稿（`window/
+/// player.rs` 的评论区同样把上限单独写成"已加载上限 N 条"）。
+fn load_footer(
+    loading: bool,
+    is_end: bool,
+    capped: bool,
+    on_more: impl Fn() + Clone + 'static,
+) -> View {
     let inner: View = if loading {
         StackPanel::new()
             .orientation(Orientation::Horizontal)
@@ -1959,11 +2128,15 @@ fn load_footer(loading: bool, is_end: bool, on_more: impl Fn() + Clone + 'static
                     .is_indeterminate(true)
                     .width(12.0)
                     .height(12.0),
-                kit::caption("加载中…").foreground(TEXT_SECONDARY),
+                kit::caption("加载中…").foreground(kit::text_secondary()),
             ))
             .into()
+    } else if capped {
+        kit::caption("· 已加载上限 ·")
+            .foreground(kit::text_secondary())
+            .into()
     } else if is_end {
-        kit::caption("· 已到底 ·").foreground(TEXT_SECONDARY).into()
+        kit::caption("· 已到底 ·").foreground(kit::text_secondary()).into()
     } else {
         Button::new()
             .on_click(move || on_more())
@@ -1984,7 +2157,7 @@ fn tab_chip(label: String, idx: u8, selected: bool, sender: &LocalSender<UpMsg>)
         .children((
             kit::text_block(label)
                 .font_size(14.0)
-                .foreground(if selected { BILI_PINK() } else { TEXT_SECONDARY })
+                .foreground(if selected { kit::accent() } else { kit::text_secondary() })
                 .horizontal_alignment(HorizontalAlignment::Center),
             Border::new()
                 .height(2.0)
@@ -1992,7 +2165,7 @@ fn tab_chip(label: String, idx: u8, selected: bool, sender: &LocalSender<UpMsg>)
                 .width(36.0)
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .background(if selected {
-                    BILI_PINK()
+                    kit::accent()
                 } else {
                     Color {
                         a: 0,
@@ -2017,14 +2190,15 @@ fn tab_chip(label: String, idx: u8, selected: bool, sender: &LocalSender<UpMsg>)
 /// 投稿视频卡片回调构造（按 bvid 缓存复用）。
 ///
 /// 首次遇到某 bvid 时构建三个稳定 `Callback`（tapped 打开播放窗口、enter/exit
-/// 写 `hover`），之后复用同一 Arc（Callback 的 PartialEq = Arc::ptr_eq）→ 未变化
-/// 的卡片命中 `can_skip_update`。`cache` 是 `Arc<Mutex<HashMap>>`；hover 变更改由
+/// 写 `hover`），之后复用同一 Rc（Callback 的 PartialEq = Rc::ptr_eq 或 identity
+/// 相等）→ 省掉每帧的闭包构造与 `SetRoutedCallback` 表替换。
+/// `cache` 是 `Arc<Mutex<HashMap>>`；hover 变更改由
 /// `sender.send(UpMsg::SetHover(..))` 排队（原 SetState setter）。
 fn up_video_handlers(
-    cache: &Arc<Mutex<std::collections::HashMap<String, crate::ui::page::home::CardHandlers>>>,
+    cache: &Arc<Mutex<std::collections::HashMap<String, crate::ui::card::CardHandlers>>>,
     sender: &LocalSender<UpMsg>,
     bvid: &str,
-) -> crate::ui::page::home::CardHandlers {
+) -> crate::ui::card::CardHandlers {
     let mut m = cache.lock().unwrap();
     // 死键清理：投稿列表随分页/排序切换不断累积 bvid，只增不减即泄漏。超阈值
     // 整体清空（最多重建一屏回调），代价远低于维护 LRU，也避免在渲染路径上反复
@@ -2039,17 +2213,21 @@ fn up_video_handlers(
     // 每个闭包各 clone 一份 bvid 再移入：直接移入 `id` 会让后续 `entered` 闭包
     // 无 `id` 可用（Fn 闭包不能把捕获值按值吃掉）。
     let id_tap = id.clone();
-    let tapped = Callback::<()>::new(move |()| request_player(id_tap.clone()));
     let hset = sender.clone();
     let id_enter = id.clone();
-    let entered = Callback::<PointerEventInfo>::new(move |_| {
-        let _ = hset.send(UpMsg::SetHover(Some(id_enter.clone())));
-    });
-    let hset = sender.clone();
-    let exited = Callback::<()>::new(move |()| {
-        let _ = hset.send(UpMsg::SetHover(None));
-    });
-    let h = (tapped, entered, exited);
+    // 回调元组的字段顺序由 `crate::ui::card::handlers` 统一（点击 / 进入 / 退出）
+    let h = crate::ui::card::handlers(
+        move || request_player(id_tap.clone()),
+        move || {
+            let _ = hset.send(UpMsg::SetHover(Some(id_enter.clone())));
+        },
+        {
+            let hset = sender.clone();
+            move || {
+                let _ = hset.send(UpMsg::SetHover(None));
+            }
+        },
+    );
     m.insert(bvid.to_string(), h.clone());
     h
 }
@@ -2057,13 +2235,13 @@ fn up_video_handlers(
 /// 合集卡片回调构造（按 `coll-{id}` 缓存复用）。
 ///
 /// 首次遇到某合集时构建三个稳定 `Callback`（tapped 展开该合集、enter/exit 写
-/// `coll_hover` 稳定键），之后复用同一 Arc（Callback 的 PartialEq = Arc::ptr_eq）
-/// → 未变化的合集卡命中 `can_skip_update`。
+/// `coll_hover` 稳定键），之后复用同一 Rc（Callback 的 PartialEq = Rc::ptr_eq 或
+/// identity 相等）→ 省掉每帧的闭包构造与 `SetRoutedCallback` 表替换。
 fn coll_card_handlers(
-    cache: &Arc<Mutex<std::collections::HashMap<String, crate::ui::page::home::CardHandlers>>>,
+    cache: &Arc<Mutex<std::collections::HashMap<String, crate::ui::card::CardHandlers>>>,
     sender: &LocalSender<UpMsg>,
     c: &UpCollection,
-) -> crate::ui::page::home::CardHandlers {
+) -> crate::ui::card::CardHandlers {
     let mut m = cache.lock().unwrap();
     if m.len() > 300 {
         m.clear();
@@ -2075,19 +2253,21 @@ fn coll_card_handlers(
     // Callback 是 Fn，必须 clone 而非把捕获值按值移入（否则退化为 FnOnce）。
     let s1 = sender.clone();
     let cobj = c.clone();
-    let tapped = Callback::<()>::new(move |()| {
-        let _ = s1.send(UpMsg::OpenCollection(cobj.clone()));
-    });
     let s2 = sender.clone();
     let key2 = key.clone();
-    let entered = Callback::<PointerEventInfo>::new(move |_| {
-        let _ = s2.send(UpMsg::SetCollHover(Some(key2.clone())));
-    });
     let s3 = sender.clone();
-    let exited = Callback::<()>::new(move |()| {
-        let _ = s3.send(UpMsg::SetCollHover(None));
-    });
-    let h = (tapped, entered, exited);
+    // 回调元组的字段顺序由 `crate::ui::card::handlers` 统一（点击 / 进入 / 退出）
+    let h = crate::ui::card::handlers(
+        move || {
+            let _ = s1.send(UpMsg::OpenCollection(cobj.clone()));
+        },
+        move || {
+            let _ = s2.send(UpMsg::SetCollHover(Some(key2.clone())));
+        },
+        move || {
+            let _ = s3.send(UpMsg::SetCollHover(None));
+        },
+    );
     m.insert(key, h.clone());
     h
 }
@@ -2101,7 +2281,7 @@ fn collection_card(
     c: &UpCollection,
     cover_h: f64,
     hovered: bool,
-    handlers: crate::ui::page::home::CardHandlers,
+    handlers: crate::ui::card::CardHandlers,
 ) -> View {
     let cover_uri = crate::core::image_cache::display_uri(&c.cover);
     let cover: View = Grid::new()
@@ -2152,13 +2332,19 @@ fn collection_card(
     let (tapped, entered, exited) = handlers;
     Border::new()
         .corner_radius(10.0)
-        .background(CARD_BG)
-        .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
+        .background(kit::card_bg())
+        .border_brush(if hovered { kit::accent() } else { kit::card_border() })
         .border_thickness(Thickness::uniform(1.0))
+        // hover「激活动画」：与投稿卡、首页/直播/我的卡同一套（同源见
+        // [`CardHover::hover_lift`]：上浮量、缩放倍率、补间时长都出自 ui/card.rs）。
+        .hover_lift(hovered)
         // `on_tapped`（Tapped 路由事件）承接缓存的 `Callback<()>`。
         // `on_pointer_exited` 的载荷是 `PointerEventInfo`，而缓存的 handler 第三项是
         // `Callback<()>`（形状与首页共用的 `CardHandlers` 一致），故用一个转发闭包
-        // 转成无参调用——该闭包每次渲染重建，这一项因此不参与 `can_skip_update`。
+        // 转成无参调用——该闭包**每次渲染都是新的**，所以这一项（exited 的转发）
+        // 每次渲染都会重新下发一次 `SetRoutedCallback`；只有前两项（缓存的
+        // `Callback` 实例）能命中 `Rc::ptr_eq` 而省掉这一步。这里的转发闭包是
+        // 形状适配的必需代价，不是为了"跳过 diff"（reactor 没有该机制）。
         .on_tapped(move || {
             tapped.call(());
         })
@@ -2177,27 +2363,28 @@ fn collection_card(
                     .text_wrapping(TextWrapping::Wrap)
                     .max_lines(2)
                     .text_trimming(TextTrimming::CharacterEllipsis)
-                    .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
+                    .foreground(if hovered { kit::accent() } else { kit::text_primary() }),
                 kit::caption(format!(
                     "{} · {}个视频",
                     if c.is_season { "合集" } else { "系列" },
                     crate::model::fmt_count(c.total)
                 ))
-                .foreground(TEXT_SECONDARY),
+                .foreground(kit::text_secondary()),
             )),
         )
 }
 
 /// UP 主投稿视频卡片（封面 + 时长角标 + 标题 + 播放量/发布时间；点击打开播放）。
 ///
-/// `handlers` 由调用方按 bvid 缓存为稳定 `Callback`：重渲染时未变化的卡片命中
-/// `can_skip_update`，跳过 diff 与事件重挂。稳定 key（bvid）由 `card_grid` 的
+/// `handlers` 由调用方按 bvid 缓存为稳定 `Callback`：重渲染时省掉每张卡的闭包
+/// 构造与 `SetRoutedCallback` 表替换（**不是**"跳过 diff"——reactor 没有
+/// `can_skip_update` 这类机制，组件收到消息仍全量 reconcile）。稳定 key（bvid）由 `card_grid` 的
 /// `keyed_children` 提供（新版无 `.with_key`）。
 fn up_video_card(
     v: &UpVideoItem,
     cover_h: f64,
     hovered: bool,
-    handlers: crate::ui::page::home::CardHandlers,
+    handlers: crate::ui::card::CardHandlers,
 ) -> View {
     let white = Color {
         a: 255,
@@ -2254,9 +2441,11 @@ fn up_video_card(
     let (tapped, entered, exited) = handlers;
     Border::new()
         .corner_radius(10.0)
-        .background(CARD_BG)
-        .border_brush(if hovered { BILI_PINK() } else { CARD_BORDER })
+        .background(kit::card_bg())
+        .border_brush(if hovered { kit::accent() } else { kit::card_border() })
         .border_thickness(Thickness::uniform(1.0))
+        // hover「激活动画」：同上（`CardHover::hover_lift`，同源）。
+        .hover_lift(hovered)
         // `on_tapped`（Tapped 路由事件）承接缓存的 `Callback<()>`；`on_pointer_exited`
         // 带 `PointerEventInfo` 载荷，用转发闭包转成无参调用（同 `collection_card`）。
         .on_tapped(move || {
@@ -2283,10 +2472,10 @@ fn up_video_card(
                             .text_wrapping(TextWrapping::Wrap)
                             .max_lines(2)
                             .text_trimming(TextTrimming::CharacterEllipsis)
-                            .foreground(if hovered { BILI_PINK() } else { TEXT_PRIMARY }),
+                            .foreground(if hovered { kit::accent() } else { kit::text_primary() }),
                         kit::text_block(meta)
                             .font_size(12.0)
-                            .foreground(TEXT_SECONDARY)
+                            .foreground(kit::text_secondary())
                             .text_wrapping(TextWrapping::Wrap)
                             .max_lines(1)
                             .text_trimming(TextTrimming::CharacterEllipsis),
@@ -2297,10 +2486,10 @@ fn up_video_card(
 
 /// 动态卡「评论 / 播放」入口回调构造（按动态 id 缓存复用）。
 ///
-/// 与投稿卡 [`up_video_handlers`] 同款理由：闭包必须跨渲染复用同一 `Arc`
-/// （`Callback` 的 `PartialEq` = `Arc::ptr_eq`），未变化的卡片才能命中
-/// `can_skip_update`、跳过 diff 与事件重挂。此前动态卡每次渲染都新建闭包，
-/// 动态 Tab 每帧重挂事件，长列表滚动明显更卡。
+/// 与投稿卡 [`up_video_handlers`] 同款理由：闭包跨渲染复用同一 `Rc`
+/// （`Callback` 的 `PartialEq` = `Rc::ptr_eq` 或 identity 相等），省掉每帧的
+/// 闭包构造与 `SetRoutedCallback` 表替换。此前动态卡每次渲染都新建闭包，动态
+/// Tab 长列表滚动明显更卡。（同样：这不是"跳过 diff"，reactor 无此机制。）
 fn dyn_card_handlers(
     cache: &Arc<Mutex<std::collections::HashMap<String, Callback<()>>>>,
     d: &UpDynamic,
@@ -2370,8 +2559,8 @@ fn dynamic_card(d: &UpDynamic, cover_h: f64, comment_tap: Callback<()>) -> View 
                     kit::text_block(&d.uname)
                         .font_size(13.0)
                         .font_weight(FontWeight::BOLD)
-                        .foreground(TEXT_PRIMARY),
-                    kit::caption(format!("{} {action}", d.pub_time)).foreground(TEXT_SECONDARY),
+                        .foreground(kit::text_primary()),
+                    kit::caption(format!("{} {action}", d.pub_time)).foreground(kit::text_secondary()),
                 )),
             ))
             .into(),
@@ -2384,7 +2573,7 @@ fn dynamic_card(d: &UpDynamic, cover_h: f64, comment_tap: Callback<()>) -> View 
                 .text_wrapping(TextWrapping::Wrap)
                 .max_lines(3)
                 .text_trimming(TextTrimming::CharacterEllipsis)
-                .foreground(TEXT_PRIMARY)
+                .foreground(kit::text_primary())
                 .into(),
         ));
     }
@@ -2454,7 +2643,7 @@ fn dynamic_card(d: &UpDynamic, cover_h: f64, comment_tap: Callback<()>) -> View 
                 .text_wrapping(TextWrapping::Wrap)
                 .max_lines(2)
                 .text_trimming(TextTrimming::CharacterEllipsis)
-                .foreground(TEXT_PRIMARY)
+                .foreground(kit::text_primary())
                 .into(),
         ));
     }
@@ -2518,7 +2707,7 @@ fn dynamic_card(d: &UpDynamic, cover_h: f64, comment_tap: Callback<()>) -> View 
                         .font_size(12.5)
                         .text_wrapping(TextWrapping::Wrap)
                         .is_text_selection_enabled(true)
-                        .foreground(TEXT_SECONDARY),
+                        .foreground(kit::text_secondary()),
                 ),
         ));
     }
@@ -2529,13 +2718,13 @@ fn dynamic_card(d: &UpDynamic, cover_h: f64, comment_tap: Callback<()>) -> View 
             .spacing(4.0)
             .horizontal_alignment(HorizontalAlignment::Center)
             .children((
-                kit::text_block(icon).font_size(13.0).foreground(TEXT_SECONDARY),
-                kit::caption(label).foreground(TEXT_SECONDARY),
+                kit::text_block(icon).font_size(13.0).foreground(kit::text_secondary()),
+                kit::caption(label).foreground(kit::text_secondary()),
             ))
     };
     // 评论入口：视频动态 → 播放器评论区；图文/文字 → 动态评论窗口。
     // 回调由调用方按动态 id 缓存复用（见 `dyn_card_handlers`），这里只做转发 ——
-    // 每次渲染新建闭包会让 `can_skip_update` 永远命不中。
+    // 每次渲染新建闭包会让这一项每帧都重新下发一次 `SetRoutedCallback`。
     let comment_action: View = Border::new()
         .grid_column(1)
         // `on_tapped`（Tapped 路由事件），同旧版 `on_tapped`。
@@ -2567,8 +2756,8 @@ fn dynamic_card(d: &UpDynamic, cover_h: f64, comment_tap: Callback<()>) -> View 
     ));
     Border::new()
         .corner_radius(10.0)
-        .background(CARD_BG)
-        .border_brush(CARD_BORDER)
+        .background(kit::card_bg())
+        .border_brush(kit::card_border())
         .border_thickness(Thickness::uniform(1.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .content(
@@ -2652,6 +2841,9 @@ pub struct DynamicCommentsWindow {
     /// `use_effect` 用它注册 `observe_scroll_offsets`，滚动触底（提前 450px）
     /// 发 `DynCmtMsg::LoadMore`（旧版 `on_view_changed` 的等价物）。
     viewer: ElementRef<ScrollViewer>,
+    /// 滚动分页的触发去重状态（语义同 [`UpWindow::scroll_armed`]）：`.0` 近底
+    /// 上升沿；`.1` 上次欠填补拉时的内容高度（内容变了才允许再补一页）。
+    scroll_armed: Rc<Cell<(bool, f64)>>,
 }
 
 /// 动态评论组件消息（需 `Send`：`spawn_background` 要求）。
@@ -2716,9 +2908,17 @@ impl Component for DynamicCommentsWindow {
 
     fn create(input: &DynamicCommentsInput, cx: &ComponentContext<Self>) -> Self {
         // 外观变更广播：设置页改完，靠这条消息把本窗口叫醒重绘。
+        //
+        // 存活判据用 `is_alive()`，**不能**用 `send()` 的返回值（队列满时它
+        // 也返回 `false`，那时窗口还活着）。详见
+        // `prefs::appearance::subscribe_checked` 的注释。
         let appearance_tx = cx.sender();
-        crate::prefs::appearance::subscribe(move || {
+        crate::prefs::appearance::subscribe_checked(move || {
+            if !appearance_tx.is_alive() {
+                return false;
+            }
             let _ = appearance_tx.send(DynCmtMsg::AppearanceChanged);
+            true
         });
         let win = Self {
             input: input.clone(),
@@ -2731,6 +2931,7 @@ impl Component for DynamicCommentsWindow {
             error: None,
             more_error: None,
             viewer: ElementRef::new(),
+            scroll_armed: Rc::new(Cell::new((false, f64::NAN))),
         };
         // 初始第一页（原 load_req effect）
         win.spawn_first(cx);
@@ -2741,10 +2942,13 @@ impl Component for DynamicCommentsWindow {
         match m {
             DynCmtMsg::AppearanceChanged => {}
             DynCmtMsg::FirstLoaded(Ok(b)) => {
-                *self.comments.lock().unwrap() = b.items;
+                let mut list = b.items;
+                cap_truncate(&mut list, UP_COMMENT_CAP);
+                let capped = list.len() >= UP_COMMENT_CAP;
+                *self.comments.lock().unwrap() = list;
                 *self.total.lock().unwrap() = b.total;
                 *self.cursor.lock().unwrap() = b.next;
-                self.is_end.store(b.is_end, Ordering::Relaxed);
+                self.is_end.store(b.is_end || capped, Ordering::Relaxed);
                 self.error = None;
                 self.more_error = None;
                 self.loading = false;
@@ -2757,9 +2961,17 @@ impl Component for DynamicCommentsWindow {
                 self.loaded = true;
             }
             DynCmtMsg::MoreLoaded(Ok(b)) => {
-                self.comments.lock().unwrap().extend(b.items);
-                *self.cursor.lock().unwrap() = b.next;
-                self.is_end.store(b.is_end, Ordering::Relaxed);
+                let capped = {
+                    let mut list = self.comments.lock().unwrap();
+                    list.extend(b.items);
+                    // 到上限就截尾（不动已加载的前缀，见 UP_COMMENT_CAP）
+                    cap_truncate(&mut list, UP_COMMENT_CAP);
+                    list.len() >= UP_COMMENT_CAP
+                };
+                // 上限与接口的 is_end 同样都表示"别再翻"；到顶时把游标也清掉，
+                // 免得触底观察在重挂后照旧游标再发一页。
+                *self.cursor.lock().unwrap() = if capped { None } else { b.next };
+                self.is_end.store(b.is_end || capped, Ordering::Relaxed);
                 self.more_error = None;
                 self.loading = false;
             }
@@ -2771,6 +2983,11 @@ impl Component for DynamicCommentsWindow {
             DynCmtMsg::LoadMore => {
                 if self.loading || self.is_end.load(Ordering::Relaxed) || self.more_error.is_some() {
                     return; // 上次翻页失败：等用户点「重试」，避免滚动观察反复自动重放
+                }
+                // 已达内存上限：视同到底并停发请求（见 UP_COMMENT_CAP）
+                if self.comments.lock().unwrap().len() >= UP_COMMENT_CAP {
+                    self.is_end.store(true, Ordering::Relaxed);
+                    return;
                 }
                 self.loading = true;
                 self.spawn_more(cx);
@@ -2787,6 +3004,12 @@ impl Component for DynamicCommentsWindow {
             // 翻页重试：游标未推进，重拉同一段，已加载评论保留。
             DynCmtMsg::RetryMore => {
                 if self.loading {
+                    return;
+                }
+                // 同 `LoadMore`：上限是不可绕过的（否则重试能一直把列表顶上去）
+                if self.comments.lock().unwrap().len() >= UP_COMMENT_CAP {
+                    self.is_end.store(true, Ordering::Relaxed);
+                    self.more_error = None;
                     return;
                 }
                 self.more_error = None;
@@ -2833,8 +3056,8 @@ fn dynamic_comments_view(
             kit::text_block(format!("评论 · {}", crate::model::fmt_count(total_val)))
                 .font_size(15.0)
                 .font_weight(FontWeight::BOLD)
-                .foreground(TEXT_PRIMARY),
-            kit::caption(format!("动态：{}…", win.input.excerpt)).foreground(TEXT_SECONDARY),
+                .foreground(kit::text_primary()),
+            kit::caption(format!("动态：{}…", win.input.excerpt)).foreground(kit::text_secondary()),
         ));
 
     let body: View = if loading && items.is_empty() {
@@ -2859,7 +3082,7 @@ fn dynamic_comments_view(
         StackPanel::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
-            .children((kit::caption("还没有评论").foreground(TEXT_SECONDARY),))
+            .children((kit::caption("还没有评论").foreground(kit::text_secondary()),))
     } else {
         let rows: Vec<(String, View)> = items
             .iter()
@@ -2884,7 +3107,7 @@ fn dynamic_comments_view(
                 }
             })
         } else {
-            load_footer(loading, is_end_val, {
+            load_footer(loading, is_end_val, items.len() >= UP_COMMENT_CAP, {
                 let s = sender.clone();
                 move || {
                     let _ = s.send(DynCmtMsg::LoadMore);
@@ -2898,9 +3121,10 @@ fn dynamic_comments_view(
     };
 
     // 滚动触底（提前 450px）自动加载下一页：旧版 `scroller.on_view_changed` 的
-    // 等价实现。`observe_scroll_offsets` 的观察注册进 `use_effect`；dep 带
-    // `is_end` / `loading`，任一变化即重挂观察（重挂时回调会先按当前偏移判一次，
-    // 内容不足一屏时会自然续拉下一页）。
+    // 等价实现。`observe_scroll_offsets` 的观察注册进 `use_effect`；dep 是
+    // "会改变判据的值"（`is_end` / `loading`），触发去重靠回调内的
+    // `DynamicCommentsWindow::scroll_armed`（近底上升沿 + 欠填补拉）——
+    // 详见该字段的说明。
     let scroller = ScrollViewer::new()
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
         .element_ref(&win.viewer)
@@ -2912,12 +3136,43 @@ fn dynamic_comments_view(
     {
         let viewer = win.viewer.clone();
         let sender = sender.clone();
+        let armed = win.scroll_armed.clone();
+        // dep = 会改变判据的值："已到底"与"正在加载中"（在飞请求没回来时不该
+        // 再发下一页）。触发去重不靠重挂，靠回调内的 `scroll_armed`（近底上升沿
+        // + 欠填按内容高度变化续拉），所以重挂不会造成重复请求。
         cx.use_effect("dyn-cmt-scroll-paging", (is_end_val, loading), move || {
             let observation = viewer.observe_scroll_offsets(move |offsets: ScrollOffsets| {
+                // 首帧 extent/viewport 尚未测量（都是 0）→ 不判任何触发。
+                if offsets.extent_height <= 0.0 || offsets.viewport_height <= 0.0 {
+                    return;
+                }
+                if is_end_val || loading {
+                    return; // 没有下一页 / 在飞请求未回来
+                }
                 // 旧判据 `scrollable > 0.0 && offset + 450 >= scrollable`
                 // （`scrollable` = extent - viewport）的等价写法。
                 let scrollable = offsets.extent_height - offsets.viewport_height;
-                if scrollable > 0.0 && offsets.vertical + 450.0 >= scrollable {
+                let (was_near_bottom, filled_extent) = armed.get();
+                if scrollable <= 0.0 {
+                    // 欠填：内容不足一屏时没有可滚动空间，用户永远滚不出"近底"
+                    // ——必须主动补一页（无限滚动的必要部分，不是可选优化）。
+                    // 只在上一次补的内容真的到达（内容高度变了）时才再补；高度
+                    // 没变 = 没有更多评论 → 停下，不会自激。
+                    if (filled_extent - offsets.extent_height).abs() < 0.5 {
+                        return;
+                    }
+                    armed.set((false, offsets.extent_height));
+                    let _ = sender.send(DynCmtMsg::LoadMore);
+                    return;
+                }
+                // 近底上升沿（同 `UpWindow` 那处，照抄 `window/player.rs`
+                // 的 comment-scroll）：进入近底的那一次才发。
+                let near_bottom = offsets.vertical + 450.0 >= scrollable;
+                if near_bottom == was_near_bottom {
+                    return;
+                }
+                armed.set((near_bottom, filled_extent));
+                if near_bottom {
                     let _ = sender.send(DynCmtMsg::LoadMore);
                 }
             });
@@ -2964,21 +3219,21 @@ fn comment_row(c: &CommentItem) -> View {
                                     kit::text_block(&c.uname)
                                         .font_size(12.0)
                                         .font_weight(FontWeight::BOLD)
-                                        .foreground(TEXT_PRIMARY),
+                                        .foreground(kit::text_primary()),
                                     kit::caption(fmt_pub_relative(c.ctime.max(0) as u64))
-                                        .foreground(TEXT_SECONDARY),
+                                        .foreground(kit::text_secondary()),
                                 )),
                             // 旧 `.selectable()` → 新版 `is_text_selection_enabled(true)`。
                             kit::text_block(&c.message)
                                 .font_size(13.0)
                                 .text_wrapping(TextWrapping::Wrap)
                                 .is_text_selection_enabled(true)
-                                .foreground(TEXT_PRIMARY),
+                                .foreground(kit::text_primary()),
                             kit::caption(format!(
                                 "👍 {}",
                                 crate::model::fmt_count(c.like.max(0) as u64)
                             ))
-                            .foreground(TEXT_SECONDARY),
+                            .foreground(kit::text_secondary()),
                         )),
                 )),
         )

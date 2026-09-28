@@ -18,9 +18,28 @@ use tokio::runtime::Runtime;
 
 pub mod auth;
 pub mod cdn;
+/// 专栏文章详情 + 正文块解析（`/x/article/view`）：搜索页「专栏」结果点开后的
+/// 阅读窗口全部走这里。
+pub mod article;
+/// CDN 区域节点表（见模块头）。
+///
+/// `allow(dead_code)`：数据层与校验逻辑已落地，UI 入口（设置页的"从节点列表
+/// 选择" / "手动输入" / "更新列表"三个入口）待接线——接线点写在
+/// `docs/research/pilinara-absorption-plan.md` §5.1，接完即可移除本属性。
+#[allow(dead_code)]
+pub mod cdn_nodes;
 pub mod comment;
 pub mod fav;
+pub mod http;
 pub mod live;
+/// PGC（番剧 / 影视）详情（`/pgc/view/web/season`）+ 追番：
+/// 搜索页「番剧」「影视」结果点开后的详情窗口全部走这里。
+pub mod pgc;
+/// 风控协调器：识别 → 分级恢复 → 必要时弹极验验证 → 放行原请求。
+///
+/// 所有会打到 B 站接口的调用点都应经 [`risk_control::guarded`] 包装，否则风控
+/// 只会以 `Display` 原文的形式甩给用户。
+pub mod risk_control;
 pub mod up;
 pub mod video;
 
@@ -133,22 +152,34 @@ impl Service {
                     // 补齐游客 buvid3/buvid4：登录 cookie 不含 buvid，写接口（点赞/投币/收藏）
                     // 缺它会被 B 站风控 -352 拒绝（见 memory: bili-buvid-352-fix）。
                     if let Err(e) = client.ensure_buvid_cookies().await {
-                        eprintln!("[service] buvid cookie 补齐失败: {e}");
+                        crate::core::diag::diag(format!("[service] buvid cookie 补齐失败: {e}"));
                     }
                     // APP 写接口（点赞/投币）的 access_key：TV 扫码/短信登录持久化。
                     match auth::load_access_token() {
                         Some(token) => {
-                            eprintln!("[service] access_token 已注入 ({} 字符)", token.len());
+                            crate::core::diag::diag(format!(
+                                "[service] access_token 已注入 ({} 字符)",
+                                token.len()
+                            ));
                             client.set_access_token(token);
                         }
-                        None => eprintln!(
-                            "[service] 无 access_token：点赞/投币需重新扫码登录获取"
+                        None => crate::core::diag::diag(
+                            "[service] 无 access_token：点赞/投币需重新扫码登录获取",
                         ),
                     }
                     client
                 })
             };
-            Service { client }
+            let service = Service { client };
+            // 恢复上次验证拿到的 gaia 通行令牌（`grisk_id`）。
+            //
+            // 为什么值得单独做：风控验证要用户拖一次滑块，而令牌在 B 站侧有效期
+            // 以天计。不恢复的话，**每次冷启动都可能被弹一次验证**——即使中间
+            // 根本没触发过风控。这正是"降低用户体验"的典型来源。
+            if let Some(token) = risk_control::load_vtoken() {
+                risk_control::restore_vtoken(token);
+            }
+            service
         });
     }
 
@@ -239,16 +270,36 @@ pub(crate) fn friendly(e: &bpi_rs::BpiError, prefix: &str) -> String {
     if e.requires_login() {
         return log_and_format(prefix, "需要登录后重试", code);
     }
+    // 风控文案**统一由 risk_control 出**：那边是"什么风控 → 用户该做什么"的唯一
+    // 真源（`RiskRecovery` 与 `UnrecoverableReason` 都在那里定义）。在这里另写一套
+    // 文案，等于把同一张映射表复制到第二个文件——改一处忘一处，用户就会在不同
+    // 页面看到互相矛盾的建议。
+    match e.risk_recovery() {
+        // 按 IP 拦截：换设备指纹、换通行令牌都无效，唯一出路是换网络。
+        Some(bpi_rs::RiskRecovery::ManualOnly) => {
+            return log_and_format(
+                prefix,
+                risk_control::UnrecoverableReason::IpBlocked.user_message(),
+                code,
+            );
+        }
+        // 带凭证的伪装成功：协调器已尝试过恢复，走到这说明验证没通过或被取消。
+        Some(bpi_rs::RiskRecovery::GaiaChallenge) => {
+            return log_and_format(prefix, "安全验证未完成，请重试", code);
+        }
+        _ => {}
+    }
     let detail = match e.semantic_error() {
         Some("requires_login") => "需要登录后重试",
         Some("requires_vip") => "该内容需要大会员",
-        Some("risk_control") => "触发风控限流，请稍后重试或切换网络",
+        // 限流族：退避重试已由 risk_control::guarded 做过，走到这里说明预算用尽。
+        Some("risk_control") => risk_control::UnrecoverableReason::RetriesExhausted.user_message(),
         Some("permission_denied") => "无权访问该内容",
         // business_error 落这里：**绝不能把内部英文标签回显给用户**
         // （曾出现 `DASH 拉流失败：business_error (code=-689)`）。改用接口
         // 返回的原文 `message`，它本身就是中文（如"稿件不可见"）。
         Some(_) => return log_and_format(prefix, &bpi_error_message(e), code),
-        None if known_risk_control => "触发风控限流（换线路也无效），请等 1~2 分钟再试或切换网络",
+        None if known_risk_control => "触发风控限流，请稍后重试或切换网络",
         None => {
             if e.category() == ErrorCategory::Network {
                 "网络异常，请检查网络连接"
@@ -294,6 +345,9 @@ fn bpi_error_message(e: &bpi_rs::BpiError) -> String {
         BpiError::Decode { source } => source.to_string(),
         BpiError::ResponseDecode { error } => error.to_string(),
         BpiError::RiskControl { .. } => "触发风控验证".to_string(),
+        // 前置条件缺失（如缺 buvid3/cookie）。`reason` 是 bpi-rs 写好的可操作
+        // 提示，直接透出——它比这里再翻译一遍更准确。
+        BpiError::PrerequisiteMissing { reason } => reason.clone(),
         BpiError::MissingData => "接口未返回所需数据".to_string(),
     }
 }

@@ -27,8 +27,14 @@
 //! 实时输出，无需等退出。
 //!
 //! ## 打点清单（对应排查目标）
-//! - 播放开始时间：open-begin / open-done / play / first-frame 四步链，
-//!   均带本地墙钟时间（wall=HH:MM:SS.mmm），可与用户体感时间对齐。
+//! - 播放开始时间：open-begin / open-done / kernel-open / first-frame /
+//!   first-video-frame / play 链，均带本地墙钟时间（wall=HH:MM:SS.mmm），
+//!   可与用户体感时间对齐。**出画锚点是 `first-video-frame`**（内核确认有
+//!   解码帧上屏）；`first-frame` 只是 open 后渲染循环恢复成功，那一刻通常
+//!   还没有解码帧，把它当"首帧"会把排查方向带到渲染侧。
+//!   `kernel-open` 给出内核那几秒的内部构成（`avformat_open_input` /
+//!   `avformat_find_stream_info` 各读了多少字节、花了多少毫秒、解码器初始化
+//!   占多少），数据源是 `erika::playback::last_open_stages`。
 //! - 缓冲状态：1s 汇总的「缓冲」段（内核双流缓存窗口字节 + 占比 + 在飞
 //!   预取段）+ 播放轮询的内核状态转换（Opening=缓冲中 / Ready=缓冲完成）。
 //! - 帧渲染耗时：每帧 tick 耗时原子聚合（[`record_tick_us`]），由播放窗
@@ -40,7 +46,8 @@
 //!   持续低于渲染 fps = 解码跟不上 = 内核侧瓶颈；硬解正常时解码 fps ≈
 //!   渲染 fps 且远高于源帧率）。精确到阶段的解码耗时开
 //!   `BILI_RS_KERNEL_TRACE` 看 worker_loop 的 video_ms。
-//! - 网络加载速度：双流 0.3s 差分速度（观感灵敏）+ est_bps（内核 2s
+//! - 网络加载速度：宿主侧**字节差分**速度（观感灵敏；差分下限守卫是 0.3s，
+//!   **实际粒度 = `PlayerMsg::Fps` 的 1s 采样周期**）+ est_bps（内核 2s
 //!   EMA，策略判定用——两者语义差异见 `StreamDiag` 注释）。
 //! - 内存占用：1s 汇总的 rss/commit（mimalloc ProcessInfo，进程级真实值）。
 //!
@@ -148,8 +155,26 @@ pub fn start_mem_sampler() {
         .spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             mem_snapshot("tick");
+            dump_mi_stats();
         })
         .ok();
+}
+
+/// 把 mimalloc **自己的**统计写成 JSON 落盘（`%TEMP%\bili-rs-mi-stats.json`）。
+///
+/// 为什么需要它：进程级 rss/commit 只说明"占了多少"，说明不了"谁占的"。
+/// mimalloc 是全局分配器，它先预留一大块地址空间（实测 1 GB 的 arena）再按需
+/// 提交，所以「commit 里多少是活跃数据、多少是已 purge 或未归还的空闲页」
+/// 只有它自己答得上来——这正是判断"要不要动 purge / arena 参数"的依据。
+///
+/// 用独立文件而不是 diag 日志：JSON 每个 size class 一条，体积远超一行汇总，
+/// 混进日志会把真正的高频打点淹没。只在采样线程里调用（默认关闭）。
+fn dump_mi_stats() {
+    let Ok(stats) = better_mimalloc_rs::StatsJson::capture() else {
+        return;
+    };
+    let path = std::env::temp_dir().join("bili-rs-mi-stats.json");
+    let _ = std::fs::write(path, stats.as_bytes());
 }
 
 /// 将 stderr 重定向到临时文件（GUI 程序 stderr 不可见，
@@ -181,19 +206,27 @@ pub fn redirect_stderr_to_file() {
 /// 而调用点是高频 UI 路径——搜索页每次渲染 10+ 条、播放窗 500ms 轮询一条、
 /// 进度条拖拽每次值变化一条。鼠标拖动进度条时 = 每秒几十次「打开/关闭文件」
 /// 的同步 IO 直接插在输入事件处理链路上（跟手性劣化点）。
-/// 改为无界 channel + 常驻写线程后，调用方只剩一次内存拷贝入队。
+/// 改为有界 channel + 常驻写线程后，调用方只剩一次内存拷贝入队。
 /// 代价：进程退出瞬间未刷盘的尾部日志可能丢失（诊断日志可接受）；
 /// panic 钩子里的 diag 在写线程存活时照常落盘，崩溃主证据仍走 panic.log 直写。
-fn async_logger(path: std::path::PathBuf) -> std::sync::mpsc::Sender<String> {
+///
+/// **为什么有界而不是无界**：写线程**逐行 flush**（每行一次 syscall），磁盘卡顿
+/// 或线程被抢占时生产端不会减速，无界队列就会单调堆积——这是"可回收但没及时
+/// 回收"里唯一真正无界的一处。上界见 [`DIAG_QUEUE_CAP`]。
+///
+/// **关键：发送端必须用 `try_send` 而不是 `send`**。有界 channel 满时 `send`
+/// 会**阻塞调用线程**，而调用方是 UI 线程与若干后台线程——为了几条诊断日志把
+/// 界面卡住，比丢日志严重得多。满了就丢这条（见各调用点的注释）。
+fn async_logger(path: std::path::PathBuf) -> std::sync::mpsc::SyncSender<String> {
     static LOGGERS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::mpsc::Sender<String>>>,
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::mpsc::SyncSender<String>>>,
     > = std::sync::OnceLock::new();
     let map = LOGGERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap();
     guard
         .entry(path.clone())
         .or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(DIAG_QUEUE_CAP);
             std::thread::Builder::new()
                 .name("diag-writer".into())
                 .spawn(move || {
@@ -219,10 +252,21 @@ fn async_logger(path: std::path::PathBuf) -> std::sync::mpsc::Sender<String> {
         .clone()
 }
 
+/// 诊断日志队列的条目上限。
+///
+/// 取 8192：正常速率（播放窗 500ms 一条 + 拖动进度条每秒几十条 + 搜索页每次
+/// 渲染十余条）离它差三个数量级；写线程逐行 flush，只要磁盘正常就能实时跟上。
+/// 8192 条 × 约 200B ≈ 1.6MB 最坏占用——**有界且可忽略**，却能挡住"磁盘卡住
+/// 时队列无限堆积"这个唯一真正无界的点。满了之后走 `try_send` 丢弃（诊断日志
+/// 丢几行远好过卡住 UI 线程）。
+const DIAG_QUEUE_CAP: usize = 8192;
+
 /// 指定路径的异步诊断日志（供播放窗全屏/控制条诊断 bili-rs-fullscreen.log 等复用）。
 pub fn diag_file(path: std::path::PathBuf, msg: &str) {
     let tx = async_logger(path);
-    let _ = tx.send(msg.to_string());
+    // 队列满 = 写线程已经跟不上了（磁盘卡顿/线程被抢占）。丢这一条而不是
+    // 阻塞调用方：调用方可能是 UI 线程。诊断日志丢几行不影响任何功能。
+    let _ = tx.try_send(msg.to_string());
 }
 
 /// `diag()` 的落盘目标：路径解析 + 写线程 Sender 进程内只做一次。
@@ -237,7 +281,7 @@ pub fn diag_file(path: std::path::PathBuf, msg: &str) {
 /// 启动时对 `bili-rs-diag.log` 的清空——Windows 不允许删除已被打开的文件，
 /// 顺序颠倒会让清空静默失败（日志跨会话累积）。若将来要在启动更早处调 `diag`，
 /// 需把清空改成写线程内的截断。
-static DIAG_SINK: std::sync::OnceLock<std::sync::mpsc::Sender<String>> =
+static DIAG_SINK: std::sync::OnceLock<std::sync::mpsc::SyncSender<String>> =
     std::sync::OnceLock::new();
 
 /// 诊断日志：追加写 `%TEMP%\bili-rs-diag.log`（毫秒时间戳）。
@@ -250,7 +294,9 @@ pub fn diag(msg: impl AsRef<str>) {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let tx = DIAG_SINK.get_or_init(|| async_logger(std::env::temp_dir().join("bili-rs-diag.log")));
-    let _ = tx.send(format!("[{ms}] {}", msg.as_ref()));
+    // `try_send` 而非 `send`：队列满时 `send` 会阻塞，而本函数在 UI 线程与
+    // 多个后台线程上都被调用。理由见 `async_logger` 的说明。
+    let _ = tx.try_send(format!("[{ms}] {}", msg.as_ref()));
 }
 
 // —— 以下为原 main.rs 的崩溃抓取（VEH）——

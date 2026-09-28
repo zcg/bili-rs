@@ -1,0 +1,553 @@
+1: SOURCE: https://learn.microsoft.com/en-us/windows/apps/design/controls/navigationview
+4: NavigationView - Windows apps | Microsoft Learn 
+54: NavigationView
+62: The NavigationView control provides top-level navigation for your app. It adapts to a variety of screen sizes and supports both top and left navigation styles.
+64: NavigationView supports both top and left navigation pane or menu 
+68:  NavigationView is an adaptive navigation control that works well for:
+70: Providing a consistent navigational experience throughout your app.
+74:  Organizing access to many navigation categories.
+76: For other navigation patterns, see Navigation design basics .
+78:  Create a navigation view
+80: Important APIs: NavigationView class 
+82: Open the WinUI 3 Gallery app and see the NavigationView in action 
+86: This example shows how to create a simple navigation view in XAML.
+88:  <NavigationView>
+89:  <NavigationView.MenuItems>
+90:  <NavigationViewItem Content="Nav Item A"/>
+91:  <NavigationViewItem Content="Nav Item B"/>
+92:  <NavigationViewItem Content="Nav Item C"/>
+93:  </NavigationView.MenuItems>
+96: </NavigationView>
+98:  Display modes
+100:  You can use the PaneDisplayMode property to configure different navigation styles, or display modes, for the NavigationView.
+102: Top
+104:  The pane is positioned above the content.
+106:  PaneDisplayMode="Top" 
+108: We recommend top navigation when:
+110: You have 5 or fewer top-level navigation categories that are equally important, and any additional top-level navigation categories that end up in the dropdown overflow menu are considered less important.
+112:  You need to show all navigation options on screen.
+116:  Icons cannot clearly describe your app's navigation categories.
+120:  The pane is expanded and positioned to the left of the content.
+122:  PaneDisplayMode="Left" 
+124: We recommend left navigation when:
+126: You have 5-10 equally important top-level navigation categories.
+128:  You want navigation categories to be very prominent, with less space for other app content.
+132:  The pane shows only icons until opened and is positioned to the left of the content. When opened, the pane overlays the content.
+134:  PaneDisplayMode="LeftCompact" 
+138:  Only the menu button is shown until the pane is opened. When opened, the pane overlays the left side of the content.
+140:  PaneDisplayMode="LeftMinimal" 
+144:  By default, PaneDisplayMode is set to Auto . In Auto mode, the NavigationView adapts between LeftMinimal when the window is narrow, to LeftCompact , and then Left as the window gets wider. For more info, see the adaptive behavior section.
+146: NavigationView default adaptive behavior 
+150:  These images show the layout of the pane, header, and content areas of the control when configured for top or left navigation.
+152: Top navigation layout 
+154: Left navigation layout 
+156:  Pane
+158:  You can use the PaneDisplayMode property to position the pane above the content or to the left of the content.
+160:  The NavigationView pane can contain:
+162: NavigationViewItem objects. Navigation items for navigating to specific pages.
+164:  NavigationViewItemSeparator objects. Separators for grouping navigation items. Set the Opacity property to 0 to render the separator as space.
+166:  NavigationViewItemHeader objects. Headers for labeling groups of items.
+168:  An optional AutoSuggestBox control to allow for app-level search. Assign the control to the NavigationView.AutoSuggestBox property.
+170:  An optional entry point for app settings . To hide the settings item, set the IsSettingsVisible property to false .
+172: The left pane also contains:
+174: A menu button to toggle the pane opened and closed. On larger app windows when the pane is open, you may choose to hide this button using the IsPaneToggleButtonVisible property.
+176: The NavigationView has a back button that is placed in the top left-hand corner of the pane. However, it does not automatically handle backwards navigation and add content to the back stack. To enable backwards navigation, see the backwards navigation section.
+178:  Here is the detailed pane anatomy for the top and left pane positions.
+180:  Top navigation pane
+184:  Navigation items
+190:  Settings button (optional)
+192: Left navigation pane
+194: Menu button
+196:  Navigation items
+204:  Settings button (optional)
+206: Footer menu items
+208:  You can use FooterMenuItems to place navigation items at the end of the navigation pane, contrasted with the MenuItems property which places items at the start of the pane.
+210:  FooterMenuItems will be displayed before the Settings item by default. The Settings item can still be toggled using the IsSettingsVisible property.
+212:  Only Navigation items should be placed in FooterMenuItems - any other content that needs to align to the footer of the pane should be placed in PaneFooter .
+214:  For an example of how to add FooterMenuItems to your NavigationView, see the FooterMenuItems class .
+216:  The image below shows a NavigationView with Account , Your Cart , and Help navigation items in the footer menu.
+218: Pane footer
+220:  You can place free-form content in the pane's footer by adding it to the PaneFooter property.
+222: Top pane footer 
+224: Left pane footer 
+226: Pane title and header
+228:  You can place text content in the pane header area by setting the PaneTitle property. It takes a string and shows the text next to the menu button.
+230:  To add non-text content, such as an image or logo, you can place any element in the pane's header by adding it to the PaneHeader property.
+232:  If both PaneTitle and PaneHeader are set, the content is stacked horizontally next to the menu button, with the PaneTitle closest to the menu button.
+234: Top pane header 
+236: Left pane header 
+238: Pane content
+240:  You can place free-form content in the pane by adding it to the PaneCustomContent property.
+242: Top pane custom content 
+244: Left pane custom content 
+250: NavigationView header 
+252:  The header area is vertically aligned with the navigation button in the left pane position, and lies below the pane in the top pane position. It has a fixed height of 52 px. Its purpose is to hold the page title of the selected navigation category. The header is docked to the top of the page and acts as a scroll clipping point for the content area.
+254:  The header is visible any time the NavigationView is in Minimal display mode. You may choose to hide the header in other modes, which are used on larger window widths. To hide the header, set the AlwaysShowHeader property to false .
+258: NavigationView content 
+260:  The content area is where most of the information for the selected navigation category is displayed.
+262:  We recommend 12px margins for your content area when NavigationView is in Minimal mode and 24px margins otherwise.
+266:  By default, the NavigationView automatically changes its display mode based on the amount of screen space available to it. The CompactModeThresholdWidth and ExpandedModeThresholdWidth properties specify the breakpoints at which the display mode changes. You can modify these values to customize the adaptive display mode behavior.
+270:  When PaneDisplayMode is set to its default value of Auto , the adaptive behavior is to show:
+272: An expanded left pane on large window widths (1008px or greater).
+274:  A left, icon-only, nav pane ( LeftCompact ) on medium window widths (641px to 1007px).
+276:  Only a menu button ( LeftMinimal ) on small window widths (640px or less).
+280: NavigationView default adaptive behavior 
+284:  A second common adaptive pattern is to use an expanded left pane on large window widths, and only a menu button on both medium and small window widths.
+290:  Your navigation categories cannot be clearly represented with icons.
+292: NavigationView "minimal" adaptive behavior 
+294:  To configure this behavior, set CompactModeThresholdWidth to the width at which you want the pane to collapse. Here, it's changed from the default of 640 to 1007. You should also set ExpandedModeThresholdWidth to ensure the values don't conflict.
+296:  <NavigationView CompactModeThresholdWidth="1007" ExpandedModeThresholdWidth="1007"/>
+300:  A third common adaptive pattern is to use an expanded left pane on large window widths, and a LeftCompact, icon-only, nav pane on both medium and small window widths.
+304: It is important to always show all navigation options on screen.
+306:  Your navigation categories can be clearly represented with icons.
+308: NavigationView "compact" adaptive behavior 
+312:  <NavigationView CompactModeThresholdWidth="0"/>
+316:  To disable the automatic adaptive behavior, set PaneDisplayMode to a value other than Auto . Here, it's set to LeftMinimal, so only the menu button is shown regardless of the window width.
+318: NavigationView with PaneDisplayMode set to LeftMinimal 
+320:  <NavigationView PaneDisplayMode="LeftMinimal" />
+322:  As described previously in the Display modes section, you can set the pane to be always on top, always expanded, always compact, or always minimal. You can also manage the display modes yourself in your app code. An example of this is shown in the next section.
+324:  Top to left navigation
+326:  When you use top navigation in your app, navigation items collapse into an overflow menu as the window width decreases. When your app window is narrow, it can provide a better user experience to switch the PaneDisplayMode from Top to LeftMinimal navigation, rather than letting all the items collapse into the overflow menu.
+328:  We recommend using top navigation on large window sizes and left navigation on small window sizes when:
+330: You have a set of equally important top-level navigation categories to be displayed together, such that if one category in this set doesn't fit on screen, you collapse to left navigation to give them equal importance.
+334: This example shows how to use a VisualStateManager and AdaptiveTrigger.MinWindowWidth property to switch between Top and LeftMinimal navigation.
+337:  <NavigationView x:Name="NavigationViewControl" >
+338:  <NavigationView.MenuItems>
+339:  <NavigationViewItem Content="A" x:Name="A" />
+340:  <NavigationViewItem Content="B" x:Name="B" />
+341:  <NavigationViewItem Content="C" x:Name="C" />
+342:  </NavigationView.MenuItems>
+343:  </NavigationView>
+350:  MinWindowWidth="{x:Bind NavigationViewControl.CompactModeThresholdWidth}" />
+354:  <Setter Target="NavigationViewControl.PaneDisplayMode" Value="Top"/>
+363:  When you use AdaptiveTrigger.MinWindowWidth, the visual state is triggered when the window is wider than the specified minimum width. This means the default XAML defines the narrow window, and the VisualState defines the modifications that are applied when the window gets wider. The default PaneDisplayMode for the NavigationView is Auto, so when the window width is less than or equal to CompactModeThresholdWidth , LeftMinimal navigation is used. When the window gets wider, the VisualState overrides the default, and Top navigation is used.
+365: Navigation
+367:  The NavigationView doesn't perform any navigation tasks automatically. When the user taps on a navigation item, the NavigationView shows that item as selected and raises an ItemInvoked event. If the tap results in a new item being selected, a SelectionChanged event is also raised.
+369:  You can handle either event to perform tasks related to the requested navigation. Which one you should handle depends on the behavior you want for your app. Typically, you navigate to the requested page and update the NavigationView header in response to these events.
+371: ItemInvoked is raised any time the user taps a navigation item, even if it's already selected. (The item can also be invoked with an equivalent action using mouse, keyboard, or other input. For more info, see Input and interactions .) If you navigate in the ItemInvoked handler, by default, the page will be reloaded, and a duplicate entry is added to the navigation stack. If you navigate when an item is invoked, you should disallow reloading the page, or ensure that a duplicate entry is not created in the navigation backstack when the page is reloaded. (See code examples.)
+373:  SelectionChanged can be raised by a user invoking an item that isn't currently selected, or by programmatically changing the selected item. If the selection change occurs because a user invoked an item, the ItemInvoked event occurs first. If the selection change is programmatic, ItemInvoked is not raised.
+375: All navigation items are part of the same selection model, whether they are a part of MenuItems or FooterMenuItems . Only one navigation item can be selected at a time.
+377:  Backwards navigation
+379:  NavigationView has a built-in back button; but, as with forward navigation, it doesn't perform backwards navigation automatically. When the user taps the back button, the BackRequested event is raised. You handle this event to perform backwards navigation. For more info and code examples, see Navigation history and backwards navigation .
+381:  In Minimal or Compact mode, the NavigationView Pane is open as a flyout. In this case, clicking the back button will close the Pane and raise the PaneClosing event instead.
+385: IsBackButtonVisible : use to show and hide the back button. This property takes a value of the NavigationViewBackButtonVisible enumeration, and is set to Auto by default. When the button is collapsed, no space is reserved for it in the layout.
+387:  IsBackEnabled : use to enable or disable the back button. You can data bind this property to the CanGoBack property of your navigation frame. BackRequested is not raised if IsBackEnabled is false .
+389: The back button in the left navigation pane 
+391: The back button in the top navigation pane 
+395:  This example shows how you can use NavigationView with both a top navigation pane on large window sizes and a left navigation pane on small window sizes. It can be adapted to left-only navigation by removing the top navigation settings in the VisualStateManager.
+397:  The example demonstrates a common way to set up navigation data that will work for many scenarios. In this example, you first store (in the tag of the NavigationViewItem ) the full type name of the page to which you want to navigate. In the event handler, you unbox that value, turn it into a Type (C#) or Windows::UI::Xaml::Interop::TypeName (C++/WinRT) object, and use that to navigate to the destination page. This lets you create unit tests to confirm that the values inside your tags are of a valid type. (Also see Boxing and unboxing values to IInspectable with C++/WinRT ). It also demonstrates how to implement backwards navigation with NavigationView's back button.
+399:  This code assumes that your app contains pages with the following names to navigate to: HomePage , AppsPage , GamesPage , MusicPage , MyContentPage , and SettingsPage . Code for these pages is not shown.
+403:  <NavigationView x:Name="NavView"
+405:  ItemInvoked="NavView_ItemInvoked"
+407:  <NavigationView.MenuItems>
+408:  <NavigationViewItem Tag="NavigationViewDemo.HomePage" Icon="Home" Content="Home"/>
+409:  <NavigationViewItemSeparator/>
+410:  <NavigationViewItemHeader x:Name="MainPagesHeader"
+412:  <NavigationViewItem Tag="NavigationViewDemo.AppsPage" Content="Apps">
+413:  <NavigationViewItem.Icon>
+415:  </NavigationViewItem.Icon>
+416:  </NavigationViewItem>
+417:  <NavigationViewItem Tag="NavigationViewDemo.GamesPage" Content="Games">
+418:  <NavigationViewItem.Icon>
+420:  </NavigationViewItem.Icon>
+421:  </NavigationViewItem>
+422:  <NavigationViewItem Tag="NavigationViewDemo.MusicPage" Icon="Audio" Content="Music"/>
+423:  </NavigationView.MenuItems>
+425:  <NavigationView.AutoSuggestBox>
+429:  </NavigationView.AutoSuggestBox>
+432:  <Frame x:Name="ContentFrame" IsTabStop="True"
+433:  NavigationFailed="ContentFrame_NavigationFailed"/>
+435:  </NavigationView>
+445:  <!-- Remove the next 3 lines for left-only navigation. -->
+446:  <Setter Target="NavView.PaneDisplayMode" Value="Top"/>
+449:  <!-- Leave the next line for left-only navigation. -->
+460: private void ContentFrame_NavigationFailed(object sender, NavigationFailedEventArgs e)
+467:  // You can also add items in code.
+468:  NavView.MenuItems.Add(new NavigationViewItemSeparator());
+469:  NavView.MenuItems.Add(new NavigationViewItem
+473:  Tag = "NavigationViewDemo.MyContentPage"
+476:  // Add handler for ContentFrame navigation.
+480:  NavView.SelectedItem = NavView.MenuItems[0];
+481:  // If navigation occurs on SelectionChanged, this isn't needed.
+482:  // Because we use ItemInvoked to navigate, we need to call Navigate
+484:  NavView_Navigate(typeof(HomePage), new EntranceNavigationTransitionInfo());
+487: private void NavView_ItemInvoked(NavigationView sender,
+488:  NavigationViewItemInvokedEventArgs args)
+490:  if (args.IsSettingsInvoked == true)
+492:  NavView_Navigate(typeof(SettingsPage), args.RecommendedNavigationTransitionInfo);
+494:  else if (args.InvokedItemContainer != null)
+496:  Type navPageType = Type.GetType(args.InvokedItemContainer.Tag.ToString());
+497:  NavView_Navigate(navPageType, args.RecommendedNavigationTransitionInfo);
+502: // You will typically handle either ItemInvoked or SelectionChanged to perform navigation,
+504: private void NavView_SelectionChanged(NavigationView sender,
+505:  NavigationViewSelectionChangedEventArgs args)
+507:  if (args.IsSettingsSelected == true)
+509:  NavView_Navigate(typeof(SettingsPage), args.RecommendedNavigationTransitionInfo);
+511:  else if (args.SelectedItemContainer != null)
+513:  Type navPageType = Type.GetType(args.SelectedItemContainer.Tag.ToString());
+514:  NavView_Navigate(navPageType, args.RecommendedNavigationTransitionInfo);
+520:  NavigationTransitionInfo transitionInfo)
+522:  // Get the page type before navigation so you can prevent duplicate
+533: private void NavView_BackRequested(NavigationView sender,
+534:  NavigationViewBackRequestedEventArgs args)
+544:  // Don't go back if the nav pane is overlayed.
+545:  if (NavView.IsPaneOpen &&
+546:  (NavView.DisplayMode == NavigationViewDisplayMode.Compact ||
+547:  NavView.DisplayMode == NavigationViewDisplayMode.Minimal))
+554: private void On_Navigated(object sender, NavigationEventArgs e)
+558:  if (ContentFrame.SourcePageType == typeof(SettingsPage))
+560:  // SettingsItem is not part of NavView.MenuItems, and doesn't have a Tag.
+561:  NavView.SelectedItem = (NavigationViewItem)NavView.SettingsItem;
+562:  NavView.Header = "Settings";
+566:  // Select the nav view item that corresponds to the page being navigated to.
+567:  NavView.SelectedItem = NavView.MenuItems
+568:  .OfType<NavigationViewItem>()
+572:  ((NavigationViewItem)NavView.SelectedItem)?.Content?.ToString();
+599: namespace winrt::NavigationViewDemo::implementation
+606:  void ContentFrame_NavigationFailed(
+608:  Microsoft::UI::Xaml::Navigation::NavigationFailedEventArgs const& args);
+612:  void NavView_ItemInvoked(
+614:  muxc::NavigationViewItemInvokedEventArgs const& args);
+617:  // You'll typically handle either ItemInvoked or SelectionChanged to perform navigation,
+620:  muxc::NavigationView const& /* sender */,
+621:  muxc::NavigationViewSelectionChangedEventArgs const& args);
+624:  Microsoft::UI::Xaml::Media::Animation::NavigationTransitionInfo const& transitionInfo);
+626:  muxc::NavigationView const& /* sender */,
+627:  muxc::NavigationViewBackRequestedEventArgs const& /* args */);
+630:  Microsoft::UI::Xaml::Navigation::NavigationEventArgs const& args);
+638: namespace winrt::NavigationViewDemo::factory_implementation
+655: namespace winrt::NavigationViewDemo::implementation
+667:  void MainPage::ContentFrame_NavigationFailed(
+669:  Microsoft::UI::Xaml::Navigation::NavigationFailedEventArgs const& args)
+679:  // You can also add items in code.
+680:  NavView().MenuItems().Append(muxc::NavigationViewItemSeparator());
+681:  muxc::NavigationViewItem navigationViewItem;
+682:  navigationViewItem.Content(winrt::box_value(L"My content"));
+683:  navigationViewItem.Icon(muxc::SymbolIcon(static_cast<muxc::Symbol>(0xF1AD)));
+684:  navigationViewItem.Tag(winrt::box_value(L"NavigationViewDemo.MyContentPage"));
+685:  NavView().MenuItems().Append(navigationViewItem);
+687:  // Add handler for ContentFrame navigation.
+691:  NavView().SelectedItem(NavView().MenuItems().GetAt(0));
+692:  // If navigation occurs on SelectionChanged, then this isn't needed.
+693:  // Because we use ItemInvoked to navigate, we need to call Navigate
+695:  NavView_Navigate(winrt::xaml_typename<NavigationViewDemo::HomePage>(),
+696:  Microsoft::UI::Xaml::Media::Animation::EntranceNavigationTransitionInfo());
+699:  void MainPage::NavView_ItemInvoked(
+701:  muxc::NavigationViewItemInvokedEventArgs const& args)
+703:  if (args.IsSettingsInvoked())
+705:  NavView_Navigate(winrt::xaml_typename<NavigationViewDemo::SettingsPage>(),
+706:  args.RecommendedNavigationTransitionInfo());
+708:  else if (args.InvokedItemContainer())
+711:  pageTypeName.Name = unbox_value<hstring>(args.InvokedItemContainer().Tag());
+713:  NavView_Navigate(pageTypeName, args.RecommendedNavigationTransitionInfo());
+718:  // You will typically handle either ItemInvoked or SelectionChanged to perform navigation,
+721:  muxc::NavigationView const& /* sender */,
+722:  muxc::NavigationViewSelectionChangedEventArgs const& args)
+724:  if (args.IsSettingsSelected())
+726:  NavView_Navigate(winrt::xaml_typename<NavigationViewDemo::SettingsPage>(),
+727:  args.RecommendedNavigationTransitionInfo());
+729:  else if (args.SelectedItemContainer())
+732:  pageTypeName.Name = unbox_value<hstring>(args.SelectedItemContainer().Tag());
+734:  NavView_Navigate(pageTypeName, args.RecommendedNavigationTransitionInfo());
+740:  Microsoft::UI::Xaml::Media::Animation::NavigationTransitionInfo const& transitionInfo)
+742:  // Get the page type before navigation so you can prevent duplicate
+755:  muxc::NavigationView const& /* sender */,
+756:  muxc::NavigationViewBackRequestedEventArgs const& /* args */)
+765:  // Don't go back if the nav pane is overlayed.
+766:  if (NavView().IsPaneOpen() &&
+767:  (NavView().DisplayMode() == muxc::NavigationViewDisplayMode::Compact ||
+768:  NavView().DisplayMode() == muxc::NavigationViewDisplayMode::Minimal))
+776:  Microsoft::UI::Xaml::Navigation::NavigationEventArgs const& args)
+781:  winrt::xaml_typename<NavigationViewDemo::SettingsPage>().Name)
+783:  // SettingsItem is not part of NavView.MenuItems, and doesn't have a Tag.
+784:  NavView().SelectedItem(NavView().SettingsItem().as<muxc::NavigationViewItem>());
+785:  NavView().Header(winrt::box_value(L"Settings"));
+789:  for (auto&& eachMenuItem : NavView().MenuItems())
+791:  auto navigationViewItem =
+792:  eachMenuItem.try_as<muxc::NavigationViewItem>();
+794:  if (navigationViewItem)
+798:  navigationViewItem.Tag(), L"");
+801:  NavView().SelectedItem(navigationViewItem);
+802:  NavView().Header(navigationViewItem.Content());
+811:  Hierarchical navigation
+813:  Some apps may have a more complex hierarchical structure that requires more than just a flat list of navigation items. You may want to use top-level navigation items to display categories of pages, with children items displaying specific pages. It is also useful if you have hub-style pages that only link to other pages. For these kinds of cases, you should create a hierarchical NavigationView.
+815:  To show a hierarchical list of nested navigation items in the pane, use either the MenuItems property or the MenuItemsSource property of NavigationViewItem . Each NavigationViewItem can contain other NavigationViewItems and organizing elements like item headers and separators. To show a hierarchical list when using MenuItemsSource , set the ItemTemplate to be a NavigationViewItem, and bind its MenuItemsSource property to the next level of the hierarchy.
+817:  Although NavigationViewItem can contain any number of nested levels, we recommend keeping your app's navigation hierarchy shallow. We believe two levels is ideal for usability and comprehension.
+819:  NavigationView shows hierarchy in Top , Left , and LeftCompact pane display modes. Here is what an expanded subtree looks like in each of the pane display modes:
+821: Adding a hierarchy of items in markup
+823:  This example shows how to declare hierarchical app navigation in XAML markup.
+825:  <NavigationView>
+826:  <NavigationView.MenuItems>
+827:  <NavigationViewItem Content="Home" Icon="Home" ToolTipService.ToolTip="Home"/>
+828:  <NavigationViewItem Content="Collections" Icon="Keyboard" ToolTipService.ToolTip="Collections">
+829:  <NavigationViewItem.MenuItems>
+830:  <NavigationViewItem Content="Notes" Icon="Page" ToolTipService.ToolTip="Notes"/>
+831:  <NavigationViewItem Content="Mail" Icon="Mail" ToolTipService.ToolTip="Mail"/>
+832:  </NavigationViewItem.MenuItems>
+833:  </NavigationViewItem>
+834:  </NavigationView.MenuItems>
+835: </NavigationView>
+837:  Adding a hierarchy of items using data binding
+839:  Add a hierarchy of menu items to the NavigationView by
+841: binding the MenuItemsSource property to the hierarchical data
+843:  defining the item template to be a NavigationViewMenuItem, with its Content set to be the label of the menu item, and its MenuItemsSource property bound to the next level of the hierarchy
+845: This example also demonstrates the Expanding and Collapsed events. These events are raised for a menu item with children.
+849:  <DataTemplate x:Key="NavigationViewMenuItem" x:DataType="local:Category">
+850:  <NavigationViewItem Content="{x:Bind Name}" MenuItemsSource="{x:Bind Children}"/>
+855:  <NavigationView x:Name="navview"
+856:  MenuItemsSource="{x:Bind Categories, Mode=OneWay}"
+857:  MenuItemTemplate="{StaticResource NavigationViewMenuItem}"
+858:  ItemInvoked="{x:Bind OnItemInvoked}"
+859:  Expanding="OnItemExpanding"
+860:  Collapsed="OnItemCollapsed"
+861:  PaneDisplayMode="Left">
+862:  <StackPanel Margin="10,10,0,0">
+863:  <TextBlock Margin="0,10,0,0" x:Name="ExpandingItemLabel" Text="Last Expanding: N/A"/>
+864:  <TextBlock x:Name="CollapsedItemLabel" Text="Last Collapsed: N/A"/>
+865:  </StackPanel>
+866:  </NavigationView>
+877: public sealed partial class HierarchicalNavigationViewDataBinding : Page
+879:  public HierarchicalNavigationViewDataBinding()
+887:  Name = "Menu item 1",
+891:  Name = "Menu item 2",
+895:  Name = "Menu item 3",
+898:  new Category() { Name = "Menu item 4", CategoryIcon = "Icon" },
+899:  new Category() { Name = "Menu item 5", CategoryIcon = "Icon" }
+907:  Name = "Menu item 6",
+911:  Name = "Menu item 7",
+914:  new Category() { Name = "Menu item 8", CategoryIcon = "Icon" },
+915:  new Category() { Name = "Menu item 9", CategoryIcon = "Icon" }
+920:  new Category(){ Name = "Menu item 10", CategoryIcon = "Icon" }
+923:  private void OnItemInvoked(object sender, NavigationViewItemInvokedEventArgs e)
+925:  var clickedItem = e.InvokedItem;
+926:  var clickedItemContainer = e.InvokedItemContainer;
+928:  private void OnItemExpanding(object sender, NavigationViewItemExpandingEventArgs e)
+930:  var nvib = e.ExpandingItemContainer;
+932:  ExpandingItemLabel.Text = name;
+934:  private void OnItemCollapsed(object sender, NavigationViewItemCollapsedEventArgs e)
+936:  var nvib = e.CollapsedItemContainer;
+938:  CollapsedItemLabel.Text = name;
+943: namespace HierarchicalNavigationViewDataBinding
+957: namespace winrt::HierarchicalNavigationViewDataBinding::implementation
+965:  IObservableVector<HierarchicalNavigationViewDataBinding::Category> children);
+972:  IObservableVector<HierarchicalNavigationViewDataBinding::Category> Children();
+974:  IObservableVector<HierarchicalNavigationViewDataBinding::Category> const& value);
+980:  IObservableVector<HierarchicalNavigationViewDataBinding::Category> m_children;
+989: namespace winrt::HierarchicalNavigationViewDataBinding::implementation
+993:  m_children = winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1000:  IObservableVector<HierarchicalNavigationViewDataBinding::Category> children)
+1027:  Windows::Foundation::Collections::IObservableVector<HierarchicalNavigationViewDataBinding::Category>
+1034:  Windows::Foundation::Collections::IObservableVector<HierarchicalNavigationViewDataBinding::Category>
+1044: namespace HierarchicalNavigationViewDataBinding
+1064: namespace winrt::HierarchicalNavigationViewDataBinding::implementation
+1070:  Windows::Foundation::Collections::IObservableVector<HierarchicalNavigationViewDataBinding::Category>
+1073:  void OnItemInvoked(muxc::NavigationView const& sender, muxc::NavigationViewItemInvokedEventArgs const& args);
+1074:  void OnItemExpanding(
+1075:  muxc::NavigationView const& sender,
+1076:  muxc::NavigationViewItemExpandingEventArgs const& args);
+1077:  void OnItemCollapsed(
+1078:  muxc::NavigationView const& sender,
+1079:  muxc::NavigationViewItemCollapsedEventArgs const& args);
+1083:  IObservableVector<HierarchicalNavigationViewDataBinding::Category> m_categories;
+1087: namespace winrt::HierarchicalNavigationViewDataBinding::factory_implementation
+1101: namespace winrt::HierarchicalNavigationViewDataBinding::implementation
+1108:  winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1110:  auto menuItem10 = winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1111:  (L"Menu item 10", L"Icon", nullptr);
+1113:  auto menuItem9 = winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1114:  (L"Menu item 9", L"Icon", nullptr);
+1115:  auto menuItem8 = winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1116:  (L"Menu item 8", L"Icon", nullptr);
+1117:  auto menuItem7Children =
+1118:  winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1119:  menuItem7Children.Append(*menuItem9);
+1120:  menuItem7Children.Append(*menuItem8);
+1122:  auto menuItem7 = winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1123:  (L"Menu item 7", L"Icon", menuItem7Children);
+1124:  auto menuItem6Children =
+1125:  winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1126:  menuItem6Children.Append(*menuItem7);
+1128:  auto menuItem6 = winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1129:  (L"Menu item 6", L"Icon", menuItem6Children);
+1131:  auto menuItem5 = winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1132:  (L"Menu item 5", L"Icon", nullptr);
+1133:  auto menuItem4 = winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1134:  (L"Menu item 4", L"Icon", nullptr);
+1135:  auto menuItem3Children =
+1136:  winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1137:  menuItem3Children.Append(*menuItem5);
+1138:  menuItem3Children.Append(*menuItem4);
+1140:  auto menuItem3 = winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1141:  (L"Menu item 3", L"Icon", menuItem3Children);
+1142:  auto menuItem2Children =
+1143:  winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1144:  menuItem2Children.Append(*menuItem3);
+1146:  auto menuItem2 = winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1147:  (L"Menu item 2", L"Icon", menuItem2Children);
+1148:  auto menuItem1Children =
+1149:  winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1150:  menuItem1Children.Append(*menuItem2);
+1152:  auto menuItem1 = winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1153:  (L"Menu item 1", L"Icon", menuItem1Children);
+1155:  m_categories.Append(*menuItem1);
+1156:  m_categories.Append(*menuItem6);
+1157:  m_categories.Append(*menuItem10);
+1160:  Windows::Foundation::Collections::IObservableVector<HierarchicalNavigationViewDataBinding::Category>
+1166:  void MainPage::OnItemInvoked(
+1167:  muxc::NavigationView const& /* sender */,
+1168:  muxc::NavigationViewItemInvokedEventArgs const& args)
+1170:  auto clickedItem = args.InvokedItem();
+1171:  auto clickedItemContainer = args.InvokedItemContainer();
+1174:  void MainPage::OnItemExpanding(
+1175:  muxc::NavigationView const& /* sender */,
+1176:  muxc::NavigationViewItemExpandingEventArgs const& args)
+1178:  auto nvib = args.ExpandingItemContainer();
+1180:  ExpandingItemLabel().Text(name);
+1183:  void MainPage::OnItemCollapsed(
+1184:  muxc::NavigationView const& /* sender */,
+1185:  muxc::NavigationViewItemCollapsedEventArgs const& args)
+1187:  auto nvib = args.CollapsedItemContainer();
+1189:  CollapsedItemLabel().Text(name);
+1195:  By default, any item can contain children, be invoked, or be selected.
+1197:  When providing users with a hierarchical tree of navigation options, you may choose to make parent items non-selectable, for example when your app doesn't have a destination page associated with that parent item. If your parent items are selectable, it's recommend you use the Left-Expanded or Top pane display modes. LeftCompact mode will cause the user to navigate to the parent item in order to open the child subtree every time it's invoked.
+1199:  Selected items will draw their selection indicators along their left edge when in left mode or their bottom edge when in top mode. Shown below are NavigationViews in left and top mode where a parent item is selected.
+1201: The selected item may not always remain visible. If a child in a collapsed/non-expanded subtree is selected, their first visible ancestor will show as selected. The selection indicator will move back to the selected item if/when the sub-tree is expanded.
+1203:  For example - in the above image, the Calendar item may be selected by the user, and then the user may collapse its subtree. In this case, the selection indicator would show up underneath the Account item as Account is Calendar's first visible ancestor. The selection indicator will move back to the Calendar item as the user expands the subtree again.
+1205:  The entire NavigationView will show no more than one selection indicator.
+1207:  In both Top and Left modes, clicking the arrows on NavigationViewItems will expand or collapse the subtree. Clicking or tapping
+1208:  elsewhere on the NavigationViewItem will trigger the ItemInvoked event, and it will also collapse or expand the subtree.
+1210:  To prevent an item from showing the selection indicator when invoked, set its SelectsOnInvoked property to False, as shown below:
+1214:  <DataTemplate x:Key="NavigationViewMenuItem" x:DataType="local:Category">
+1215:  <NavigationViewItem Content="{x:Bind Name}"
+1216:  MenuItemsSource="{x:Bind Children}"
+1222:  <NavigationView x:Name="navview"
+1223:  MenuItemsSource="{x:Bind Categories, Mode=OneWay}"
+1224:  MenuItemTemplate="{StaticResource NavigationViewMenuItem}">
+1225:  </NavigationView>
+1237: public sealed partial class HierarchicalNavigationViewDataBinding : Page
+1239:  public HierarchicalNavigationViewDataBinding()
+1247:  Name = "Menu item 1",
+1251:  Name = "Menu item 2",
+1255:  Name = "Menu item 3",
+1258:  new Category() { Name = "Menu item 4", CategoryIcon = "Icon", IsLeaf = true },
+1259:  new Category() { Name = "Menu item 5", CategoryIcon = "Icon", IsLeaf = true }
+1267:  Name = "Menu item 6",
+1271:  Name = "Menu item 7",
+1274:  new Category() { Name = "Menu item 8", CategoryIcon = "Icon", IsLeaf = true },
+1275:  new Category() { Name = "Menu item 9", CategoryIcon = "Icon", IsLeaf = true }
+1280:  new Category(){ Name = "Menu item 10", CategoryIcon = "Icon", IsLeaf = true }
+1285: namespace HierarchicalNavigationViewDataBinding
+1301:  Windows::Foundation::Collections::IObservableVector<HierarchicalNavigationViewDataBinding::Category> children,
+1316:  Windows::Foundation::Collections::IObservableVector<HierarchicalNavigationViewDataBinding::Category> children,
+1330: // Delete OnItemInvoked, OnItemExpanding, and OnItemCollapsed.
+1338:  m_categories = winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1340:  auto menuItem10 =
+1341:  winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1342:  (L"Menu item 10", L"Icon", nullptr, true);
+1344:  auto menuItem9 =
+1345:  winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1346:  (L"Menu item 9", L"Icon", nullptr, true);
+1347:  auto menuItem8 =
+1348:  winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1349:  (L"Menu item 8", L"Icon", nullptr, true);
+1350:  auto menuItem7Children =
+1351:  winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1352:  menuItem7Children.Append(*menuItem9);
+1353:  menuItem7Children.Append(*menuItem8);
+1355:  auto menuItem7 =
+1356:  winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1357:  (L"Menu item 7", L"Icon", menuItem7Children);
+1358:  auto menuItem6Children =
+1359:  winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1360:  menuItem6Children.Append(*menuItem7);
+1362:  auto menuItem6 =
+1363:  winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1364:  (L"Menu item 6", L"Icon", menuItem6Children);
+1366:  auto menuItem5 =
+1367:  winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1368:  (L"Menu item 5", L"Icon", nullptr, true);
+1369:  auto menuItem4 =
+1370:  winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1371:  (L"Menu item 4", L"Icon", nullptr, true);
+1372:  auto menuItem3Children =
+1373:  winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1374:  menuItem3Children.Append(*menuItem5);
+1375:  menuItem3Children.Append(*menuItem4);
+1377:  auto menuItem3 =
+1378:  winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1379:  (L"Menu item 3", L"Icon", menuItem3Children);
+1380:  auto menuItem2Children =
+1381:  winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1382:  menuItem2Children.Append(*menuItem3);
+1384:  auto menuItem2 =
+1385:  winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1386:  (L"Menu item 2", L"Icon", menuItem2Children);
+1387:  auto menuItem1Children =
+1388:  winrt::single_threaded_observable_vector<HierarchicalNavigationViewDataBinding::Category>();
+1389:  menuItem1Children.Append(*menuItem2);
+1391:  auto menuItem1 =
+1392:  winrt::make_self<HierarchicalNavigationViewDataBinding::implementation::Category>
+1393:  (L"Menu item 1", L"Icon", menuItem1Children);
+1395:  m_categories.Append(*menuItem1);
+1396:  m_categories.Append(*menuItem6);
+1397:  m_categories.Append(*menuItem10);
+1401:  Keyboarding within hierarchical NavigationView
+1403:  Users can move focus around the NavigationView using their keyboard .
+1404: The arrow keys expose "inner navigation" within the pane and follow the interactions provided in tree view . The key actions change when navigating through the NavigationView or its flyout menu, which is displayed in Top and Left-compact modes of HierarchicalNavigationView. Below are the specific actions that each key can take in a hierarchical NavigationView:
+1410:  In Top Mode
+1416:  Moves focus to the item directly above the item currently in focus.
+1420:  Moves focus to the item directly above the item currently in focus.
+1424:  Moves focus directly below the item currently in focus.*
+1428:  Moves focus directly below the item currently in focus.*
+1434:  Moves focus to the item directly to the right of the item currently in focus.
+1442:  Moves focus to the item directly to the left the item currently in focus.
+1448:  If item has children, expands/collapses item and does not change focus.
+1450:  If item has children, expands children into a flyout and places focus on first item in flyout.
+1452:  Invokes/selects item and closes flyout.
+1462: The space or enter key always invokes/selects an item.
+1464:  *Note that the items do not need to be visually adjacent, focus will move from the last item in the pane's list to the settings item.
+1466:  NavigationView customization
+1468:  Pane Backgrounds
+1470:  By default, the NavigationView pane uses a different background depending on the display mode:
+1472: the pane is a solid grey color when expanded on the left, side-by-side with the content (in Left mode).
+1474:  the pane uses in-app acrylic when open as an overlay on top of content (in Top, Minimal, or Compact mode).
+1476: To modify the pane background, you can override the XAML theme resources used to render the background in each mode. (This technique is used rather than a single PaneBackground property in order to support different backgrounds for different display modes.)
+1478:  This table shows which theme resource is used in each display mode.
+1480: Display mode
+1486:  NavigationViewExpandedPaneBackground
+1491:  NavigationViewDefaultPaneBackground
+1493: Top
+1495:  NavigationViewTopPaneBackground
+1499:  Top whitespace
+1501:  Apps that customize their window's title bar often extend content into the title bar area. When NavigationView is used alongside a custom title bar, you need to ensure its interactive elements (back button, pane toggle) don't overlap with the title bar's drag region.
+1505:  The recommended approach is to place a TitleBar control above the NavigationView, and let the TitleBar handle the back button and pane toggle. This is the pattern used by the WinUI 3 Gallery app.
+1507:  Because the TitleBar control owns the back button and pane toggle button, you should hide NavigationView's built-in versions by setting IsBackButtonVisible="Collapsed" and IsPaneToggleButtonVisible="False" . The TitleBar then forwards those interactions to the NavigationView through event handlers:
+1517:  IsPaneToggleButtonVisible="True"
+1518:  PaneToggleRequested="TitleBar_PaneToggleRequested"
+1522:  <NavigationView x:Name="NavView"
+1525:  IsPaneToggleButtonVisible="False"
+1528:  </NavigationView>
+1531:  In your code-behind, extend the content into the title bar, assign the TitleBar control, and wire up the event handlers that connect the TitleBar buttons to the NavigationView:
+1536:  // Toggle the NavigationView pane open or closed when the TitleBar button is clicked.
+1537: private void TitleBar_PaneToggleRequested(TitleBar sender, object args)
+1539:  NavView.IsPaneOpen = !NavView.IsPaneOpen;
+1551: // Hide the pane toggle button in the TitleBar when NavigationView switches to Top mode,
+1552: // since the pane isn't applicable in that layout.
+1553: private void NavView_DisplayModeChanged(NavigationView sender,
+1554:  NavigationViewDisplayModeChangedEventArgs args)
+1556:  titleBar.IsPaneToggleButtonVisible =
+1557:  sender.PaneDisplayMode != NavigationViewPaneDisplayMode.Top;
+1560:  With this pattern, the TitleBar control manages the drag region and interactive buttons, so NavigationView doesn't need auto-padding.
+1564:  If you define a custom drag region using Window.SetTitleBar with your own UIElement instead of the TitleBar control, NavigationView automatically adds padding to prevent its interactive elements from overlapping the title bar area.
+1566: If you prefer the back and menu buttons to draw closer to the top of your app window, set IsTitleBarAutoPaddingEnabled to false :
+1568: <NavigationView x:Name="NavView" IsTitleBarAutoPaddingEnabled="False">
+1572:  To further adjust the position of NavigationView's header area, override the NavigationViewHeaderMargin XAML theme resource in your Page resources:
+1575:  <Thickness x:Key="NavigationViewHeaderMargin">12,0</Thickness>
+1578:  This theme resource modifies the margin around NavigationView.Header .
+1580:  Related topics
+1582: NavigationView class 
+1592:  Navigation basics 
+1618: Need help with this topic?
+1620: Want to try using Ask Learn to clarify or guide you through this topic?
+1637: Need help with this topic?
+1639: Want to try using Ask Learn to clarify or guide you through this topic?

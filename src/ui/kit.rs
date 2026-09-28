@@ -5,6 +5,8 @@
 //! `crates/libs/reactor/src/core/widgets/text_block.rs` 末尾的
 //! "Type-ramp factories (WinUI 3 spec)" 一节。
 
+use std::time::Duration;
+
 use windows_reactor::*;
 
 /// 14px Normal —— 与旧 `text_block(s)` 完全一致（WinUI TextBlock 默认字号即 14）。
@@ -54,28 +56,383 @@ pub fn caption(text: impl Into<String>) -> TextBlock {
     TextBlock::new().text(text).font_size(12.0)
 }
 
-/// 轻度错误条底色：深色半透明（比页面上那个"正在刷新"浮窗更淡——它是贴着列表
-/// 上沿的一条信息条，不是浮窗），与全站卡片/浮层的深色材质语言一致。
-const INLINE_ERROR_BG: Color = Color {
-    a: 190,
-    r: 0x2A,
-    g: 0x1E,
-    b: 0x24,
+// ===================== 调色板（全站唯一真源） =====================
+//
+// **必须是函数，不能是常量。** 常量在编译期定死：系统切到浅色主题之后，全站
+// 仍然是深色主题那套近白文字——近白底 + 近白字就是"白底白字"，一个字都看不清。
+// 这个文件此前把 `TEXT_PRIMARY` 等常量复制给了十个页面文件，每份各自写死，
+// 于是"跟随系统"永远不可能成立：不是漏了哪个页面没改，而是**编译期定死的值
+// 根本没有"跟随"这回事**。
+//
+// 每次调用现算即可（`system_is_dark()` 自己按 2 秒节流重读注册表），开销只是
+// 一次原子读。**不要**在这里加 `OnceLock` / `static` 缓存：那等于把"跟随系统"
+// 重新钉死成"进程启动时读到的那一次"，用户切换主题后全站配色再也不动。
+//
+// 取色分工（用户明确要求过，别混）：窗口背景 / 卡片一律走**中性色**（近黑或
+// 近白），主题色只给控件（按钮、选中态、进度条）。强调色掺进背景，整窗会被
+// 染上一层主题色，材质的通透感就没了。
+
+/// 当前是否处于深色主题：全站配色的**唯一**明暗判据。
+///
+/// 页面里不要再各写一份 `if system_is_dark()`——散装判断正是这次"浅色主题
+/// 白底白字"的成因：十份拷贝里只要有一份写反或漏改，整页就废掉。
+#[inline]
+fn dark() -> bool {
+    crate::prefs::appearance::system_is_dark()
+}
+
+/// 主文字色：标题、正文、按钮文字。
+///
+/// 深色沿用迁移前的原值 `#EFEFF3`（浮在近黑材质上的浅色，观感不动）；浅色取
+/// `#1B1B1F`——对纯白底 17.2:1、对最暗的浅色材质底（MicaAlt 回落色 `#E8EAEF`）
+/// 14.3:1，远超 WCAG AA 正文标准要求的 4.5:1。
+pub fn text_primary() -> Color {
+    if dark() {
+        Color {
+            a: 255,
+            r: 0xEF,
+            g: 0xEF,
+            b: 0xF3,
+        }
+    } else {
+        Color {
+            a: 255,
+            r: 0x1B,
+            g: 0x1B,
+            b: 0x1F,
+        }
+    }
+}
+
+/// 次要文字色：播放量、时长、说明文字、空列表提示。
+///
+/// 浅色取 `#5A6069`：对纯白底 6.3:1、对 `#E8EAEF` 5.3:1，同样过 AA 正文线
+/// ——"次要"说的是视觉层级，不等于"可以看不清"。
+pub fn text_secondary() -> Color {
+    if dark() {
+        Color {
+            a: 255,
+            r: 0xA2,
+            g: 0xA7,
+            b: 0xB0,
+        }
+    } else {
+        Color {
+            a: 255,
+            r: 0x5A,
+            g: 0x60,
+            b: 0x69,
+        }
+    }
+}
+
+/// 卡片底：语义是"浮在窗口材质上的一层"。
+///
+/// 深色保持全透明（材质透出，卡片靠描边 + 浅色文字界定）；浅色给一层近白微灰
+/// 的**半透明**底——浅色材质本身已经是近白，卡片再全透明就等于没有卡片，只剩
+/// 一圈描边凭空框着一块区域。刻意保留 alpha：卡片若铺成不透明，会把背景材质
+/// 整块盖住，用户"切了材质却毫无区别"的老毛病就是这么来的。
+pub fn card_bg() -> Color {
+    if dark() {
+        Color {
+            a: 0,
+            r: 0xF6,
+            g: 0xF7,
+            b: 0xFB,
+        }
+    } else {
+        Color {
+            a: 0xB3,
+            r: 0xF7,
+            g: 0xF8,
+            b: 0xFA,
+        }
+    }
+}
+
+/// 卡片描边：深色是半透明白（在近黑材质上勾出卡片边界），浅色是低透明度黑
+/// （近白底上的浅灰线）。两个主题各往底色的反方向走一档，不是同一个值。
+pub fn card_border() -> Color {
+    if dark() {
+        Color {
+            a: 0x80,
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+        }
+    } else {
+        Color {
+            a: 0x3D,
+            r: 0x00,
+            g: 0x00,
+            b: 0x00,
+        }
+    }
+}
+
+/// 卡片悬停态：深色下是叠在透明卡上的一层很淡的白（材质照样透出来），浅色下换成
+/// 一层很淡的黑——浅色卡片本身就是近白微灰，再叠白等于点了没反应。
+pub fn card_bg_hover() -> Color {
+    if dark() {
+        Color {
+            a: 20,
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+        }
+    } else {
+        Color {
+            a: 0x12,
+            r: 0x00,
+            g: 0x00,
+            b: 0x00,
+        }
+    }
+}
+
+/// 卡片按下态：比悬停再深一档，同一族只差明度。
+pub fn card_bg_pressed() -> Color {
+    if dark() {
+        Color {
+            a: 32,
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+        }
+    } else {
+        Color {
+            a: 0x1F,
+            r: 0x00,
+            g: 0x00,
+            b: 0x00,
+        }
+    }
+}
+
+/// 卡片描边的悬停态：比常态描边更清楚一档。
+pub fn card_border_hover() -> Color {
+    if dark() {
+        Color {
+            a: 0xB0,
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+        }
+    } else {
+        Color {
+            a: 0x59,
+            r: 0x00,
+            g: 0x00,
+            b: 0x00,
+        }
+    }
+}
+
+/// 卡片描边的按下态。
+pub fn card_border_pressed() -> Color {
+    if dark() {
+        Color {
+            a: 0xC8,
+            r: 0xFF,
+            g: 0xFF,
+            b: 0xFF,
+        }
+    } else {
+        Color {
+            a: 0x70,
+            r: 0x00,
+            g: 0x00,
+            b: 0x00,
+        }
+    }
+}
+
+/// 品牌强调色：转发到用户可配的主题色（默认 B 站粉）。
+///
+/// 只用在控件上（按钮底、选中态、进度条、图标、当前项高亮）。**不要**拿它铺
+/// 背景：全站此前有九、十份 `BILI_PINK()` 各写一遍，形态早就漂了，一律走这里。
+pub fn accent() -> Color {
+    crate::prefs::theme::accent()
+}
+
+/// 实底面板底：登录弹窗卡片、播放器浮窗、实心列表行（热搜行）。
+///
+/// 与 [`card_bg`] 的分工是"透不透材质"：这些面板里塞着大段正文和交互控件，
+/// 底子跟着毛玻璃一起晃会读得很累，所以给一档**实心**色，只跟着明暗切换。
+pub fn panel_bg() -> Color {
+    if dark() {
+        Color {
+            a: 255,
+            r: 0x2A,
+            g: 0x2C,
+            b: 0x32,
+        }
+    } else {
+        Color {
+            a: 255,
+            r: 0xFB,
+            g: 0xFB,
+            b: 0xFC,
+        }
+    }
+}
+
+/// 实底面板的悬停态：同色系提亮一档（深色）/ 压暗一档（浅色），不引入新色相。
+pub fn panel_bg_hover() -> Color {
+    if dark() {
+        Color {
+            a: 255,
+            r: 0x36,
+            g: 0x39,
+            b: 0x41,
+        }
+    } else {
+        Color {
+            a: 255,
+            r: 0xF1,
+            g: 0xF2,
+            b: 0xF5,
+        }
+    }
+}
+
+/// 实底面板的按下态。
+pub fn panel_bg_pressed() -> Color {
+    if dark() {
+        Color {
+            a: 255,
+            r: 0x23,
+            g: 0x25,
+            b: 0x29,
+        }
+    } else {
+        Color {
+            a: 255,
+            r: 0xE9,
+            g: 0xEA,
+            b: 0xEE,
+        }
+    }
+}
+
+/// 全透明（未选中胶囊的常态底）
+const TRANSPARENT: Color = Color {
+    a: 0,
+    r: 0,
+    g: 0,
+    b: 0,
 };
-/// 轻度错误条描边：低透明度品牌粉（提示"这条是失败态"但不出圈，整块仍是深色）
-const INLINE_ERROR_BORDER: Color = Color {
-    a: 96,
-    r: 0xFB,
-    g: 0x72,
-    b: 0x99,
-};
-/// 轻度错误条文字：与卡片主文字同色（浅色浮在深色底上）
-const INLINE_ERROR_TEXT: Color = Color {
-    a: 255,
-    r: 0xEF,
-    g: 0xEF,
-    b: 0xF3,
-};
+
+/// 取一个强调色的半透明版本（保留 RGB，只换 alpha）。
+fn tint(color: Color, alpha: u8) -> Color {
+    Color { a: alpha, ..color }
+}
+
+/// 「可选中胶囊」：全站唯一的选中态控件实现（材质档 / 分类 tab / 分区 tab /
+/// 登录方式 tab）。
+///
+/// **必须是真 `Button`**：`Border` 完全没有交互态——鼠标移上去、按下去、键盘 Tab
+/// 走到它身上，屏幕上一点变化都没有，用户只能靠"点完变没变"去猜它可点；在 UI
+/// Automation 树里它也不是按钮，读屏软件读不出来、键盘也到不了。`Button` 自带
+/// hover / 按下 / 焦点框（`FocusVisual`）/ 空格与回车激活 / UIA 的 Button 模式。
+///
+/// **选中态的底色必须走 `Button::background()` 这种普通属性**，不能走覆写按钮模板
+/// 主题资源（`resource_overrides` + `ButtonBackground*`）：实机连点四个材质档后
+/// 确认，**模板的主题资源只解析一次并缓存**——第一颗被选中的胶囊的粉色填充永远不
+/// 消失，之后新选中的胶囊只有文字变粉、底色始终透明（
+/// `native/winui/mod.rs` 的 `lookup_resource_style` 把已解析好的 `Style` 交给
+/// `SetStyle`，往元素 `Resources` 里再插同样的键不会让它重新取值）。
+/// 普通属性走 `Command::SetProperty` 直接写依赖属性，声明即生效、每拍重算——这才
+/// 是"高亮跟着 state 走"的可靠做法。
+///
+/// **内容用 `TextBlock` 而不是裸字符串**（为了拿到单行省略号），此时必须**显式**
+/// 声明 `.automation_name(label)`：按钮的 UIA 名称默认从内容推导，内容换成复合
+/// 元素后推导会落空（实测 `winapp ui search "云母"` 找不到任何元素），读屏软件
+/// 只会念一个没有名字的"按钮"。
+///
+/// 旧注释曾写"reactor 没有暴露 `AutomationProperties.Name`"——**该说法已过时**：
+/// `AutomationExt::automation_name` 早已存在（windows-rs
+/// `crates/libs/reactor/src/element.rs:3263`）。本轮据此改写实现与注释。
+///
+/// **选中态的颜色**：`prefs::theme::accent()`（默认 B 站粉 `#FB7299`，跟「主题色」
+/// 设置走）。刻意不用 `ButtonStyle::Accent`——那个样式取的是 **Windows 系统强调
+/// 色**，不是本应用的主题色，会得到一颗系统蓝胶囊贴在全站粉色语言里（实测截图里
+/// 正是如此：选中的分类 tab 是蓝的，紧挨着的热搜榜前三名是粉的）。
+///
+/// 悬停 / 按下 / 焦点框由按钮模板提供：指针移入时模板的 PointerOver 动画会在本
+/// 地底色之上盖一层水洗，指针离开后动画撤销、自动恢复我们声明的底色。
+///
+/// **为什么必须收敛到一个 helper**：材质胶囊（`ui/appearance_window.rs`）、搜索分类
+/// tab（`ui/page/search.rs`）、直播分区 tab（`ui/page/live.rs`）、登录方式 tab
+/// （`ui/page/login.rs`）原先各写一遍，形态已经漂移成四种（8px 描边胶囊 / 16px
+/// 全圆角 / 15px 半胶囊 / `ButtonStyle::Accent`），改一处不可能全站一致。
+///
+/// 返回值是 `View` 而不是 `Button`：调用点大多要把胶囊塞进 `KeyedView` 或网格
+/// 单元格，`View` 是它们共同接受的形态。
+pub fn chip(label: impl Into<String>, selected: bool, on_click: impl Fn() + Clone + 'static) -> View {
+    let accent_color = accent();
+    // 选中 = accent 的半透明底 + accent 文字；未选中 = 全透明底 + 正文色文字。
+    // 两者都是**普通属性**，每拍重新声明（漏声明不会"保持原样"，而是保留上一次的
+    // 值——胶囊从选中切成未选中时底色会留在 accent 上）。
+    let (fill, text) = if selected {
+        (tint(accent_color, 72), accent_color)
+    } else {
+        (TRANSPARENT, text_primary())
+    };
+    let label: String = label.into();
+    Button::new()
+        .on_click(on_click)
+        // 8px：与全站卡片/浮层同一档圆角。不用全圆角（半高 = 胶囊）：一行
+        // 三到六个等分格子里，"胖胶囊"会把格子挤满、与旁边的卡片语言对不上；
+        // 也不能用直角——控制条那批直角控件用户已经明确否掉了。
+        .corner_radius(8.0)
+        // 纵向 5px：按钮模板自带 `MinHeight = 32`，够一颗胶囊的高度，不需要靠
+        // padding 撑；横向 12px 是"云母 Alt"这类长标签不贴边的最小值。
+        .padding(Thickness::new(12.0, 5.0, 12.0, 5.0))
+        .background(fill)
+        .foreground(text)
+        // **撑满所在格子**：Button 模板默认 `HorizontalAlignment = Left`，按钮按
+        // 内容宽度收缩——放进等宽 STAR 格子时，长标签会越过自己的格子压到右侧
+        // 邻居上。搜索页"最近搜索"里标签一长，右边那颗删除 ✕ 就被挤掉一半
+        // （用户 2026-09-14 反馈"历史记录的小叉显示不完整"）。
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .automation_name(label.clone())
+        // 单行 + 字符省略号：长标签截断，而不是撑破格子。
+        .content(
+            text_block(label)
+                .max_lines(1)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .horizontal_alignment(HorizontalAlignment::Center),
+        )
+}
+
+/// 轻度错误条底色：深色是带一丝粉调的近黑（与卡片/浮层同色系），浅色是极浅粉白
+/// ——"失败态"在两个主题下都留一点粉调，用来区别于普通卡片。
+fn inline_error_bg() -> Color {
+    if dark() {
+        Color {
+            a: 190,
+            r: 0x2A,
+            g: 0x1E,
+            b: 0x24,
+        }
+    } else {
+        Color {
+            a: 255,
+            r: 0xFF,
+            g: 0xF4,
+            b: 0xF7,
+        }
+    }
+}
+
+/// 轻度错误条描边：低透明度品牌粉（提示"这条是失败态"但不出圈）。
+///
+/// 转发 [`accent`]：用户换了主题色，错误条的高亮跟着换——此前这里写死默认粉，
+/// 换色后全站只剩这条信息条还是旧粉色。
+fn inline_error_border() -> Color {
+    tint(accent(), 96)
+}
 
 /// 「列表**已有内容**时失败」的轻量错误条：一行文案 + 「重试」按钮，插在列表上方。
 ///
@@ -88,12 +445,12 @@ const INLINE_ERROR_TEXT: Color = Color {
 /// 这里只在已有内容上面补一条紧凑信息，所以刻意做得轻（13px 小字、最长两行、
 /// 超长省略；完整文案在首屏错误块里是全量展示的）。
 ///
-/// 视觉与首页/直播卡片同一套颜色（见上方常量），首页与直播页共用这一份实现，
-/// 避免两处各画一遍导致形态漂移。
+/// 视觉一律走本文件顶部的调色板真源，首页与直播页共用这一份实现，避免两处各画
+/// 一遍导致形态漂移。
 pub fn inline_error(text: impl Into<String>, on_retry: impl Fn() + Clone + 'static) -> View {
     Border::new()
-        .background(INLINE_ERROR_BG)
-        .border_brush(INLINE_ERROR_BORDER)
+        .background(inline_error_bg())
+        .border_brush(inline_error_border())
         .border_thickness(Thickness::uniform(1.0))
         .corner_radius(8.0)
         .padding(Thickness::new(12.0, 8.0, 12.0, 8.0))
@@ -118,7 +475,7 @@ pub fn inline_error(text: impl Into<String>, on_retry: impl Fn() + Clone + 'stat
                         .content(
                             text_block(text)
                                 .font_size(13.0)
-                                .foreground(INLINE_ERROR_TEXT)
+                                .foreground(text_primary())
                                 .text_wrapping(TextWrapping::Wrap)
                                 .max_lines(2)
                                 .text_trimming(TextTrimming::CharacterEllipsis),
@@ -129,4 +486,77 @@ pub fn inline_error(text: impl Into<String>, on_retry: impl Fn() + Clone + 'stat
                         .content(Button::new().on_click(on_retry).content("重试")),
                 )),
         )
+}
+
+// ===================== 动画真源（时长与开关） =====================
+//
+// 和上面的调色板一样，**必须收敛到一处**。时长散落在各调用点有两个后果：
+// ① "整体调慢一点"要改十处，还会改漏；
+// ② "关闭动画"根本无从实现——每个调用点各自决定要不要挂过渡属性，只要漏一处，
+//    用户关掉动画之后它照样会动。
+//
+// 这里只管**时长与开关**，不管曲线：WinUI 的 UIElement 隐式过渡
+// （`UIElement.OpacityTransition` / `ScaleTransition` / `TranslationTransition`）
+// 只有 `Duration` 一个属性，`ScalarTransition` / `Vector3Transition` 上没有任何
+// 缓动入口——缓动是系统内置的，想换成"轻微 / 强烈"这类自定义曲线只能改走
+// Composition API（`Compositor` + `KeyframeAnimation` + `CubicBezierEasingFunction`），
+// 而 reactor 目前只在 `CompositionHostEvent::Ready` 上把 `ICompositor` 透出来，
+// 没有元素级的 easing 口子。**所以"速度档位"能配，"缓动档位"暂时配不了。**
+
+/// 动画的语义角色。时长基准写在角色上，而不是写在各调用点。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MotionRole {
+    /// 指针悬停 / 按下这类即时反馈。
+    ///
+    /// 调用点：`ui/card.rs`（我的页 / 历史 / 收藏的卡片）与 `ui/page/search.rs`
+    /// （搜索结果卡片、hover 播放浮层的淡入）。
+    Hover,
+    /// 页面切换（导航切页）。
+    ///
+    /// ⚠️ **当前没有调用者**：换页淡入已停用——它把整页挂在 `opacity = 0` 上、
+    /// 靠下一拍抬回 1，第二拍不来（定时器没建出来 / 消息没送达）就是整页全黑，
+    /// 而收益只有一个 150ms 的淡入（见 `app.rs::begin_page_fade` 的说明）。
+    /// 保留这个角色而不是连它一起删掉：它是"页面过渡该用多长"的语义真源，
+    /// 将来要恢复任何形式的换页过渡，直接取它，不要在调用点另写一个数字。
+    Page,
+    /// 浮层开合（对话框、面板）。
+    ///
+    /// 调用点：`ui/page/login.rs`（遮罩淡入 + 卡片从下方 12px 落位）。
+    Overlay,
+}
+
+impl MotionRole {
+    /// 标准档下的时长（ms）。数值来自 `docs/ui-blueprint.md` 的动画章节：
+    /// hover 150ms、页面过渡 150~200ms、控制栏浮现 200ms。
+    fn base_ms(self) -> f64 {
+        match self {
+            Self::Hover => 150.0,
+            Self::Page => 150.0,
+            Self::Overlay => 180.0,
+        }
+    }
+}
+
+/// 当前档位下某一类动画的时长；`None` = 用户把动画档位设成了「关闭」
+/// （见 `crate::prefs::appearance::Motion`）。
+///
+/// 拿到 `None` 时调用方要**直接渲染终值**，不要给元素挂 `*_transition`——
+/// 也不要退化成 `Some(Duration::ZERO)`：WinUI 的 `ScalarTransition` /
+/// `Vector3Transition` 只接受正时长，0 不是"关闭"。
+///
+/// 返回值可以直接喂给 reactor 的 `*_transition(impl Into<Option<Duration>>)`：
+/// 各调用点（`card.rs` / `search.rs` 的卡片 hover、`login.rs` 的弹窗入场）都是
+/// 这个用法，`None` 自然就是不挂过渡。
+///
+/// 返回值只取决于全局档位，**可以每拍调用**（`appearance::get()` 就是取一次全局
+/// 设置锁 + Copy 一个 `Appearance`），不必在调用点缓存——缓存反而会让"改档位后
+/// 已经挂在元素上的过渡不跟着更新"。
+pub fn motion(role: MotionRole) -> Option<Duration> {
+    let scale = crate::prefs::appearance::get().motion.scale();
+    if scale <= 0.0 {
+        return None;
+    }
+    Some(Duration::from_millis(
+        (role.base_ms() * scale).round() as u64,
+    ))
 }

@@ -69,11 +69,25 @@ static GLOBAL: MiMalloc = MiMalloc;
 ///   （自定义 arena 容器）目前不存在。
 fn init_allocator() {
     let mut cfg = MiMallocConfig {
-        // 500ms：平衡点。0（立即回收）会让窗口拖拽/缩放的分配-释放风暴每帧
-        // 触发 decommit/commit 系统调用+缺页 → 明显掉帧；100ms 已消除大部分，
-        // 500ms 进一步降低 purge 频率（突发分配几乎全命中复用）。内存代价
-        // 可忽略：本应用大头是长生命周期媒体缓冲，短命 UI 分配仅 MB 量级，
-        // 常驻 RSS 与 100ms 基本一致。仍比 mimalloc 默认 1000ms 快一倍。
+        // 500ms + `generic_collect` 1000：**为内存买的单**，不是可以随便放松的旋钮。
+        //
+        // 先澄清一个容易误读的单位：`generic_collect` 是"每 N 次**分配**做一次
+        // 通用收集"（mimalloc `options.c`：`collect theaps every N (=10000)
+        // generic allocation calls`），**不是毫秒**。分配是极高频操作，所以
+        // 1000 意味着每秒成百上千次收集——看起来非常频繁。
+        //
+        // 2026-09-14 用 mimalloc 自己的账本（`StatsJson`，见
+        // `core::diag::dump_mi_stats`）做过对照，结论是**这个频繁是值得的**：
+        //   - 调紧（500ms / 1000 次）：提交 177.7MB，累计归还 476.9MB，arena_purges 17
+        //   - 默认（1000ms / 10000 次）：提交 216.1MB，累计归还 223.9MB，arena_purges 3
+        // 放松之后归还少了、提交涨了。两次会话的片源/时长并不相同（120s vs 285s），
+        // 所以这组数字不足以精确量化差额，但方向一致：**更勤的收集换得更低的常驻**。
+        // 本项目的优先级是 内存 > 跟手性 > 一般性能，因此保留调紧值。
+        //
+        // 如果哪天要换成"分配吞吐优先"，把这两项改成 mimalloc 默认
+        // （1000 / 10000）即可，代价就是上面那几十 MB。
+        // `page_full_retain=0` 与 `purge_decommits=true` 保持不变：**全空的页不保留**，
+        // 且归还时是真 decommit 而不是只清零。
         purge_delay: Some(500),
         purge_decommits: Some(true),
         generic_collect: Some(1000),
@@ -105,7 +119,16 @@ fn main() -> windows_core::Result<()> {
     // 诊断日志：直接落盘 %TEMP%\bili-rs-diag.log（不依赖 stderr 重定向——GUI
     // 无控制台、SetStdHandle 可能失效导致 eprintln 丢弃）。启动清空，保持文件
     // 只含当前会话；卡死/崩溃排查用，关键路径逐步打点。
+    //
+    // stderr 重定向文件（%TEMP%\bili-rs-stderr.log）同样在启动清空：此前它
+    // **从没被清过**，而 redirect_stderr_to_file 是纯 append —— 残留的 eprintln、
+    // 分配器错误、C 库（FFmpeg/libass）输出会跨会话无限累积。
+    // **必须在 redirect_stderr_to_file() 之前删**：那个函数以 append 打开文件并
+    // `mem::forget` 句柄（句柄必须保持打开，否则后续 stderr 写入会崩），文件被
+    // 打开后再删会静默失败（Windows 不允许删除已打开的文件），等于没清。
+    // 分配器初始化期的错误写在重定向前、GUI 无控制台时本就不可见，不受此处顺序影响。
     let _ = std::fs::remove_file(std::env::temp_dir().join("bili-rs-diag.log"));
+    let _ = std::fs::remove_file(std::env::temp_dir().join("bili-rs-stderr.log"));
     crate::core::diag::diag("main: startup");
     crate::core::diag::mem_snapshot("startup");
     crate::core::diag::redirect_stderr_to_file();
@@ -113,22 +136,32 @@ fn main() -> windows_core::Result<()> {
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture());
         let _ = std::fs::write(std::env::temp_dir().join("bili-rs-panic.log"), &msg);
+        // 这里**有意保留** eprintln（不换成 diag）：panic 是最严重的现场，
+        // 值得同时留 stderr 副本；且 panic 罕见，不会造成日志文件增长。
         eprintln!("{msg}");
         crate::core::diag::diag(&msg);
     }));
     // 崩溃抓取（访问违规不经过 panic hook，单独挂 VEH 写 bili-rs-crash.txt）
     #[cfg(windows)]
     crate::core::diag::crash_dump::install();
-    // 前瞻缓冲：Erika 默认 read-ahead 2MB（约 1-2 秒播放量）——网络抖动时
+    // 前瞻缓冲的**兜底值**：默认 read-ahead 2MB（约 1-2 秒播放量）——网络抖动时
     // 预取跟不上消费，周期性饥饿（一顿一顿）。官方/PiliPlus 策略是持续
     // 下载大缓冲（10-30 秒）再播放。**32MB** ≈ 1080P 85s 的缓冲（用户要求
     // 尽量多缓存、尽量不饥饿：2026-08-29 从 24MB 上调，+8MB 播放常驻内存
     // 换取网络中断耐受 64s→85s；配合受控缓冲迟滞回填，弱网下按"缓冲-续播"
     // 节奏完整播完）。
-    // 注意：此变量只作用于**视频流**（diag_slot 0）。DASH 音频流由 Erika
-    // 侧独立限幅（2MB read-ahead + 1MB back，音频码率 ~40-96KB/s，2MB 已
-    // 是 50s+ 缓冲），不再跟随本值——此前音频同用 24MB 纯浪费（省 ~25MB
-    // 播放常驻）。音频可用 ERIKA_HTTP_READAHEAD_BYTES_AUDIO 覆盖。
+    //
+    // **这是兜底，不是生效值**：点播路径现在**按画质分档**给出每源 read-ahead
+    // （`playback::read_ahead_for_qn` —— 4K 32MB / 1080P 16MB，经
+    // `MediaRequest::with_http_read_ahead_bytes` 覆盖）。理由是同样字节数对应的
+    // 秒数与码率成反比：32MB 在 4K（约 20MB/s）只够 1.6s，而在 1080P（约
+    // 3MB/s）有很大一块是永远等不到播放位置的死缓冲。本变量只在**没有走分档
+    // 的调用点**（`Player::open` / `open_dash` 这类不带 qn 的入口）生效。
+    //
+    // 只作用于**视频流**（diag_slot 0）。DASH 音频流由 Erika 侧独立限幅
+    // （2MB read-ahead + 1MB back，音频码率 ~40-96KB/s，2MB 已是 50s+ 缓冲），
+    // 不跟随本值——此前音频同用 24MB 纯浪费（省 ~25MB 播放常驻）。音频可用
+    // ERIKA_HTTP_READAHEAD_BYTES_AUDIO 覆盖。
     // 必须在任何 Erika HttpRangeSource 创建前设置（main 单线程阶段安全）。
     unsafe {
         std::env::set_var("ERIKA_HTTP_READAHEAD_BYTES", "33554432");
@@ -194,5 +227,16 @@ fn main() -> windows_core::Result<()> {
     // `cx.window_visuals(WindowVisuals::new().backdrop(..))` 声明——新版 reactor
     // 把它从 App 启动参数挪到了「每次发布的窗口声明」，见
     // `app.rs::Root::view` 里的 `visuals_from_saved()`。
+    // 崩溃复现专用（默认完全不生效）：`BILIRS_AUTOPLAY=<bvid>` 启动后自动开
+    // 该视频的播放窗，配合 `BILIRS_AUTOCOMMENT=1` 让它开窗即停在评论 tab，
+    // 从而无人值守地自动复现"点评论 tab 就闪退"。没有这两个环境变量时，
+    // 启动流程与原来逐字节一致。
+    if let Ok(bvid) = std::env::var("BILIRS_AUTOPLAY")
+        && !bvid.trim().is_empty()
+    {
+        let bvid = bvid.trim().to_string();
+        crate::core::diag::diag(format!("[autotest] 自动开播放窗 bvid={bvid}"));
+        crate::window::player::open_player_window(bvid);
+    }
     crate::app::run()
 }

@@ -1,0 +1,311 @@
+﻿SOURCE: https://support.discord.com/hc/en-us/articles/212500837-How-to-Delete-your-Discord-Account
+STATUS: 200
+
+How to Delete your Discord Account – Discord 
+
+-->
+
+Feedback 
+
+Submit a request 
+
+Sign in
+
+Articles in this section
+
+Provisional Discord Accounts FAQ 
+
+How To Enable Discord Language Filter 
+
+New Usernames & Display Names 
+
+How to Change your Discord Account's Email 
+
+How to Reset or Change Your Forgotten Password on Discord 
+
+How do I change my Username? 
+
+How to Delete your Discord Account 
+
+How do I log out? 
+
+Where can I find my User/Server/Message ID? 
+
+Discord Account Switcher FAQ 
+
+Discord 
+
+Account Settings 
+
+Account Management 
+
+Articles in this section
+
+Provisional Discord Accounts FAQ 
+
+How To Enable Discord Language Filter 
+
+New Usernames & Display Names 
+
+How to Change your Discord Account's Email 
+
+How to Reset or Change Your Forgotten Password on Discord 
+
+How do I change my Username? 
+
+How to Delete your Discord Account 
+
+How do I log out? 
+
+Where can I find my User/Server/Message ID? 
+
+Discord Account Switcher FAQ 
+
+How to Delete your Discord Account
+
+D
+
+May 27, 2025 18:25 
+
+ Updated
+
+If you would like to permanently delete your Discord account, this article goes over how to delete your account and what to consider before deleting your Discord account.
+
+What this article covers: 
+
+How to Delete a Discord Account 
+ 
+ Desktop/Browser App 
+
+ Mobile App 
+
+What Happens After I Delete My Discord Account? 
+
+ Having Trouble Deleting Your Discord Account? 
+
+ How to Verify Your Discord Account 
+
+How to Delete a Discord Account
+
+ Discord account deletions take 15 days to process. Our Support Team is unable to speed up this process.
+
+ Desktop/Browser App
+
+ 1. Go to your User Settings by pressing on the cogwheel icon in the bottom left corner of the Discord app.
+
+Where to find the User Settings cogwheel icon on desktop/browser
+
+ 2. Ensure you’ve selected the My Account tab in the left-side menu.
+
+Example of the My Account tab under User Settings
+
+ 3. At the bottom of the My Account page, select Delete Account .
+
+Example of the Delete Account button to delete your account
+
+ 4. If you haven’t done so already, you must transfer the ownership of all the servers you own or delete those servers you own. You will not be able to delete your Discord account until you have done so.
+
+Example of the message you’ll receive if you haven’t transferred or deleted servers you own
+
+ Check out this article on how to transfer ownership of a server. Alternatively, you can learn how to delete a server here .
+
+ 5. Once your ownership of your servers has been transferred, you can return to User Settings > My Account and select Delete Account once again.
+
+ 6. Enter your account’s password. If you have multi-factor authentication enabled for this Discord account, you must enter the required authentication as well.
+
+ 7. Press on Delete Account .
+
+Example of the delete account window where you’ll enter your password
+
+ Mobile App
+
+ 1. Tap on your profile avatar in the bottom right corner of the mobile app.
+
+Example of where to access your profile through the mobile app
+
+ 2. Tap on your profile avatar again or the gear icon in the upper right corner of the app to open Settings .
+
+ 3. Tap on Account .
+
+Account tab example which is found under User Settings
+
+ 4. Scroll to the bottom of the page and press on Delete Account .
+
+Example of where to locate the Delete Account button
+
+ 5. If you haven’t done so already, you must transfer the ownership of all the servers you own. You will not be able to delete your Discord account until you have done so.
+
+Example of the message you’ll receive if you haven’t transferred or deleted servers you own
+
+ 6. Once your ownership of your servers has been transferred, you can go back to your User Settings by pressing on your profile avatar > profile avatar again or gear icon > Account and select Delete Account once again.
+
+ 7. Enter your account’s password. If you have multi-factor authentication enabled for this Discord account, you must enter the required authentication as well.
+
+ 8. Press on Okay .
+
+Example of the final window to delete your account
+
+ What Happens After I Delete My Discord Account?
+
+ When you delete your Discord account, the following will occur:
+
+Once you confirm that you would like to delete your account, you will be immediately logged out of your Discord account.
+
+ Your Discord account will be in a “pending deletion” state for 15 days from the moment you confirm that you want to delete your account.
+
+ Once the 15-day period ends, your Discord account will be deleted from our system and it is irreversible .
+
+ You will not receive notifications or friend requests.
+
+ You will lose access to all your servers, direct messages, group messages, and purchases.
+
+ Your subscriptions like Nitro and/or Server Boosts will be cancelled.
+
+ Any Discord server you owned under your deleted Discord account will continue to exist but with a different server owner you elect.
+
+ Your account will be anonymized across all servers and messages.
+
+If you would like to cancel the deletion of your Discord account, you must restore your account within the 15-day period before your account is permanently deleted. You can learn more about how to restore your account here .
+
+ Having Trouble Deleting Your Discord Account?
+
+ If you’re having issues deleting your Discord account, here are a few things to keep in mind:
+
+If you are unable to initiate the process of deleting your Discord account within the Discord app, you can reach out to our Support Team for assistance on deleting your account.
+
+ If you are unable to access your Discord account and you suspect that your account has been compromised so you would like to delete your account, please reach out to our Support Team .
+
+ If you log into your account and restore it after you initially confirmed the deletion of your account, the account deletion has been cancelled and the account will not be deleted.
+
+ If your account has been deleted because it was banned, disabled, or actioned on by Discord, you cannot restore it. You may submit an appeal on your account to our Trust & Safety team.
+
+If your Discord account has been inactive and unused for 2 years or more, it will be scheduled for deletion. You may be notified of this pending deletion through the email or phone number associated with the account. You can learn more about inactive account deletions here.
+
+ How to Verify Your Discord Account
+
+ Need to verify your Discord account? Please check out these guides below.
+
+How to Verify Your Discord Account : This guide will show you how to verify not only your email address, but also your phone number on your Discord account.
+
+Resending Verification Email : If you need to resend your verification email, this guide will show you how.
+
+How to Remove a Phone Number : If you need to remove your number in order to verify another one, this guide will show you how to do that.
+
+Share
+
+Was this article helpful? 
+ 
+ Yes 
+ No 
+
+29179 out of 77562 found this helpful 
+
+Have more questions? Submit a request 
+
+Return to top
+
+Related articles
+
+How do I delete a server? 
+
+How to Verify Your Discord Account 
+
+Inactive Account Deletion 
+
+How to Remove a Phone Number From a Discord Account 
+
+How to Transfer Ownership of a Discord Server 
+
+English (United States)
+
+Dansk
+
+Deutsch
+
+Español
+
+Français
+
+हिन्दी (भारत)
+
+Italiano
+
+日本語
+
+한국어
+
+Nederlands
+
+Polski
+
+Português do Brasil
+
+Русский
+
+Svenska
+
+ไทย
+
+Türkçe
+
+Tiếng Việt
+
+繁體中文
+
+Social
+
+Product
+
+Download 
+
+ Nitro 
+
+ Status 
+
+ App Directory 
+
+Company
+
+About 
+
+ Jobs 
+
+ Brand 
+
+ Newsroom 
+
+Resources
+
+Support 
+
+ Safety 
+
+ Blog 
+
+ Feedback 
+
+ Creators 
+
+ Community 
+
+ Developers 
+
+ Quests 
+
+ Official 3rd Party Merch 
+
+Policies
+
+Terms 
+
+ Privacy 
+
+ Cookie Settings 
+
+ Guidelines 
+
+ Acknowledgements 
+
+ Licenses 
+
+ Company Information

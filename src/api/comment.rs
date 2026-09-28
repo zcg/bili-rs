@@ -9,8 +9,8 @@
 //! 注意：type=1（视频）的 oid 是视频 **aid**，不是分 P 的 cid。
 
 use bpi_rs::comment::{
-    types, CommentAddParams, CommentMainMode, CommentMainParams, CommentRepliesParams,
-    CommentTarget, CommentType,
+    types, CommentActionParams, CommentAddParams, CommentMainMode, CommentMainParams,
+    CommentRepliesParams, CommentTarget, CommentType,
 };
 
 use crate::model::CommentItem;
@@ -25,8 +25,16 @@ fn to_item(c: types::Comment) -> CommentItem {
         avatar: c.member.avatar,
         message: c.content.message,
         like: c.like,
+        // action: 0=无 1=已点赞 2=已点踩。只有 1 算"已赞"。
+        liked: c.action == 1,
         ctime: c.ctime,
         reply_count: c.count,
+        // 官方客户端在昵称右侧挂 LV 药丸、在时间后挂 IP 属地；两者都来自
+        // 同一条评论的不同字段，缺省就留空让渲染层跳过（不编造默认值）。
+        level: i64::from(c.member.level_info.current_level),
+        location: c.reply_control.location.unwrap_or_default(),
+        // 接口给的是字符串 mid；解析失败落 0（此时不渲染 UP 徽章，而不是误标）。
+        mid: c.member.mid.parse::<u64>().unwrap_or(0),
     }
 }
 
@@ -82,7 +90,11 @@ pub fn list_typed(
             {
                 Ok(d) => d,
                 Err(main_err) => {
-                    eprintln!("[comment] wbi/main 失败，回退老接口 x/v2/reply: {main_err}");
+                    // 走 diag 落盘（不是 eprintln）：GUI 进程 stderr 句柄可能失效丢弃，
+                    // 且 stderr 重定向文件不参与启动清理（见 core/diag.rs 模块注释）。
+                    crate::core::diag::diag(format!(
+                        "[comment] wbi/main 失败，回退老接口 x/v2/reply: {main_err}"
+                    ));
                     let lp = bpi_rs::comment::CommentListParams::new(
                         CommentTarget::new(comment_type as i32, oid).map_err(|e| e.to_string())?,
                     );
@@ -213,8 +225,39 @@ pub fn add(aid: u64, message: &str, root: i64, parent: i64) -> Result<u64, Strin
     })
 }
 
+/// 评论点赞 / 取消点赞（需登录）。
+///
+/// `like = true` → 点赞，`false` → 取消。bpi-rs 的 `action` 是**二值**参数
+/// （`validate_binary_action` 拒绝其他值）：1=赞、0=取消赞。
+///
+/// 注意这是**切换**语义而不是"设置"语义：服务端只认"翻到某个状态"，
+/// 所以调用方必须自己知道当前状态（`CommentItem::liked`）再决定传 0 还是 1。
+pub fn set_like(aid: u64, rpid: i64, like: bool) -> Result<(), String> {
+    if rpid <= 0 {
+        return Err("评论 rpid 非法".to_string());
+    }
+    let service = Service::get();
+    service.block_on(async {
+        let params = CommentActionParams::new(
+            CommentType::Video,
+            aid,
+            rpid as u64,
+            u8::from(like),
+        )
+        .map_err(|e| e.to_string())?;
+        service
+            .client()
+            .comment()
+            .like(params)
+            .await
+            .map_err(|e| super::friendly(&e, "点赞失败"))?;
+        Ok(())
+    })
+}
+
 /// 游客态 client（无 cookie）：评论风控检测的"游客视角"请求。
-/// 惰性构建一次复用（reqwest 连接池跨 runtime 共享安全，见 service/mod）。
+/// 惰性构建一次复用（reqwest 连接池跨 runtime 共享安全，见 `api/mod.rs` 的
+/// `shared_runtime()` 注释）。
 fn guest_client() -> &'static bpi_rs::BpiClient {
     static GUEST: std::sync::OnceLock<bpi_rs::BpiClient> = std::sync::OnceLock::new();
     GUEST.get_or_init(|| bpi_rs::BpiClient::builder().build().expect("guest client"))

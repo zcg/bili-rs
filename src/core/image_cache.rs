@@ -20,6 +20,19 @@ static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// 每帧几十次 syscall。结果缓存后（运行中缓存文件只会增多不删除）直接查表。
 static URI_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 
+/// `URI_CACHE` 的容量上限。
+///
+/// 缓存本身是**纯派生数据**（结果 = 缓存文件是否存在），清掉只会让下一帧多几次
+/// `is_file()`，没有任何语义损失。但它**只增不减**：每翻一页、每切一个 tab 都会
+/// 新增一批封面 key，一次长会话（几小时、翻几百页）能把 map 撑到几十万条，每条
+/// 还带一个 `String` key 加可能的 `String` value。这与"封面文件有 7 天保留期"
+/// 的设计是脱节的——文件会被清掉，映射却全留着。
+///
+/// 到顶整体清空而不是维护 LRU：省掉每条记录的时间戳/链表开销，重建成本也只是一次
+/// 冷启动级别的 `is_file()` 批量调用。上限取 4096：正常一屏几十张图、几十页的
+/// 会话都在这个量级内，触顶只会发生在真正长时间运行的会话里。
+const URI_CACHE_MAX: usize = 4096;
+
 /// 在途下载去重：`ensure_cached_with` 可能并发触发（首页分页 + 直播列表同时
 /// 拉），先查后下载有竞态——同一 URL 重复下载、重复写盘。用全局在途集合
 /// 过滤，下载完成移除。
@@ -97,6 +110,14 @@ fn normalize_cover_url(url: &str) -> Cow<'_, str> {
 /// 文件路径三处必须一致，否则协议相对封面下载失败、local_uri 永远不命中。
 fn thumbnail_url(url: &str) -> Cow<'_, str> {
     let url = normalize_cover_url(url);
+    // videoshot 雪碧图跳过缩略图参数：进度条预览的雪碧图是一张 10×10 网格图，
+    // 直接追加 `@480w_270h_1c.webp` 会被 CDN 把整张网格等比缩成 480×270——
+    // 100 格挤进一帧，画面静默毁掉（实测），且格子坐标换算全部失效。
+    // 实测雪碧图 URL 形如 `//i0.hdslb.com/bfs/videoshot/<id>.jpg`，含
+    // `/videoshot`；命中即原样返回，不参与封面缩略/缓存路径（走 sprite 模块）。
+    if url.contains("/videoshot") {
+        return url;
+    }
     let is_hdslb = url.contains("hdslb.com");
     let is_bitmap = is_bitmap_url(&url);
     if !is_hdslb || !is_bitmap {
@@ -134,7 +155,13 @@ pub fn local_uri(url: &str) -> Option<String> {
     } else {
         None
     };
-    cache.lock().unwrap().insert(key, result.clone());
+    {
+        let mut guard = cache.lock().unwrap();
+        if guard.len() >= URI_CACHE_MAX {
+            guard.clear();
+        }
+        guard.insert(key, result.clone());
+    }
     result
 }
 
@@ -144,6 +171,42 @@ pub fn local_uri(url: &str) -> Option<String> {
 /// 会被 Image 拒收（0x80070057）。
 pub fn display_uri(url: &str) -> String {
     local_uri(url).unwrap_or_else(|| normalize_cover_url(url).into_owned())
+}
+
+thread_local! {
+    /// UI 线程侧的「有新一批封面开始下载」唤醒回调（根组件注册一次）。
+    ///
+    /// 语义与 `core::window_bus::set_waker` 一致：非 Send 的 `LocalSender` 只能存
+    /// thread_local；从非 UI 线程调用时是 no-op（并写一条诊断）。
+    static WAKER: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 注册唤醒器：根组件在 `create` 阶段调用一次。
+pub fn set_waker(waker: impl Fn() + 'static) {
+    WAKER.with(|cell| *cell.borrow_mut() = Some(std::rc::Rc::new(waker)));
+}
+
+fn wake() {
+    let waker = WAKER.with(|cell| cell.borrow().clone());
+    match waker {
+        Some(f) => f(),
+        None => crate::core::diag::diag(
+            "[image_cache] 唤醒器未命中（调用点在后台线程，thread_local 只能 UI 线程命中）：预期情况——续拍由 app.rs `update` 末尾的按需续拍负责，见 COVER_POLL_MS",
+        ),
+    }
+}
+
+/// 在途下载数量（已登记待下的 URL 数）。
+///
+/// 用途：根组件据此决定要不要继续按需轮询"封面完成"信号——完成信号来自后台
+/// 线程（`on_done` 只能置原子位），UI 侧没有跨线程唤醒原语，于是采用**按需
+/// 轮询**：有在途下载才排下一拍，没有就停链（空闲态零自唤醒重渲染）。
+pub fn in_flight_count() -> usize {
+    IN_FLIGHT
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| g.len()))
+        .unwrap_or(0)
 }
 
 /// 后台线程并发下载缺失封面到缓存（默认 6 并发）。主线程调用，收集后立即返回。
@@ -173,6 +236,8 @@ pub fn ensure_cached_with(urls: Vec<String>, on_done: Option<Box<dyn Fn() + Send
         }
         return;
     }
+    // 新一批下载开始：唤醒 UI 侧开始按需轮询完成信号（见 [`in_flight_count`]）。
+    wake();
     std::thread::spawn(move || {
         let svc = crate::api::Service::get();
         let queue = Arc::new(Mutex::new(VecDeque::from(pending)));
@@ -269,5 +334,31 @@ fn cleanup() {
         if stale {
             let _ = std::fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_url_skips_videoshot_sprites() {
+        // 实测雪碧图 URL 形态（协议相对 + hdslb + /bfs/videoshot/）：补 scheme，
+        // 但**不得**追加缩略图参数——追加会把 10×10 网格整图缩成 480×270
+        // 静默毁图（100 格挤进一帧）。断言返回串与期望逐字节一致。
+        let sprite = "//i0.hdslb.com/bfs/videoshot/137649199.jpg";
+        assert_eq!(
+            thumbnail_url(sprite).as_ref(),
+            "https://i0.hdslb.com/bfs/videoshot/137649199.jpg"
+        );
+        // 绝对 URL + 查询参数也原样
+        let abs = "https://i0.hdslb.com/bfs/archive/vx/videoshot/1.jpg?is_1c=1";
+        assert_eq!(thumbnail_url(abs).as_ref(), abs);
+        // 回归：普通封面不受跳过逻辑影响，仍走 @480w_270h_1c.webp 缩略参数
+        let cover = "https://i0.hdslb.com/bfs/archive/cover.jpg";
+        assert_eq!(
+            thumbnail_url(cover).as_ref(),
+            "https://i0.hdslb.com/bfs/archive/cover.jpg@480w_270h_1c.webp"
+        );
     }
 }

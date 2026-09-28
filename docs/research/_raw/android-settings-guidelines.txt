@@ -1,0 +1,2017 @@
+﻿SOURCE: https://source.android.com/docs/core/settings/settings-guidelines
+STATUS: 200
+
+Android settings design guidelines | Android Open Source Project 
+
+Skip to main content
+
+Docs
+
+What's new?
+
+Release notes
+
+Latest security bulletins
+
+Latest Compatibility Definition Document (CDD)
+
+Site updates
+
+Getting Started
+
+About
+
+Start
+
+Download
+
+Builds
+
+Test
+
+Create
+
+Contribute
+
+Community
+
+Tools, build, and related reference
+
+Security
+
+Overview
+
+Bulletins
+
+Features
+
+Testing
+
+Best Practices
+
+Core Topics
+
+Architecture
+
+Audio
+
+Camera
+
+Connectivity
+
+Data
+
+Display
+
+Fonts
+
+Graphics
+
+Interaction
+
+Media
+
+Performance
+
+Permissions
+
+Power
+
+Runtime
+
+Settings
+
+Storage
+
+Tests
+
+Updates
+
+Virtualization
+
+Compatibility
+
+Compatibility Definition Document (CDD)
+
+Compatibility Test Suite (CTS)
+
+Android Devices
+
+Cuttlefish
+
+Enterprise
+
+TV
+
+Automotive
+
+Overview
+
+Software Defined Vehicle
+
+In-vehicle Infotainment
+
+Release Details
+
+Reference
+
+HIDL
+
+HAL
+
+Trade Federation
+
+Security Test Suite
+
+Android Code Search
+
+/ 
+
+English 
+
+Deutsch 
+
+Español – América Latina 
+
+Français 
+
+Indonesia 
+
+Italiano 
+
+Polski 
+
+Português – Brasil 
+
+Tiếng Việt 
+
+Türkçe 
+
+Русский 
+
+עברית 
+
+العربيّة 
+
+فارسی 
+
+हिंदी 
+
+বাংলা 
+
+ภาษาไทย 
+
+中文 – 简体 
+
+中文 – 繁體 
+
+日本語 
+
+한국어 
+
+Sign in 
+
+Documentation
+
+What's New?
+
+Getting Started
+
+Security
+
+Core Topics
+
+Compatibility
+
+Android Devices
+
+Automotive
+
+Reference
+
+Docs
+
+More
+
+What's New?
+
+Getting Started
+
+Security
+
+Core Topics
+
+Compatibility
+
+Android Devices
+
+Automotive
+
+Reference
+
+Android Code Search
+
+Overview 
+
+Architecture 
+ 
+ Overview 
+
+Hardware abstraction layer (HAL) 
+ 
+ Overview 
+
+HIDL (deprecated) 
+ 
+ Overview 
+ Interfaces and packages 
+ Interface hashing 
+ Services and data transfer 
+ Fast Message Queue 
+ Use Binder IPC 
+ HIDL MemoryBlock 
+ Network stack configuration tools 
+ Model threading 
+ Convert HAL modules 
+ Data types 
+ Safe union 
+ Interface versioning 
+ Code style guide 
+ 
+ HIDL C++ 
+
+Overview 
+ Packages 
+ Interfaces 
+ Data types 
+ Functions 
+ 
+ HIDL Java 
+
+Overview 
+ Data types 
+ Interface methods and errors 
+ Export constants 
+ 
+ Other 
+
+HIDL framework backward compatibility verification 
+ Dynamically available HALs 
+
+Legacy HALs (AOSP <=v7) 
+
+Kernel 
+ 
+ Overview 
+ Kernel release notes 
+ Stable kernel releases and updates 
+ Android common kernels 
+ GKI project 
+ GKI development 
+ GKI versioning scheme 
+
+GKI release builds 
+ 
+ Overview 
+ android12-5.10 release builds 
+ android13-5.10 release builds 
+ android13-5.15 release builds 
+ android14-5.15 release builds 
+ android14-6.1 release builds 
+ android15-6.6 release builds 
+ android16-6.12 release builds 
+ android17-6.18 release builds 
+
+Deprecated builds 
+ 
+ android12-5.10 deprecated builds 
+ android13-5.10 deprecated builds 
+ android13-5.15 deprecated builds 
+ android14-5.15 deprecated builds 
+ android14-6.1 deprecated builds 
+ android15-6.6 deprecated builds 
+ android16-6.12 deprecated builds 
+ android17-6.18 deprecated builds 
+
+GKI release builds (JSON) 
+ 
+ android12-5.10 release builds 
+ android13-5.10 release builds 
+ android13-5.15 release builds 
+ android14-5.15 release builds 
+ android14-6.1 release builds 
+ android15-6.6 release builds 
+ android16-6.12 release builds 
+ android17-6.18 release builds 
+
+GKI release process 
+ Request a respin 
+ GKI 16-6.12 android-mainline errata 
+ Maintain a stable KMI 
+
+Kernel ABI monitoring 
+ 
+ Overview 
+ Run ABI monitoring 
+ Work with symbol lists 
+
+Modules 
+ 
+ Overview 
+ Configure kernel features as GKI modules 
+ Vendor module guidelines 
+ Loadable kernel modules 
+ Kernel module support 
+ Test GKI modules 
+
+Boot time optimization 
+ Debug features 
+ Develop kernel code for GKI 
+ Android kernel file system support 
+ Extend the kernel with eBPF 
+ Use DebugFS in Android 12 
+ FIPS 140-3 certifiable GKI crypto module 
+ EROFS 
+ Android kernel FAQ 
+ Kernel networking unit tests 
+ Transition from ION to DMA-BUF heaps (5.4 kernel) 
+ Incremental File System 
+
+Configuration 
+ 
+ Overview 
+ Implement system properties as APIs 
+ Add system properties 
+ Implement Config File Schema API 
+
+Archive 
+ 
+ Overview 
+ ConfigStore 
+ Create the HAL interface 
+ Implement the service 
+ Client-side use 
+ Add ConfigStore classes and items 
+
+Device tree overlays 
+ 
+ Overview 
+ Implement DTOs 
+ DTO syntax 
+ Compile and verify 
+ Use multiple DTs 
+ DTB and DTBO partitions 
+ Optimize DTO 
+
+Vendor NDK (<=AOSP 14) 
+ 
+ Overview 
+ Enable VNDK 
+ VNDK build system support 
+ VNDK extensions 
+ VNDK snapshot design 
+ Generate VNDK snapshots 
+ Generate vendor snapshots 
+ Linker namespace 
+ Directories, rules, and sepolicy 
+ RenderScript 
+ ABI stability 
+ Prebuilt ABI usages checker 
+
+Vendor interface object 
+ 
+ Overview 
+ Manifests 
+ Compatibility matrixes 
+ FCM lifecycle 
+ Device manifest development 
+ Match rules 
+ Additional resources 
+
+AIDL 
+ 
+ Overview 
+ AIDL language 
+ AIDL backends 
+ Stable AIDL 
+ AIDL for HALs 
+ Run AIDL services dynamically 
+ Annotations in AIDL 
+ FMQ with AIDL 
+ AIDL fuzzing 
+ AIDL style guide 
+
+Binder (Interprocess Communication) 
+ 
+ Overview 
+ Handle threads 
+ Priority inheritance 
+ Handle cached and frozen apps 
+
+Bootloader 
+ 
+ Overview 
+ Canonical boot reason 
+ Boot image header 
+ Implement bootconfig 
+ Recovery images 
+ DTB images 
+ Implement OTA updates 
+ Lock and unlock the bootloader 
+ Version information in AVB properties 
+ Move fastboot to userspace 
+
+Generic Bootloader 
+ 
+ Overview 
+ Deploy GBL 
+ GBL respin process 
+ GBL release builds 
+
+Partitions 
+ 
+ Overview 
+ Partition layout 
+ Vendor boot partitions 
+ Vendor and ODM DLKM partitions 
+ Shared system image 
+ Ramdisk partitions 
+ Generic boot partition 
+ ODM partitions 
+ Product partitions 
+ Implement a GKI module partition 
+ Enforce product partition interfaces 
+ Trusty OS partitions 
+
+16 KB page size 
+ 
+ Overview 
+ Use Cuttlefish with 16 KB page size on ARM64 
+ Simulate Cuttlefish with 16 KB page size on x86-64 
+ Flash Pixel with 16 KB page size support 
+ Get the page size 
+ Optimize for 16 KB page size 
+ System properties 
+ Enable 16 KB toggle 
+ Enable 16 KB backcompat option 
+
+Vendor API level 
+
+Audio 
+ 
+ Overview 
+ Terminology 
+
+Implementation 
+ 
+ Audio HAL 
+ AIDL Audio HAL 
+ Configurable Audio Policy support in AIDL HAL 
+ AIDL and HIDL Audio HAL comparison 
+
+HIDL 
+ 
+ HIDL Audio HAL 
+ Configure audio policies 
+ Configure a shared library 
+
+Configure preprocessing effects 
+
+Data formats 
+ Attributes 
+ Effects 
+ High-resolution audio 
+ Device type limit 
+ AAudio and MMAP 
+ Audio warmup 
+
+Latency 
+ 
+ Overview 
+ Contributors 
+ Design for reduced latency 
+ Measure audio latency 
+ Audio loopback dongle 
+ Audio latency for app developers 
+
+Avoid priority inversion 
+ Sample rate conversion 
+ Audio debugging 
+
+MIDI 
+ 
+ Overview 
+ MIDI architecture 
+ MIDI test procedure 
+
+USB 
+ 
+ USB digital audio 
+ Preferred mixer attributes on USB devices 
+
+TV audio 
+ Concurrent capture 
+ Sound Trigger 
+ Combined audio device routing 
+
+Spatial audio 
+ 
+ Spatial audio and head tracking 
+ Implementation 
+ Head tracking over LE audio 
+
+Sound dose 
+ Dynamic soundbar mode 
+ Audio Managed SCO rearchitecture 
+
+Camera 
+ 
+ Overview 
+ 
+ Architecture 
+
+Camera HAL 
+ HAL subsystem 
+ 
+ Core concepts 
+
+3A modes and state transition 
+ Camera debugging 
+ Error and stream handling 
+ Metadata and controls 
+ Output streams, cropping, and zoom 
+ Request creation and submission 
+ Stream configurations 
+ 
+ Performance 
+
+Camera HAL3 buffer management APIs 
+ Session parameters 
+ Single producer, multiple consumer 
+ 
+ Camera features 
+
+10-bit camera output 
+ Camera bokeh 
+ Concurrent camera streaming 
+ Camera extensions 
+ Camera extensions validation tool 
+ Camera preview stabilization 
+ External USB cameras 
+ High dynamic range modes 
+ HEIF imaging 
+ Monochrome cameras 
+ Motion tracking 
+ Multi-camera support 
+ System cameras 
+ Torch strength control 
+ Ultra HDR 
+ Use a device as a webcam 
+ Wide gamut capture 
+ 
+ Versioning 
+
+Camera version support 
+
+Connectivity 
+ 
+ Overview 
+
+Bluetooth 
+ 
+ Overview 
+ Bluetooth services 
+ Bluetooth Low Energy 
+ Hearing aid audio support using BLE 
+ BLE advertising 
+ Verify and debug 
+ HCI requirements 
+ Presence calibration 
+ Android OS identification 
+
+NFC 
+ 
+ Host card emulation of FeliCa 
+ NFC off-host payment synchronization 
+ Secure NFC 
+ Quick Access Wallet 
+ Android proprietary NCI commands 
+
+Calling and messaging 
+ 
+ 5G non-standalone (NSA) 
+ Implement phone number blocking 
+ Call notifications 
+ Domain selection service 
+ Implement Emergency Affordance 
+ Android emergency number database 
+ Emergency numbers and emergency calling 
+ Implement IMS 
+ IMS service entitlement 
+ IMS single registration 
+ Phone account suggestion 
+ Implement RTT 
+ Support third-party calling apps 
+ Visual voicemail 
+
+Carrier 
+ 
+ Overview 
+ 5G network slicing 
+ APN and CarrierConfig 
+ Carrier identification 
+ Implement data plans 
+ Device identifiers 
+
+eSIM 
+ 
+ Implement eSIM 
+ Modem requirements for eSIM support 
+ eUICC APIs 
+ Multiple enabled profiles 
+ Handle eUICC API errors 
+ Downloadable test profiles 
+ eSIM transfer carrier integration 
+
+Improve VPN user experience 
+ Multi-operator network support 
+ Customize device behavior for out-of-balance users 
+ RIL refactoring 
+ Satellite connectivity 
+ Small cell support 
+ UICC carrier privileges 
+
+Time 
+ 
+ Overview 
+ Location time zone detection 
+ Telephony time zone detection 
+ Network time detection 
+ GNSS time detection 
+ External time detection 
+ Time source priority 
+ Time zone policy and recommendations 
+ Time zone rules 
+
+Ultra-wideband 
+ 
+ Overview 
+ UWB HAL interface 
+
+Wi-Fi 
+ 
+ Overview 
+ Wi-Fi HAL 
+ Wi-Fi infrastructure features 
+ Test, debug, and tune Wi-Fi 
+ Android Packet Filter 
+ Carrier Wi-Fi 
+ MAC randomization behavior 
+ Implement Android Custom Tabs for captive portal 
+ Implement MAC randomization 
+ Passpoint (Hotspot 2.0) 
+ Wi-Fi STA/AP concurrency 
+ Wi-Fi STA/STA concurrency 
+ Trust on First Use (TOFU) 
+ Wi-Fi Aware 
+ Wi-Fi and cellular coex channel avoidance 
+ Wi-Fi Direct 
+ Wi-Fi Easy Connect 
+ Wi-Fi hotspot (Soft AP) 
+ Wi-Fi AP/AP concurrency 
+ Wi-Fi low-latency mode 
+ Wi-Fi network selection 
+ Wi-Fi preferred network offload scanning 
+ Wi-Fi Round Trip Time (RTT) 
+ WPA3 and Wi-Fi Enhanced Open 
+ Wi-Fi 7 
+
+Companion device profiles 
+ Connectivity Diagnostics API 
+ Connectivity user interface 
+ Network selection 
+
+Ranging: Out-of-band message sequence and payload specification 
+ 
+ OOB version 3 
+ OOB version 2 
+ OOB version 1 
+
+Signal strength reporting 
+
+Data 
+ 
+ Overview 
+ Data usage tags explained 
+ Data Saver mode 
+ eBPF traffic monitoring 
+ Exclude network types from usage data 
+ Network interface statistics overview 
+ Tethering data 
+ Tethering hardware offload 
+ Usage cycle reset dates 
+ Kernel overview 
+ Kernel changes 
+
+Display 
+ 
+ Overview 
+
+Apps 
+ 
+ Implement adaptive icons 
+ App shortcuts 
+ Implement circular icons 
+ Conversation notifications and widgets 
+ Window blurs 
+ Widgets and shortcuts 
+ Implement synchronized app transitions 
+
+Color 
+ 
+ Color management 
+ Display cutouts 
+ Do not disturb 
+ HDR video playback 
+ Implement night light 
+ Tone mapping HDR luminance to an SDR-compatible range 
+ Material You design 
+ Dynamic color 
+
+Foldables 
+ 
+ Tent and wedge postures 
+ Fold lock behavior setting 
+
+Multi-Window 
+ 
+ Overview 
+ Desktop windowing features 
+ Split-screen interactions 
+ Picture-in-picture 
+ Window magnification 
+
+Multi-Display 
+ 
+ Overview 
+ Recommended practices 
+ Testing and development environment 
+ Frequently asked questions 
+ Multi-resume 
+ Activity launch policy 
+ Display support 
+ System decorations support 
+ Lock screen 
+ Input method editor support 
+ Input routing 
+ Multi-zone audio 
+
+Notifications 
+ 
+ Notification history 
+ Permission for opt-In notifications 
+
+Task Manager 
+ Retail demo mode 
+ Rotate suggestions 
+ Implement text classifier 
+ Import and export home screen data 
+ Mixed SDR and HDR composition 
+ Media controls in System UI 
+ WindowManager Extensions module 
+ Device-state based auto-rotate setting 
+ Quick Settings tiles categorization 
+
+Large screen app compatibility 
+ 
+ Overview 
+ Setup guide 
+
+Fonts 
+ 
+ Implement custom font fallback 
+
+Graphics 
+ 
+ Overview 
+ Architecture 
+ BufferQueue and Gralloc 
+
+Trace window transitions using Winscope 
+ 
+ Overview 
+ Run Winscope 
+
+Capture traces 
+ 
+ Overview 
+ ViewCapture in system apps 
+ On device 
+ Use Winscope 
+ Use adb commands 
+
+Load traces 
+
+Analyze traces 
+ 
+ Overview 
+ Timeline navigation 
+ Trace search 
+ SurfaceFlinger 
+ WindowManager 
+ ProtoLog 
+ Shell transitions 
+ ViewCapture 
+
+Surface and SurfaceHolder 
+ 
+ Overview 
+ SurfaceView and GLSurfaceView 
+ SurfaceTexture 
+ TextureView 
+
+SurfaceFlinger and WindowManager 
+ 
+ Overview 
+ System properties in SurfaceFlinger 
+
+Hardware Composer HAL 
+ 
+ Overview 
+ Implement HWC HAL 
+ Hotplug handling 
+ AIDL for HWC HAL 
+ Client framebuffer management 
+ Reduce graphics memory consumption 
+ Productionized DPU readback 
+
+Layers and displays 
+ VSync 
+ Frame pacing 
+ Multiple refresh rate 
+ Adaptive refresh rate 
+
+EGLSurfaces and OpenGL ES 
+ 
+ Overview 
+ Implement OpenGL ES and EGL 
+ OpenGLRenderer configuration 
+
+Vulkan 
+ 
+ Overview 
+ Implement Vulkan 
+
+Synchronization framework 
+
+Testing 
+ 
+ Implementation testing 
+ Integrate with Android CTS 
+ drawElements Quality Program testing 
+
+Unsignaled buffer latching with AutoSingleLayer 
+ Add new pixel formats to Android 
+ HDR in Android screenshots 
+
+Interaction 
+ 
+ Overview 
+ 
+ Input 
+
+Overview 
+ Key layout files 
+ Key character map files 
+ Input device configuration files 
+ Migration guide 
+ Keyboard devices 
+ Touch devices 
+ getevent tool 
+ validatekeymaps tool 
+ 
+ Haptics 
+
+Overview 
+
+Implement haptics 
+ 
+ Overview 
+ Implement constants and primitives 
+ Map constants between HAL and API 
+ Implement piecewise linear envelope effects 
+ Assess the hardware 
+
+UX foundation for haptic framework 
+ Haptics UX design 
+
+Hardware assessment 
+ 
+ Overview 
+ Set up the testing equipment 
+ Set up the test software 
+ Measure and record target effects 
+ Analyze the waveform 
+ Compare results using the performance map 
+
+Neural Networks 
+
+Overview 
+ Burst executions and fast message queues 
+ Compilation caching 
+ Control flow 
+ Device discovery and assignment 
+ Memory pools 
+ NNAPI driver implementation best practices 
+ Quality of service 
+ Vendor extensions 
+ 
+ Peripherals 
+
+Overview 
+
+Audio accessories 
+ 
+ Overview 
+
+3.5 mm headset 
+ 
+ Headset spec 
+ Headset jack device spec 
+
+USB headset 
+ 
+ Headset spec 
+ Adapter spec 
+ Device spec 
+
+Headset expected behavior 
+ Headset testing 
+
+Custom accessories 
+ 
+ Overview 
+
+Android Open Accessory 
+ 
+ Overview 
+ AOA 2.0 
+ AOA 1.0 
+ Disable data signaling over USB 
+
+Stylus 
+
+Sensors 
+
+Overview 
+ Sensor stack 
+ Sensor types 
+ Interaction 
+ Head tracker HID protocol 
+
+Power 
+ 
+ Batching 
+ Power consumption 
+
+Modes 
+ 
+ Reporting modes 
+ Suspend mode 
+ Sensors off 
+
+Sensors HAL 
+ 
+ Sensors AIDL HAL 
+ Sensors Multi-HAL 
+ Sensors HAL 2.0 
+ Sensors HAL 1.0 
+ HAL version deprecation 
+
+Context Hub Runtime Environment 
+
+Overview 
+
+Media 
+ 
+ Overview 
+ Media modules 
+ MediaProvider module 
+ Customize media components 
+ Low-latency decoding in MediaCodec 
+ Media framework hardening 
+ SoC vendor dependencies 
+ OEM dependencies 
+ DRM 
+ Compatible media transcoding 
+ Export video encoding statistics 
+ OEM guidance for RoI implementation 
+ VVC support 
+
+Performance 
+ 
+ Overview 
+ APK caching 
+ Cached apps freezer 
+ Optimize boot times 
+
+Health 
+ 
+ Overview 
+ Implement Health 2.1 
+
+Cgroup abstraction layer 
+ Low memory killer daemon 
+ Automatic Feedback-Directed Optimization (12 or higher) 
+ Use profile-guided optimization 
+ Task snapshots 
+ Compatibility write-ahead logging 
+ App hibernation 
+ Performance Hint API 
+ Performance boost for games 
+ MM events historical memory statistics 
+ Obtain system health information 
+ Memory Limiter 
+ Process memory guardian daemon 
+ Memory management daemon 
+ NPU manager 
+
+Permissions 
+ 
+ Overview 
+ Ambient capabilities 
+ Background location access reminder 
+ Contacts provider and affinities 
+ Contact Picker 
+ Discretionary access control 
+ Immutable device IDs 
+ Namespaces for native libraries 
+ Privileged permission allowlist 
+ Preinstalled system packages 
+ Platform-signed shared UID allowlist 
+ Privacy indicators 
+ Restrict opportunistic locations 
+ Restricted screen reading 
+ Android roles 
+ Runtime permissions 
+ Signature permission allowlist 
+ Tristate location permissions 
+ Implement USB HAL 
+ Companion app streaming 
+ Full-screen intent limits 
+ Capture Content for Notes 
+
+Power 
+ 
+ Overview 
+ Power management 
+ Thermal mitigation 
+ Power stats HAL 
+ App power management 
+ Platform power management with Doze 
+ Performance management 
+ App background behavior trackers 
+ Support batteryless devices 
+ Measure component power 
+ Measure device power 
+ Measure power values 
+ Routine Battery Saver 
+ TV standby 
+ SystemSuspend service 
+
+Wattson 
+ 
+ Power analysis overview 
+ Collect and analyze traces 
+
+Runtime 
+ 
+ Overview 
+ Dexpreopt and <uses-library> checks 
+ Android 8.0 ART improvements 
+ Dalvik bytecode format 
+ Dalvik executable format 
+ Dalvik executable instruction formats 
+ Constraints 
+
+Configuration 
+ 
+ Overview 
+ ART Service configuration 
+ Package manager configuration (deprecated) 
+
+ART TI 
+ Implement Signed Config 
+ Debug ART garbage collection 
+ Implement ART JIT compiler 
+ Change the value of an app's resources at runtime 
+ Troubleshoot RROs 
+ Boot image profiles 
+ Soft restarts (<= AOSP 14) 
+ About the Zygote 
+
+Settings 
+ 
+ Overview 
+ Design guidelines 
+ Patterns and components 
+ Information architecture 
+ Personalized settings 
+ Universal search 
+
+Storage 
+ 
+ Overview 
+ Traditional storage 
+ Adoptable storage 
+ Scoped storage 
+ FUSE passthrough 
+ Device configuration 
+ Configuration examples 
+ Faster statistics 
+ SDCardFS deprecation 
+
+Tests 
+ 
+ Overview 
+ 
+ Test development workflow 
+
+Overview 
+ Simple build configuration 
+ Complex test configuration 
+
+Instrumentation tests 
+ 
+ Overview 
+ Self-instrumenting tests example 
+ Target an app example 
+
+GoogleTests (GTests) 
+ 
+ Overview 
+ Add new GTests 
+ Metric tests 
+
+JAR host tests 
+ Test mapping 
+ Run tests with Atest 
+
+OmniLab Android Test Station 
+ 
+ User guide 
+ OmniLab ATS 2.0 upgrade guide 
+ Virtual devices in OmniLab ATS 
+ Cloud Orchestration in OmniLab ATS 
+ Autoenable USB debugging on user builds 
+ Run UIConductor tests 
+ API 
+ Release notes 
+ FAQ 
+
+Vendor Test Suite (VTS) 
+
+Overview 
+ Parameterized GTest for HAL testing 
+ Test setup 
+ Generic system image (GSI) 
+ 
+ Vendor Test Suite (VTS) 10 
+
+Overview 
+ Video tutorials 
+ Systems testing with VTS 
+
+Test framework 
+ 
+ Device shell commands 
+ Test templates 
+ Service name aware HAL testing 
+ HAL testability check 
+ Multi-device testing 
+ VTS with debug ramdisk 
+
+VTS Dashboard 
+ 
+ Setup 
+ Database 
+ User interface 
+
+Lab infrastructure 
+ 
+ Automated testing infrastructure 
+ Host controller architecture 
+
+Performance testing 
+ 
+ Trade Federation (TF) test harness 
+
+Get started 
+ 
+ Overview 
+ Start 
+ Development environment 
+ Work with devices 
+ Console 
+ Test lifecycle 
+ Option handling 
+ End-to-end example 
+
+Write and run Tradefed tests 
+ 
+ Overview 
+
+Test through Tradefed 
+ 
+ Overview 
+ Write a test runner 
+ Write a sharded IRemoteTest test runner 
+ Write a host-driven test 
+ Write a host-side deviceless test 
+ Report metrics or data from a test 
+ Automatic test retry 
+ Retry isolation 
+ Automated log on failure collection 
+ Dry run a configuration 
+ Run instrumentation tests from APKs 
+ Write a shell test 
+ Global filters 
+
+Test through suites 
+ 
+ Overview 
+ Set up suites 
+ Pass options and filters 
+ Check system status 
+ AndroidTest.xml structure 
+ Configure sharding 
+ Employ module controllers 
+ Use suite retry 
+ Multi-device modules 
+
+Develop TF 
+ 
+ Overview 
+ Test harness guidelines 
+ Set up Eclipse 
+ Include unit and functional tests 
+ Run Error Prone bug checker 
+ Contribute non-core code 
+
+Architecture 
+ 
+ Overview 
+
+XML configuration 
+ 
+ High-level structure 
+ Templates and includes 
+ Configuration object 
+
+Global Configuration 
+ 
+ File options 
+ Host options 
+
+Advanced concepts 
+ 
+ Keystore secrets 
+ Test Command Scheduler 
+ Structure of a test runner 
+ Test sharding 
+ Run tests with multiple devices 
+ Use Scripting Layer 
+ Load protocols with global config 
+ Native device 
+
+Device Manager 
+ 
+ Device states 
+ Device allocation 
+ Device detection 
+
+Build 
+ 
+ Build providers 
+ BuildInfo 
+
+Device setup 
+ 
+ Target preparers 
+ Multi-target preparers 
+
+Results 
+ 
+ Create a result reporter 
+ Handle log files 
+ Result reporter summary 
+ Log saver 
+
+Metrics 
+ 
+ Host-driven metrics collector 
+ Device-side metric collection 
+
+Package index 
+ 
+ Multidevice testing with Mobly 
+
+Overview 
+ 
+ Debug native platform code 
+
+Overview 
+ Read bug reports 
+ Understand logging 
+ Implement scoped vendor logging 
+ Diagnose native crashes 
+
+Evaluate performance 
+ 
+ Overview 
+ Understand systrace 
+ Use ftrace 
+ Identify capacity-related jank 
+ Identify jitter-related jank 
+
+Feature implementation 
+ 
+ Implement Test Harness Mode 
+
+Use debuggers 
+ Debug native memory use 
+ Rescue Party 
+ Implement storaged 
+ Use strace 
+
+Updates 
+ 
+ Overview 
+
+APEX 
+ 
+ APEX file format 
+ Vendor APEX 
+
+Build OTA packages 
+ Sign builds for release 
+ Reduce OTA size 
+
+Virtual A/B 
+ 
+ Overview 
+ Implement Virtual A/B 
+ Implement Virtual A/B - patches 
+
+Legacy A/B system updates 
+ 
+ Overview 
+ Implement A/B updates 
+ Frequently asked questions 
+
+(Deprecated) Non-A/B system updates 
+ 
+ Overview 
+ Block-based OTA 
+ Inside OTA packages 
+ Device-specific code 
+
+Dynamic partitions 
+ 
+ Overview 
+ Implement dynamic partitions 
+ OTA for A/B devices 
+ OTA for legacy A/B devices 
+ OTA for non-A/B devices 
+ Size the super partition 
+
+Time zone rules 
+ User Data Checkpoint 
+ Dynamic System Updates 
+ Resume-on-Reboot 
+ Upgrade Party for OS updates 
+ Upgrade Invite for pending OS updates 
+
+Mainline 
+ 
+ Overview 
+ AdServices 
+ adbd 
+ Android Health 
+ AppSearch 
+ ART 
+ Bluetooth 
+ CellBroadcast 
+ Config Infrastructure 
+ Conscrypt 
+ Crash Recovery 
+ Device Scheduling 
+ DNS Resolver 
+ DocumentsUI 
+ ExtServices 
+ IPsec/IKEv2 Library 
+ Media 
+ MediaProvider 
+ ModuleMetadata 
+ Network Stack 
+ NFC Services 
+ NNAPI Runtime 
+ OnDevicePersonalization 
+ PermissionController 
+ Profiling 
+ Remote Key Provisioning 
+ SDK Extensions 
+ Statsd 
+ Tethering 
+ Time Zone Data 
+ UprobeStats 
+ UWB 
+ Wi-Fi 
+
+Virtualization 
+ 
+ Overview 
+ Why AVF 
+ Try AVF 
+ Write an AVF app 
+ AVF Architecture 
+ Microdroid 
+ VirtualizationService 
+ Security 
+ Implement a pKVM vendor module 
+ Use cases 
+
+What's new?
+
+Release notes
+
+Latest security bulletins
+
+Latest Compatibility Definition Document (CDD)
+
+Site updates
+
+Getting Started
+
+About
+
+Start
+
+Download
+
+Builds
+
+Test
+
+Create
+
+Contribute
+
+Community
+
+Tools, build, and related reference
+
+Security
+
+Overview
+
+Bulletins
+
+Features
+
+Testing
+
+Best Practices
+
+Core Topics
+
+Architecture
+
+Audio
+
+Camera
+
+Connectivity
+
+Data
+
+Display
+
+Fonts
+
+Graphics
+
+Interaction
+
+Media
+
+Performance
+
+Permissions
+
+Power
+
+Runtime
+
+Settings
+
+Storage
+
+Tests
+
+Updates
+
+Virtualization
+
+Compatibility
+
+Compatibility Definition Document (CDD)
+
+Compatibility Test Suite (CTS)
+
+Android Devices
+
+Cuttlefish
+
+Enterprise
+
+TV
+
+Automotive
+
+Overview
+
+Software Defined Vehicle
+
+In-vehicle Infotainment
+
+Release Details
+
+Reference
+
+HIDL
+
+HAL
+
+Trade Federation
+
+Security Test Suite
+
+Effective in 2026, to align with our trunk stable development model and ensure platform stability for the ecosystem, we will publish source code to AOSP in Q2 and Q4. For building and contributing to AOSP, use android-latest-release . The android-latest-release manifest branch will always reference the most recent release pushed to AOSP. For more information, see Changes to AOSP .
+
+AOSP
+
+Docs
+
+Core Topics
+
+Android settings design guidelines 
+
+Stay organized with collections
+
+Save and categorize content based on your preferences.
+
+This document highlights the principles and guidelines for anyone who is either
+designing Android platform settings, GMS core settings (Google Settings) or any
+developers designing settings for their Android app.
+
+Design principles
+
+Provide a good overview
+
+Users should be able to glance at settings screens and understand all of the
+individual settings and their values.
+
+Figure 1. Settings and their current values are presented on the top-level
+screen
+
+Organize items intuitively
+
+Place frequently used settings at the top of the screen. Limit the number of
+settings on one screen. Showing more than 10-15 items can be overwhelming.
+Create intuitive menus by moving some settings to a separate screen.
+
+Figure 2. Common settings are at the top of the screen
+
+Make settings easy to find
+
+In some cases, it may be helpful to duplicate an individual setting on two
+different screens. Different situations can trigger users to change a setting,
+so including the setting in multiple places will help users find this item.
+
+For duplicate settings, create a separate screen for the setting and have entry
+points from different places.
+
+Figure 3 & 4. "Default notification sound" appears on both the
+"Notification" and "Sound" screens
+
+Use a clear title and status
+
+Make your settings' titles brief and meaningful. Avoid using vague titles like
+"General settings." Below the title, show the status to highlight the value of
+the setting. Show the specific details instead of just describing the title.
+
+Titles should:
+
+Put the most important text of your label first.
+
+ Rephrase negative words like "don't" or "never" into neutral terms such as
+"block."
+
+ Use impersonal labels like "Notifications" instead of "Notify me."
+Exception: If referring to the user is necessary for understanding the
+setting, use the second person ("you") rather than the first person ("I").
+
+Titles should avoid:
+
+Generic terms, such as set, change, edit, modify, manage, use, select, or
+choose.
+
+ Repeating words from the section divider or subscreen title.
+
+ Technical jargon.
+
+Page types
+
+Settings list
+
+This is the most common type of screen. It allows multiple settings to be placed
+together. Settings lists can be a mix of controls, like switches, menus, and
+sliders.
+
+If there are many settings in one category, they can be grouped together. See
+ Grouping and dividers for more details.
+
+Figure 5. Example of settings list
+
+List view
+
+The list view is used to show a list of items like apps, accounts, devices, and
+more. Controls to filter or sort can be added to the screen.
+
+Figure 6. Example of List view
+
+Entity screen
+
+The entity screen is used to present settings of a distinct item like an app,
+account, device, Wi-Fi network, etc.
+
+Visually, the entity is shown at the top with an icon, title, and subtitle. All
+settings on this screen must be related to this entity.
+
+Figure 7. Example of Entity screen used in App info
+
+Figure 8. Example of Entity screen used in Storage
+
+Main setting
+
+The main setting is best used when an entire feature can be turned on or off,
+such as Wi-Fi or Bluetooth. By using a switch at the top of the screen, the user
+can control this feature. Using the main setting to disable the feature
+disables all other related settings.
+
+If a feature needs a longer text description, the main setting can be used as
+this screen type allows for longer footer text.
+
+If a setting needs to be duplicated or linked from multiple screens, use the
+main setting. Since the main setting is a separate screen, you'll avoid
+having multiple switches in different places for the same setting.
+
+Figure 9. Example of main setting used in App notifications screen;
+turning off the main toggle turns off the entire feature for this app
+
+Figure 10. Example of main setting used in App notifications screen with
+main toggle turned off
+
+Radio button selection screen
+
+This screen is used when the user needs to make a selection for a setting. Radio
+buttons can either be shown in a dialog or on a separate screen. Radio buttons
+shouldn't be used alongside sliders, menus, or switches.
+
+A radio button screen can contain an image at the top and footer text at the
+bottom. The individual radio buttons can have subtext along with a title.
+
+Figure 11. Radio buttons should not be used in settings list
+
+Figure 12. This is how to use radio buttons correctly in settings
+
+Components
+
+Header
+
+Starting in Android 8.0, the action toolbar presents search and help along with
+other related actions. Overflow menus are discouraged as users may not discover
+actions hidden in these menus.
+
+For toolbars with no screen-specific actions. Show search and help actions.
+
+Figure 13. Toolbar with search and help actions
+
+For toolbars with one action : Present the action before search.
+
+Figure 14. Toolbar with one action before the search and help actions
+
+For toolbars with more than 1 action : Consider placing the primary action
+before search, while putting advanced actions in the overflow menu.
+
+If all actions are advanced or only useful for a small set of users, consider
+placing all actions in the overflow menu.
+
+Figure 15. Toolbar with an overflow menu for actions
+
+Entity header
+
+The entity header can show a heading only, or heading with subtext (multiple
+lines are allowed for the subtext). The action below is optional. You can have a
+maximum of two actions.
+
+Figure 16. Entity header
+
+The icon and heading (App1) part will scroll under the header (App info).
+
+Figure 17. App info title here is part of the toolbar, while the rest of the
+screen will scroll under it
+
+Menu link
+
+The title is mandatory. You should also show subtext that highlights the status
+of the setting. Using an icon is optional.
+
+Try to keep title text concise. If titles are long, they can continue on the
+next line instead of being truncated. Don't enable menus or actions on a long
+press.
+
+Examples:
+
+Figure 18. Menu link with icon, title, and subtext
+
+Figure 19. Menu link with title and subtext
+
+Figure 20. Menu link with title only
+
+Menu link with icon, title, subtext and a separate hit target on the right 
+
+Other tap targets should use the theme color.
+
+Figure 21. Example of two-tap target menu
+
+Menu link with icon, title, subtext and stats/number/alert icon 
+
+Numerical values like percentage and time can be shown on the right along with
+the subtext, while a bar graph can be shown below.
+
+Usually, the numerical values are presented on the right so users can easily
+glance and compare them.
+
+Figure 22. Example of menu with icon, title, stat and graph
+
+Grouping and dividers
+
+If a screen has many settings, they can be grouped and separated by a divider.
+Unlike older Android versions, dividers are now used to cluster settings in a
+group, rather than separating individual settings.
+
+If the settings in a group are closely related, you can add a group heading. If
+you use a group heading, you should always include a divider.
+
+Figure 23. Settings grouped with dividers
+
+Switch
+
+Switch with icon, title, and subtext 
+
+Figure 24. Switch with icon, title, and subtext
+
+Switch with title and subtext 
+
+Figure 25. Switch with title and subtext
+
+Switch with title only 
+
+Titles can be accompanied by an icon on the left.
+
+Figure 26. Switch with title only
+
+List item plus switch
+
+You can combine a list item with a switch. Tapping on the left side of the
+vertical line acts like a link and takes the user to the next screen. The right
+side behaves like a standard switch.
+
+For the list item on the left side, a title is mandatory. The icon and subtext
+are optional.
+
+Figure 27. List item and a switch
+
+Slider
+
+The icon is optional in the slider.
+
+Figure 28. Slider
+
+On-screen button
+
+Positive actions use the theme color while negative actions are gray. Positive
+actions may include opening an app, installing an app, adding a new item, etc.
+Negative actions include clearing data, uninstalling an app, deleting items,
+etc.
+
+Figure 29. Gray buttons for "Uninstall" and "Force stop"
+
+Figure 30. Blue button for "Turn on now"
+
+Progressive disclosure (Advanced)
+
+Settings that are not frequently used should be hidden. Use "Advanced" only when
+there are at least 3 items to hide.
+
+Here, the subtext shows the titles of the settings that are hidden. The subtext
+should be only one line. Additional text gets truncated with an ellipsis.
+
+Figure 31. Advanced used on the "Display'" screen
+
+Drop-down menu
+
+Drop-down menus are available, but ideally you should use a dialog or radio
+button selection screen instead. This is recommended to simplify settings, as
+there are three different patterns for single selection.
+
+If needed, drop-down menus can be used in cases where the setting has simple
+options.
+
+Figure 32. Drop-down menu
+
+Checkbox
+
+Use switches over checkboxes when possible.
+
+Checkboxes can be used:
+
+For negative actions like restricting apps or blocking a service.
+
+ To avoid having too many switches on the screen.
+
+Figure 33. Checkboxes are used to reduce the number of switches on this
+screen
+
+Links
+
+Using links in settings is not recommended. Only use links where absolutely
+necessary. Links should use an accent color with no underline.
+
+Figure 34. Link used in settings
+
+Footer
+
+Footer text can be used to add explanatory content. The footer should always
+have a divider at the top. The footer is shown at the bottom of the screen.
+Footers can have links, if needed.
+
+Figure 35. Footer text
+
+Patterns
+
+Data
+
+Critical data can be shown in a graph like a bar or pie chart. This data can be
+shown in the entity header. Examples include mobile data and storage.
+
+Other less critical data can be presented by using a regular list view.
+
+Figure 36. Example showing Storage
+
+Figure 37. Example showing Network
+
+User education
+
+Some features may need an explanation or user education. You can use an
+animation or image along with text. The animation or image should be presented
+at the top of the screen, while the footer text can be used to add an
+explanation.
+
+Figure 38. Setting using animation and footer text
+
+Forms
+
+If the form has one input field, use a normal dialog. This provides an easy way
+for users to enter a single input.
+
+However, if the form has several fields, consider using a
+ full-screen dialog .
+This provides more screen space to arrange the fields in a clear pattern.
+
+Figure 39. Form with a normal dialog
+
+Search results
+
+Search results show the title, subtext (if available), and the breadcrumb
+location of the setting.
+
+Figure 40. Search result
+
+Content and code samples on this page are subject to the licenses described in the Content License . Java and OpenJDK are trademarks or registered trademarks of Oracle and/or its affiliates.
+
+ Last updated 2025-02-27 UTC.
+
+[[["Easy to understand","easyToUnderstand","thumb-up"],["Solved my problem","solvedMyProblem","thumb-up"],["Other","otherUp","thumb-up"]],[["Missing the information I need","missingTheInformationINeed","thumb-down"],["Too complicated / too many steps","tooComplicatedTooManySteps","thumb-down"],["Out of date","outOfDate","thumb-down"],["Samples / code issue","samplesCodeIssue","thumb-down"],["Other","otherDown","thumb-down"]],["Last updated 2025-02-27 UTC."],[],[]]
+
+Build
+
+Android repository
+
+Requirements
+
+Downloading
+
+Preview binaries
+
+Factory images
+
+Driver binaries
+
+Connect
+
+@Android on X
+
+@AndroidDev on X
+
+Android Blog
+
+Google Security Blog
+
+Platform on Google Groups
+
+Building on Google Groups
+
+Porting on Google Groups
+
+Get help
+
+Android Help Center
+
+Pixel Help Center
+
+www.android.com
+
+Google Mobile Services
+
+Stack Overflow
+
+Issue Tracker
+
+About Android
+
+Community
+
+Legal
+
+License
+
+Privacy
+
+Site feedback
+
+Manage cookies
+
+English 
+
+Deutsch 
+
+Español – América Latina 
+
+Français 
+
+Indonesia 
+
+Italiano 
+
+Polski 
+
+Português – Brasil 
+
+Tiếng Việt 
+
+Türkçe 
+
+Русский 
+
+עברית 
+
+العربيّة 
+
+فارسی 
+
+हिंदी 
+
+বাংলা 
+
+ภาษาไทย 
+
+中文 – 简体 
+
+中文 – 繁體 
+
+日本語 
+
+한국어

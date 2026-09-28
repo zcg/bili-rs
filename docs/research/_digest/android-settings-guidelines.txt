@@ -1,0 +1,72 @@
+1: SOURCE: https://source.android.com/docs/core/settings/settings-guidelines
+4: Android settings design guidelines | Android Open Source Project 
+82: Settings
+126: Android Code Search
+212: Android Code Search
+484:  Device type limit 
+653:  Time zone policy and recommendations 
+757:  Recommended practices 
+759:  Frequently asked questions 
+783:  Quick Settings tiles categorization 
+819:  Trace search 
+1023: Cgroup abstraction layer 
+1034:  Memory Limiter 
+1061:  Full-screen intent limits 
+1113: Settings 
+1119:  Personalized settings 
+1120:  Universal search 
+1370:  Frequently asked questions 
+1401:  AppSearch 
+1516: Settings
+1568: Android settings design guidelines 
+1572: Save and categorize content based on your preferences.
+1575: designing Android platform settings, GMS core settings (Google Settings) or any
+1576: developers designing settings for their Android app.
+1582: Users should be able to glance at settings screens and understand all of the
+1583: individual settings and their values.
+1585: Figure 1. Settings and their current values are presented on the top-level
+1590: Place frequently used settings at the top of the screen. Limit the number of
+1591: settings on one screen. Showing more than 10-15 items can be overwhelming.
+1592: Create intuitive menus by moving some settings to a separate screen.
+1594: Figure 2. Common settings are at the top of the screen
+1596: Make settings easy to find
+1602: For duplicate settings, create a separate screen for the setting and have entry
+1610: Make your settings' titles brief and meaningful. Avoid using vague titles like
+1611: "General settings." Below the title, show the status to highlight the value of
+1636: Settings list
+1638: This is the most common type of screen. It allows multiple settings to be placed
+1639: together. Settings lists can be a mix of controls, like switches, menus, and
+1642: If there are many settings in one category, they can be grouped together. See
+1643:  Grouping and dividers for more details.
+1645: Figure 5. Example of settings list
+1656: The entity screen is used to present settings of a distinct item like an app,
+1660: settings on this screen must be related to this entity.
+1669: such as Wi-Fi or Bluetooth. By using a switch at the top of the screen, the user
+1671: disables all other related settings.
+1695: Figure 11. Radio buttons should not be used in settings list
+1697: Figure 12. This is how to use radio buttons correctly in settings
+1703: Starting in Android 8.0, the action toolbar presents search and help along with
+1707: For toolbars with no screen-specific actions. Show search and help actions.
+1709: Figure 13. Toolbar with search and help actions
+1711: For toolbars with one action : Present the action before search.
+1713: Figure 14. Toolbar with one action before the search and help actions
+1716: before search, while putting advanced actions in the overflow menu.
+1769: Grouping and dividers
+1771: If a screen has many settings, they can be grouped and separated by a divider.
+1772: Unlike older Android versions, dividers are now used to cluster settings in a
+1773: group, rather than separating individual settings.
+1775: If the settings in a group are closely related, you can add a group heading. If
+1776: you use a group heading, you should always include a divider.
+1778: Figure 23. Settings grouped with dividers
+1826: Settings that are not frequently used should be hidden. Use "Advanced" only when
+1829: Here, the subtext shows the titles of the settings that are hidden. The subtext
+1837: button selection screen instead. This is recommended to simplify settings, as
+1860: Using links in settings is not recommended. Only use links where absolutely
+1863: Figure 34. Link used in settings
+1890: at the top of the screen, while the footer text can be used to add an
+1906: Search results
+1908: Search results show the title, subtext (if available), and the breadcrumb
+1911: Figure 40. Search result
+1943: Platform on Google Groups
+1945: Building on Google Groups
+1947: Porting on Google Groups

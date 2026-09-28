@@ -1,10 +1,14 @@
 //! 视频服务：首页推荐流分页 + 视频详情
 
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use bpi_rs::danmaku::danmaku_xml::DanmakuXmlListParams;
 use bpi_rs::danmaku::DanmakuViewParams;
+use bpi_rs::bangumi::BangumiVideoStreamParams;
+use bpi_rs::models::{Fnval, VideoQuality};
 use bpi_rs::search::{
     SearchArticleParams, SearchBangumiParams, SearchBiliUserParams, SearchLiveRoomParams,
     SearchMovieParams, SearchVideoParams,
@@ -14,10 +18,11 @@ use bpi_rs::video::params::{
     VideoPlayerInfoParams, VideoPlayUrlParams, VideoRelatedParams, VideoViewParams, VideoId,
 };
 use bpi_rs::historytoview::HistoryListParams;
-use bpi_rs::video::{SubtitleParams, VideoCoinParams, VideoFavoriteParams, VideoLikeParams, VideoRelationParams};
+use bpi_rs::video::{SubtitleParams, VideoCoinParams, VideoFavoriteParams, VideoLikeParams, VideoRelationParams, VideoShotParams};
 use bpi_rs::ids::{Bvid, Cid, Mid};
 use erika::danmaku::{DanmakuColor, DanmakuItem, DanmakuMode, DanmakuTimeline};
 
+use crate::core::danmaku_merge::{Danmaku, MergeParams, Merged};
 use crate::api::cdn::{self, Cdn};
 use crate::model::{
     CategorySearchItem, FeedItem, PageModel, PlayStream, RelatedItem, SearchKind,
@@ -171,6 +176,477 @@ fn aid_to_bvid(aid: u64) -> String {
 mod tests {
     use super::*;
 
+    // ---- dmView 回退链路：固定字节样本离线回归（不依赖联网）----
+    //
+    // 字节样本 = 一次真实抓取的 `GET /x/v2/dm/view?type=1&oid=137649199`
+    // （BV1GJ411x7h7，**未登录**——正是 playinfo 字幕为空、必须走 dmView
+    // 回退的场景；2026-09 实测该稿件 playinfo 0 条字幕而 dmView 12 条）。
+    // 样本与 bpi-rs 的 fixture 同源（bpi-rs 侧测试见 `danmaku/view.rs`），
+    // 这里直接 include 同一份字节，避免两份拷贝漂移。
+
+    const DMVIEW_MANUAL_FIXTURE: &[u8] =
+        include_bytes!("../../../bpi-rs/tests/fixtures/danmaku/dm_view_manual_subtitles.json");
+    const DMVIEW_AI_FIXTURE: &[u8] =
+        include_bytes!("../../../bpi-rs/tests/fixtures/danmaku/dm_view_ai_subtitle.json");
+    const DMVIEW_NULL_FIXTURE: &[u8] =
+        include_bytes!("../../../bpi-rs/tests/fixtures/danmaku/dm_view_null_subtitles.json");
+
+    /// 按 bili-rs 的 `subtitle_tracks` 回退分支同路径解码：bpi-rs 的
+    /// `ApiEnvelope` → `data.subtitle.subtitles`。
+    fn dmview_tracks(bytes: &[u8]) -> Vec<bpi_rs::danmaku::DanmakuViewSubtitleItem> {
+        let data = bpi_rs::response::ApiEnvelope::<bpi_rs::danmaku::DanmakuViewResponseData>::from_slice(
+            bytes,
+        )
+        .expect("fixture 应能解码")
+        .into_payload()
+        .expect("payload 应能解码");
+        data.subtitle.map(|s| s.subtitles).unwrap_or_default()
+    }
+
+    #[test]
+    fn dmview_manual_fixture_yields_12_manual_tracks() {
+        let tracks = dmview_tracks(DMVIEW_MANUAL_FIXTURE);
+        assert_eq!(tracks.len(), 12, "真实样本应解出 12 条轨道");
+        let (manual, ai) = split_manual_ai(&tracks);
+        assert_eq!((manual, ai), (12, 0), "该样本全部为人工字幕");
+
+        // 轨道项 → UI 模型的映射也要在同一份字节上钉住
+        let models: Vec<SubtitleTrackModel> = tracks.iter().map(to_track).collect();
+        assert_eq!(models[0].lan, "zh-CN");
+        assert!(!models[0].is_ai);
+        assert!(!models[0].lan_doc.contains("（AI）"));
+        assert!(models[0].url.starts_with("http"), "url 应保留协议头");
+        assert_eq!(models[0].id, 42_553_898_841_407_491);
+    }
+
+    #[test]
+    fn dmview_ai_fixture_yields_one_ai_track() {
+        let tracks = dmview_tracks(DMVIEW_AI_FIXTURE);
+        assert_eq!(tracks.len(), 1);
+        let (manual, ai) = split_manual_ai(&tracks);
+        assert_eq!((manual, ai), (0, 1), "type=1 应计入 AI");
+        let model = to_track(&tracks[0]);
+        assert!(model.is_ai);
+        assert!(model.lan_doc.contains("（AI）"), "AI 轨道 lan_doc 应带标记");
+        assert!(model.url.starts_with("http"));
+    }
+
+    #[test]
+    fn dmview_null_fixture_yields_empty_tracks() {
+        // 稿件确实没有字幕：`subtitles: null` 必须表现为空列表而不是解码失败
+        let tracks = dmview_tracks(DMVIEW_NULL_FIXTURE);
+        assert!(tracks.is_empty(), "null 应归一为空列表");
+    }
+
+    // ---- 弹幕合并接线（诊断浮窗那一行 + `[danmaku-merge]` 日志行的数据源）----
+
+    /// 构造一条算法侧弹幕（时间单位毫秒、mode 1 = 滚动）。
+    ///
+    /// 发送者元数据缺省为**空串/0 = 该来源不提供**（点播 XML 的真实情形，
+    /// 见 `raw_from_xml`）；需要真实身份值的用例用 [`dm_from`]。
+    fn dm(ms: i64, text: &str) -> Danmaku {
+        Danmaku {
+            id: ms,
+            progress_ms: ms,
+            mode: 1,
+            pool: 0,
+            fontsize: 25,
+            color: 0xFFFFFF,
+            content: text.to_string(),
+            user_id: String::new(),
+            user_name: String::new(),
+            user_level: 0,
+        }
+    }
+
+    /// 构造一条**带发送者元数据**的算法侧弹幕。`user_id` 就是内核 `<标识>`
+    /// 规则拿来精确比较的那个字符串（点播来源 = XML 的 `user_hash`）。
+    fn dm_from(ms: i64, text: &str, user_id: &str, user_name: &str, user_level: u32) -> Danmaku {
+        Danmaku {
+            user_id: user_id.to_string(),
+            user_name: user_name.to_string(),
+            user_level,
+            ..dm(ms, text)
+        }
+    }
+
+    fn stats_of(before: usize, after: usize, enabled: bool) -> DanmakuMergeStats {
+        DanmakuMergeStats {
+            before,
+            after,
+            merged_in: 0,
+            max_count: 1,
+            enlarged: 0,
+            max_enlarge_rate: 1.0,
+            elapsed_ms: 1.0,
+            enabled,
+            params: "窗口 20s · 字距 5 · 余弦 45 · 谐音开 · 放大开（6 条起）".to_string(),
+        }
+    }
+
+    #[test]
+    fn enlarge_summary_says_why_nothing_grew() {
+        // 没有任何簇过门槛 → 必须说清是"没到门槛"，不是"功能坏了"
+        assert!(stats_of(100, 40, true)
+            .enlarge_summary()
+            .contains("达到放大门槛"));
+        let mut grown = stats_of(100, 40, true);
+        grown.enlarged = 7;
+        grown.max_enlarge_rate = 2.86;
+        // 数的是**簇**（处），不是弹幕条数：文案不许写成"N 条被放大"
+        assert_eq!(grown.enlarge_summary(), "7 处合并字号被放大，最大 2.9 倍");
+        // 未启用合并时这一栏没有意义
+        assert_eq!(stats_of(100, 100, false).enlarge_summary(), "—");
+    }
+
+    #[test]
+    #[ignore = "参考基准（不判时，手动跑：cargo test --bin bili-rs -- --ignored merge_cost_reference_bench --nocapture）"]
+    fn merge_cost_reference_bench() {
+        // 本机 debug 构建实测（2026-09，参数 = MergeParams::default，**含拼音级**）：
+        //   A 刷屏 5000 条（7 种文本）→ 3 条，  210ms
+        //   B 5000 条（模板相同仅序号不同）→ 3 条，542ms
+        //   C 1200 条（20 种文本，真实量级）→ 15 条， 65ms
+        // 合并跑在 `spawn_background` 的线程上（见 window/player.rs::fetch_danmaku），
+        // 这几百毫秒不占 UI 线程；release 构建还要快数倍。
+        let a: Vec<Danmaku> = (0..5000)
+            .map(|i| dm(i * 10, &format!("这是一条测试弹幕样本{}", i % 7)))
+            .collect();
+        let t = Instant::now();
+        let (_, s) = danmaku_build(&a, Some(&MergeParams::default())).unwrap();
+        println!(
+            "A 刷屏 5000 条 → {} 条，耗时 {:.2}ms",
+            s.after,
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let b: Vec<Danmaku> = (0..5000)
+            .map(|i| dm(i * 10, &format!("第{i}条完全不同的弹幕内容用于最坏情况测量")))
+            .collect();
+        let t = Instant::now();
+        let (_, s) = danmaku_build(&b, Some(&MergeParams::default())).unwrap();
+        println!(
+            "B 全不同 5000 条 → {} 条，耗时 {:.2}ms",
+            s.after,
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let c: Vec<Danmaku> = (0..1200)
+            .map(|i| dm(i * 250, &format!("真实样本{}哈哈哈哈", i % 20)))
+            .collect();
+        let t = Instant::now();
+        let (_, s) = danmaku_build(&c, Some(&MergeParams::default())).unwrap();
+        println!(
+            "C 1200 条 → {} 条，耗时 {:.2}ms",
+            s.after,
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    #[test]
+    fn merge_stats_summary_covers_all_three_states() {
+        // 0 收益也必须能显示（用户看不到"无重复"会以为功能没生效）
+        assert_eq!(
+            stats_of(400, 400, true).summary(),
+            "400 条 → 400 条（无重复）"
+        );
+        assert_eq!(
+            stats_of(1234, 890, true).summary(),
+            "1234 条 → 890 条（合并掉 344 条，-28%）"
+        );
+        assert_eq!(
+            stats_of(1234, 1234, false).summary(),
+            "1234 条（合并已关闭）"
+        );
+    }
+
+    #[test]
+    fn merge_stats_log_line_carries_cost_and_params() {
+        let line = stats_of(1234, 890, true).log_line();
+        assert!(line.contains("1234 条 → 890 条"), "{line}");
+        assert!(line.contains("耗时 1.0ms"), "{line}");
+        assert!(line.contains("窗口 20s"), "{line}");
+        // 未启用时日志行也不该假装算了合并
+        assert!(stats_of(400, 400, false).log_line().contains("未启用"));
+    }
+
+    #[test]
+    fn danmaku_build_merges_duplicates_before_the_kernel() {
+        let raw = vec![
+            dm(1000, "哈哈哈哈"),
+            dm(2000, "哈哈哈哈。"),
+            dm(3000, "哈哈哈哈"),
+            dm(60_000, "前排"),
+        ];
+        let (timeline, stats) = danmaku_build(&raw, Some(&MergeParams::default())).unwrap();
+
+        // 3 条重复合成 1 条（20s 窗口内）+ 1 条窗外的单条
+        assert_eq!(stats.before, 4);
+        assert_eq!(stats.after, 2);
+        assert_eq!(stats.merged_in, 3);
+        assert_eq!(stats.max_count, 3);
+        assert!(stats.enabled);
+
+        let texts: Vec<&str> = timeline.items().iter().map(|i| i.text.as_str()).collect();
+        // 条数标记走引擎的 `apply_count_mark`（pakku 默认 = 前缀下标 ₍N₎），
+        // 由这里落到 Erika 的 `text` 上（DanmakuItem 没有独立的条数字段）
+        assert!(texts.contains(&"₍₃₎哈哈哈哈"), "实际: {texts:?}");
+        assert!(texts.contains(&"前排"), "实际: {texts:?}");
+    }
+
+    #[test]
+    fn danmaku_build_sorts_out_of_order_input_for_the_engine() {
+        // 引擎契约要求升序（见 danmaku_build 注释）；乱序输入必须在这层排好，
+        // 否则活动簇的窗口淘汰逻辑失效、重复弹幕根本合不到一起。
+        let raw = vec![dm(3000, "哈哈"), dm(1000, "哈哈"), dm(2000, "哈哈")];
+        let (timeline, stats) = danmaku_build(&raw, Some(&MergeParams::default())).unwrap();
+        assert_eq!(stats.after, 1);
+        assert_eq!(timeline.items()[0].text, "₍₃₎哈哈");
+    }
+
+    #[test]
+    fn merge_input_order_borrows_sorted_input_and_owns_unsorted_input() {
+        // 有序（B 站接口的常态）：零拷贝，指针必须与输入同一块内存
+        let sorted = vec![dm(0, "a"), dm(100, "b"), dm(100, "c")];
+        let borrowed = merge_input_order(&sorted);
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(borrowed.as_ptr(), sorted.as_ptr()));
+
+        // 乱序：才付一次拷贝，并按 progress_ms 稳定排序
+        let unsorted = vec![dm(300, "c"), dm(100, "a"), dm(200, "b"), dm(200, "d")];
+        let owned = merge_input_order(&unsorted);
+        assert!(matches!(owned, Cow::Owned(_)));
+        let times: Vec<i64> = owned.iter().map(|d| d.progress_ms).collect();
+        assert_eq!(times, vec![100, 200, 200, 300]);
+        // 稳定排序：同一毫秒保持原相对顺序（b 在 d 之前）
+        assert_eq!(owned[1].content, "b");
+        assert_eq!(owned[2].content, "d");
+
+        // 空输入与单条输入都算有序
+        assert!(matches!(merge_input_order(&[]), Cow::Borrowed(_)));
+        assert!(matches!(merge_input_order(&sorted[..1]), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn human_count_shortens_only_long_numbers() {
+        // 浮窗里只折叠 ≥1 万的数字：4 位以内原样显示，不做无意义的美化
+        assert_eq!(human_count(0), "0");
+        assert_eq!(human_count(9999), "9999");
+        assert_eq!(human_count(10_000), "1.0万");
+        assert_eq!(human_count(867_897), "86.8万");
+    }
+
+    #[test]
+    fn danmaku_build_scales_keeps_source_font_size() {
+        // 10 条同文本 → pakku 倍率 ln10/ln5=1.4307 → ceil(25×1.4307)=36
+        let raw: Vec<Danmaku> = (0..10).map(|i| dm(i * 100, "666")).collect();
+        let (timeline, stats) = danmaku_build(&raw, Some(&MergeParams::default())).unwrap();
+        assert_eq!(stats.after, 1);
+        let item = &timeline.items()[0];
+        assert_eq!(item.text, "₍₁₀₎666");
+        assert_eq!(item.font_size, 36.0);
+
+        // 门槛内（pakku 默认 5）：3 条**不放大**也不缩小——倍率 1.0 → 源字号原样
+        let small = vec![dm(0, "666"), dm(100, "666"), dm(200, "666")];
+        let (t2, _) = danmaku_build(&small, Some(&MergeParams::default())).unwrap();
+        assert_eq!(t2.items()[0].font_size, 25.0);
+        assert_eq!(t2.items()[0].text, "₍₃₎666", "门槛内仍要标条数");
+
+        // 门槛调到 2：3 条仍不缩小（ln3/ln5 ≈ 0.68 < 1，被引擎的 1.0 截断），
+        // 但 10 条照常放大 —— 门槛只决定"从第几条开始放大"
+        let eager = MergeParams {
+            enlarge_threshold: 2,
+            ..Default::default()
+        };
+        let (t2b, _) = danmaku_build(&small, Some(&eager)).unwrap();
+        assert_eq!(t2b.items()[0].font_size, 25.0);
+        let (t2c, _) = danmaku_build(&raw, Some(&eager)).unwrap();
+        assert_eq!(t2c.items()[0].font_size, 36.0);
+
+        // 放大开关关闭 → 倍率 1.0 → 源字号原样
+        let mut off = MergeParams::default();
+        off.enlarge = false;
+        let (t3, _) = danmaku_build(&raw, Some(&off)).unwrap();
+        assert_eq!(t3.items()[0].font_size, 25.0);
+        // 条数标记与放大无关：关掉放大也照样标（"合并了多少"仍要看得见）
+        assert_eq!(t3.items()[0].text, "₍₁₀₎666");
+    }
+
+    #[test]
+    fn merged_item_marks_follow_pakku_style_and_position() {
+        let raw: Vec<Danmaku> = (0..6).map(|i| dm(i * 100, "666")).collect();
+        let mut p = MergeParams::default();
+
+        // pakku 的另一种形式 + 后缀
+        p.mark_style = crate::core::danmaku_merge::CountMarkStyle::Bracketed;
+        p.mark_position = crate::core::danmaku_merge::CountMarkPosition::Suffix;
+        let (t, _) = danmaku_build(&raw, Some(&p)).unwrap();
+        assert_eq!(t.items()[0].text, "666[x6]");
+
+        // 关掉标记：条数统计照旧，只是不写进文本
+        p.mark_position = crate::core::danmaku_merge::CountMarkPosition::Off;
+        let (t2, stats2) = danmaku_build(&raw, Some(&p)).unwrap();
+        assert_eq!(t2.items()[0].text, "666");
+        assert_eq!(stats2.after, 1, "标记关掉不影响合并本身");
+
+        // 标记门槛：count 不超过门槛就不加标记（默认 1 ⇒ 合并 2 条就标）
+        let mut strict = MergeParams::default();
+        strict.mark_threshold = 5;
+        let six = (0..6).map(|i| dm(i * 100, "666")).collect::<Vec<_>>();
+        let (t3, _) = danmaku_build(&six, Some(&strict)).unwrap();
+        assert_eq!(t3.items()[0].text, "₍₆₎666", "6 > 5 仍要标");
+        let four = (0..4).map(|i| dm(i * 100, "666")).collect::<Vec<_>>();
+        let (t4, _) = danmaku_build(&four, Some(&strict)).unwrap();
+        assert_eq!(t4.items()[0].text, "666", "4 <= 5 不标");
+    }
+
+    #[test]
+    fn merged_item_keeps_elevated_mode_from_cluster() {
+        // 模式提升要有可观察差异，必须同时打开 cross_mode：默认 false 时
+        // 顶部/底部与滚动分属不同桶，压根不会进同一个簇（引擎测试
+        // `mode_elevation_needs_cross_mode_to_do_anything` 钉住了这一点）。
+        let cross = MergeParams {
+            cross_mode: true,
+            ..Default::default()
+        };
+        // 代表位置（20% 位 = 索引 0）是滚动那条，簇内含底部 → 提升为底部
+        let mut bottom = dm(100, "666");
+        bottom.mode = 4;
+        let raw = vec![dm(0, "666"), bottom, dm(200, "666")];
+        let (t_on, _) = danmaku_build(&raw, Some(&cross)).unwrap();
+        assert_eq!(t_on.items().len(), 1);
+        assert_eq!(t_on.items()[0].mode, DanmakuMode::Bottom);
+
+        // 关掉提升 → 代表保持自己那条的模式（滚动）
+        let no_elev = MergeParams {
+            cross_mode: true,
+            mode_elevation: false,
+            ..Default::default()
+        };
+        let (t_off, _) = danmaku_build(&raw, Some(&no_elev)).unwrap();
+        assert_eq!(t_off.items()[0].mode, DanmakuMode::Scroll);
+    }
+
+    #[test]
+    fn danmaku_build_without_merge_passes_every_item_through() {
+        let raw = vec![dm(1000, "哈哈哈哈"), dm(1500, "哈哈哈哈")];
+        let (timeline, stats) = danmaku_build(&raw, None).unwrap();
+        assert_eq!(stats.after, 2);
+        assert!(!stats.enabled);
+        assert_eq!(timeline.items()[0].text, "哈哈哈哈");
+        assert_eq!(timeline.items()[0].font_size, 25.0);
+    }
+
+    // ---- 发送者元数据：从 API 层一路带到播放内核 ----
+    //
+    // 内核（Erika）的用户级屏蔽规则就认 `DanmakuItem` 上的三个字段
+    // （`<标识>` 比较 `user_id`、`[用户名]` 匹配 `user_name` 子串、`level:`
+    // 看 `user_level`，见 Erika `danmaku/rules.rs:360-374`）；宿主这两条路径
+    // （合并 / 未合并）都得把值送到，规则才会真正生效。
+
+    #[test]
+    fn danmaku_build_carries_sender_metadata_to_the_kernel() {
+        // ① 未合并路径（用户关掉合并）逐条透传：三个字段原样落到内核条目上
+        let raw = vec![dm_from(1_000, "前排", "f11e5b6c-abc", "甲", 6)];
+        let (timeline, _) = danmaku_build(&raw, None).unwrap();
+        let item = &timeline.items()[0];
+        assert_eq!(item.user_id, "f11e5b6c-abc");
+        assert_eq!(item.user_name, "甲");
+        assert_eq!(item.user_level, 6);
+
+        // ② 合并路径：三条同文本、不同发送者合成一条，身份取**代表位置**
+        //    （默认 20% 位 = 索引 0）那条自己的，不跨条目混合
+        let raw = vec![
+            dm_from(1_000, "哈哈哈哈", "hash-a", "甲", 5),
+            dm_from(2_000, "哈哈哈哈。", "hash-b", "乙", 6),
+            dm_from(3_000, "哈哈哈哈", "hash-c", "丙", 3),
+        ];
+        let (timeline, stats) = danmaku_build(&raw, Some(&MergeParams::default())).unwrap();
+        assert_eq!(stats.after, 1);
+        assert_eq!(stats.max_count, 3);
+        let item = &timeline.items()[0];
+        assert_eq!(item.user_id, "hash-a");
+        assert_eq!(item.user_name, "甲");
+        assert_eq!(item.user_level, 5);
+        // 合并只改写文本（条数标记），不得因此动身份
+        assert_eq!(item.text, "₍₃₎哈哈哈哈");
+    }
+
+    #[test]
+    fn danmaku_build_keeps_unknown_sender_fields_empty() {
+        // 来源不提供时（点播 XML 没有用户名、没有等级，见 `raw_from_xml`）
+        // 必须如实落成空串/0 —— 内核据此**跳过**对应规则；**不得**拿别的字段
+        // 冒充，也不得从同簇的其他条目借一个（借了就是冒充发送者）。
+        let raw = vec![
+            dm_from(1_000, "哈哈哈哈", "hash-a", "", 0),
+            dm_from(2_000, "哈哈哈哈。", "hash-b", "乙", 6),
+            dm_from(3_000, "哈哈哈哈", "hash-c", "丙", 3),
+        ];
+        // 合并路径：代表是索引 0 那条（只有 hash，没有用户名/等级）
+        let (merged, _) = danmaku_build(&raw, Some(&MergeParams::default())).unwrap();
+        let item = &merged.items()[0];
+        assert_eq!(item.user_id, "hash-a");
+        assert!(item.user_name.is_empty(), "不得借同簇「乙」的用户名");
+        assert_ne!(item.user_level, 6, "不得借同簇「乙」的等级");
+        assert_eq!(item.user_level, 0);
+
+        // 未合并路径：完全未知的条目三个字段全空/0
+        let unknown = vec![dm(1_000, "哈哈哈哈"), dm(2_000, "前排")];
+        let (plain, _) = danmaku_build(&unknown, None).unwrap();
+        for item in plain.items() {
+            assert_eq!(item.user_id, "");
+            assert_eq!(item.user_name, "");
+            assert_eq!(item.user_level, 0);
+        }
+    }
+
+    #[test]
+    fn raw_from_xml_takes_the_hash_and_leaves_name_level_unknown() {
+        // 走 bpi-rs 真实的 `p` 属性解析（`parse_p`），而不是手搓 `meta`：
+        // 钉住"user_id 来自第 7 段"这一事实。
+        let mut xml_item = bpi_rs::danmaku::danmaku_xml::Danmaku {
+            content: "哈哈哈哈".to_string(),
+            // 时间、模式、字号、颜色、发送时间戳、弹幕池、用户 hash、dmid、第 9 段
+            p_value: "1.50000,1,25,16777215,1606037087,0,f11e5b6c-abc,41363655793049605,10"
+                .to_string(),
+            meta: None,
+        };
+        xml_item.parse_p().unwrap();
+        let d = raw_from_xml(xml_item).expect("p 属性完整 → 应有 meta");
+        assert_eq!(d.user_id, "f11e5b6c-abc", "user_id 必须来自 p 第 7 段");
+        assert!(d.user_name.is_empty(), "XML 的 p 里没有用户名");
+        assert_eq!(
+            d.user_level, 0,
+            "第 9 段（10，超出 B 站 Lv0-6 范围）不是发送者等级，不得冒充"
+        );
+        // 顺带钉住这次改动没碰其它字段的搬运
+        assert_eq!(d.progress_ms, 1_500);
+        assert_eq!(d.id, 41_363_655_793_049_605);
+        assert_eq!(d.mode, 1);
+        assert_eq!(d.color, 16_777_215);
+        assert_eq!(d.content, "哈哈哈哈");
+
+        // `meta` 缺失（`p` 不足 9 段的坏行）→ 整条丢弃，不产出半条弹幕
+        assert!(
+            raw_from_xml(bpi_rs::danmaku::danmaku_xml::Danmaku {
+                content: "坏了".to_string(),
+                p_value: "1,1,25".to_string(),
+                meta: None,
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn merge_param_summary_hides_disabled_cosine_level() {
+        let mut p = MergeParams::default();
+        p.max_cosine = 101; // >100 = 关闭该级判定
+        assert!(crate::prefs::danmaku::describe_params(&p).contains("余弦 关"));
+        // 关掉合并时摘要不列任何数字（那些参数根本没参与计算）
+        let mut s = crate::prefs::danmaku::DanmakuMergeSettings::default();
+        s.enabled = false;
+        assert_eq!(s.describe(), "未启用");
+    }
+
     #[test]
     fn aid_to_bvid_matches_real_pairs() {
         // 真实对照：aid=2 是 B 站现存最早的视频之一，bvid 经 B 站页面核验
@@ -256,7 +732,7 @@ mod tests {
         // TF 直链（/v1/resource/）：镜像域名不服务该路径 → 任何模式都走
         // 官方代理转发（PiliPlus _proxyTf 同款）
         let tf = "https://182.44.11.5:4483/v1/resource/xx?e=1";
-        let out = finish_video_url_with(tf, Some("upos-sz-mirror08h.bilivideo.com"));
+        let out = finish_video_url_with(tf, Some("upos-sz-mirror08h.bilivideo.com"), false);
         assert!(out.starts_with("https://proxy-tf-all-ws.bilivideo.com/?url="));
         assert!(out.contains("%2Fv1%2Fresource%2F"));
         // 音频同样走代理
@@ -298,25 +774,33 @@ mod tests {
 
 /// 分类搜索：按 `kind` 路由到对应 bpi-rs 分类接口，统一映射为 `CategorySearchItem`
 /// （分类 tab 切换时结果区一致渲染）。返回 (结果列表, 总结果数)，`page` 从 1 起。
+///
+/// 整个函数体包在 [`risk_control::guarded`] 里：搜索是 B 站风控命中率最高的接口
+/// （`v_voucher` 伪装成功就首发于这里）。包在**外层**而不是逐个分支包，是因为
+/// 六个分类分支共用同一套恢复策略——在分支里各写一遍，漏一个就等于那个 tab 静默
+/// 失效，而用户完全看不出差别。
 pub fn search_by_kind(
     kind: SearchKind,
     keyword: &str,
     page: u32,
 ) -> Result<(Vec<CategorySearchItem>, u64), String> {
     let service = Service::get();
-    service.block_on(async {
+    // `guarded` 是 async 的：这里在 `block_on` **外面**包一层，而不是把 `block_on`
+    // 塞进闭包里。反过来（`guarded(|| service.block_on(..))`）会让 async 退避在
+    // 同步阻塞的线程上空转，白白浪费一个 worker。
+    service.block_on(super::risk_control::guarded("search", || async {
         match kind {
             SearchKind::Video => {
                 let params = SearchVideoParams::new(keyword)
-                    .map_err(|e| e.to_string())?
+                    ?
                     .with_page(page)
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 let data = service
                     .client()
                     .search()
                     .video(params)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 let total = data.num_results.max(0) as u64;
                 let items = data
                     .result
@@ -330,6 +814,8 @@ pub fn search_by_kind(
                         bvid: Some(v.bvid),
                         mid: Some(v.mid as i64),
                         room_id: None,
+                        season_id: None,
+                        cvid: None,
                         up_name: v.author,
                         duration_secs: crate::model::parse_duration_clock(&v.duration),
                         view: v.play,
@@ -351,15 +837,15 @@ pub fn search_by_kind(
             }
             SearchKind::Bangumi => {
                 let params = SearchBangumiParams::new(keyword)
-                    .map_err(|e| e.to_string())?
+                    ?
                     .with_page(page)
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 let data = service
                     .client()
                     .search()
                     .bangumi(params)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 let total = data.num_results.max(0) as u64;
                 let items = data
                     .result
@@ -373,6 +859,10 @@ pub fn search_by_kind(
                         bvid: None,
                         mid: None,
                         room_id: None,
+                        // 番剧：season_id 是详情窗口的唯一入口（`pgc/view/web/season`）。
+                        // 搜索结果里它就是 PGC 季 ID，`max(0)` 挡接口偶发的负值。
+                        season_id: Some(b.season_id.max(0) as u64),
+                        cvid: None,
                         up_name: b.staff,
                         duration_secs: 0,
                         view: 0,
@@ -394,15 +884,15 @@ pub fn search_by_kind(
             }
             SearchKind::Movie => {
                 let params = SearchMovieParams::new(keyword)
-                    .map_err(|e| e.to_string())?
+                    ?
                     .with_page(page)
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 let data = service
                     .client()
                     .search()
                     .movie(params)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 let total = data.num_results.max(0) as u64;
                 let items = data
                     .result
@@ -416,6 +906,9 @@ pub fn search_by_kind(
                         bvid: None,
                         mid: None,
                         room_id: None,
+                        // 影视（电影/纪录片/国创/电视剧）：与番剧同一个 PGC 详情接口
+                        season_id: Some(m.season_id.max(0) as u64),
+                        cvid: None,
                         up_name: m.staff,
                         duration_secs: 0,
                         view: 0,
@@ -437,15 +930,15 @@ pub fn search_by_kind(
             }
             SearchKind::Live => {
                 let params = SearchLiveRoomParams::new(keyword)
-                    .map_err(|e| e.to_string())?
+                    ?
                     .with_page(page)
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 let data = service
                     .client()
                     .search()
                     .live_room(params)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 let total = data.num_results.max(0) as u64;
                 let items = data
                     .result
@@ -459,6 +952,8 @@ pub fn search_by_kind(
                         bvid: None,
                         mid: Some(r.uid),
                         room_id: Some(r.roomid.max(0) as u64),
+                        season_id: None,
+                        cvid: None,
                         up_name: r.uname,
                         duration_secs: 0,
                         view: 0,
@@ -480,15 +975,15 @@ pub fn search_by_kind(
             }
             SearchKind::User => {
                 let params = SearchBiliUserParams::new(keyword)
-                    .map_err(|e| e.to_string())?
+                    ?
                     .with_page(page)
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 let data = service
                     .client()
                     .search()
                     .bili_user(params)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 let total = data.num_results.max(0) as u64;
                 let items = data
                     .result
@@ -502,6 +997,8 @@ pub fn search_by_kind(
                         bvid: None,
                         mid: Some(u.mid),
                         room_id: Some(u.room_id.max(0) as u64),
+                        season_id: None,
+                        cvid: None,
                         up_name: String::new(),
                         duration_secs: 0,
                         view: 0,
@@ -523,15 +1020,15 @@ pub fn search_by_kind(
             }
             SearchKind::Article => {
                 let params = SearchArticleParams::new(keyword)
-                    .map_err(|e| e.to_string())?
+                    ?
                     .with_page(page)
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 let data = service
                     .client()
                     .search()
                     .article(params)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 let total = data.num_results.max(0) as u64;
                 let items = data
                     .result
@@ -545,6 +1042,9 @@ pub fn search_by_kind(
                         bvid: None,
                         mid: Some(a.mid),
                         room_id: None,
+                        season_id: None,
+                        // 专栏：`Article.id` 即 cvid（阅读窗口的唯一入口）
+                        cvid: Some(a.id),
                         up_name: String::new(),
                         duration_secs: 0,
                         view: 0,
@@ -565,7 +1065,8 @@ pub fn search_by_kind(
                 Ok((items, total))
             }
         }
-    })
+    }))
+    .map_err(|e| super::friendly(&e, "搜索失败"))
 }
 
 /// 热搜词榜：返回 (热搜词, 热度) 列表。
@@ -649,11 +1150,23 @@ pub fn video_detail(bvid: &str, prefer_qn: u64) -> Result<VideoDetailModel, Stri
                     return Err(e);
                 }
                 if attempt < MAX_ATTEMPTS {
-                    // 用 `tokio::time::sleep` 在共享 runtime 上睡，**不占调用
-                    // 线程**。旧的 `std::thread::sleep` 会把调用线程按住 1s：
-                    // 用户此时已经退出播放页/切走视频，这条重试链照样从头跑完
-                    // （没人能取消它），白白占着一个工作线程。
-                    service.block_on(tokio::time::sleep(RETRY_BACKOFF));
+                    // ⚠️ **`sleep` 必须放进 `block_on` 的 async 块里**。
+                    //
+                    // `tokio::time::sleep(...)` 在**创建** `Sleep` 对象的那一刻就要
+                    // `Handle::current()`；当作参数写在外面求值，等于在**调用线程**上
+                    // 创建它——而调用方 `player.rs` 的 `load_detail` 跑在 reactor 的
+                    // 后台线程池（`cx.spawn_background`）里，**没有 Tokio runtime**，
+                    // 于是直接 panic（用户 2026-09-14 实测的"播放中转圈卡死闪退"）：
+                    //   `panicked at src\api\video.rs:656:
+                    //    there is no reactor running, must be called from the
+                    //    context of a Tokio 1.x runtime`
+                    // 放进 async 块之后，`Sleep` 在 `block_on` 建好的 runtime 里创建。
+                    //
+                    // 顺带更正旧注释的一处错误：`Service::block_on` 会**阻塞当前线程**
+                    // 直到 future 完成，"不占调用线程"并不成立（它省掉的只是"另起一个
+                    // runtime"）。它确实比 `std::thread::sleep` 好在：这个 future 由
+                    // runtime 驱动，中途可以被丢弃。
+                    service.block_on(async { tokio::time::sleep(RETRY_BACKOFF).await });
                     continue;
                 }
                 return Err(e);
@@ -664,7 +1177,8 @@ pub fn video_detail(bvid: &str, prefer_qn: u64) -> Result<VideoDetailModel, Stri
                     attempt
                 ));
                 if attempt < MAX_ATTEMPTS {
-                    service.block_on(tokio::time::sleep(RETRY_BACKOFF));
+                    // 同上：必须包在 async 块里，否则 panic
+                    service.block_on(async { tokio::time::sleep(RETRY_BACKOFF).await });
                     continue;
                 }
                 return Err("视频信息获取超时，请检查网络后重试".to_string());
@@ -700,6 +1214,55 @@ async fn video_detail_inner(
 
         let aid = view.aid;
         let cid = view.cid;
+
+        // UP 公开名片（粉丝数 / 投稿数）：`x/web-interface/card?mid=` 是**公开**
+        // 端点，一次调用两个数都有。
+        //
+        // 同样"失败只记日志"：UP 名下那行小字是补充信息，不值得为它重试或拖挂。
+        // B 站对高频匿名访问这个端点有限流，真被限了就是这行不显示，功能其余
+        // 部分完全不受影响。
+        let up_card = match service
+            .client()
+            .user()
+            // `view.owner.mid` 已经是 bpi-rs 的 `Mid` 新类型（bili-rs 别处用
+            // `.get()` 取裸 u64），这里直接传，不要再包一层。
+            .card(bpi_rs::user::params::UserCardParams::new(view.owner.mid))
+            .await
+        {
+            Ok(c) => Some(crate::model::UpCardModel {
+                follower: c.follower,
+                archive_count: c.archive_count,
+            }),
+            Err(e) => {
+                crate::core::diag::diag(format!("[detail] UP 名片加载失败（忽略）: {e}"));
+                None
+            }
+        };
+
+        // 标签：详情主接口 `view` **不返回**标签列表，要单独一次
+        // `x/web-interface/view/detail/tag`。
+        //
+        // **失败只记日志、不外传**：标签是信息区的锦上添花，为它把整个详情页
+        // 拖挂（连标题/UP/进度都看不到）不划算。空列表时渲染层整段跳过。
+        let tags = match service
+            .client()
+            .video()
+            .tags(bpi_rs::video::params::VideoTagsParams::from_bvid(bvid.clone()))
+            .await
+        {
+            Ok(list) => list
+                .into_iter()
+                .map(|t| crate::model::VideoTagModel {
+                    name: t.tag_name,
+                    kind: t.tag_type,
+                })
+                .filter(|t| !t.name.trim().is_empty())
+                .collect(),
+            Err(e) => {
+                crate::core::diag::diag(format!("[detail] 标签加载失败（忽略）: {e}"));
+                Vec::new()
+            }
+        };
 
         let pages = view
             .pages
@@ -848,6 +1411,9 @@ async fn video_detail_inner(
             share: view.stat.share,
             pubdate: view.pubdate,
             online,
+            reply: view.stat.reply.max(0) as u64,
+            up_card,
+            tags,
             pages,
             related,
             collection: view.ugc_season.map(|s| crate::model::VideoCollectionModel {
@@ -932,29 +1498,71 @@ pub fn subtitle_tracks(bvid: &str, cid: u64) -> Result<Vec<SubtitleTrackModel>, 
     service.block_on(async {
         let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
         let cid = Cid::new(cid).map_err(|e| e.to_string())?;
-        // 优先播放信息接口（登录时 subtitle.subtitles 完整）
-        if let Ok(info) = service
+        // 优先播放信息接口（登录时 subtitle.subtitles 完整）。
+        // 失败不中断——回退分支本来就是为"playinfo 给不出字幕"设计的，
+        // 但错误必须留在日志里，不能被 `if let Ok(..)` 静默吞掉。
+        let playinfo_tracks = match service
             .client()
             .video()
             .player_info_v2(VideoPlayerInfoParams::from_bvid(bvid.clone(), cid))
             .await
-            && let Some(sub) = info.subtitle
-                && !sub.subtitles.is_empty()
-            {
-                return Ok(sub.subtitles.iter().map(to_track).collect());
+        {
+            Ok(info) => info.subtitle.map(|sub| sub.subtitles).unwrap_or_default(),
+            Err(e) => {
+                crate::core::diag::diag(format!("[subtitle] playinfo 失败，转 dmView 回退：{e}"));
+                Vec::new()
             }
-        // 未登录回退：弹幕 dmView 的 subtitle 轨道
-        let view = service
+        };
+        if !playinfo_tracks.is_empty() {
+            let (manual, ai) = split_manual_ai(&playinfo_tracks);
+            crate::core::diag::diag(format!(
+                "[subtitle] playinfo 拉取成功：{} 条轨道（人工 {manual} / AI {ai}）",
+                playinfo_tracks.len()
+            ));
+            return Ok(playinfo_tracks.iter().map(to_track).collect());
+        }
+
+        // 未登录 / playinfo 无字幕：回退弹幕 dmView 的 subtitle 轨道
+        let view = match service
             .client()
             .danmaku()
             .dm_view(DanmakuViewParams::new(1, cid.get()).map_err(|e| e.to_string())?)
             .await
-            .map_err(|e| e.to_string())?;
-        Ok(view
-            .subtitle
-            .map(|sub| sub.subtitles.iter().map(to_track).collect())
-            .unwrap_or_default())
+        {
+            Ok(view) => view,
+            Err(e) => {
+                crate::core::diag::diag(format!(
+                    "[subtitle] dmView 拉取失败 bvid={} cid={}：{e}",
+                    bvid.as_str(),
+                    cid.get()
+                ));
+                return Err(e.to_string());
+            }
+        };
+
+        let tracks = view.subtitle.map(|sub| sub.subtitles).unwrap_or_default();
+        let (manual, ai) = split_manual_ai(&tracks);
+        if tracks.is_empty() {
+            crate::core::diag::diag(format!(
+                "[subtitle] dmView 无字幕轨道 bvid={} cid={}（该稿件确实没有字幕）",
+                bvid.as_str(),
+                cid.get()
+            ));
+        } else {
+            crate::core::diag::diag(format!(
+                "[subtitle] dmView 拉取成功：{} 条轨道（人工 {manual} / AI {ai}）",
+                tracks.len()
+            ));
+        }
+
+        Ok(tracks.iter().map(to_track).collect())
     })
+}
+
+/// 按 `type` 拆分轨道计数：人工 = `type != 1`，AI = `type == 1`。
+fn split_manual_ai<T: SubtitleTrackLike>(tracks: &[T]) -> (usize, usize) {
+    let ai = tracks.iter().filter(|t| t.is_ai()).count();
+    (tracks.len() - ai, ai)
 }
 
 /// 轨道项 → UI 模型（type==1 即 AI 字幕，lan_doc 追加"（AI）"标记）
@@ -987,11 +1595,217 @@ pub fn subtitle_vtt(url: &str) -> Result<String, String> {
     })
 }
 
-/// 拉取弹幕时间线（bpi-rs XML 弹幕 → Erika DanmakuTimeline）。
+/// 一次弹幕拉取的完整结果。
+pub struct DanmakuFeed {
+    /// **合并前**的原始条目（保持接口给的顺序）。
+    ///
+    /// 留在内存里只有一个用途：设置变化时**重新合并**（播放窗口的
+    /// `refeed_danmaku`）。合并是有损的（重复条目被并成一条、时间取簇内百分位），
+    /// 结果反推不回原始序列——不保留原始条目就只能等下次打开视频才生效。
+    pub raw: Vec<Danmaku>,
+    /// 可直接喂给 Erika 的时间线
+    pub timeline: DanmakuTimeline,
+    /// 本次合并的真实统计
+    pub stats: DanmakuMergeStats,
+}
+
+/// 弹幕合并统计：**每个数字都取自 `danmaku_merge::merge` 的真实输入/输出
+/// 条数**，没有任何估算（它是诊断浮窗那一行与 `[danmaku-merge]` 日志行的
+/// 唯一数据源）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DanmakuMergeStats {
+    /// 合并前条数（= 内核在不启用合并时会收到的条数）
+    pub before: usize,
+    /// 合并后条数（= 真正喂给内核的时间线条数）
+    pub after: usize,
+    /// 被并入某个簇的**原始条数合计**（count > 1 的簇内条目数之和）。
+    /// 与 `before - after` 不是同一个口径：前者是"参与合并的条数"，
+    /// 后者是"减少的条数"
+    pub merged_in: usize,
+    /// 条数最多的簇（= 1 表示这次没有任何重复弹幕，**也要如实展示**，
+    /// 否则用户会以为功能没生效）
+    pub max_count: u32,
+    /// 被放大字号的条目数（倍率 > 1 的簇）。0 = 本片没有弹幕达到放大门槛
+    pub enlarged: usize,
+    /// 本次最大的放大倍率（1.0 = 没有任何弹幕被放大）
+    pub max_enlarge_rate: f64,
+    /// 合并耗时（含升序排序那一份，毫秒）
+    pub elapsed_ms: f64,
+    /// 本次是否真的做了合并
+    pub enabled: bool,
+    /// 参数摘要（`prefs::danmaku::describe_params`）
+    pub params: String,
+}
+
+impl DanmakuMergeStats {
+    /// 诊断浮窗那一行的文本（一句人能直接读的话）。
+    ///
+    /// 这里**不**追加排布段：`summary()` 的精确文案已有行为契约（见本文件测试
+    /// `merge_stats_summary_*`），排布读数改从 [`Self::brief`] 出。
+    pub fn summary(&self) -> String {
+        if !self.enabled {
+            return format!("{} 条（合并已关闭）", self.before);
+        }
+        let dropped = self.before.saturating_sub(self.after);
+        if dropped == 0 {
+            // 0 收益也要显示：否则用户看到"没变化"会以为功能没生效
+            return format!("{} 条 → {} 条（无重复）", self.before, self.after);
+        }
+        let pct = if self.before == 0 {
+            0.0
+        } else {
+            dropped as f64 * 100.0 / self.before as f64
+        };
+        format!(
+            "{} 条 → {} 条（合并掉 {} 条，-{pct:.0}%）",
+            self.before, self.after, dropped
+        )
+    }
+
+    /// 字号放大的落地情况（诊断浮窗那一行 + 日志行）。
+    ///
+    /// 倍率与门槛是两个独立的东西，所以这里**没有**放大时要说清楚是"没到门槛"
+    /// 而不是"功能坏了"——用户看到合并生效却字号没变，最容易以为后者。
+    ///
+    /// `enlarged` 数的是**簇**（一处被抬高了字号的合并结果），不是"变大了的
+    /// 弹幕条数"——一个 100 条的簇只贡献 1。所以文案写"处"不写"条"，否则会被
+    /// 读成"N 条弹幕变大了"。
+    pub fn enlarge_summary(&self) -> String {
+        if !self.enabled {
+            return "—".to_string();
+        }
+        if self.enlarged == 0 {
+            return "无（本片没有弹幕达到放大门槛）".to_string();
+        }
+        format!(
+            "{} 处合并字号被放大，最大 {:.1} 倍",
+            self.enlarged, self.max_enlarge_rate
+        )
+    }
+
+    /// 播放区左上角小浮窗里的短摘要（**不开大浮窗也能看到合并有没有生效**）。
+    ///
+    /// 末尾追加的是**排布段**的实时读数：数字由 Erika 的排布器自己数、自己在
+    /// 本轮结束时上报（`erika::danmaku::dfm_core::retainer::placement_report`），
+    /// 这里只是把它排版进浮窗——弹幕排完的下一帧刷新浮窗就能看到，不需要重开
+    /// 视频，也不需要专门准备测试素材。
+    pub fn brief(&self) -> String {
+        let base = if !self.enabled {
+            format!("{} 条（合并关闭）", self.before)
+        } else if self.before == self.after {
+            format!("{} 条（无重复）", self.before)
+        } else {
+            format!("{}→{}", self.before, self.after)
+        };
+        match placement_brief() {
+            Some(layout) => format!("{base} · {layout}"),
+            None => base,
+        }
+    }
+
+    /// 日志行正文（`%TEMP%\bili-rs-diag.log`）：面板要看的人话之外，再加
+    /// **耗时与参数**——排查"为什么没合并"时这两项是必需的。
+    pub fn log_line(&self) -> String {
+        if !self.enabled {
+            return format!("未启用（{} 条原样喂入内核）", self.before);
+        }
+        format!(
+            "{} 条 → {} 条（合并掉 {} 条，参与合并 {} 条，最大簇 {} 条），放大 {}，耗时 {:.1}ms，{}",
+            self.before,
+            self.after,
+            self.before.saturating_sub(self.after),
+            self.merged_in,
+            self.max_count,
+            self.enlarge_summary(),
+            self.elapsed_ms,
+            self.params
+        )
+    }
+}
+
+/// 排布段的短摘要（小浮窗）：`None` = 本次加载还没有轮到它，不追加。
 ///
-/// 弹幕数据量大（万级条目）时一次全量解析耗时数秒，在后台线程执行
-/// （Service::block_on），完成后喂给 Erika 的 set_danmaku_timeline。
-pub fn danmaku_timeline(cid: u64) -> Result<DanmakuTimeline, String> {
+/// 数字全都是**排布器自己数出来的真数**（`placed`/`dropped`/`elapsed_ms` 由
+/// `DanmakuRetainer` 在 `fix*` 与析构时累加，见 `erika::danmaku::dfm_core::retainer`），
+/// 这里只负责排版；`elapsed_ms` 是这一轮排布从建表到结束的墙钟耗时。
+///
+/// 只显示**属于本次加载**的那一轮：Erika 的读数是进程级的，上一次视频（或上一次
+/// 改设置）留下的数字不能拿来当这次的成绩单，所以用 [`PLACEMENT_ROUND_BASELINE`]
+/// 划出边界——弹幕排完的那一刻轮数才会越过基线，浮窗随之显示。
+///
+/// **多窗口下整段不显示**（保护方式与其它诊断一致）：读数既是进程级，第二个
+/// 播放窗口（本项目明确允许并存）跑完的那一轮同样会越过本窗口的基线；被内核
+/// 异步 planner 丢弃的陈旧准备轮也会 `Drop` 并计一轮，归属同样不明——这时候
+/// 基线判定看起来"成立了"，显示的却是别人的数字。`playback::diag_trusted()`
+/// 正是既有诊断为此设的闸门（`LIVE_PLAYERS` ≤1 才可信，长注释见
+/// `playback/mod.rs` 的 `LIVE_PLAYERS`），这里与它保持同一套——**不可信就
+/// 整段不显示**，不要另立一套判据。
+fn placement_brief() -> Option<String> {
+    if !crate::playback::diag_trusted() {
+        return None;
+    }
+    let report = erika::danmaku::dfm_core::retainer::placement_report();
+    let round = report.last_round?;
+    if report.rounds <= PLACEMENT_ROUND_BASELINE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let counters = round.counters;
+    if counters.placed == 0 && counters.dropped == 0 {
+        return None;
+    }
+    Some(format!(
+        "排布 {} 条/{}ms",
+        human_count(counters.placed),
+        round.elapsed_ms
+    ))
+}
+
+/// 浮窗只有一行，别塞六位数字：≥1 万折成"x.x万"。
+fn human_count(value: u64) -> String {
+    if value >= 10_000 {
+        format!("{:.1}万", value as f64 / 10_000.0)
+    } else {
+        value.to_string()
+    }
+}
+
+/// `danmaku_build` 时记下的排布轮数基线（见 [`placement_brief`]）。
+static PLACEMENT_ROUND_BASELINE: AtomicU64 = AtomicU64::new(0);
+
+/// 拉取弹幕 → （可选）合并 → 时间线 + 统计。
+///
+/// **必须在后台线程调用**：网络与解析走 `Service::block_on`，而合并是纯 CPU
+/// 的两两比较（每条弹幕要与同窗口内的簇首做归一化/频次距离/拼音/余弦比较）。
+/// 本机 debug 构建实测（参数 = `MergeParams::default`，含拼音级，见测试
+/// `merge_cost_reference_bench`）：5000 条刷屏 ~210ms、5000 条高度相似但不同
+/// ~540ms、1200 条 ~65ms——放 UI 线程就是"每开一个视频卡一次界面"，
+/// 所以整条链必须留在后台（release 构建还要快数倍）。
+///
+/// 合并结果**只有在 `merge` 为 `None` 时才等价于接线前的行为**（逐条喂入）。
+pub fn danmaku_fetch(cid: u64, merge: Option<&MergeParams>) -> Result<DanmakuFeed, String> {
+    let raw = danmaku_raw(cid)?;
+    let (timeline, stats) = danmaku_build(&raw, merge)?;
+    Ok(DanmakuFeed {
+        raw,
+        timeline,
+        stats,
+    })
+}
+
+/// 拉取并解析原始弹幕（**合并前**，已转成算法侧条目）。
+///
+/// 数据量大（万级条目）时一次全量解析耗时数秒，在后台线程执行
+/// （Service::block_on）；XML 弹幕没有 pool 之外的额外结构，这里也不做过滤
+/// ——过滤是合并引擎按开关逐条判定的（`MergeParams::is_mergeable`）。
+///
+/// **来源是点播 XML**（`api.bilibili.com/x/v1/dm/list.so`），不是 protobuf：
+/// 发送者元数据只有 `p` 第 7 段的 `user_hash` 可得，用户名与等级该来源不提供
+/// （见 [`raw_from_xml`]）。bpi-rs 另有 protobuf 分段接口（`danmaku/web.rs` 的
+/// `seg.so`，`DmSegMobileReply` 等），但它们在 bpi-rs 里**只返回未解码的字节**
+/// （`web.rs:1-4` 明说"自行反序列化"），宿主这条链路没有接入。所以这里按 XML
+/// 的实际可得性填；注释里不写 protobuf 的字段名——本仓库没有 protobuf 定义，
+/// 那些字段名无从核实，写了就成了"照抄说法"。
+pub fn danmaku_raw(cid: u64) -> Result<Vec<Danmaku>, String> {
     let service = Service::get();
     service.block_on(async {
         let cid = Cid::new(cid).map_err(|e| e.to_string())?;
@@ -1001,32 +1815,227 @@ pub fn danmaku_timeline(cid: u64) -> Result<DanmakuTimeline, String> {
             .xml_list(DanmakuXmlListParams::new(cid))
             .await
             .map_err(|e| e.to_string())?;
-        let items = data
-            .danmakus
-            .into_iter()
-            .filter_map(|d| {
-                let meta = d.meta?;
-                // B站颜色为十进制 RGB888（如 16777215 = 白色）
-                let rgb = meta.color.max(0);
-                Some(DanmakuItem {
-                    id: meta.dmid as u64,
-                    pts: std::time::Duration::from_secs_f32(meta.time.max(0.0)),
-                    text: d.content,
-                    mode: DanmakuMode::from_bilibili_mode(meta.danmaku_type as u32),
-                    font_size: meta.font_size as f32,
-                    color: DanmakuColor::rgb_u8(
-                        ((rgb >> 16) & 0xFF) as u8,
-                        ((rgb >> 8) & 0xFF) as u8,
-                        (rgb & 0xFF) as u8,
-                    ),
-                    opacity: 1.0,
-                    is_self: false,
-                })
-            })
-            .collect();
-        DanmakuTimeline::new(items).map_err(|e| e.to_string())
+        Ok(data.danmakus.into_iter().filter_map(raw_from_xml).collect())
     })
 }
+
+/// 一条 XML 弹幕 → 算法侧条目（`meta` 缺失的条目丢弃：`p` 属性不足 9 段的坏
+/// 行，bpi-rs 的 `parse_p` 已给出解析错误）。
+///
+/// 发送者元数据**如实填写，缺什么就留空**——内核（Erika `danmaku/rules.rs:360-374`）
+/// 拿它们做精确字符串比较，猜一个值等于让屏蔽规则命中错的人：
+///
+/// | 字段 | 来源 | 可得性 |
+/// |------|------|--------|
+/// | `user_id` | `p` 第 7 段 `user_hash`（bpi-rs `danmaku_xml.rs:22,57`） | ✅ 可得，原样填 |
+/// | `user_name` | —— | ❌ 该来源不提供（`p` 里只有 hash），填空串 |
+/// | `user_level` | —— | ❌ 该来源不提供，填 0 |
+///
+/// `p` 第 9 段被 bpi-rs 解析成 `block_level`（`danmaku_xml.rs:24` 注释为"屏蔽
+/// 等级"），但它**不是发送者属性**：真实样本里同一个 `user_hash` 的多条弹幕
+/// 该值并不相同（`bpi-rs/tests/contracts/danmaku/xml-read/list-so` 的 307 条
+/// 样本中 `700665d9` 的 13 条各不相同），所以不拿它冒充 `user_level`。
+fn raw_from_xml(d: bpi_rs::danmaku::danmaku_xml::Danmaku) -> Option<Danmaku> {
+    let meta = d.meta?;
+    Some(Danmaku {
+        id: meta.dmid,
+        // 算法侧统一用**毫秒**（`meta.time` 是秒，f32）
+        progress_ms: (meta.time.max(0.0) as f64 * 1000.0).round() as i64,
+        mode: meta.danmaku_type,
+        pool: meta.pool_type,
+        fontsize: meta.font_size,
+        // B站颜色为十进制 RGB888（如 16777215 = 白色）
+        color: meta.color.max(0) as u32,
+        content: d.content,
+        user_id: meta.user_hash,
+        user_name: String::new(),
+        user_level: 0,
+    })
+}
+
+/// 合并 + 构造时间线（**纯 CPU，无网络**：调用方决定线程，必须放后台）。
+///
+/// `merge = None`（用户关掉合并）时逐条透传，行为与接线前一致。
+pub fn danmaku_build(
+    raw: &[Danmaku],
+    merge: Option<&MergeParams>,
+) -> Result<(DanmakuTimeline, DanmakuMergeStats), String> {
+    let started = Instant::now();
+    let (items, stats) = match merge {
+        Some(params) => {
+            // 引擎契约：`merge` 要求输入按 `progress_ms` **升序**——它用单遍扫描
+            // + 活动簇队列，不做排序，也不为乱序兜底（见 `danmaku_merge::merge`）。
+            // 接口通常有序但不保证：**有序时直接借用 `raw`，一条都不拷贝**，只有
+            // 真乱序才付一次深拷贝（`Danmaku` 带 `String` 内容，万级条目时这次
+            // 拷贝本身就是几十毫秒）。
+            //
+            // 这是 danmu2ass 那套「解析/写出全程复用同一块缓冲、不给每条弹幕留
+            // 中间副本」手法在宿主层的对应物：`danmu2ass/src/xml_parser.rs:18,143`
+            // 让所有 XML 事件复用同一个 `Vec<u8>`，`ass_writer.rs:171` 用
+            // `Cow` + `memchr` 只在真要转义时才分配。
+            let ordered = merge_input_order(raw);
+            let merged = crate::core::danmaku_merge::merge(ordered.as_ref(), params);
+            let after = merged.len();
+            let stats = DanmakuMergeStats {
+                before: raw.len(),
+                after,
+                merged_in: merged
+                    .iter()
+                    .filter(|m| m.count > 1)
+                    .map(|m| m.count as usize)
+                    .sum(),
+                max_count: merged.iter().map(|m| m.count).max().unwrap_or(0),
+                // 放大落地情况：**只数真的被放大的那些簇**（引擎按门槛算出的
+                // 倍率 > 1），不是"开关开着就算 1 条"。没有簇过门槛时如实为
+                // 0 / 1.0——诊断浮窗会显示"无（本片没有弹幕达到放大门槛）"。
+                enlarged: merged.iter().filter(|m| m.enlarge_rate > 1.0).count(),
+                max_enlarge_rate: merged
+                    .iter()
+                    .map(|m| m.enlarge_rate)
+                    .fold(1.0f64, f64::max),
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                enabled: true,
+                params: crate::prefs::danmaku::describe_params(params),
+            };
+            let items: Vec<DanmakuItem> = merged
+                .iter()
+                .map(|m| merged_to_item(m, params))
+                .collect();
+            (items, stats)
+        }
+        None => {
+            let items: Vec<DanmakuItem> = raw.iter().map(raw_to_item).collect();
+            let stats = DanmakuMergeStats {
+                before: raw.len(),
+                after: items.len(),
+                merged_in: 0,
+                max_count: 1,
+                // 未启用合并 = 没有放大这回事（不是"0 条被放大"，而是整条链路
+                // 没跑：`enabled: false` 已表达，这两个字段给中性值 1.0 / 0）
+                enlarged: 0,
+                max_enlarge_rate: 1.0,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                enabled: false,
+                params: "未启用".to_string(),
+            };
+            (items, stats)
+        }
+    };
+    let timeline = DanmakuTimeline::new(items).map_err(|e| e.to_string())?;
+    // 记下"本次加载开始时"的排布轮数：Erika 的排布读数要在这一轮跑完之后
+    // 才算数（见 `placement_brief`），否则浮窗会把上一次视频的数字当成本次的。
+    PLACEMENT_ROUND_BASELINE.store(
+        erika::danmaku::dfm_core::retainer::placement_report().rounds,
+        Ordering::Relaxed,
+    );
+    Ok((timeline, stats))
+}
+
+/// 合并引擎要求升序输入，但**有序时零拷贝**：借出一份 `Cow` 而不是先克隆一份
+/// 再判断。`Cow::Owned` 只出现在真乱序的情况，此时才排序（稳定排序：同一毫秒
+/// 保持接口给的顺序）。
+fn merge_input_order(raw: &[Danmaku]) -> Cow<'_, [Danmaku]> {
+    if raw
+        .windows(2)
+        .all(|w| w[0].progress_ms <= w[1].progress_ms)
+    {
+        return Cow::Borrowed(raw);
+    }
+    let mut ordered = raw.to_vec();
+    ordered.sort_by_key(|d| d.progress_ms);
+    Cow::Owned(ordered)
+}
+
+/// 原始条目 → Erika 条目（未合并路径，逐条透传）。
+///
+/// 发送者元数据**原样搬运**（三个字段由 [`Danmaku`] 带着走，点播来源的填充
+/// 见 [`raw_from_xml`]）：内核的用户级屏蔽规则只认 Erika `DanmakuItem` 上的
+/// 这三项，链路上任何一环漏填，`<标识>` / `[用户名]` / `level:` 就永远不命中。
+/// 空串 / 0 表示"该来源不提供"，内核会自行跳过对应规则（不是错误值）。
+fn raw_to_item(d: &Danmaku) -> DanmakuItem {
+    DanmakuItem {
+        id: d.id.max(0) as u64,
+        pts: Duration::from_millis(d.progress_ms.max(0) as u64),
+        text: d.content.clone(),
+        mode: DanmakuMode::from_bilibili_mode(d.mode.max(0) as u32),
+        font_size: d.fontsize as f32,
+        color: rgb_color(d.color),
+        opacity: 1.0,
+        is_self: false,
+        user_id: d.user_id.clone(),
+        user_name: d.user_name.clone(),
+        user_level: d.user_level,
+    }
+}
+
+/// 合并结果 → Erika 条目。
+///
+/// 两处**必须由宿主层补做**的换算（引擎只给条数与倍率，落不到内核上）：
+///
+/// 1. **条数标记**：引擎的 `apply_count_mark` 按 pakku 的默认形式给出
+///    **前缀下标** `₍₅₎文本`（`post_combine.ts` 的 `make_mark_meta`，定义在
+///    55-72 行、配置变化时构造于 153 行、在 `build_text` 里落到
+///    `rep_dm.content` 的 113/117 行；界面出处在 `options.html:410-411`。
+///    **行号基于 401 行的 `pakkujs/core/post_combine.ts`**；
+///    形式/位置由 `MergeParams::mark_style` / `mark_position` 决定）。之所以要
+///    宿主落地，是因为 Erika 的 `DanmakuItem` 没有"显示条数"字段——内核里
+///    `PreparedItem` 的 `count_text` 恒为 `None` 且没有任何绘制消费者
+///    （Erika `danmaku/dfm.rs` 的 `PreparedItem::count_text`），所以条数只能
+///    写进 `text` 本身。
+/// 2. **字号**：pakku 的落地是 `ceil(这条弹幕自己的源字号 × 倍率)`
+///    （`post_combine.ts:239` 的 `Math.ceil(rep_dm.fontsize * enlarge_rate)`，
+///    行号同样基于 401 行的该文件；`Math.ceil` 在整条弹幕的最终字号上做），
+///    而 Erika 的 `font_size` 正是 **B 站源字号**：最终像素 =
+///    `用户配置字号 × (源字号 / 25)`（Erika `danmaku/typography.rs::effective_font_size`；
+///    单测 `source_font_size_is_relative_to_configured_reference_size` 给出 50/30 → 60）。
+///    所以这里用 `Merged::enlarge_rate`（**不是** `Merged::fontsize`——那个以
+///    15 为基准字号、是 PiliNara 渲染层的口径）乘回该条自己的源字号再取整，
+///    曲线与 pakku 一致：6 条 28、10 条 36、100 条 72（源字号 25 时）。
+///    倍率 1.0（未达门槛/关掉放大）时字号原样，所以"没被放大"的弹幕与接线前
+///    完全一致。
+///
+/// 发送者元数据（`user_id` / `user_name` / `user_level`）不是换算而是**搬运**：
+/// [`Merged::item`] 的三个字段原样落到内核条目上，来源与可得性见 [`raw_from_xml`]。
+fn merged_to_item(m: &Merged, params: &MergeParams) -> DanmakuItem {
+    let text = crate::core::danmaku_merge::apply_count_mark(&m.item.content, m.count, params);
+    // 源字号异常（0 / 负数，XML 里不该出现，但也不能拿它去乘出一个鬼字号）时
+    // 按 B 站标准 25 兜底：`DanmakuItem::normalized` 会把非有限值换成默认、把
+    // 下限抬到 1.0，直接给 0 只会得到 1px 的弹幕。
+    let base_fontsize = if m.item.fontsize > 0 {
+        m.item.fontsize as f64
+    } else {
+        25.0
+    };
+    // pakku：`ceil(源字号 × 倍率)`；倍率本身已由引擎夹在 ≥1.0（"放大"只放大）
+    let font_size = (base_fontsize * m.enlarge_rate).ceil();
+    DanmakuItem {
+        id: m.item.id.max(0) as u64,
+        pts: Duration::from_millis(m.item.progress_ms.max(0) as u64),
+        text,
+        mode: DanmakuMode::from_bilibili_mode(m.item.mode.max(0) as u32),
+        font_size: font_size as f32,
+        color: rgb_color(m.item.color),
+        opacity: 1.0,
+        is_self: false,
+        // 发送者元数据跟着**代表条目**走（`Cluster::finish` 的取舍：身份取代表
+        // 位置那条自己的，不跨条目混合）。簇内其余条目的身份在"多条聚成一条"
+        // 时丢失是必然的；但绝不能混填——内核只做精确字符串比较，混填会让
+        // 屏蔽规则命中错的人。
+        user_id: m.item.user_id.clone(),
+        user_name: m.item.user_name.clone(),
+        user_level: m.item.user_level,
+    }
+}
+
+/// 十进制 RGB888 → Erika 颜色。
+fn rgb_color(rgb: u32) -> DanmakuColor {
+    DanmakuColor::rgb_u8(
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+    )
+}
+
 
 /// 把拉流错误转成对用户友好的中文原因，并写入诊断日志。
 ///
@@ -1039,6 +2048,117 @@ pub fn danmaku_timeline(cid: u64) -> Result<DanmakuTimeline, String> {
 /// `"{prefix}：{中文原因}"` 不变（`window/player.rs` 直接消费）。
 fn friendly_play_error(e: &bpi_rs::BpiError, prefix: &str) -> String {
     super::friendly(e, prefix)
+}
+
+/// qn（B 站画质代码）→ bpi-rs 的画质枚举。未知档返回 `None`：不传 `qn`，
+/// 由服务端给默认档（比瞎传一个数字强）。
+fn video_quality_from_qn(qn: u64) -> Option<VideoQuality> {
+    Some(match qn {
+        6 => VideoQuality::P240,
+        16 => VideoQuality::P360,
+        32 => VideoQuality::P480,
+        64 => VideoQuality::P720,
+        74 => VideoQuality::P720_60,
+        80 => VideoQuality::P1080,
+        112 => VideoQuality::P1080Plus,
+        116 => VideoQuality::P1080_60,
+        120 => VideoQuality::P4K,
+        125 => VideoQuality::HDR,
+        127 => VideoQuality::P8K,
+        _ => return None,
+    })
+}
+
+/// PGC 兜底：UGC 的 playurl 被拒时，用**同一个 cid** 走
+/// `/pgc/player/web/playurl` 再拉一次。
+///
+/// 为什么需要：番剧 / 影视的每一话在 UGC 侧都有一个 bvid，而播放窗口对外的
+/// 开窗接口只收 bvid（`window/player.rs` 的 `open_player_window`）——搜索页
+/// 点开番剧详情、再点某一话，走的就是"bvid → UGC playurl"这条路，而
+/// **UGC 接口对一部分 PGC 稿件会直接拒绝**（地区限制 / 需要 ep 上下文的鉴权）。
+/// PGC 接口吃 cid，正好把这条路补上（cid 在详情里就有，见
+/// `model::PgcEpisodeModel::cid`）。
+///
+/// 纪律（这条路径**只**在 UGC 失败后走，不能把状况变差）：
+/// * 必须真的解析出视频流才返回 `Some`，否则调用方保留 UGC 的失败原因；
+/// * 源收尾沿用同一套 ["绝不 PCDN"](finish_video_url) 的函数，但**不做**镜像
+///   模式 / CDN 优选——这条兜底路径的定位是"能播就行"，完整的源策略仍在
+///   UGC 主路径上。
+async fn pgc_fallback_stream(
+    service: &Service,
+    cid: u64,
+    qn: u64,
+) -> Option<(PlayStream, Vec<(u64, String)>)> {
+    let cid = Cid::new(cid).ok()?;
+    let mut params = BangumiVideoStreamParams::from_cid(cid).with_fnval(Fnval::DASH | Fnval::FOURK);
+    if let Some(q) = video_quality_from_qn(qn) {
+        params = params.with_quality(q);
+    }
+    let data = match service.client().bangumi().video_stream(params).await {
+        Ok(d) => d.base,
+        Err(e) => {
+            crate::core::diag::diag(format!(
+                "[play_url] PGC 兜底未成功 cid={}: {e}",
+                cid.get()
+            ));
+            return None;
+        }
+    };
+    let mut stream = PlayStream::default();
+    stream.actual_qn = u64::from(data.quality);
+    let qualities: Vec<(u64, String)> = data
+        .accept_quality
+        .into_iter()
+        .zip(data.accept_description)
+        .map(|(q, d)| (u64::from(q), d))
+        .collect();
+    let dash = data.dash?;
+    // 视频：avc1 优先、且不高于服务端实际生效档位（与 UGC 主路径同一判据）
+    let video_track = dash
+        .video
+        .iter()
+        .filter(|s| !s.base_url.is_empty())
+        .max_by_key(|s| {
+            (
+                // bpi_rs 的 bangumi DASH 流 id 是 u32（UGC 模型里是 u64），
+                // 提升到 u64 与 actual_qn 同型比较，判据与 UGC 主路径一致
+                s.codecs.starts_with("avc1") && u64::from(s.id) <= stream.actual_qn,
+                s.codecs.starts_with("avc1"),
+                u64::from(s.id),
+            )
+        })?;
+    stream.dash_video = Some(finish_video_url(&video_track.base_url));
+    stream.alt_video_url = video_track
+        .backup_url
+        .iter()
+        .map(|u| finish_video_url(u))
+        .find(|u| Some(u.as_str()) != stream.dash_video.as_deref());
+    // 音频：最高音质档（与 UGC 主路径的 pick_audio_url 同一取向：官方直链、
+    // 不替换 CDN host）
+    if let Some(audio) = dash
+        .audio
+        .iter()
+        .filter(|s| !s.base_url.is_empty())
+        .max_by_key(|s| s.id)
+    {
+        let primary = finish_audio_url(&audio.base_url);
+        stream.alt_audio_url = audio
+            .backup_url
+            .iter()
+            .map(|u| finish_audio_url(u))
+            .find(|u| *u != primary);
+        stream.dash_audio = Some(primary);
+    }
+    if stream.dash_video.is_none() {
+        return None;
+    }
+    crate::core::diag::diag(format!(
+        "[play_url] PGC 兜底成功 cid={} 请求qn={qn} 生效qn={} 音频={}",
+        cid.get(),
+        stream.actual_qn,
+        stream.dash_audio.is_some()
+    ));
+    Some((stream, qualities))
 }
 
 /// MP4 直链请求：返回 (CDN替换URL, 原始URL, 实际 qn, 失败原因)。
@@ -1072,7 +2192,15 @@ async fn fetch_play_stream(
         .quality(qn)
         .format_flags(16)
         .fourk(true);
-    match service.client().video().play_url(params).await {
+    // play_url 是 87008 的重灾区（用户实际撞到的 `code=87008` 就出自这里）。
+    // 经 `guarded` 走一遍：限流静默退避重放，真需要人机验证才弹窗，验证通过后
+    // **自动重放本请求**——否则用户只能对着"无法播放"点重试，而重试大概率还是
+    // 同一个风控响应。
+    let play = super::risk_control::guarded("play_url", || async {
+        service.client().video().play_url(params.clone()).await
+    })
+    .await;
+    match play {
         Ok(data) => {
             stream.actual_qn = data.quality;
             qualities = data
@@ -1094,11 +2222,17 @@ async fn fetch_play_stream(
                 //   1. 镜像模式（设置选了 ali/hw/08h…）→ host 统一替换为所选镜像；
                 //   2. default / backup 模式 → 保持官方直链；候选全是 PCDN 时才
                 //      强制替换为兜底镜像 host（upgcxcode 路径签名不绑 host，
-                //      mirror 域名对 mcdn 路径同样 200，见 apply_cdn 文档）。
+                //      mirror 域名对 mcdn 路径同样 200，见 replace_mirror_host 文档）。
                 // 自愈链：主源失败 → alt（次优候选，同样做绝不 PCDN 后处理）。
-                let active_cdn = cdn_override
-                    .map(cdn::find)
-                    .unwrap_or_else(|| cdn::current());
+                // 实际生效的选路名 + host：**名称优先**（override → 全局当前），
+                // 由 `resolve_host` 统一解析内置枚举 / 自定义节点 / 区域节点三种
+                // 选路。这里不能用 `active_cdn.host`——它对后两种返回空串，
+                // 会让"防火墙式"的镜像是死的判断与 override 一并失效
+                // （自定义节点会被当成"官方直链"走 PCDN 兜底路径）。
+                let active_name: String = cdn_override
+                    .map(str::to_string)
+                    .unwrap_or_else(cdn::current_name);
+                let active_host: Option<String> = cdn::resolve_host(&active_name);
                 // 镜像熔断（会话级）：所选镜像 host 本会话已在换源中被跳过
                 // ≥3 次（实测 08h 对部分视频/网络持续 Error）→ 本视频改用
                 // 官方选路，不再每个视频都先撞一次死镜像。
@@ -1107,26 +2241,37 @@ async fn fetch_play_stream(
                 // 用户会以为镜像设置失效。3 次仍远小于"每个视频都撞一次死镜像"
                 // 的成本。仅本次拉取生效，设置页偏好不变；换源链仍会把该镜像
                 // 排在健康源之后重试（熔断不等于永久拉黑）。
-                let mirror_dead = !active_cdn.host.is_empty()
-                    && host_errors_cell()
-                        .lock()
-                        .unwrap()
-                        .get(active_cdn.host)
-                        .copied()
-                        .unwrap_or(0)
-                        >= 3;
-                if mirror_dead {
+                let mirror_dead = active_host
+                    .as_deref()
+                    .is_some_and(|h| {
+                        host_errors_cell()
+                            .lock()
+                            .unwrap()
+                            .get(h)
+                            .copied()
+                            .unwrap_or(0)
+                            >= 3
+                    });
+                if mirror_dead && let Some(h) = active_host.as_deref() {
                     crate::core::diag::diag(format!(
-                        "[play_url] 镜像 {} 本会话已失败多次 → 本视频改用官方选路",
-                        active_cdn.host
+                        "[play_url] 镜像 {h} 本会话已失败多次 → 本视频改用官方选路"
                     ));
                 }
                 // 用户/降级指定的具体镜像（default/backup 时为 None → 走
                 // "官方直链优先 + PCDN 兜底替换" 路径）
-                let mirror_override: Option<&'static str> = (!active_cdn.host.is_empty()
-                    && !mirror_dead)
-                    .then_some(active_cdn.host);
-                let prefer_backup = active_cdn.name == "backup" && cdn_override.is_none();
+                let mirror_override: Option<&str> =
+                    if mirror_dead { None } else { active_host.as_deref() };
+                // —— 「退回官方源」必须**真的**退回 ——
+                //
+                // `mirror_override = None` 只表示"本次不指定镜像"，而
+                // `finish_video_url_with` 在 override 为 None 时会**回落
+                // `cdn::current()`**（用户偏好镜像）——于是"已临时改用官方源播放"
+                // 实际仍被重写成用户镜像 host（离线审计
+                // `docs/research/bili-rs-source-paths-audit.md` 用日志实测到了
+                // 这一点：两次拉流的主源都是 mirror08c）。这个标志把"显式跟随
+                // B 站调度"与"没有指定"区分开。
+                let force_official = matches!(cdn_override.as_deref(), Some("default"));
+                let prefer_backup = active_name == "backup" && cdn_override.is_none();
                 let video_pick = dash
                     .video
                     .iter()
@@ -1176,7 +2321,7 @@ async fn fetch_play_stream(
                         })
                         .collect();
                     // 第三级排序键 = 会话级 host 失败分：与播放窗口候选链排序
-                    // （`player_window` 构建 retry_sources 时同样用 host_error_score）
+                    // （`window/player.rs` 构建 retry_sources 时同样用 host_error_score）
                     // 保持一致。此前两处口径不同——本处选主源时完全不看失败分，
                     // 于是"本会话刚失败过一次（未达熔断阈值）的镜像"仍会被选成主源，
                     // 用户需要再撞一次才知道它不可用。失败分一律为 0 时行为不变。
@@ -1199,7 +2344,7 @@ async fn fetch_play_stream(
                             "[play_url] base_url 为 PCDN/MCDN 节点 → 主源改用官方 backup 直链",
                         );
                     }
-                    let primary = finish_video_url_with(primary_raw, mirror_override);
+                    let primary = finish_video_url_with(primary_raw, mirror_override, force_official);
                     stream.dash_video = Some(primary.clone());
                     // 落盘时**只留 host + 路径前缀，去掉 query**。
                     //
@@ -1304,7 +2449,16 @@ async fn fetch_play_stream(
                 bvid.as_str(),
                 cid.get()
             ));
-            stream.error = Some(msg);
+            // 番剧 / 影视兜底：UGC 拒绝的 PGC 稿件用同一个 cid 走 PGC 接口。
+            // 只有真的拿到视频流才采用（见 pgc_fallback_stream 的说明），
+            // 拿不到就保留上面那条 UGC 的失败原因。
+            match pgc_fallback_stream(service, cid.get(), qn).await {
+                Some((pgc_stream, pgc_qualities)) => {
+                    stream = pgc_stream;
+                    qualities = pgc_qualities;
+                }
+                None => stream.error = Some(msg),
+            }
         }
     }
     // 无 MP4 兜底（本客户端只走 DASH 播放，用户明确要求不使用 MP4 直链）。
@@ -1352,13 +2506,13 @@ pub fn probe_url(url: &str) -> Result<(), String> {
                 .build()
                 .expect("build probe client")
         });
-        let resp = client
-            .head(url)
-            .header("Referer", "https://www.bilibili.com")
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            )
+        let mut req = client.head(url);
+        // 身份头必须与真正拉流时一致（见 `api::http` 模块注释）：探测结论要
+        // 代表播放表现，否则会挑到"探测快、拉流被限速"的地址。
+        for (k, v) in crate::api::http::BILI_HEADERS {
+            req = req.header(*k, *v);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("连接失败: {e}"))?;
@@ -1618,44 +2772,39 @@ pub(crate) fn replace_mirror_host(url: &str, mirror_host: &str) -> String {
     }
 }
 
-/// 应用所选 CDN：把 B站直链 host 替换为 mirror 域名（default/backup 不替换）。
-///
-/// 可替换范围：所有 `/upgcxcode/` 直链——**包括 mcdn 节点**
-/// （`edge.mountaintoys.cn` 等）。实测验证：mirror 域名（如
-/// upos-sz-mirrorali.bilivideo.com）对 mcdn 下发的 upgcxcode 路径同样返回
-/// 200 + video/mp4 + Accept-Ranges（签名只覆盖 uparams 白名单，不绑定 host）。
-/// 不替换 mcdn 会导致：切 CDN 形同虚设，永远播官方 mcdn 节点（连接慢、
-/// open 卡数秒、周期性饥饿）。
-pub fn apply_cdn(url: &str) -> String {
-    let cdn = cdn::current();
-    if cdn.host.is_empty() {
-        return strip_bw(url);
-    }
-    replace_mirror_host(url, cdn.host)
-}
-
 /// 视频 URL 绝不 PCDN 后处理（主源/TF 兜底共用，读全局用户设置）：
-/// - 镜像模式：host 统一替换为用户所选镜像（apply_cdn）；
+/// - 镜像模式：host 统一替换为用户所选镜像（[`finish_video_url_with`] 的
+///   mirror 分支，host 来自 [`cdn::resolve_host`]）；
 /// - default/backup 模式：保持官方直链；仅当候选本身是 PCDN/MCDN 时强制
-///   替换为兜底镜像（签名不绑 host，见 apply_cdn 文档）——油猴「CDN 优选」
-///   脚本对 mcdn 同样是替换镜像域名，而非使用代理。
+///   替换为兜底镜像（签名不绑 host，见 [`replace_mirror_host`] 文档）——油猴
+///   「CDN 优选」脚本对 mcdn 同样是替换镜像域名，而非使用代理。
 fn finish_video_url(url: &str) -> String {
-    finish_video_url_with(url, None)
+    finish_video_url_with(url, None, false)
 }
 
 /// 带镜像覆盖的版本（镜像自动降级/指定镜像重拉时用）：mirror_host 为
-/// Some 时忽略全局设置，强制替换为该镜像 host。TF 直链任何模式下都走
-/// 官方代理转发（镜像域名不服务 /v1/resource/ 路径）。
-fn finish_video_url_with(url: &str, mirror_host: Option<&str>) -> String {
+/// Some 时忽略全局设置，强制替换为该镜像 host。
+///
+/// `force_official` = **本会话已判定所选镜像不可用**（镜像熔断：同一 host
+/// 连续失败 ≥3 次，见本文件 `mirror_dead`）→ 跳过一切镜像重写，落回"官方
+/// 直链优先 + 仅 PCDN 兜底替换"路径。没有这个开关，熔断后仍会把 host 重写
+/// 成那个已死的镜像（`mirror_override` 与熔断判据来自同一个 `active_host`），
+/// 用户看到的就是"提示改用官方选路、实际还是同一个死 host"。
+///
+/// TF 直链任何模式下都走官方代理转发（镜像域名不服务 `/v1/resource/` 路径）。
+fn finish_video_url_with(url: &str, mirror_host: Option<&str>, force_official: bool) -> String {
     if is_tf_direct(url) {
         return wrap_tf_proxy(url);
     }
-    if let Some(host) = mirror_host {
-        return replace_mirror_host(url, host);
-    }
-    let cdn = cdn::current();
-    if !cdn.host.is_empty() {
-        return apply_cdn(url);
+    if !force_official {
+        if let Some(host) = mirror_host {
+            return replace_mirror_host(url, host);
+        }
+        // 取 host 必须走 `current_host()`：它覆盖内置枚举 + 自定义节点 + 区域
+        // 节点三种选路（`cdn::current().host` 会把后两种静默当成"不替换"）
+        if let Some(host) = cdn::current_host() {
+            return replace_mirror_host(url, &host);
+        }
     }
     if is_pcdn_url(url) {
         return replace_mirror_host(url, PCDN_FALLBACK_MIRROR);
@@ -1664,14 +2813,16 @@ fn finish_video_url_with(url: &str, mirror_host: Option<&str>) -> String {
 }
 
 /// 按所选 CDN 生成多源候选 URL：mirror 域名替换 host（保留 path+签名），
-/// default/backup（host 为空）保持 B站原直链。供 player 构建无缝换 host
+/// default/backup（无 host）保持 B站原直链。供 player 构建无缝换 host
 /// 候选列表（与 `apply_cdn` 共用同一替换逻辑，保证字节一致）。
+///
+/// `cdn_name` 可以是内置枚举名、[`cdn::CUSTOM_NAME`] 或 `node:<host>`
+/// ——后者是 PiliNara 的区域节点表选路（`cdn::resolve_host` 统一解析）。
 pub(crate) fn cdn_candidate_url(base: &str, cdn_name: &str) -> String {
-    let cdn = crate::api::cdn::find(cdn_name);
-    if cdn.host.is_empty() {
-        return base.to_string();
+    match crate::api::cdn::resolve_host(cdn_name) {
+        Some(host) => replace_mirror_host(base, &host),
+        None => base.to_string(),
     }
-    replace_mirror_host(base, cdn.host)
 }
 
 /// 音频 URL 绝不 PCDN 后处理：音频不走用户镜像（官方直链策略），仅当
@@ -1962,7 +3113,7 @@ pub fn up_followed(fid: u64) -> Result<bool, String> {
 /// CDN 的排名因此失真，整体测速也更慢。复用单例后同 host 的连接可续用。
 static SPEED_TEST_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
-fn speed_test_client() -> &'static reqwest::Client {
+pub(crate) fn speed_test_client() -> &'static reqwest::Client {
     SPEED_TEST_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
@@ -1974,6 +3125,23 @@ fn speed_test_client() -> &'static reqwest::Client {
             .build()
             .expect("build speed test client")
     })
+}
+
+/// 把样本直链的 host 换成指定节点，供区域节点表逐节点测速
+/// （[`crate::api::cdn_nodes::speed_test_host`]）复用。
+///
+/// 只有 `/upgcxcode/` 路径可替换（与 [`replace_mirror_host`] 同一约束）；
+/// 不可替换或 URL 非法时返回 `None`——此时"测这个节点"本身就是无意义的
+/// 操作，应由调用方给出明确失败而不是悄悄测了官方直链。
+pub(crate) fn prepare_sample_url(sample_url: &str, host: &str) -> Option<String> {
+    if host.is_empty() || !sample_url.contains("/upgcxcode/") {
+        return None;
+    }
+    let mut u = url::Url::parse(sample_url).ok()?;
+    u.set_host(Some(host)).ok()?;
+    // 节点都是标准 443（原 mcdn 直链可能带 :4483）
+    let _ = u.set_port(None);
+    Some(strip_bw(u.as_str()))
 }
 
 /// 对单个 CDN 测速：下载样本视频流（最多 8MB / 15s），返回 MB/s
@@ -2019,13 +3187,17 @@ pub fn cdn_speed_test(cdn: &Cdn) -> Result<CdnSpeedTest, String> {
             .map(|s| s.base_url)
             .next();
 
-        // 2. 应用 CDN host（default/backup 直接测原地址）+ 去掉 bw 带宽限速参数
+        // 2. 应用 CDN host（无 host 的选路直接测原地址）+ 去掉 bw 带宽限速参数
         //    （bw 不在 uparams 签名校验列表，删除不破坏签名；否则测速被 B站限速）
+        //
+        //    host 走 `resolve_host`：内置枚举 / 自定义节点 / 区域节点三种选路
+        //    都能测（早期读 `cdn.host` 会把后两种测成"官方直链速度"）
+        let target_host = crate::api::cdn::resolve_host(cdn.name);
         let apply_cdn = |base: &str| -> String {
             let mut test_url = base.to_string();
             if let Ok(mut u) = url::Url::parse(&test_url) {
-                if !cdn.host.is_empty() {
-                    let _ = u.set_host(Some(cdn.host));
+                if let Some(host) = target_host.as_deref() {
+                    let _ = u.set_host(Some(host));
                 }
                 let filtered: Vec<(String, String)> = u
                     .query_pairs()
@@ -2059,18 +3231,14 @@ pub fn cdn_speed_test(cdn: &Cdn) -> Result<CdnSpeedTest, String> {
     })
 }
 
-/// 下载测速（Safari UA 对齐 PiliPlus，B站 CDN 对 Chrome UA 有限速）。
+/// 下载测速。身份头与拉流同源（Safari UA，B站 CDN 对 Chrome UA 有限速）——
+/// 见 [`crate::api::http`]。
 async fn measure_speed(test_url: &str) -> Result<f64, String> {
-    let mut resp = speed_test_client()
-        .get(test_url)
-        .header("Referer", "https://www.bilibili.com")
-        .header(
-            "User-Agent",
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.2 Safari/605.1.15",
-        )
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut req = speed_test_client().get(test_url);
+    for (k, v) in crate::api::http::BILI_HEADERS {
+        req = req.header(*k, *v);
+    }
+    let mut resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
@@ -2089,4 +3257,114 @@ async fn measure_speed(test_url: &str) -> Result<f64, String> {
     }
     let secs = start.elapsed().as_secs_f64().max(0.1);
     Ok(downloaded as f64 / secs / 1024.0 / 1024.0)
+}
+
+/// 进度条预览雪碧图元数据（未登录可用；失败一律 Err，调用方降级）。
+/// 用法见 window\player.rs 的 sprite 接线；响应字段以 bpi_rs::video::VideoShot 为准。
+pub fn videoshot(bvid: &str, cid: u64) -> Result<bpi_rs::video::VideoShot, String> {
+    let service = Service::get();
+    service.block_on(async {
+        let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
+        let cid = Cid::new(cid).map_err(|e| e.to_string())?;
+        let shot = service
+            .client()
+            .video()
+            .videoshot(VideoShotParams::new(VideoId::Bvid(bvid)).cid(cid).with_index(true))
+            .await
+            .map_err(|e| e.to_string())?;
+        // 空 image / 零网格 = 该稿件确实没有预览（上游会返回空表，不视为错误码）
+        if shot.image.is_empty() || shot.img_x_len == 0 || shot.img_y_len == 0 {
+            return Err("该视频无进度条预览雪碧图".to_string());
+        }
+        crate::core::diag::diag(format!(
+            "[viewpoint] videoshot 响应：{} 张雪碧图 {}×{} 格，每格 {}×{}，采样 {} 点",
+            shot.image.len(),
+            shot.img_x_len,
+            shot.img_y_len,
+            shot.img_x_size,
+            shot.img_y_size,
+            shot.index.len()
+        ));
+        Ok(shot)
+    })
+}
+
+/// 进度条预览雪碧图单页字节的硬超时。
+///
+/// 与封面下载同理由（`image_cache` 的 `DOWNLOAD_TIMEOUT` 注释）：CDN 黑洞式
+/// 挂起时没有超时的 `block_on` 会把后台解码线程永久占住，拖进度条预览从此失联。
+/// 8s 取值：一页雪碧图（1600×900 JPEG，数百 KB）比单张封面缩略图大一个量级。
+const VIDEOSHOT_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// 按 URL 拉取图片字节（进度条预览雪碧图等静态资源；调用方必须在后台线程）。
+///
+/// 走 `BpiClient`（自带 B 站身份头：UA / Referer / Origin，见 `client.rs` 的
+/// `apply_default_headers`）——`//i0.hdslb.com/..` 这类协议相对 URL 需先经
+/// [`absolutize_image_url`] 补全 scheme，否则 reqwest 无法解析。
+pub fn fetch_image_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let service = Service::get();
+    service
+        .block_on_timeout(
+            async {
+                let resp = service.client().get(url).send().await?;
+                let bytes = resp.bytes().await?.to_vec();
+                Ok::<_, reqwest::Error>(bytes)
+            },
+            VIDEOSHOT_FETCH_TIMEOUT,
+        )
+        .ok_or_else(|| "获取图片超时".to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// 协议相对 URL（`//host/..`）补全为 `https:`；其余原样返回（纯函数，可单测）。
+pub fn absolutize_image_url(url: &str) -> String {
+    if url.starts_with("//") {
+        format!("https:{url}")
+    } else {
+        url.to_string()
+    }
+}
+
+#[cfg(test)]
+mod videoshot_tests {
+    use super::*;
+
+    /// 临时实测探针（跑完删除）
+    #[test]
+    fn probe_videoshot_index_live() {
+        crate::api::Service::init();
+        for (bvid, cid) in [("BV1NGZtBwELa", 36085892352u64), ("BV1RxDVYcEKZ", 26644776245u64)] {
+            match videoshot(bvid, cid) {
+                Ok(shot) => println!(
+                    "[probe] {bvid}/{cid} → image={} index={} first={:?}",
+                    shot.image.len(),
+                    shot.index.len(),
+                    shot.index.first()
+                ),
+                Err(e) => println!("[probe] {bvid}/{cid} → Err {e}"),
+            }
+        }
+    }
+
+    /// 真实响应形态：协议相对 CDN 地址（见 sprite.rs 模块注释的实测样例）
+    #[test]
+    fn protocol_relative_url_gets_https_scheme() {
+        assert_eq!(
+            absolutize_image_url("//i0.hdslb.com/bfs/videoshot/123.jpg"),
+            "https://i0.hdslb.com/bfs/videoshot/123.jpg"
+        );
+    }
+
+    #[test]
+    fn absolute_urls_pass_through_unchanged() {
+        assert_eq!(
+            absolutize_image_url("https://i0.hdslb.com/bfs/videoshot/123.jpg"),
+            "https://i0.hdslb.com/bfs/videoshot/123.jpg"
+        );
+        assert_eq!(
+            absolutize_image_url("http://example.com/a.jpg"),
+            "http://example.com/a.jpg"
+        );
+        assert_eq!(absolutize_image_url(""), "");
+    }
 }

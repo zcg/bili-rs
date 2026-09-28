@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use bpi_rs::ids::{Mid, RoomId};
@@ -295,23 +295,37 @@ pub enum LiveDanmakuEvent {
 
 /// 实时弹幕队列容量上限。
 ///
-/// 为什么必须有上限：队列由后台 WS 线程 `push_back`、UI 侧每 250ms `drain`
-/// 一次消费。两个速率完全不耦合——一旦 UI 停止 drain（窗口失焦、正在做别的
-/// 同步 IO、DispatcherTimer 被卡住），生产端不会因此减速。实测口径：热门房
-/// 间 100 条/s，10 分钟 ≈ 6~12 MB（每条弹幕含 2~3 个 String），而且是只涨
-/// 不跌的单调增长。
+/// 为什么必须有上限：队列由后台 WS 线程 `push_back`，消费端是"有新弹幕才唤醒"
+/// 的批量搬运（见 [`LiveDanmakuStream::wait_for_events`]）——两个速率完全不耦合：
+/// 一旦消费端停下（窗口失焦、UI 线程正在做别的同步 IO、窗口被最小化），生产端
+/// 不会因此减速。实测口径：热门房间 100 条/s，10 分钟 ≈ 6~12 MB（每条弹幕含
+/// 2~3 个 String），而且是只涨不跌的单调增长。
 ///
 /// 为什么可以丢：弹幕是**实时字幕**语义，不是需要全量送达的消息队列。丢最旧
 /// 的一条对用户的真实影响是"翻上去看半分钟前的弹幕少了一条"，而保留它换来
-/// 的是可能几十 MB 的常驻内存。取 2000 ≈ 热门房间 20 秒的缓冲，足够覆盖
-/// 任何"UI 短暂卡一下"的场景。
-const DANMAKU_QUEUE_CAP: usize = 2000;
+/// 的可能是十几 MB 的常驻内存。
+///
+/// **500 而不是 2000**：消费端是**事件驱动 + 攒批**——被 `wait_for_events`
+/// 唤醒后，播放侧再等 `DANMAKU_BATCH_WINDOW`（200ms，见 `window/live.rs`）把
+/// 窗口内到达的攒成一批**一次性全量搬走**（热门房间 100 条/s ⇒ 一批约 20 条）。
+/// 所以队列只在**消费端卡住**时才增长：UI 线程被长同步 IO 占住、窗口最小化。
+/// 2000 条 ≈ 卡 20 秒、10 分钟 ≈ 6~12MB 单调增长；而"卡 20 秒"只可能发生在
+/// 窗口最小化期间——那期间用户根本看不见弹幕。500 条 ≈ 卡 5 秒，仍覆盖"UI
+/// 线程一次长同步 IO"，常驻量降到 1/4（约 0.3~0.4MB/窗）。
+const DANMAKU_QUEUE_CAP: usize = 500;
+
+/// 等待者重新检查"是否该退出"的兜底间隔（见 [`LiveDanmakuStream::wait_for_events`]）。
+const DANMAKU_WAIT_SLICE: Duration = Duration::from_millis(200);
 
 /// 实时弹幕流句柄：持有共享队列 + 停止标记。
-/// 后台线程维持 WS 连接（断线自动重连），消息 push 进 `queue`；
-/// UI 侧 DispatcherTimer 批量 drain 消费。窗口关闭时调用 `stop()`。
+/// 后台线程维持 WS 连接（断线自动重连）并把消息 push 进 `queue`；
+/// 消费端阻塞在 [`wait_for_events`](Self::wait_for_events) 上，队列非空才被唤醒。
+/// 窗口关闭时调用 `stop()`。
 pub struct LiveDanmakuStream {
     queue: Arc<Mutex<VecDeque<LiveDanmakuEvent>>>,
+    /// 队列"由空变非空"时广播（与 `queue` 的锁配对使用）：
+    /// 消费端由此变成**事件驱动**，不再需要一个 250ms 定时器空转唤醒 UI。
+    ready: Arc<Condvar>,
     stop: Arc<AtomicBool>,
 }
 
@@ -319,22 +333,78 @@ impl LiveDanmakuStream {
     /// 停止后台线程（窗口关闭）
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        // 唤醒等待者：否则它最长要等一个 `DANMAKU_WAIT_SLICE` 才看见停止标记，
+        // 关窗期间白占一个线程池 worker。
+        self.ready.notify_all();
     }
 
-    /// 取走当前缓冲的全部事件（UI 线程 drain）
+    /// 取走当前缓冲的全部事件
     pub fn drain(&self) -> Vec<LiveDanmakuEvent> {
         let mut guard = self.queue.lock().unwrap();
         guard.drain(..).collect()
     }
+
+    /// 阻塞等到"队列里有事件可取"。返回 `true` = 队列非空；`false` = 已 `stop()`
+    /// 或 `cancelled()` 为真（调用方应放弃，别再排下一次等待）。
+    ///
+    /// 为什么需要它：reactor 的 `LocalSender` 内部的队列是 UI 线程私有的 `Rc`，
+    /// 后台 WS 线程根本拿不到它，`spawn_background` 的**返回消息**是后台线程回到
+    /// 组件的唯一通道。于是 UI 侧派一个后台任务**在这里阻塞**，弹幕一到就返回并把
+    /// 唤醒消息投给组件——替代"定时器无条件唤醒 + 无事发生也重渲染整窗"。
+    ///
+    /// 超时**不是轮询**：正常路径下 `push` 的 `notify_all` 立刻唤醒；`WAIT_SLICE`
+    /// 只兜底"通知丢失 / 组件已卸载"时等待者仍能退出（否则线程池 worker 被永久占住）。
+    pub fn wait_for_events(&self, cancelled: impl Fn() -> bool) -> bool {
+        let mut guard = self.queue.lock().unwrap();
+        loop {
+            if !guard.is_empty() {
+                return true;
+            }
+            if self.stop.load(Ordering::Relaxed) || cancelled() {
+                return false;
+            }
+            let (next, _) = self
+                .ready
+                .wait_timeout(guard, DANMAKU_WAIT_SLICE)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+}
+
+/// 入队一个事件：统一做容量约束 + 唤醒等待者。
+///
+/// `notify_all` 在**持锁**状态下发：等待者是"持锁检查空 → 原子地进入等待"，
+/// 两者在同一把锁下互斥，所以入队与通知不可能被等待者错过（不持锁通知则存在
+/// "刚检查完还没进 wait"的窗口，虽然靠超时兜底也能醒，但要白等一个 slice）。
+fn enqueue_danmaku(
+    queue: &Arc<Mutex<VecDeque<LiveDanmakuEvent>>>,
+    ready: &Condvar,
+    event: LiveDanmakuEvent,
+) {
+    let mut q = queue.lock().unwrap();
+    // 入队前做容量约束：满了先丢最旧的一条（见 DANMAKU_QUEUE_CAP 的取舍说明
+    // ——弹幕允许丢旧）
+    if q.len() >= DANMAKU_QUEUE_CAP {
+        q.pop_front();
+    }
+    q.push_back(event);
+    ready.notify_all();
 }
 
 /// 启动直播间实时弹幕（后台专用线程，断线自动重连，间隔 `DANMAKU_RECONNECT_DELAY`）。
 pub fn start_danmaku_stream(room_id: u64) -> LiveDanmakuStream {
     let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let ready = Arc::new(Condvar::new());
     let stop = Arc::new(AtomicBool::new(false));
     let q = queue.clone();
+    let r = ready.clone();
     let s = stop.clone();
     std::thread::spawn(move || {
+        // 连接故障提示按"故障轮"节流：连续失败（3 秒一次自动重连）只提示一次，
+        // 重新连上时再提示一次。不节流的话断网期间弹幕面板会被"连接失败"刷满，
+        // 反而把真正的弹幕挤走。
+        let mut failure_notified = false;
         while !s.load(Ordering::Relaxed) {
             let keep = Service::get().block_on(async {
                 let mut stream =
@@ -342,10 +412,34 @@ pub fn start_danmaku_stream(room_id: u64) -> LiveDanmakuStream {
                         Ok(s) => s,
                         Err(e) => {
                             crate::core::diag::diag(format!("[danmaku] 连接失败: {e}"));
+                            // 反馈给用户：此前这里只有 diag 日志，界面上弹幕只是
+                            // 悄悄不再更新，"连接挂了"和"房间没人说话"看起来一样。
+                            if !failure_notified {
+                                failure_notified = true;
+                                enqueue_danmaku(
+                                    &q,
+                                    &r,
+                                    LiveDanmakuEvent::System {
+                                        text: format!(
+                                            "弹幕连接失败：{e}（每 {DANMAKU_RECONNECT_DELAY} 秒自动重试）"
+                                        ),
+                                    },
+                                );
+                            }
                             return true; // 需要重连（sleep 后重试）
                         }
                     };
                 crate::core::diag::diag(format!("[danmaku] 已连接 room_id={room_id}"));
+                if failure_notified {
+                    failure_notified = false;
+                    enqueue_danmaku(
+                        &q,
+                        &r,
+                        LiveDanmakuEvent::System {
+                            text: "弹幕已重新连接".to_string(),
+                        },
+                    );
+                }
                 // select 同时等 recv 与 500ms 心跳轮询：stop 标记置位后
                 // 最多 500ms 内退出（否则会一直阻塞在 recv 上，线程泄漏）。
                 loop {
@@ -375,17 +469,25 @@ pub fn start_danmaku_stream(room_id: u64) -> LiveDanmakuStream {
                                 // 人气（心跳回包）不进弹幕队列
                                 LiveMessage::OnlineCount(_) => continue,
                             };
-                            // 入队前做容量约束：满了先丢最旧的一条（见
-                            // DANMAKU_QUEUE_CAP 的取舍说明——弹幕允许丢旧）
-                            let mut q = q.lock().unwrap();
-                            if q.len() >= DANMAKU_QUEUE_CAP {
-                                q.pop_front();
-                            }
-                            q.push_back(ev);
+                            enqueue_danmaku(&q, &r, ev);
                         }                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                     }
                 }
                 crate::core::diag::diag(format!("[danmaku] 连接断开 room_id={room_id}"));
+                if !s.load(Ordering::Relaxed) {
+                    // 非主动停止 → 断开提示 + 进入下一轮重连。置位 `failure_notified`
+                    // 让紧随其后的"连接失败"不再重复提示同一次故障。
+                    failure_notified = true;
+                    enqueue_danmaku(
+                        &q,
+                        &r,
+                        LiveDanmakuEvent::System {
+                            text: format!(
+                                "弹幕连接已断开，{DANMAKU_RECONNECT_DELAY} 秒后自动重连…"
+                            ),
+                        },
+                    );
+                }
                 !s.load(Ordering::Relaxed) // 非主动停止 → 重连
             });
             if keep {
@@ -393,7 +495,11 @@ pub fn start_danmaku_stream(room_id: u64) -> LiveDanmakuStream {
             }
         }
     });
-    LiveDanmakuStream { queue, stop }
+    LiveDanmakuStream {
+        queue,
+        ready,
+        stop,
+    }
 }
 
 /// 断线重连间隔（秒）

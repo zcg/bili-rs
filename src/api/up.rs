@@ -127,7 +127,10 @@ pub fn up_space(mid: u64) -> Result<UpSpaceModel, String> {
         {
             Ok(stat) => (stat.following, stat.follower),
             Err(e) => {
-                eprintln!("[up_space] relation_stat mid={mid} 失败（按 0 显示）: {e}");
+                // diag 而非 eprintln：见 core/diag.rs 模块注释（GUI stderr 可能丢弃）。
+                crate::core::diag::diag(format!(
+                    "[up_space] relation_stat mid={mid} 失败（按 0 显示）: {e}"
+                ));
                 (0, 0)
             }
         };

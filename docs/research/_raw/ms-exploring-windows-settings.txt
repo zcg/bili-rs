@@ -1,0 +1,307 @@
+﻿SOURCE: https://support.microsoft.com/en-us/windows/experience/exploring-windows-settings
+STATUS: 200
+
+Skip to main content 
+
+Microsoft 
+
+Support 
+
+Support 
+
+Support
+
+Search 
+ Search for help 
+
+No results 
+
+Cancel 
+
+Sign in
+
+Sign in with Microsoft
+
+ Sign in or create an account.
+
+Hello,
+
+ Select a different account.
+
+You have multiple accounts
+
+ Choose the account you want to sign in with.
+
+Related topics 
+
+Related topics 
+
+× 
+
+Meet Windows 11 
+
+Choose your new PC 
+ Explore Settings 
+
+Exploring Windows Settings
+
+Applies To Windows 11 
+
+Get help with Copilot
+
+How do I explore Windows Settings?
+
+How do I check how much disk space I have?
+
+How do I get around in Settings?
+
+Settings is a central hub for managing various aspects of your PC. It offers a simple interface to customize and control your Windows device, ensuring a more personalized and efficient experience.
+
+ Whether you're adjusting display settings, configuring network connections, or managing privacy options, Settings offers a comprehensive suite of tools to meet your needs.
+
+ To open Settings you can use one of the following methods:
+
+Right-click on Start 
+
+and select Settings 
+
+Use the keyboard shortcut 
+
++ I 
+
+Use the link:
+
+Settings 
+
+Getting around in Settings
+
+ Settings is designed to help you quickly find and manage your Windows preferences. It features a navigation panel, with clearly labeled categories. Each category is represented by an icon and a name, such as System , Bluetooth & devices , and Privacy & security . 
+
+You can explore Settings in two ways: 
+
+Use search : use the search bar to find settings by entering a keyword, such as " display " or " notifications ". On Copilot+ PCs , the search experience is enhanced with AI-powered suggestions that help surface the most relevant settings based on your intent. On these devices, you can search by describing a problem, like " my mouse pointer is too small " or " how to control my PC using voice ".
+
+ Browse by category : Use the navigation panel to select a category. Each category opens a dedicated page with grouped settings or cards that provide controls and information for specific Windows features. Some pages also include links to subpages for more detailed options.
+
+The combination of search and settings categories ensures you can quickly locate and adjust the settings that matter most to you. 
+
+ AI-empowered search
+
+ In Settings, you can use natural language to find what you need, whether you're looking for a specific setting or trying to solve a problem. This is made possible through two AI-powered experiences that bring a new level of convenience to your device: improved search and agent in Settings .
+
+ Improved search
+
+ Improved search enhances the search experience in Settings by understanding the meaning behind your words, instead of just matching keywords. You can describe what you want to do in your own words, such as:
+
+" Change my theme "
+
+ " View storage usage "
+
+Note: Important 
+This feature is available on Copilot+ PCs . Ensure you have a Copilot+ PC to access this AI-powered feature and enjoy its benefits.
+
+Agent in Settings
+
+ A new on-device AI agent takes search experience a step further. In addition to understanding your intent, the agent can suggest fix for common issues. With your permission and at your initiation, it can even complete the actions to change your settings on your behalf. 
+
+ For example, you can say: 
+
+" My mouse pointer is too small "
+
+ " How can I share internet with other devices "
+
+Note: Important 
+This feature is available on Copilot+ PCs. 
+ Language and geography requirements 
+Language: Chinese (Simplified), English, French, German, Hindi, Italian, Japanese, Korean, Portuguese, and Spanish.Geography: All countries, except China
+
+Microsoft's commitment to responsible AI and privacy
+
+ Microsoft has been working to advance AI responsibly since 2017, when we first defined our AI principles and later operationalized our approach through our Responsible AI Standard. Privacy and security are core principles as we develop and deploy AI systems. We work to help our customers use our AI products responsibly, sharing our learnings, and building trust-based partnerships. For more information about our responsible AI efforts, the principles that guide us, and the tools and capabilities developed to ensure responsible AI technology, see Responsible AI .
+
+To help you better understand how each AI feature works, it's important to be aware of both its capabilities and limitations. You should also be informed about the choices available to you when using an AI-powered feature, and the responsibility that comes with those choices. 
+
+ The agent uses a lightweight language model called Settings Mu , which is fine-tuned using Settings data to help you quickly find and adjust system settings. 
+
+The model runs locally on your device, analyzing your query to match it with relevant settings already available in the Settings app.
+
+ If the model cannot confidently classify your query to a specific setting, you’ll see the standard search results instead.
+
+ The agent only suggests settings; it doesn't make any changes automatically. You must select the Apply button to enable or disable a setting. If needed, you can easily undo the change.
+
+The Settings Mu model has undergone fairness evaluations, as well as comprehensive Responsible AI, security, and privacy assessments. These steps ensure the technology is effective, equitable, and aligned with Microsoft’s Responsible AI principles. 
+
+ Settings categories
+
+ Expand the following sections to learn more about each Settings category and discover how you can make the most of your Windows device.
+
+ Home
+
+When you open Settings, Home is typically the first page displayed. The Home page surfaces account-related actions and simplifies access to frequently used device settings through interactive cards like Recommended Settings, Personalization, Bluetooth, Storage, and more.
+
+System
+
+The System page in Settings provides a comprehensive overview of your PC's core functionalities and configurations. It includes options for managing display settings, notifications, power and sleep settings, storage, optional features, and more.
+
+You can use the following link to access the page:
+
+System 
+
+To learn more: Display settings in Windows. 
+
+ Bluetooth & devices
+
+From the Bluetooth & devices page you can manage connected devices such as printers, scanners, and Bluetooth devices. It also includes settings for mouse, keyboard, pen, and touchpad configurations.
+
+You can use the following link to access the page:
+
+Bluetooth & devices 
+
+To learn more: Hardware in Windows .
+
+ Network & internet
+
+The Network & internet page covers settings related to Wi-Fi, Ethernet, VPN, mobile hotspot, and data usage. Use this page to connect to networks, manage connections, and monitor data consumption.
+
+You can use the following link to access the page:
+
+Network & Internet 
+
+To learn more: Essential Network Settings and Tasks in Windows .
+
+ Personalization
+
+Use the Personalization page to customize the appearance of your PC, including themes, backgrounds, colors, lock screen, Start menu, and taskbar settings.
+
+You can use the following link to access the page:
+
+Personalization 
+
+To learn more: Windows personalization help. 
+
+ Apps
+
+The Apps page lets you manage all your applications effortlessly. You can view, install, uninstall, and update apps, choose default apps, configure startup apps and actions, all in one place.
+
+You can use the following link to access the page:
+
+Apps 
+
+To learn more: Uninstall or remove apps and programs in Windows. 
+
+ Accounts
+
+From the Accounts page you can manage your Microsoft account, work or school account, family settings, and sign-in options. It also includes settings for email and app accounts.
+
+You can use the following link to access the page:
+
+Accounts 
+
+To learn more: Help for accounts in Windows .
+
+ Time & Language
+
+Use the Time & Language page to adjust date and time settings, language preferences, and region settings.
+
+You can use the following link to access the page:
+
+Time & Language 
+
+To learn more: Set time, date, and time zone settings in Windows. 
+
+ Gaming
+
+The Gaming page includes settings for the game bar, game mode, and game streaming.
+
+You can use the following link to access the page:
+
+Gaming 
+
+To learn more: Windows gaming features and tips. 
+
+ Accessibility
+
+From the Accessibility page you can change Windows accessibility options to make your PC easier to use, including settings for vision, hearing, and interaction.
+
+You can use the following link to access the page:
+
+Accessibility 
+
+To learn more: Discover Windows accessibility features. 
+
+ Privacy & security
+
+The Privacy & security page covers settings related to location, camera, microphone, and other privacy options. You can control app permissions, manage diagnostic data, configure encryption, and find a lost or stolen device.
+
+You can use the following link to access the page:
+
+Privacy & security 
+
+To learn more: Change privacy settings in Windows. 
+
+ Windows Update
+
+Use the Windows Update page to configure Windows updates, active hours, and other update options. You can also enroll in the Windows Insider Program to get preview builds of Windows.
+
+You can use the following link to access the page:
+
+Windows Update 
+
+To learn more: Install Windows Updates. 
+
+ Other configuration options
+
+ While Settings is the main tool for configuring Windows, there are other options available. To learn more about these tools, see System Configuration Tools in Windows .
+
+Was this information helpful?
+
+Yes 
+ No 
+
+Thank you! Any more feedback for Microsoft? 
+
+Can you help us improve? (Send feedback to Microsoft so we can help.)
+
+What affected your experience? 
+
+Resolved my issue 
+
+Clear instructions 
+
+Easy to follow 
+
+No jargon 
+
+Pictures helped 
+
+Other 
+
+Didn't match my screen 
+
+Incorrect instructions 
+
+Too technical 
+
+Not enough information 
+
+Not enough pictures 
+
+Other 
+
+Any additional feedback? (Optional) 
+
+Submit feedback 
+
+By pressing submit, your feedback will be used to improve Microsoft products and services. 
+ Your IT admin will be able to collect this data. 
+ Privacy Statement. 
+
+Thank you for your feedback!
+
+× 
+
+English (United States) 
+
+Your Privacy Choices 
+
+Consumer Health Privacy

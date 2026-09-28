@@ -8,6 +8,7 @@
 //! reactor 的多窗口能力一并删除：每个直播窗口 = 一个 `LiveWindow` 组件实例，
 //! 开窗经 `crate::core::window_bus` 入队，由根组件在自己的 tick 里 `open_window`。
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,35 +21,8 @@ use crate::playback::Player;
 use crate::api::live::{start_danmaku_stream, LiveDanmakuEvent, LiveDanmakuStream};
 use crate::ui::kit;
 
-/// B站品牌粉
-#[allow(non_snake_case)]
-fn BILI_PINK() -> Color {
-    crate::prefs::theme::accent()
-}
-const TEXT_PRIMARY: Color = Color {
-    a: 255,
-    r: 0xEF,
-    g: 0xEF,
-    b: 0xF3,
-};
-const TEXT_SECONDARY: Color = Color {
-    a: 255,
-    r: 0xA2,
-    g: 0xA7,
-    b: 0xB0,
-};
-const CARD_BG: Color = Color {
-    a: 0,
-    r: 0xF6,
-    g: 0xF7,
-    b: 0xFB,
-};
-const CARD_BORDER: Color = Color {
-    a: 0x80,
-    r: 0xFF,
-    g: 0xFF,
-    b: 0xFF,
-};
+// 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
+// 本文件此前自带一份拷贝，浅色主题下就是白底白字——不要再复制回来。
 const WHITE: Color = Color {
     a: 255,
     r: 0xFF,
@@ -62,7 +36,7 @@ const WHITE: Color = Color {
 /// （直播页 video_area 会抖高/塌缩）。内容区用 padding-top 留出此高度。
 const TITLEBAR_H: f64 = 32.0;
 
-/// WinUI 标题栏文本：标题超长用感叹号省略（与播放页同款，见 player_window）。
+/// WinUI 标题栏文本：标题超长用感叹号省略（与播放页同款，见 `window/player.rs`）。
 fn title_bar_text(title: &str) -> String {
     const MAX_TITLE_CHARS: usize = 48;
     if title.chars().count() > MAX_TITLE_CHARS {
@@ -143,7 +117,7 @@ impl Default for AutoReconnectState {
 enum DanmakuItem {
     /// 普通弹幕：用户名 + 文本 + 弹幕颜色
     Danmaku {
-        /// 全局递增唯一 id（reconciler key：insert(0) 后旧行按 key 复用，不全量重建）
+        /// 全局递增唯一 id（reconciler key：头插后旧行按 key 复用，不全量重建）
         id: u64,
         uname: String,
         text: String,
@@ -156,8 +130,8 @@ enum DanmakuItem {
 /// 弹幕行唯一 id 分配器（新增/历史弹幕各分配一个，保证 key 全局唯一）
 static NEXT_DANMAKU_ID: AtomicU64 = AtomicU64::new(1);
 
-// 弹幕发送输入框的非受控文本缓存（打字只写入本窗口的 cell：不触发重渲染、
-// 不打断 IME 组合；点"发送"时读取）与它绑定的回调实例，都是**组件实例字段**
+// 弹幕发送输入框的非受控文本缓存（打字只写入本窗口的 cell：不触发重渲染；
+// 点"发送"时读取）与它绑定的回调实例，都是**组件实例字段**
 // （见 `LiveWindow::danmaku_input` / `LiveWindow::danmaku_input_cb`）。
 //
 // 曾用进程级 `static` + `thread_local!`：而本项目支持多窗口同开，同开两个直播
@@ -165,9 +139,10 @@ static NEXT_DANMAKU_ID: AtomicU64 = AtomicU64::new(1);
 // 内容，A 窗的输入框还被清空）。归属就该是实例——`send_clear_key` 一直是实例
 // 字段，两者必须同属一个窗口。
 //
-// 与搜索框同一套做法（见 ui/search.rs）：`on_text_changed` 的 Callback 必须是
-// 跨渲染恒定的同一实例——reconciler 按 Rc 指针比较事件绑定，若每次渲染新建闭包
-// 会反复 detach/attach TextChanged，打断输入法 TSF 组合上下文 → 中文无法上屏。
+// 与搜索框同一套做法（见 `ui/page/search.rs`）：`on_text_changed` 的 Callback 跨
+// 渲染复用同一实例只是一种**省开销**的做法——回调实例变化只带来一次事件回调表
+// 替换（`SetRoutedCallback`）的开销；事件订阅本身只在 active 变化时才
+// subscribe/unsubscribe，不会反复 detach/attach，也与 TSF 输入法组合无关。
 // 故 Callback 在 `create` 里建一次存字段，`view` 只 clone 同一个实例。
 
 /// 弹幕面板保留的最大条数（超出丢弃最早弹幕）
@@ -175,10 +150,15 @@ const MAX_DANMAKU_LINES: usize = 120;
 /// 弹幕面板宽度（视频区右侧竖条；隐藏/无弹幕时置 0）
 const DANMAKU_PANEL_WIDTH: f64 = 300.0;
 /// 弹幕面板默认背景透明度（0-1，0=全透 / 1=不透明黑底）。贴近全透明的浅暗色，
-/// 不压黑画面。用户可经控制条滑块调节（范围 0-100%，持久化）。
+/// 不压黑画面。用户可经控制条滑杆调节（范围 0-100%，持久化）。
 const DANMAKU_ALPHA_DEFAULT: f64 = 0.19;
-/// 弹幕 drain 定时器间隔
-const DANMAKU_POLL_MS: u64 = 250;
+/// 一批弹幕的**合并窗口**：等到有新弹幕后再多等这么久，把窗口内到达的弹幕攒成
+/// 一批一次性搬回 UI。
+///
+/// 为什么需要：热门房间 100 条/s，逐条投递 = 每秒上百次 `update` + 上百次弹幕面板
+/// 重建。攒批把重渲染压到每秒几次；200ms 严格小于旧实现"250ms 定时器"的最坏
+/// 延迟（旧：0~250ms 排队等 tick；新：固定 200ms，且不再有空房间的空转唤醒）。
+const DANMAKU_BATCH_WINDOW: Duration = Duration::from_millis(200);
 /// 弹幕透明度**落盘**去抖：拖动滑杆时每个步进都是一条 `SetDanmakuAlpha` 消息
 /// （每秒几十条），落盘是 `create_dir_all` + 开文件/写/关，不能跟着步进跑。
 /// 停手这么长时间后才写一次（内存值 + 重渲染是每步进立即生效的）。
@@ -191,7 +171,7 @@ const GOLD: Color = Color {
     b: 0x53,
 };
 
-// ===================== 弹幕面板透明度偏好（持久化 %TEMP%/bili-rs/danmaku_alpha.json） =====================
+// ===================== 弹幕面板透明度偏好（持久化 %LOCALAPPDATA%\bili-rs\danmaku_alpha.json） =====================
 
 static DANMAKU_ALPHA: OnceLock<Mutex<f64>> = OnceLock::new();
 
@@ -258,7 +238,7 @@ fn danmaku_color(v: u32) -> Color {
 // `ISwapChainPanelNative` vtable，把 Erika 的 `SetSwapChain(chain)` 调用**转发**给
 // 新版 reactor 的 `request_set_swap_chain(chain)`（`SetSwapChain(null)` →
 // `request_clear_swap_chain`）。于是 `Player::attach_panel(代理指针, ..)` 照旧可用，
-// 交换链最终仍由新版 reactor 挂到真实 SwapChainPanel 上（与 player_window.rs 同款桥）。
+// 交换链最终仍由新版 reactor 挂到真实 SwapChainPanel 上（与 `window/player.rs` 同款桥）。
 //
 // 安全性契约（`unsafe` 依据）：
 // - 代理对象的地址在组件生命周期内稳定（`LiveWindow::panel_proxy` 用 `Box` 持有），
@@ -384,7 +364,8 @@ static PANEL_PROXY_VTBL: PanelProxyVtbl = PanelProxyVtbl {
 /// 因此改为入队 `window_bus`（由根组件 tick 消费）。旧版的"单窗口约束/关闭
 /// 已有窗口"逻辑随即删除——多窗口由 reactor 原生支持。
 pub fn open_live_window(room_id: u64) {
-    eprintln!("[live_window] open_live_window: room_id={room_id}");
+    // 只留 diag：这里原本还有一条同内容的 eprintln!，等于把同一行日志写两份，
+    // 且 stderr 那份会进不参与启动清理的 %TEMP%\bili-rs-stderr.log（无限增长）。
     crate::core::diag::diag(format!("[live_window] open_live_window room_id={room_id}"));
     crate::core::window_bus::request(crate::core::window_bus::WindowRequest::Live { room_id });
 }
@@ -404,8 +385,6 @@ pub enum LiveMsg {
     ApplyResize,
     /// 500ms 状态轮询 tick（`set_timeout` 自唤醒链）
     PollTick,
-    /// 250ms 弹幕队列 drain tick（`set_timeout` 自唤醒链）
-    DanmakuTick,
     /// 播放/暂停（断流时 → 重连）
     TogglePlay,
     /// 音量滑杆（0-100）
@@ -470,10 +449,23 @@ pub struct LiveWindow {
     /// 标题/主播名（详情拉取成功后更新显示）
     title: String,
     up_name: String,
-    /// 实时弹幕：后台线程维持 WS（自动重连），250ms `set_timeout` 批量 drain 到
-    /// 弹幕列表（新弹幕在顶部，保留最近 MAX_DANMAKU_LINES 条）。
+    /// 实时弹幕：后台线程维持 WS（自动重连），由弹幕面板子组件
+    /// （[`DanmakuPanel`]）派等待任务按需搬运（新弹幕在头部，保留最近
+    /// MAX_DANMAKU_LINES 条）。
     danmaku_stream: Arc<Mutex<Option<Arc<LiveDanmakuStream>>>>,
-    danmaku_items: Arc<Mutex<Vec<DanmakuItem>>>,
+    /// 弹幕列表（新弹幕在头部）。
+    ///
+    /// 用 `VecDeque` 而不是 `Vec`：实时弹幕是**头插**（最新的显示在最上面）。
+    /// `Vec::insert(0, ..)` 每次都要把整个列表（最多 120 项、每项含两个 String）
+    /// 向尾部 memmove，而一批搬运一次能到几十条——等于在 UI 线程里连着做几十次
+    /// O(n) 元素搬移。`VecDeque::push_front` 是 O(1)（环形缓冲，一个元素都不搬），
+    /// 且正序迭代仍是"最新 → 最旧"、`truncate` 保留前 N 条的语义也与 `Vec` 一致，
+    /// 渲染侧无需改动。
+    danmaku_items: Arc<Mutex<VecDeque<DanmakuItem>>>,
+    /// 弹幕列表的**版本号**：只在"父组件自己往队列里塞了东西"（历史弹幕合并）
+    /// 时 +1——它随 `Input` 传给弹幕面板子组件（[`DanmakuPanel`]）；实时弹幕由
+    /// 子组件自己搬运、自己重组，不经过这里。
+    danmaku_version: u64,
     /// 弹幕发送输入框的非受控文本缓存（**本窗口私有**，见文件顶部说明）
     danmaku_input: Arc<Mutex<String>>,
     /// 与输入框绑定的稳定回调实例（`create` 建一次；跨渲染 clone 同一个 Rc，
@@ -515,8 +507,6 @@ pub struct LiveWindow {
     render_msg_in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// 500ms 轮询 timer（自唤醒链：每次 tick 末尾 arm 下一个）
     poll_timer: Option<ComponentTimer>,
-    /// 250ms 弹幕 drain timer（自唤醒链）
-    danmaku_timer: Option<ComponentTimer>,
     /// resize 去抖 timer（一次性）
     resize_timer: Option<ComponentTimer>,
     /// 弹幕透明度落盘去抖 timer（一次性：停手 500ms 后写文件）
@@ -549,7 +539,7 @@ impl Drop for LiveSurfaceGuard {
 }
 
 impl LiveSurfaceGuard {
-    /// 停播 + take 释放 Player（照抄 player_window 的修复：只 stop 不 take 会因
+    /// 停播 + take 释放 Player（照抄 `window/player.rs` 的修复：只 stop 不 take 会因
     /// 闭包仍持引用导致 Erika runtime 滞留不释放），并关掉弹幕后台线程。
     /// 幂等：字段已是 None 时全部空转。
     fn teardown(
@@ -581,17 +571,16 @@ impl Drop for LiveWindow {
 
 impl LiveWindow {
     /// 重新武装一个 `set_timeout` 定时器（新库唯一的定时器 API，替代旧
-    /// `DispatcherTimer`）。旧 timer 显式 cancel——`ComponentTimer` 的 Drop 也会
-    /// 取消投递，但保险起见照文档显式取消。
+    /// `DispatcherTimer`）。旧 timer 直接丢弃即可：`ComponentTimer` 的 `Drop`
+    /// 本身就是"取消投递"（`impl Drop for ComponentTimer { drop → cancel() }`），
+    /// 显式再 `cancel()` 一次等于每个 tick 多跑一遍 WinRT `Stop`。
     fn rearm(
         slot: &mut Option<ComponentTimer>,
         cx: &ComponentContext<Self>,
         delay: Duration,
         msg: LiveMsg,
     ) {
-        if let Some(t) = slot.take() {
-            t.cancel();
-        }
+        *slot = None;
         match cx.set_timeout(delay, msg) {
             Ok(t) => *slot = Some(t),
             Err(e) => crate::core::diag::diag(format!("[live_window] set_timeout 失败: {e}")),
@@ -599,22 +588,16 @@ impl LiveWindow {
     }
 
     /// 启动/续接 500ms 状态轮询（自唤醒链：定时器到点投递 tick，update 再起下一个）。
+    ///
+    /// 这是本窗口**唯一**的周期定时器：播放状态只能靠轮询内核拿（Erika 不为
+    /// is_playing/音量提供事件），而弹幕搬运是事件驱动的（见 [`DanmakuPanel`]）
+    /// ——不再有一条 250ms 链陪着空转。
     fn arm_poll(&mut self, cx: &ComponentContext<Self>) {
         Self::rearm(
             &mut self.poll_timer,
             cx,
             Duration::from_millis(500),
             LiveMsg::PollTick,
-        );
-    }
-
-    /// 启动/续接 250ms 弹幕 drain 链。
-    fn arm_danmaku(&mut self, cx: &ComponentContext<Self>) {
-        Self::rearm(
-            &mut self.danmaku_timer,
-            cx,
-            Duration::from_millis(DANMAKU_POLL_MS),
-            LiveMsg::DanmakuTick,
         );
     }
 
@@ -643,7 +626,7 @@ impl LiveWindow {
         // `Player::attach_panel` 收的是 `ISwapChainPanelNative*`：新版 reactor 不再
         // 暴露原生面板指针，改由 `PanelProxy` 代理把 Erika 的 `SetSwapChain(chain)`
         // 转发给 `ElementRef<SwapChainPanel>::request_set_swap_chain`（见文件顶部
-        // "交换链桥" 一节，与 player_window.rs 同款）。代理在 `create` 里就已就位。
+        // "交换链桥" 一节，与 `window/player.rs` 同款）。代理在 `create` 里就已就位。
         let Some(proxy) = self.panel_proxy.as_ref() else {
             crate::core::diag::diag("[live_window] 面板代理缺失，跳过创建 Player");
             return;
@@ -653,7 +636,7 @@ impl LiveWindow {
         let mut p = match Player::new() {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("[live] Player::new failed: {e}");
+                crate::core::diag::diag(format!("[live] Player::new failed: {e}"));
                 return;
             }
         };
@@ -662,7 +645,7 @@ impl LiveWindow {
         // 缩放取待处理值，没有就用 1.0（首次 Metrics 通常早于本轮创建）。
         let init_scale = self.pending_size.map_or(1.0, |(_, _, scale)| scale);
         if let Err(e) = p.attach_panel(raw, 960, 540, init_scale) {
-            eprintln!("[live] attach_panel failed: {e}");
+            // 同样只留 diag：下面那条已是等价信息，eprintln 是重复的第二份。
             crate::core::diag::diag(format!("[live_window] attach_panel 失败: {e}"));
             return;
         }
@@ -678,15 +661,15 @@ impl LiveWindow {
     /// Player 尚未创建或流地址未就绪时跳过。
     ///
     /// **绝不在锁内做网络 IO**（本函数的核心约束）：`open_live` 是 UI 线程上的
-    /// 同步网络 IO——`player/mod.rs` 写得很清楚（"UI 线程同步网络 IO……4s 连接
+    /// 同步网络 IO——`playback/mod.rs` 写得很清楚（"UI 线程同步网络 IO……4s 连接
     /// 超时 + probe"），Erika 在等待期间会泵 Win32 消息，泵出来的消息可能再次
-    /// 进入本组件的回调/消息分发（player_window.rs 里记录过同源问题的
+    /// 进入本组件的回调/消息分发（`window/player.rs` 里记录过同源问题的
     /// "RefCell already borrowed" panic）。而 `Surface(Rendering)`（每帧）、
     /// `PollTick`（每 500ms）等路径都要 `lock()` 同一把 `std::sync::Mutex`——
     /// std Mutex **不可重入**，同线程重入 = 自锁死，窗口再也点不动（不是报错，
     /// 是永久假死，比 panic 更难查）。
     ///
-    /// 修法与 player_window 对齐：把 `Player` 从槽位里 `take()` 出来，锁只保护
+    /// 修法与 `window/player.rs` 对齐：把 `Player` 从槽位里 `take()` 出来，锁只保护
     /// 这一次"取/放"，网络 IO 全程**不持锁**。期间的其它消息看到槽位为空即跳过
     /// （这正是期望语义：open 前后都调了 `pause_rendering`，帧消费本就该停），
     /// 而 `open_in_flight` 拦住重入 open 与 Player 重建。
@@ -888,47 +871,42 @@ impl LiveWindow {
         want_open
     }
 
-    /// 250ms 弹幕 drain：后台 WS 队列 → 弹幕列表（新弹幕在顶部）。
-    fn drain_danmaku(&mut self) {
-        let stream = self.danmaku_stream.lock().unwrap().clone();
-        let Some(s) = stream.as_ref() else {
-            return;
-        };
-        let mut list = self.danmaku_items.lock().unwrap();
-        let mut changed = false;
-        for ev in s.drain() {
-            match ev {
-                LiveDanmakuEvent::Danmaku { uname, text, color } => {
-                    list.insert(
-                        0,
-                        DanmakuItem::Danmaku {
+    /// 把一批实时弹幕搬进弹幕列表（新弹幕在头部）。返回本次真正新增的条数。
+    ///
+    /// 搬完必须让弹幕面板重建一次：方法返回前由调用方递增版本号（见
+    /// [`DanmakuPanel`] 的 `append`）。
+    #[cfg(test)]
+    fn append_danmaku(&mut self, events: Vec<LiveDanmakuEvent>) -> usize {
+        if events.is_empty() {
+            return 0;
+        }
+        let mut added = 0;
+        {
+            let mut list = self.danmaku_items.lock().unwrap();
+            for ev in events {
+                match ev {
+                    LiveDanmakuEvent::Danmaku { uname, text, color } => {
+                        list.push_front(DanmakuItem::Danmaku {
                             id: NEXT_DANMAKU_ID.fetch_add(1, Ordering::Relaxed),
                             uname,
                             text,
                             color,
-                        },
-                    );
-                }
-                LiveDanmakuEvent::System { text } => {
-                    list.insert(
-                        0,
-                        DanmakuItem::System {
+                        });
+                    }
+                    LiveDanmakuEvent::System { text } => {
+                        list.push_front(DanmakuItem::System {
                             id: NEXT_DANMAKU_ID.fetch_add(1, Ordering::Relaxed),
                             text,
-                        },
-                    );
+                        });
+                    }
                 }
+                if list.len() > MAX_DANMAKU_LINES {
+                    list.truncate(MAX_DANMAKU_LINES);
+                }
+                added += 1;
             }
-            if list.len() > MAX_DANMAKU_LINES {
-                list.truncate(MAX_DANMAKU_LINES);
-            }
-            changed = true;
         }
-        // 旧实现只在有新弹幕时 `trig.fire` 触发重渲染；新版 update 返回后必然重新
-        // view，这里无法"无变化就不渲染"——仅保留诊断，不做多余状态写入。
-        if changed {
-            crate::core::diag::diag(format!("[live_window] 弹幕 drain {} 条", list.len()));
-        }
+        added
     }
 }
 
@@ -939,9 +917,18 @@ impl Component for LiveWindow {
     fn create(room_id: &u64, cx: &ComponentContext<Self>) -> Self {
         let room_id = *room_id;
         // 外观变更广播：设置页改完，靠这条消息把本窗口叫醒重绘。
+        //
+        // 存活判据用 `is_alive()`，**不能**用 `send()` 的返回值：`false` 还有
+        // 第三种原因"队列瞬时占满"（容量 4096），那时窗口还活着，据此把订阅
+        // 判死会让它此后再也不响应外观变更。详见
+        // `prefs::appearance::subscribe_checked` 的注释。
         let appearance_tx = cx.sender();
-        crate::prefs::appearance::subscribe(move || {
+        crate::prefs::appearance::subscribe_checked(move || {
+            if !appearance_tx.is_alive() {
+                return false;
+            }
             let _ = appearance_tx.send(LiveMsg::AppearanceChanged);
+            true
         });
         // 弹幕输入框的非受控文本缓存 + 其稳定回调实例：都必须是**本窗口实例**
         // （曾用进程级 static，多窗口同开会串输入，见文件顶部说明）。
@@ -964,7 +951,8 @@ impl Component for LiveWindow {
             title: String::new(),
             up_name: String::new(),
             danmaku_stream: Arc::new(Mutex::new(None)),
-            danmaku_items: Arc::new(Mutex::new(Vec::new())),
+            danmaku_items: Arc::new(Mutex::new(VecDeque::new())),
+            danmaku_version: 0,
             danmaku_input: danmaku_input.clone(),
             danmaku_input_cb: Callback::new(move |s: String| {
                 // 只写本窗口的 cell：不重渲染、不打断 IME 组合（见文件顶部说明）
@@ -980,7 +968,6 @@ impl Component for LiveWindow {
             surface: ElementRef::new(),
             render_msg_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             poll_timer: None,
-            danmaku_timer: None,
             resize_timer: None,
             danmaku_alpha_timer: None,
             last_state_key: u64::MAX,
@@ -995,9 +982,9 @@ impl Component for LiveWindow {
         *this.danmaku_stream.lock().unwrap() = Some(Arc::new(start_danmaku_stream(room_id)));
         // 拉取直播间详情（旧 detail_req 初始为 1 的 effect）
         Self::spawn_detail(cx, room_id);
-        // 两条周期链（旧的两只 DispatcherTimer）
+        // 唯一一条周期链（500ms 播放状态轮询）；弹幕搬运由弹幕面板子组件
+        // （`DanmakuPanel`）自己按需派等待任务，不进这条链。
         this.arm_poll(cx);
-        this.arm_danmaku(cx);
         this
     }
 
@@ -1084,10 +1071,6 @@ impl Component for LiveWindow {
                     self.try_open_live();
                 }
                 self.arm_poll(cx); // 自唤醒链续接
-            }
-            LiveMsg::DanmakuTick => {
-                self.drain_danmaku();
-                self.arm_danmaku(cx); // 自唤醒链续接
             }
             LiveMsg::TogglePlay => {
                 let disc = self.disconnected;
@@ -1232,12 +1215,13 @@ impl Component for LiveWindow {
                         self.title = d.title.clone();
                         self.up_name = d.up_name.clone();
                         // 历史弹幕合并：详情拉取成功且弹幕列表尚空时，用历史弹幕初始化
-                        // （列表为旧→新；实时弹幕从顶部插入，历史垫底）。
-                        {
+                        // （列表为旧→新；实时弹幕头插，历史垫底）。
+                        let history_merged = {
                             let mut list = self.danmaku_items.lock().unwrap();
-                            if list.is_empty() && !d.danmaku.is_empty() {
+                            let merged = list.is_empty() && !d.danmaku.is_empty();
+                            if merged {
                                 for h in &d.danmaku {
-                                    list.push(DanmakuItem::Danmaku {
+                                    list.push_back(DanmakuItem::Danmaku {
                                         id: NEXT_DANMAKU_ID.fetch_add(1, Ordering::Relaxed),
                                         uname: h.uname.clone(),
                                         text: h.message.clone(),
@@ -1249,6 +1233,13 @@ impl Component for LiveWindow {
                                     d.danmaku.len()
                                 ));
                             }
+                            merged
+                        };
+                        // 历史弹幕同样是"内容变了"：必须递增版本号，否则弹幕面板
+                        // 子组件不会重建（父组件的重组不再牵动它）——历史弹幕要等到
+                        // 下一条实时弹幕到达才会出现。
+                        if history_merged {
+                            self.danmaku_version = self.danmaku_version.wrapping_add(1);
                         }
                         let has_stream = d.live_status == 1 && d.stream_url.is_some();
                         *self.detail.lock().unwrap() = Some(d);
@@ -1338,8 +1329,8 @@ impl Component for LiveWindow {
         // 顶部标题栏：返回 + 主播 + "● 直播中"角标（直播间标题已移到窗口 WinUI
         // 标题栏显示，避免标题出现两次）。
         let back_button = Border::new()
-            .background(CARD_BG)
-            .border_brush(CARD_BORDER)
+            .background(kit::card_bg())
+            .border_brush(kit::card_border())
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(16.0)
             .width(32.0)
@@ -1350,7 +1341,7 @@ impl Component for LiveWindow {
             .content(
                 kit::text_block("‹")
                     .font_size(20.0)
-                    .foreground(TEXT_PRIMARY)
+                    .foreground(kit::text_primary())
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center),
             );
@@ -1363,9 +1354,9 @@ impl Component for LiveWindow {
                 format!("UP：{}", self.up_name)
             })
             .font_size(12.0)
-            .foreground(TEXT_SECONDARY),));
+            .foreground(kit::text_secondary()),));
         let live_badge = Border::new()
-            .background(BILI_PINK())
+            .background(kit::accent())
             .corner_radius(4.0)
             .padding(6.0)
             .content(kit::text_block("● 直播中").font_size(12.0).foreground(WHITE));
@@ -1376,7 +1367,7 @@ impl Component for LiveWindow {
             .grid_row(0)
             .children((back_button, up_line, live_badge));
 
-        // 视频区：SwapChainPanel + 叠加层（固定结构防 mirror bug，见 player_window）
+        // 视频区：SwapChainPanel + 叠加层（固定结构防 mirror bug，见 `window/player.rs`）
         let surface: View = SwapChainPanel::new()
             .element_ref(&self.surface)
             .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -1394,7 +1385,7 @@ impl Component for LiveWindow {
                         .font_weight(FontWeight::BOLD)
                         .foreground(WHITE),
                     kit::text_block(err)
-                        .foreground(TEXT_SECONDARY)
+                        .foreground(kit::text_secondary())
                         .text_wrapping(TextWrapping::Wrap),
                     Button::new()
                         .on_click(cx.message(LiveMsg::Retry))
@@ -1434,7 +1425,7 @@ impl Component for LiveWindow {
                             .foreground(WHITE),
                         kit::text_block("主播可能已下播，或网络连接中断")
                             .font_size(13.0)
-                            .foreground(TEXT_SECONDARY),
+                            .foreground(kit::text_secondary()),
                         // **走 `Retry`（重拉详情）而不是"只重新 open"**：
                         // 流地址可能早已失效（CDN 换源/签名过期/主播重开播），
                         // 复用 `self.detail.stream_url` 只会让用户点多少次失败多少次。
@@ -1455,7 +1446,7 @@ impl Component for LiveWindow {
                         .font_weight(FontWeight::BOLD)
                         .foreground(WHITE),
                     kit::text_block(err)
-                        .foreground(TEXT_SECONDARY)
+                        .foreground(kit::text_secondary())
                         .text_wrapping(TextWrapping::Wrap),
                     Button::new()
                         .on_click(cx.message(LiveMsg::Retry))
@@ -1476,7 +1467,7 @@ impl Component for LiveWindow {
                         .height(32.0),
                     kit::text_block("正在加载直播…")
                         .font_size(14.0)
-                        .foreground(TEXT_SECONDARY),
+                        .foreground(kit::text_secondary()),
                 ))
         } else {
             View::empty()
@@ -1485,7 +1476,7 @@ impl Component for LiveWindow {
             .background(Color {
                 // 仅在有文案层（加载中/失败/断开）时压暗视频，正常播放时全透明——
                 // 固定 a=0x90 半透明黑会始终盖在画面上把直播压暗。对照
-                // player_window 播放 overlay 的 `a: if ... { 160 } else { 0 }`
+                // `window/player.rs` 播放 overlay 的 `a: if ... { 160 } else { 0 }`
                 // 状态驱动写法：文案层显示时才上背景色。
                 a: if self.open_error.is_some()
                     || self.disconnected
@@ -1506,60 +1497,20 @@ impl Component for LiveWindow {
             .content(overlay_content);
 
         // 弹幕面板：叠加在视频区**右侧**（grid 第二层，overlay 之下），贴近全透明的
-        // 浅暗背景（透明度用户可调，见 danmaku_alpha 滑块），不把画面压黑；新弹幕在顶部，保留最近
+        // 浅暗背景（透明度用户可调，见 danmaku_alpha 滑块），不把画面压黑；新弹幕在头部，保留最近
         // N 条，可滚动查看更早弹幕。无弹幕或用户关闭（💬 按钮）时宽度为 0——
         // 保持 grid 子节点数恒定，避免 Empty 触发位置型 reconcile 换位。
-        let danmaku_rows: Vec<(String, View)> = self
-            .danmaku_items
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|it| match it {
-                // 昵称列固定（Auto）+ 弹幕文本星号列（STAR 有界宽 → wrap 生效）。
-                // 不能用 hstack：hstack 内子项宽度=内容，text_block 无界宽 wrap
-                // 不换行、长弹幕直接截断（用户反馈）。
-                DanmakuItem::Danmaku {
-                    id,
-                    uname,
-                    text,
-                    color,
-                } => (
-                    format!("d{id}"),
-                    Grid::new()
-                        .columns([GridLength::Auto, GridLength::STAR])
-                        .column_spacing(6.0)
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .children((
-                            kit::text_block(format!("{uname}："))
-                                .font_size(13.0)
-                                .font_weight(FontWeight::BOLD)
-                                .foreground(BILI_PINK()),
-                            kit::text_block(text)
-                                .font_size(13.0)
-                                .foreground(danmaku_color(*color))
-                                .text_wrapping(TextWrapping::Wrap)
-                                .grid_column(1),
-                        )),
-                ),
-                DanmakuItem::System { id, text } => (
-                    format!("s{id}"),
-                    kit::text_block(text)
-                        .font_size(13.0)
-                        .foreground(GOLD)
-                        .text_wrapping(TextWrapping::Wrap)
-                        .into(),
-                ),
-            })
-            .collect();
-        let danmaku_empty = danmaku_rows.is_empty();
-        let danmaku_list: View = StackPanel::new()
-            .spacing(4.0)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .children((View::keyed_fragment(
-                danmaku_rows
-                    .into_iter()
-                    .map(|(k, v)| KeyedView::new(k, v)),
-            ),));
+        //
+        // 行内容交给 [`DanmakuPanel`] 子组件：弹幕的搬运与重渲染都关在它内部
+        // （父组件重组时它按 `version` 判定是否需要重建），见该组件的说明。
+        let danmaku_empty = self.danmaku_items.lock().unwrap().is_empty();
+        let danmaku_list: View = View::component::<DanmakuPanel>(DanmakuPanelInput {
+            feed: DanmakuFeed {
+                items: self.danmaku_items.clone(),
+                stream: self.danmaku_stream.clone(),
+            },
+            version: self.danmaku_version,
+        });
         let danmaku_layer: View = Border::new()
             .background(Color {
                 // 用户可调透明度（0-1 → 0-255）；f64 as u8 截断但 clamp 保证 0-1 安全
@@ -1598,7 +1549,7 @@ impl Component for LiveWindow {
             .children((
                 Button::new()
                     .on_click(cx.message(LiveMsg::TogglePlay))
-                    .background(BILI_PINK())
+                    .background(kit::accent())
                     .foreground(WHITE)
                     .content(if self.disconnected {
                         "▶ 重连"
@@ -1607,8 +1558,8 @@ impl Component for LiveWindow {
                     } else {
                         "▶ 播放"
                     }),
-                kit::text_block("直播").font_size(13.0).foreground(TEXT_SECONDARY),
-                kit::text_block("🔊").font_size(14.0).foreground(TEXT_SECONDARY),
+                kit::text_block("直播").font_size(13.0).foreground(kit::text_secondary()),
+                kit::text_block("🔊").font_size(14.0).foreground(kit::text_secondary()),
                 Slider::new()
                     .minimum(0.0)
                     .maximum(100.0)
@@ -1617,7 +1568,7 @@ impl Component for LiveWindow {
                     .width(180.0)
                     .on_value_changed(cx.callback(|v: f64| LiveMsg::Volume(v))),
                 // 弹幕面板透明度滑杆（◼ 图标）：0-100%，默认 19% ≈ 原 0x30/255
-                kit::text_block("◼").font_size(14.0).foreground(TEXT_SECONDARY),
+                kit::text_block("◼").font_size(14.0).foreground(kit::text_secondary()),
                 Slider::new()
                     .minimum(0.0)
                     .maximum(100.0)
@@ -1634,11 +1585,11 @@ impl Component for LiveWindow {
         let send_status_text: View = match &self.send_status {
             Some(Ok(_)) => kit::text_block("已发送")
                 .font_size(12.0)
-                .foreground(TEXT_SECONDARY)
+                .foreground(kit::text_secondary())
                 .into(),
             Some(Err(e)) => kit::text_block(e.clone())
                 .font_size(12.0)
-                .foreground(BILI_PINK())
+                .foreground(kit::accent())
                 .into(),
             None => View::empty(),
         };
@@ -1721,5 +1672,225 @@ impl Component for LiveWindow {
         // 永久卡死（渲染循环随之停摆），所以本函数必须走到这里才返回。
         self.render_msg_in_flight.store(false, Ordering::Release);
         root
+    }
+}
+
+// ===================== 弹幕面板子组件 =====================
+
+/// 弹幕面板与父组件共享的句柄（列表 + 实时弹幕流槽）。
+///
+/// 手写 `PartialEq` = **列表指针相等**：`VecDeque<DanmakuItem>` 的 `PartialEq` 是
+/// 逐条比较（最多 120 项、每项含 2 个 String），而它会被组件 `Input` 的相等性判定
+/// 调用——父组件每次重组（500ms 轮询、音量拖动、窗口缩放）都要比一次，深比较等于
+/// 白白加锁扫一遍列表。流槽是共享句柄（弹幕搬运任务要等它），不参与比较。
+struct DanmakuFeed {
+    items: Arc<Mutex<VecDeque<DanmakuItem>>>,
+    stream: Arc<Mutex<Option<Arc<LiveDanmakuStream>>>>,
+}
+
+impl Clone for DanmakuFeed {
+    fn clone(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            stream: self.stream.clone(),
+        }
+    }
+}
+
+impl PartialEq for DanmakuFeed {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.items, &other.items)
+    }
+}
+
+/// [`DanmakuPanel`] 的入参。
+#[derive(Clone, PartialEq)]
+struct DanmakuPanelInput {
+    feed: DanmakuFeed,
+    /// 父组件自己往列表里塞了内容（历史弹幕合并）时递增：它变了才重建行。
+    /// **实时弹幕不走这里**——那是子组件自己搬运、自己重组的。
+    version: u64,
+}
+
+/// 弹幕面板列表（最多 [`MAX_DANMAKU_LINES`] 行）。
+///
+/// 为什么单独成组件：reactor 只在"组件自己收到消息"或"自己的 `Input` 变了"时才
+/// 重跑 `view()`（`planner/view.rs` 的 `ViewKind::Component` 分支：`apply_input`
+/// 无变化且未标记重组 → 上一棵树原样复用）。于是**弹幕的搬运与重渲染全部关在这个
+/// 组件里**：父组件每 500ms 轮询、拖动音量、窗口缩放都会重组整窗，但弹幕面板只要
+/// `version` 没变就一行都不重建——旧实现里父组件每一次重组都要把 ≤120 行
+/// Grid/2×TextBlock 重造一遍，而弹幕每 250ms 无条件到达还会把整窗一起拖着重建。
+struct DanmakuPanel {
+    /// 列表（与父组件共享同一个队列：父组件要用 `is_empty()` 决定面板宽度）
+    items: Arc<Mutex<VecDeque<DanmakuItem>>>,
+    /// 实时弹幕流槽（与父组件共享）：搬运任务的等待对象
+    stream: Arc<Mutex<Option<Arc<LiveDanmakuStream>>>>,
+    /// 等待任务是否在飞（保证同一时刻最多一个等待者）
+    wake_in_flight: bool,
+}
+
+/// 弹幕面板消息。
+enum DanmakuPanelMsg {
+    /// 一批弹幕到货（等待任务在后台把它们搬出来了）
+    Batch(Vec<LiveDanmakuEvent>),
+    /// 等待任务的结果**投递被拒**（本地消息队列满）：等待者已经结束，链条必须
+    /// 立刻重建，否则弹幕从此停更。作用域取消 / 窗口卸载不会走这条——reactor 只在
+    /// 有界投递被拒时才投递它（见 `spawn_background_with_rejection`）。
+    WakeRejected,
+    /// 等待者空手退出（窗口卸载 / 弹幕流已停）：放行标志，不再重排。
+    Noop,
+}
+
+impl DanmakuPanel {
+    /// 排一个**弹幕等待任务**：后台阻塞到"队列里有弹幕"（或窗口卸载），再在后台
+    /// 把这一批搬出来投给本组件。
+    ///
+    /// 为什么不是"250ms 定时器 + drain"：reactor 里**任何**消息都会让组件重跑
+    /// `view()`，定时器空转的代价是"房间里没人说话时，也在每 250ms 把弹幕面板
+    /// （≤120 行）重建一遍"。事件驱动后，没有弹幕就一条消息都不产生。
+    ///
+    /// 为什么等待放在后台任务里：reactor 的消息发送器（`LocalSender`）内部是 UI
+    /// 线程私有的 `Rc`，后台 WS 线程拿不到；`spawn_background` 的返回消息是后台
+    /// 回到组件的唯一通道。阻塞点因此由这个任务承担，WS 线程只管入队 + 唤醒
+    /// （`LiveDanmakuStream::wait_for_events` 的 `Condvar`）。
+    fn arm(&mut self, cx: &ComponentContext<Self>) {
+        if self.wake_in_flight {
+            return; // 已有等待者在飞：重复排会越堆越多
+        }
+        // 流槽为空说明父组件的 `create` 还没走到建流那一步（本组件是父组件
+        // `view()` 里挂载的，理论上不会发生）——保留为防御，不排任务。
+        let Some(s) = self.stream.lock().unwrap().clone() else {
+            return;
+        };
+        self.wake_in_flight = true;
+        cx.spawn_background_with_rejection(
+            move |cancel| {
+                if !s.wait_for_events(|| cancel.is_cancelled()) {
+                    // 窗口卸载（作用域取消）或弹幕流已停：不再排下一次。
+                    return DanmakuPanelMsg::Noop;
+                }
+                // 合并窗口：等这一波到达的弹幕攒齐一起搬，避免逐条重渲染。
+                std::thread::sleep(DANMAKU_BATCH_WINDOW);
+                DanmakuPanelMsg::Batch(s.drain())
+            },
+            DanmakuPanelMsg::WakeRejected,
+        );
+    }
+
+    /// 把一批事件头插进列表（保留最近 [`MAX_DANMAKU_LINES`] 条），返回新增条数。
+    fn append(&mut self, events: Vec<LiveDanmakuEvent>) -> usize {
+        let mut added = 0;
+        let mut list = self.items.lock().unwrap();
+        for ev in events {
+            match ev {
+                LiveDanmakuEvent::Danmaku { uname, text, color } => {
+                    list.push_front(DanmakuItem::Danmaku {
+                        id: NEXT_DANMAKU_ID.fetch_add(1, Ordering::Relaxed),
+                        uname,
+                        text,
+                        color,
+                    });
+                }
+                LiveDanmakuEvent::System { text } => {
+                    list.push_front(DanmakuItem::System {
+                        id: NEXT_DANMAKU_ID.fetch_add(1, Ordering::Relaxed),
+                        text,
+                    });
+                }
+            }
+            if list.len() > MAX_DANMAKU_LINES {
+                list.truncate(MAX_DANMAKU_LINES);
+            }
+            added += 1;
+        }
+        added
+    }
+}
+
+impl Component for DanmakuPanel {
+    type Input = DanmakuPanelInput;
+    type Message = DanmakuPanelMsg;
+
+    fn create(input: &Self::Input, cx: &ComponentContext<Self>) -> Self {
+        let mut panel = Self {
+            items: input.feed.items.clone(),
+            stream: input.feed.stream.clone(),
+            wake_in_flight: false,
+        };
+        panel.arm(cx);
+        panel
+    }
+
+    fn update(&mut self, m: DanmakuPanelMsg, cx: &ComponentContext<Self>) {
+        match m {
+            DanmakuPanelMsg::Batch(events) => {
+                // 先放行标志再排下一个等待者：顺序反了会被 `arm` 里的在飞判断挡掉，
+                // 弹幕从此不再被搬运。
+                self.wake_in_flight = false;
+                let added = self.append(events);
+                if added > 0 {
+                    crate::core::diag::diag(format!("[live_window] 弹幕搬入 {added} 条"));
+                }
+                self.arm(cx);
+            }
+            DanmakuPanelMsg::WakeRejected => {
+                crate::core::diag::diag("[live_window] 弹幕批量投递被拒，重建等待链");
+                self.wake_in_flight = false;
+                self.arm(cx);
+            }
+            DanmakuPanelMsg::Noop => self.wake_in_flight = false,
+        }
+    }
+
+    fn view(&self, input: &DanmakuPanelInput, _cx: &mut ViewContext<Self>) -> View {
+        let rows: Vec<(String, View)> = input
+            .feed
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|it| match it {
+                // 昵称列固定（Auto）+ 弹幕文本星号列（STAR 有界宽 → wrap 生效）。
+                // 不能用 hstack：hstack 内子项宽度=内容，text_block 无界宽 wrap
+                // 不换行、长弹幕直接截断（用户反馈）。
+                DanmakuItem::Danmaku {
+                    id,
+                    uname,
+                    text,
+                    color,
+                } => (
+                    format!("d{id}"),
+                    Grid::new()
+                        .columns([GridLength::Auto, GridLength::STAR])
+                        .column_spacing(6.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .children((
+                            kit::text_block(format!("{uname}："))
+                                .font_size(13.0)
+                                .font_weight(FontWeight::BOLD)
+                                .foreground(kit::accent()),
+                            kit::text_block(text)
+                                .font_size(13.0)
+                                .foreground(danmaku_color(*color))
+                                .text_wrapping(TextWrapping::Wrap)
+                                .grid_column(1),
+                        )),
+                ),
+                DanmakuItem::System { id, text } => (
+                    format!("s{id}"),
+                    kit::text_block(text)
+                        .font_size(13.0)
+                        .foreground(GOLD)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .into(),
+                ),
+            })
+            .collect();
+        StackPanel::new()
+            .spacing(4.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .children((View::keyed_fragment(
+                rows.into_iter().map(|(k, v)| KeyedView::new(k, v)),
+            ),))
     }
 }

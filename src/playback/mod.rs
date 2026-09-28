@@ -15,22 +15,88 @@ use erika::core::{
 };
 use erika::presenter::{PresenterConfig, PresenterRuntime};
 
+// B站播放地址防盗链请求头：**真源在 `crate::api::http`**（常量与"为什么必须
+// Safari UA"的理由都在那里）。此前探测/测速/拉流各存一份副本，其中一份漂移成
+// Chrome 味 UA，导致"探测出的快慢"与"真正播放的身份"不一致。这里只导入别名，
+// 不要再写本地副本。
+use crate::api::http::BILI_HEADERS;
+
 pub mod policy;
 pub mod url_ttl;
 
-/// B站播放地址防盗链所需的请求头。
-/// UA 必须用 Safari：B站 CDN 对 Chrome UA 限速（参考 PiliPlus，
-/// 测速代码同款结论）——Chrome UA 播放会周期性饥饿（一顿一顿）。
-const BILI_HEADERS: &[(&str, &str)] = &[
-    ("Referer", "https://www.bilibili.com"),
-    (
-        "User-Agent",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.2 Safari/605.1.15",
-    ),
-];
-
 /// 自发言弹幕 Manual 轨数量上限：单视频会话内发送超过后淘汰最旧轨，防无界累积。
 const SELF_DANMAKU_TRACK_CAP: usize = 32;
+
+/// 「请求渲染窗口」（毫秒）：非播放态下，任何会改变画面的动作（播放/暂停、
+/// seek、resize、面板重挂、弹幕开关/样式、字幕、倍速）都把渲染截止时间推到
+/// 「现在 + 本值」，窗口内照常逐帧 tick，过期后停表。
+///
+/// 时长取 1s：seek 是**异步**的（demux 定位 → 解码 → 帧入队 → 上屏），慢网下
+/// 常要几百 ms，窗口太短会出现"拖完进度条画面不动"；宿主轮询在 seek 未落定
+/// 期间还会续期（见 `PlayerWindow::poll_tick`）。
+const IDLE_RENDER_WINDOW_MS: u64 = 1_000;
+
+/// 空闲保活（毫秒）：非播放态下即使没有任何状态变化，也至少每这么久渲染一帧
+/// （1 fps，相对满频 110fps 降 99%）。
+///
+/// 存在的理由：宿主无法感知全部"画面需要重绘"的时刻——从最小化恢复、
+/// DWM/合成器重置、交换链被系统回收都没有事件可订阅（reactor 只给
+/// `on_window_size`）。低频保活让这些情况最多 1s 内自愈，代价可忽略。
+///
+/// **只在已有开流（`opened` 非空）时生效**：还没开过流时画面上本来就没有
+/// 内容，任何非显式请求的渲染都是纯浪费（用户原话"我还没播放呢，我渲染个屁"）。
+const IDLE_KEEPALIVE_MS: u64 = 1_000;
+
+/// **4K 及以上**画质的视频流 read-ahead 窗口。
+///
+/// 2026-08-29 用户明确要求「尽量多缓存、尽量不饥饿」后从 24MB 上调到 32MB
+/// （≈1080P 85s 的缓冲量），本轮按画质分档后 **4K 保持这个值不变**。
+const VIDEO_READ_AHEAD_4K: u64 = 32 * 1024 * 1024;
+
+/// **1080P 及以下**画质的视频流 read-ahead 窗口。
+///
+/// 取 16MB 的理由：1080P 码率约 3MB/s（高码率 AV1/VP9 可到 5-6MB/s），16MB
+/// ≈ 3~5s 的下载量，配合内核侧"缓冲-续播"的迟滞回填足以吸收 B 站 CDN 的正常
+/// 抖动；而 1080P 视频的**总长**通常只有几十 MB，32MB 窗口里有相当一部分是
+/// 永远等不到播放位置的**死缓冲**——它常驻在内存里直到窗口关闭。
+const VIDEO_READ_AHEAD_HD: u64 = 16 * 1024 * 1024;
+
+/// B 站画质码 `qn` 的 4K 分界。`qn >= 120` = 4K 及以上（120 = 4K、125 = HDR、
+/// 126 = Dolby、127 = 8K）；`120` 以下最高是 116（1080P60）。
+const QN_4K_THRESHOLD: u64 = 120;
+
+/// 画质码 → 视频流 read-ahead 字节数（**纯函数，唯一决策点**）。
+///
+/// **为什么按码率分档而不是固定值**：read-ahead 是"下载窗口"，同样字节数对应
+/// 的秒数与码率成反比。32MB 在 4K（约 20MB/s）只够 ~1.6s——4K 必须留满，否则
+/// 网络抖动立刻表现为卡顿；而 32MB 在 1080P（约 3MB/s）又有一大块是永远等不到
+/// 播放位置的**死缓冲**（1080P 视频总长常常只有几十 MB），它会一直常驻到关窗。
+///
+/// **弱网抗性未变**：两档都远大于 1s 的播放量，播放期间由内核的缓冲迟滞回填
+/// 持续补足；2026-08-29 定 32MB 时的验收标准（弱网下"缓冲-续播"节奏完整播完）
+/// 在 1080P 的 16MB（3~5s 量级）下依然成立。
+pub fn read_ahead_for_qn(qn: u64) -> u64 {
+    if qn >= QN_4K_THRESHOLD {
+        VIDEO_READ_AHEAD_4K
+    } else {
+        VIDEO_READ_AHEAD_HD
+    }
+}
+
+/// 当前已 open 的视频流所用画质码（`open_streams` 写入）。
+///
+/// 供 [`video_read_ahead_bytes`] 还原"内核**实际生效**的窗口"用——策略的
+/// 饱和判据必须与它一致（见该函数）。0 = 还没有 open 过 / 画质未知。
+static CURRENT_VIDEO_QN: AtomicU64 = AtomicU64::new(0);
+
+/// 当前墙钟毫秒（Unix epoch）。渲染节流/暂停防呆都用它做单调性不敏感的
+/// 「过去了多久」判断（与 `PlayerWindow` 的墙钟用法一致）。
+fn wall_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// GPU 设备丢失自愈已由 Erika 内部完成（GetDeviceRemovedReason 精确检测 →
 /// 重建渲染器 → 重新 open → 等 player Ready 后延迟恢复状态）。宿主不再
@@ -45,14 +111,36 @@ pub struct Player {
     pub render_paused: AtomicBool,
     /// 暂停开始时间（ms，防呆：超时自动恢复）
     pub paused_since: AtomicU64,
+    /// 请求渲染截止时间（墙钟 ms，见 [`IDLE_RENDER_WINDOW_MS`]）：非播放态下
+    /// `tick` 只在 `now < render_until_ms` 时继续渲染。
+    render_until_ms: AtomicU64,
+    /// 最近一次真正调用 `render_tick` 的时刻（墙钟 ms）：空闲保活的计时锚点。
+    last_render_ms: AtomicU64,
+    /// 因空闲（未播放且无待渲染请求）而跳过的 tick 数：诊断用，播放页
+    /// 每秒汇总把它打进 `[perf][CLIENT][1s]`（`skip=`），暂停前后对比即知
+    /// 跳过是否生效。
+    skipped_ticks: AtomicU64,
     /// 渲染失败提示节流（ms）：Erika 自愈失败时 render_tick 持续报错，5s 一条
     last_render_error_at: AtomicU64,
-    /// 本次 open 提交时刻（性能打点锚点）：open-begin/open-done/play/
-    /// first-frame 四步链都以此计算耗时，量化「点播放到出画面」的构成。
+    /// 本次 open 提交时刻（性能打点锚点）：open-begin / open-done / play /
+    /// kernel-open / first-frame / first-video-frame 都以此计算耗时，量化
+    /// 「点播放到出画面」的构成。**出画看 `first-video-frame`**：
+    /// `first-frame` 只是渲染循环恢复（判据是 render_tick 返回 Ok），
+    /// `kernel-open` 才是内核那几秒内部花在哪。
     opened_at: Option<std::time::Instant>,
-    /// 首帧渲染打点只发一次（open 后第一次 render_tick 成功）；换源/重开
-    /// 时重置，保证每次开播链都有独立的 first-frame 锚点。
+    /// 渲染循环恢复打点只发一次（open 后第一次 render_tick 成功）；换源/重开
+    /// 时重置，保证每次开播链都有独立的锚点。**它不代表画面已经出来**。
     first_frame_logged: bool,
+    /// 「首个视频帧真的上屏」打点只发一次（判据见 `tick` 里的
+    /// `presented_video_frames`）。与上面的 `first_frame_logged` 是两件事：
+    /// render_tick 返回 Ok 只说明渲染循环在跑，那一刻通常还没有任何解码帧。
+    first_video_frame_logged: bool,
+    /// 「内核 open 内部分段」打点只发一次（数据源
+    /// `erika::playback::last_open_stages`）。open 时重置。
+    kernel_open_logged: bool,
+    /// 提交 open 之前记下的内核阶段序号：只有序号变大才说明槽里是**本次**
+    /// open 的读数（否则读到的是上一次开播的分段，会被误当成这次的）。
+    kernel_open_seq: u64,
     /// 自发言弹幕注入的 Manual 轨 id 队列（按发送顺序，超上限淘汰最旧的）
     self_danmaku_tracks: std::collections::VecDeque<u64>,
 }
@@ -73,9 +161,13 @@ pub struct StreamDiag {
     pub prefetch_in_flight: usize,
     /// 累计已下载字节
     pub downloaded_bytes: u64,
-    /// 实时下载速度（字节/秒）。**宿主侧 0.3s 差分**（`player_window` 每次
+    /// 实时下载速度（字节/秒）。**宿主侧字节差分**（`window/player.rs` 每次
     /// 采样用 `downloaded_bytes` 覆盖本值）——随网络波动实时跳动，观感灵敏，
     /// **只适合诊断浮窗显示**。
+    ///
+    /// 差分的**实际粒度 = 宿主 1s 的 FPS 采样周期**（`PlayerMsg::Fps` 的 1s
+    /// 自唤醒链）；`fps_tick` 里的 `dt_s >= 0.3` 只是"别在同秒内重复采样"的
+    /// 下限守卫，**不存在"0.3s 差分"这回事**。
     ///
     /// ⚠️ **不可用于策略判定**：`downloaded_bytes` 只在「段完成」时累加，慢网
     /// 下一个预取段要数秒到十几秒才完成，传输期间它不增长 → 差分恒为 0 → 上层
@@ -99,8 +191,51 @@ pub struct StreamDiag {
     /// 必须用它：`cache_end = max(demux, 桶 covered_until)` 会把桶从 0 顺序
     /// 预载的进度混进来，seek 后窗口被严重高估 → ABR「余粮充足」误判。
     pub demux_cache_end: u64,
+    /// **本片是否已完整缓冲到服务端声明的文件末尾**（"不需要再下载了"）。
+    ///
+    /// 原样透传内核 [`erika::source::SourceDiagSnapshot::whole_file_cached`]。
+    /// **它是「不需要下载」与「链路死了」的唯一区分依据**：这两种现实在
+    /// "距上次收到字节的秒数"、"实时速度"、"est_bps" 上**完全同形**
+    /// （真机日志：整片 18.9/19MB 已缓冲完，`vstall` 却涨到 596s，
+    /// 面板读出"采用供给 0.00Mbps"，像没网速、实际是已经下完了）。
+    /// 策略层（`policy::is_starving` / `policy::decide`）看到它为真时必须
+    /// **不判饥饿、不换源、不重开**，展示层必须说"已完整缓冲"而不是"0"。
+    pub whole_file_cached: bool,
     /// 源 host 代数（Erika 每次实际切换 +1）。宿主确认 request_host_switch 生效。
     pub host_epoch: u64,
+    /// **最近一次换源的可读原因**（内核给的原文，空串 = 本轮还没换过）。
+    ///
+    /// 与 [`Self::host_epoch`]（"本轮换源 N 次"的计数）**同一槽、同一数据源**：
+    /// 只有计数没有原因，用户就会像截图里那样看到"本轮换源 14 次"却不知道
+    /// 为什么换——那本身就是缺陷。宿主只做**原样透传 + 原样展示**（不重写成
+    /// 第二套说法，避免"内核说一套、宿主说一套"）。内核侧口径见
+    /// `erika::source::SourceDiagSnapshot::last_host_switch_reason`。
+    pub switch_reason: String,
+    /// **累计已发出的 HTTP Range 请求数**（Erika 进程级单调计数）。
+    ///
+    /// 口径（内核侧定义，见 `erika::source::SourceDiagSnapshot::http_requests`）：
+    /// 每一次真正打到网络的 GET 记 1，**含重试与断点续传**；计数点在
+    /// `fetch_http_range` 内部唯一发请求的那处，三个调用点（顺序预取线程 /
+    /// 同步 fetch / 整片预载桶）都计入本槽。进程级单调、**永不清零**——
+    /// 换源、重开播都不复位，宿主只能靠差分读它（绝对值无意义）。
+    pub http_requests: u64,
+    /// 与 [`Self::http_requests`] **同口径**的累计已收字节（同进程级单调）。
+    ///
+    /// 用途：算"平均每个请求收回多少字节"（`http_request_bytes /
+    /// http_requests`）。**不要用 `downloaded_bytes` 去除**——那是**源级**计数
+    /// （换源即从 0 起），与进程级单调的请求数不同寿命，换过源的会话会得到
+    /// 被历史请求数拖低的伪均值。
+    pub http_request_bytes: u64,
+    /// HTTP 请求速率（次/秒）。**宿主侧差分**（`window/player.rs` 的 `fps_tick`
+    /// 每次采样覆盖本值）：差分口径 = 两次 1s 采样之间 `http_requests` 的增量
+    /// ÷ 实际间隔秒数，与 `download_speed_bps` **同一套基线、同一处结算**
+    /// （粒度同为宿主 1s 的 FPS 采样周期）。
+    ///
+    /// 为什么不改用"下载速度 ÷ 每请求平均字节"：那条式子复用 `est_bps`
+    /// （2s EMA）做分子，混合了两个窗口口径，且重试/作废段会让它在慢网下
+    /// 系统性偏高。请求速率必须与"在飞段数"配着读（见 `diagnostic_panel`）：
+    /// `次/秒 × 均 KB/请求` 才等于吞吐，两者不一致即说明计数窗口错配。
+    pub http_req_per_s: f64,
 }
 
 impl StreamDiag {
@@ -120,15 +255,27 @@ impl StreamDiag {
             downloaded_bytes: snap.downloaded_bytes,
             // 源内 est_bps 是 2s EMA 的稳定供给估算（与 poll 时机无关）。
             // 两个字段初值相同，但语义不同：`download_speed_bps` 随后会被
-            // player_window 用 0.3s 差分覆盖（浮窗观感），`est_bps` 保持源内
-            // 估算不被覆盖，专供策略判定。
+            // `window/player.rs` 用字节差分覆盖（粒度 = 宿主 1s 的 FPS 采样
+            // 周期，浮窗观感），`est_bps` 保持源内估算不被覆盖，专供策略判定。
             download_speed_bps: snap.est_bps,
             est_bps: snap.est_bps,
             active_host: snap.active_host,
             active_idx: snap.active_idx,
             candidate_count: snap.candidate_count,
             demux_cache_end: snap.demux_cache_end,
+            // 原样透传内核的「本片已完整缓冲」判据：宿主不重算（内核才知道
+            // 服务端声明的文件终点与网络填充前沿），只做转发。
+            whole_file_cached: snap.whole_file_cached,
             host_epoch: snap.host_epoch,
+            // 原样透传内核的可读原因（不解析、不改写：面板上显示的就是内核给的
+            // 那句话，排查时两边指的是同一件事）。
+            switch_reason: snap.last_host_switch_reason,
+            http_requests: snap.http_requests,
+            http_request_bytes: snap.http_request_bytes,
+            // 速率在宿主 `fps_tick` 里差分填（与 `download_speed_bps` 同一处
+            // 结算），这里先落零——它和 `download_speed_bps` 一样是**宿主派生
+            // 量**，内核快照里没有对应字段。
+            http_req_per_s: 0.0,
         }
     }
 }
@@ -146,15 +293,16 @@ pub struct NetworkDiag {
 ///
 /// **为什么需要它**：Erika 的流诊断是**进程级 2 槽**（`erika::source` 的
 /// `SOURCE_DIAG`），不是每实例一份——DASH 双流占 0/1，**单流/直播只用槽 0**。
-/// 本项目允许多窗口同时播放（见 `open_player_window` 注释），于是第二个
-/// 播放窗口、或「直播 + 播放」并存时，`network_diag()` 读到的
-/// `supply_bps` / `candidate_count` / demux 窗口 / 停滞基准全是**别的窗口、
-/// 别的流**的数字 → 策略会无收益换 host、错误升降档、误报「网络较慢」。
+/// 播放窗已受单实例约束（见 `window/player.rs` 的"播放窗口单实例"节），
+/// 但**播放窗与直播窗仍可并存、直播窗之间也可并存**，于是「播放 + 直播」或
+/// 两个直播窗并存时，`network_diag()` 读到的 `supply_bps` /
+/// `candidate_count` / demux 窗口 / 停滞基准全是**别的窗口、别的流**的数字
+/// → 策略会无收益换 host、错误升降档、误报「网络较慢」。
 ///
 /// **权宜之计**：根因在内核的全局槽（要彻底修就得让 Erika 按源实例分配
 /// 槽位，公开 API 影响面大）。宿主侧只做**保守降级**：多实例并存时判定
 /// 「诊断不可信」（见 [`diag_trusted`]），策略拿 0 值也没关系——它直接 Hold，
-/// 绝不用错数据决策。单窗口（绝大多数场景）行为完全不变。
+/// 绝不用错数据决策。单实例（绝大多数场景）行为完全不变。
 static LIVE_PLAYERS: AtomicUsize = AtomicUsize::new(0);
 
 /// 当前 tick 的 Erika 诊断槽数据是否可信（见 [`LIVE_PLAYERS`]）。
@@ -162,6 +310,26 @@ static LIVE_PLAYERS: AtomicUsize = AtomicUsize::new(0);
 /// 单实例（≤1）→ 可信；多实例并存 → 槽位归属不明，策略不可采信。
 pub fn diag_trusted() -> bool {
     LIVE_PLAYERS.load(Ordering::Relaxed) <= 1
+}
+
+/// 视频流的**前向预读上限**（字节）= 内核 `HttpRangeSource::read_ahead_bytes`。
+///
+/// 宿主只在一处用它：判定"前向预读窗口是否已满"（`policy::is_read_ahead_saturated`）
+/// ——顺序长读改造后，窗口满了读线程就停止从 socket 读（背压），`est_bps` 的
+/// 差分只剩消费速率≈需求，供给信号必须靠"窗口满"这条正面证据补上（完整因果
+/// 见 `policy::is_healthy` / `is_read_ahead_saturated` 的注释）。
+///
+/// **值必须与内核**实际生效**的值一致**，否则判据会拿错阈值：内核的窗口大小
+/// 取决于**本次 open 用的画质档**（见 [`read_ahead_for_qn`]，4K 32MB / 1080P
+/// 16MB），而这里是进程级的单一判据。两者靠 [`CURRENT_VIDEO_QN`] 对齐——
+/// `open_streams` 每次 open 都写一次，qn 变 → 换画质重新 open → 同步更新。
+/// 还没 open 过时 qn=0 → 落 1080P 档；此时也还没有流，判据不会被问。
+///
+/// 判据方（`prefs::net_adaptive` 的 `starved`、`player.rs` 的策略快照）都只管
+/// 问"现在生效的窗口多大"，不该自己复制一份字面常量——两份值迟早漂移。
+/// 要改口径就改 [`read_ahead_for_qn`] 一处。
+pub fn video_read_ahead_bytes() -> u64 {
+    read_ahead_for_qn(CURRENT_VIDEO_QN.load(Ordering::Relaxed))
 }
 
 /// 实例存活登记：`Player::new` 成功构造时 +1，`Drop` 时 -1。
@@ -175,8 +343,24 @@ fn unregister_player_instance() {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        eprintln!("[player] Player drop：停止播放");
+        crate::core::diag::diag("[player] Player drop：停止播放");
+        // 打点：`stop()` 与**随后**的字段析构（Erika 引擎 / 解码器 / 源 / 音频
+        // 输出）全都跑在播放窗口的 **UI 线程**上——卸载顺序见
+        // `window/player.rs` 的 `player-teardown` effect（reactor 的 effect 析构
+        // 在 UI 线程执行）。
+        //
+        // 实测 2026-09-14 22:07：关窗后 UI 线程被挂住约 22 秒，Windows 记
+        // `AppHangB1`（"程序停止与 Windows 交互并已关闭"），进程被终止。日志
+        // 最后一行停在 Erika 的 `playback_engine_teardown / drop_before_decoder`，
+        // 之后无任何输出。把这两段的边界打出来，才能区分"卡在 stop"和
+        // "卡在字段析构"（后者由 Erika 侧的 `session_drop_begin` / `demux_drop`
+        // 继续细分）。
+        let stopped_at = std::time::Instant::now();
         let _ = self.runtime.stop();
+        crate::core::diag::diag(format!(
+            "[player] runtime.stop 完成 {:.1}ms（接着析构引擎）",
+            stopped_at.elapsed().as_secs_f64() * 1000.0
+        ));
         unregister_player_instance();
     }
 }
@@ -185,6 +369,19 @@ impl Drop for Player {
 /// 一个字面量迟早会漂移（清理阈值 > 命中阈值 = 过期条目永远留着；反过来 = 刚插
 /// 进去就被清掉，等于没有缓存）。
 const CANDIDATE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `CANDIDATE_CACHE` 的条目上限。
+///
+/// TTL 只约束"时间"，不约束"同一窗口内插入多少条"：key 含完整签名，而签名每次
+/// 重拉 `play_url` 都变，于是**同一个视频**在 60 秒内反复自愈/预热就能塞进几十
+/// 个各不相同的 key（每条 value 是若干条带签名的候选 URL 克隆，~250B/条）。
+/// 单条量级不大，但一个"网络不好反复重试"的会话能把它顶到几百条。
+///
+/// 到顶**整体清空**而不是维护 LRU：与 `core/image_cache.rs::URI_CACHE`、
+/// `playback::PROGRESS_CACHE` 同一套取舍——省掉每条记录的时间戳/链表开销，
+/// 重建成本只是一次重新测速（本缓存本来就是纯加速、miss 时行为与 hit 完全
+/// 一致）。128 远高于任何正常会话的条目数（一个视频 + 一次换源就够）。
+const CANDIDATE_CACHE_CAP: usize = 128;
 
 /// 候选排序结果缓存：按「base URL + 所选 CDN 名集合」缓存，避免 self-heal
 /// 重开时重复测速冻结 UI。测速是有限时长的同步探测，仅首次开播触发（且 ≥2 候选）。
@@ -312,7 +509,7 @@ fn probe_speeds(urls: &[String]) -> Vec<f64> {
 /// - ≥2 候选：并行限时测速取 bps，与历史失败分（`host_error_score`，失败少=稳）
 ///   归一化后加权（测速 0.6 / 历史 0.4）综合排序；测速全超时则回退纯历史序。
 /// 返回 `(url, score)`，`score` 仅用于诊断展示。
-// `pub(crate)`：供 `player_window` 在 detail 就绪时后台预热 `CANDIDATE_CACHE`，
+// `pub(crate)`：供 `window/player.rs::warm_cdn` 在 detail 就绪时后台预热 `CANDIDATE_CACHE`，
 // 使用户点播放时 `open_streams` 命中缓存、无需在 UI 线程同步测速冻结。
 pub(crate) fn build_cdn_candidates(base: &str, names: &[String]) -> Vec<(String, f64)> {
     use crate::api::video::{cdn_candidate_url, host_error_score};
@@ -368,7 +565,7 @@ pub(crate) fn build_cdn_candidates(base: &str, names: &[String]) -> Vec<(String,
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     // 写入缓存（自愈重开可复用，避免重复测速冻结 UI）。
     // **插入前先淘汰过期项**：key 含完整签名，而签名每次重拉 play_url 都变 →
-    // 每个视频 / 每次自愈 / 每次预热（`player_window` 详情就绪时走同一函数）都
+    // 每个视频 / 每次自愈 / 每次预热（`window/player.rs::warm_cdn` 详情就绪时走同一函数）都
     // 产生一个再也命中不到的新 key。旧实现只在命中时判过期、从不删除 = 只判不
     // 删，条目连同 value 里整条带签名的 URL 克隆会在进程生命周期内持续堆积。
     // 清理放在插入前而非命中路径上：未命中本来就要付测速的代价，淘汰扫描摊在
@@ -376,10 +573,110 @@ pub(crate) fn build_cdn_candidates(base: &str, names: &[String]) -> Vec<(String,
     if let Some(cell) = CANDIDATE_CACHE.get() {
         if let Ok(mut g) = cell.lock() {
             g.retain(|_, (ts, _)| ts.elapsed() < CANDIDATE_CACHE_TTL);
+            // 容量兜底：TTL 约束不了"60s 内塞进多少条"（见 CANDIDATE_CACHE_CAP）。
+            if g.len() >= CANDIDATE_CACHE_CAP {
+                g.clear();
+            }
             g.insert(cache_key, (std::time::Instant::now(), scored.clone()));
         }
     }
     scored
+}
+
+/// 空闲跳过判据（纯函数：`tick` 的决策核心抽出来便于单测）。
+///
+/// 返回 `true` = 本帧**不**调用 `render_tick`。参数语义见 [`Player::tick`]：
+/// `playing` = 内核是否在播放；`render_until_ms` = 请求渲染窗口的截止时刻；
+/// `last_render_ms` = 最近一次真正渲染的时刻；`has_stream` = 是否开过流
+/// （只有开过流才有"最后一帧"需要保活）。
+fn idle_skip_render(
+    playing: bool,
+    now_ms: u64,
+    render_until_ms: u64,
+    last_render_ms: u64,
+    has_stream: bool,
+) -> bool {
+    if playing {
+        return false;
+    }
+    let in_window = now_ms < render_until_ms;
+    let keepalive_due =
+        has_stream && now_ms.saturating_sub(last_render_ms) >= IDLE_KEEPALIVE_MS;
+    !in_window && !keepalive_due
+}
+
+#[cfg(test)]
+mod idle_render_tests {
+    use super::*;
+
+    /// read-ahead 按画质分档：`qn >= 120`（4K/HDR/Dolby/8K）走 32MB，
+    /// 其余（最高 116 = 1080P60）走 16MB。
+    ///
+    /// 锁死两件事：① 4K 仍然是 32MB（2026-08-29 用户明确要求"尽量多缓存"，
+    /// 降档会直接退化成弱网卡顿）；② 1080P 确实降下来了（这是本轮省内存的
+    /// 实际抓手，16MB ≈ 3~5s 下载量仍远大于 1s 播放消耗）。
+    #[test]
+    fn read_ahead_scales_with_quality_tier() {
+        // B 站实测档位：6/16/32/64/74/80/112/116 = 240P..1080P60
+        for qn in [0u64, 6, 16, 32, 64, 74, 80, 112, 116] {
+            assert_eq!(
+                read_ahead_for_qn(qn),
+                VIDEO_READ_AHEAD_HD,
+                "qn={qn} 应落 1080P 档"
+            );
+        }
+        // 120 = 4K、125 = HDR、126 = Dolby、127 = 8K
+        for qn in [120u64, 125, 126, 127, 200] {
+            assert_eq!(
+                read_ahead_for_qn(qn),
+                VIDEO_READ_AHEAD_4K,
+                "qn={qn} 应落 4K 档"
+            );
+        }
+        // 分界必须严丝合缝：119 仍是 1080P 档，120 才是 4K 档
+        assert_eq!(read_ahead_for_qn(119), VIDEO_READ_AHEAD_HD);
+        assert_eq!(read_ahead_for_qn(120), VIDEO_READ_AHEAD_4K);
+    }
+
+    /// 播放中永远不跳过（满频渲染是"60fps 视频不被砍到 30fps"的前提）。
+    #[test]
+    fn playing_never_skips() {
+        assert!(!idle_skip_render(true, 10_000, 0, 10_000, true));
+        assert!(!idle_skip_render(true, 10_000, 0, 0, false));
+    }
+
+    /// 未播放但处在"请求渲染窗口"内（暂停/seek/resize/弹幕开关刚发生）→ 照常渲染：
+    /// 这段时间正是"最后一帧/新位置首帧"要上屏的时机。
+    #[test]
+    fn paused_inside_request_window_renders() {
+        assert!(!idle_skip_render(false, 10_000, 10_500, 9_990, true));
+        // 未开流也一样：窗口是显式请求，必须放行
+        assert!(!idle_skip_render(false, 10_000, 10_500, 0, false));
+    }
+
+    /// 未开流（进窗口还没点播放）且窗口过期 → 跳过：没有任何画面需要维护。
+    #[test]
+    fn no_stream_outside_window_skips() {
+        assert!(idle_skip_render(false, 10_000, 9_000, 9_000, false));
+    }
+
+    /// 已开流（暂停/结束）且刚渲染过 → 跳过（保活未到点），这就是"暂停时
+    /// tick 停止"的判据本体。
+    #[test]
+    fn paused_after_window_skips_until_keepalive() {
+        // 窗口过期 100ms、上次渲染在窗口内 → 跳过
+        assert!(idle_skip_render(false, 10_100, 10_000, 10_050, true));
+        // 距上次渲染 999ms（<1s 保活）→ 仍然跳过
+        assert!(idle_skip_render(false, 11_049, 10_000, 10_050, true));
+    }
+
+    /// 已开流 + 距上次渲染 ≥1s → 放行一帧（保活：最小化恢复/DWM 重置等宿主
+    /// 感知不到的场景最多 1s 内自愈）。
+    #[test]
+    fn paused_keepalive_fires_once_per_second() {
+        assert!(!idle_skip_render(false, 11_050, 10_000, 10_050, true));
+        assert!(!idle_skip_render(false, 99_999, 0, 0, true));
+    }
 }
 
 impl Player {
@@ -394,9 +691,15 @@ impl Player {
             rate: 1.0,
             render_paused: AtomicBool::new(false),
             paused_since: AtomicU64::new(0),
+            render_until_ms: AtomicU64::new(0),
+            last_render_ms: AtomicU64::new(0),
+            skipped_ticks: AtomicU64::new(0),
             last_render_error_at: AtomicU64::new(0),
             opened_at: None,
             first_frame_logged: false,
+            first_video_frame_logged: false,
+            kernel_open_logged: false,
+            kernel_open_seq: 0,
             self_danmaku_tracks: std::collections::VecDeque::new(),
         })
     }
@@ -456,24 +759,52 @@ impl Player {
             h,
             content_scale,
         ));
-        self.runtime.attach_surface(surface).map_err(|e| e.to_string())
+        let result = self.runtime.attach_surface(surface).map_err(|e| e.to_string());
+        // 面板（重新）挂载 = 画面必须重绘一次：新交换链是空的，不渲染就是
+        // 一块未初始化的表面（见 `request_render` 的统一理由）。
+        self.request_render();
+        result
     }
 
     /// 面板尺寸变化：`w`/`h` 物理像素，`content_scale` 同 `attach_panel`。
     pub fn resize(&mut self, w: u32, h: u32, content_scale: f64) {
         let _ = self.runtime.resize_surface(w, h, content_scale);
+        // resize 会重建交换链（缓冲内容丢弃）→ 即使在暂停态也必须补一帧，
+        // 否则窗口缩放后视频区是一片空白/黑屏。
+        self.request_render();
     }
 
-    /// 打开播放地址（UI 线程同步网络 IO——调用前应置 render_paused；
-    /// 4s 连接超时 + probe 预检保证快速失败）
-    pub fn open(&mut self, url: &str) -> Result<(), String> {
-        self.open_streams(url, None)
+    /// 打开点播流（MP4 / 无独立音频轨），按**画质档**决定视频流 read-ahead。
+    ///
+    /// `qn` = 本次实际生效的 B 站画质码（不是用户偏好、也不是最高可用档——
+    /// 服务端会按账号权限降级，**用实际档**才不会算错）。取值见
+    /// [`read_ahead_for_qn`]。
+    ///
+    /// **没有"不带 qn"的重载**：曾经有 `open` / `open_dash` 两个不带 qn 的
+    /// 包装，本轮删掉了。read-ahead 改成按画质分档之后，"忘了传 qn"不再是
+    /// 无害的——它会静默退回 32MB 的进程级配置值，而
+    /// [`video_read_ahead_bytes`] 报告的却是分档后的值，两者漂移会让策略的
+    /// 饱和判据拿错阈值。让**每个**点播 open 都必须显式声明画质，是消除这个
+    /// 漂移最省事的办法。直播（[`Self::open_live`]）不走这里，它自建请求、
+    /// 沿用进程级配置值，语义上本就是"流式无总长"。
+    pub fn open_for_qn(&mut self, url: &str, qn: u64) -> Result<(), String> {
+        self.open_streams(url, None, Some(qn))
     }
 
     /// 打开 DASH 双流（video + audio m4s，Erika 内核合并为统一时间轴）。
-    /// 与 `open` 相同的前置条件与超时策略。
-    pub fn open_dash(&mut self, video_url: &str, audio_url: &str) -> Result<(), String> {
-        self.open_streams(video_url, Some(audio_url))
+    /// 按**画质档**决定视频流 read-ahead 窗口，取值与理由见
+    /// [`Self::open_for_qn`]。
+    ///
+    /// 该值**只作用于视频流**：DASH 音频流由内核侧独立限幅
+    /// （`ERIKA_HTTP_READAHEAD_BYTES_AUDIO`，音频码率 ~40-96KB/s，2MB 已是
+    /// 50s+ 缓冲），此前音频同用 24MB 纯浪费（省 ~25MB 播放常驻）。
+    pub fn open_dash_for_qn(
+        &mut self,
+        video_url: &str,
+        audio_url: &str,
+        qn: u64,
+    ) -> Result<(), String> {
+        self.open_streams(video_url, Some(audio_url), Some(qn))
     }
 
     /// 打开直播流（HTTP-FLV over HTTPS）：以流式源打开（不可 seek、无总
@@ -485,7 +816,14 @@ impl Player {
         // open-done → play → first-frame），首帧打点随之重新武装。
         self.opened_at = Some(started);
         self.first_frame_logged = false;
-        eprintln!("[player] open_live 入口：构造 MediaRequest（HttpStream）");
+        self.first_video_frame_logged = false;
+        self.kernel_open_logged = false;
+        // 记下本次 open 提交前的内核阶段序号：之后只有序号变大才说明
+        // `last_open_stages()` 拿到的是**本次** open 的分段。
+        self.kernel_open_seq = erika::playback::last_open_stages().0;
+        // 同 `open_streams`：开流即请求渲染窗口（播放前的"最小渲染"）。
+        self.request_render();
+        crate::core::diag::diag("[player] open_live 入口：构造 MediaRequest（HttpStream）");
         let request = MediaRequest::new(url)
             .with_source_hint(MediaSourceHint::HttpStream)
             .with_http_headers(
@@ -494,12 +832,12 @@ impl Player {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
             );
-        eprintln!("[player] open_live：调用 runtime.open（阻塞直到完成/超时）");
+        crate::core::diag::diag("[player] open_live：调用 runtime.open（阻塞直到完成/超时）");
         let result = self.runtime.open(request).map_err(|e| e.to_string());
-        eprintln!(
+        crate::core::diag::diag(format!(
             "[player] open_live：runtime.open 返回 in {:.0}ms",
             started.elapsed().as_millis()
-        );
+        ));
         // 性能打点：live open 提交结果（UI 线程同步阻塞时长 = 用户点进
         // 直播间到内核开始拉流的等待，过长说明 host 探测/握手慢）。
         match &result {
@@ -540,11 +878,25 @@ impl Player {
         result
     }
 
-    fn open_streams(&mut self, url: &str, audio_url: Option<&str>) -> Result<(), String> {
+    fn open_streams(
+        &mut self,
+        url: &str,
+        audio_url: Option<&str>,
+        video_qn: Option<u64>,
+    ) -> Result<(), String> {
         let started = std::time::Instant::now();
         // 性能打点锚点重置（见 open_live 同名注释）。
         self.opened_at = Some(started);
         self.first_frame_logged = false;
+        self.first_video_frame_logged = false;
+        self.kernel_open_logged = false;
+        // 记下本次 open 提交前的内核阶段序号：之后只有序号变大才说明
+        // `last_open_stages()` 拿到的是**本次** open 的分段。
+        self.kernel_open_seq = erika::playback::last_open_stages().0;
+        // 开流即请求渲染窗口：open 期间 `render_paused` 会挡住 tick，窗口保证
+        // 放行后（`resume_rendering`）到「Ready/首帧」这段仍会渲染——这正是
+        // 用户说的"播放之前渲染一部分就够了"。
+        self.request_render();
         let kind = if audio_url.is_some() { "DASH" } else { "MP4" };
         // 多源无缝换 host：按所选 CDN（最多 3 个）生成候选 URL，按历史失败分
         // 升序排快→慢（失败少=稳/快），注入 request。当前 host 慢/死时 Erika
@@ -571,6 +923,18 @@ impl Player {
         let mut request = MediaRequest::new(url)
             .with_video_candidates(video_candidates)
             .with_audio_candidates(audio_candidates);
+        // 每源 read-ahead：**唯一决策点**在 `read_ahead_for_qn`。同时把 qn 记进
+        // 进程级槽，供 `video_read_ahead_bytes()` 还原"内核实际生效的窗口"给
+        // 策略的饱和判据用（判据与实际值必须一致，见该函数注释）。
+        // `video_qn = None`（未走 `*_for_qn` 的调用点）→ 沿用
+        // `ERIKA_HTTP_READAHEAD_BYTES` 配置值，行为与旧版一致。
+        if let Some(qn) = video_qn {
+            CURRENT_VIDEO_QN.store(qn, Ordering::Relaxed);
+        }
+        let read_ahead = video_qn.map(read_ahead_for_qn);
+        if let Some(bytes) = read_ahead {
+            request = request.with_http_read_ahead_bytes(bytes);
+        }
         if let Some(audio) = audio_url {
             request = request.with_audio_uri(audio);
         }
@@ -625,9 +989,15 @@ impl Player {
     pub fn play(&mut self) {
         let started = std::time::Instant::now();
         let result = self.runtime.play();
+        // `is_playing()` 未必在本次调用内立刻翻真（内核状态机有自己的提交
+        // 路径），先开一个渲染窗口兜住这段过渡，否则"点了播放不出画面"。
+        self.request_render();
         // 「播放开始时间」锚点：play 提交 + 距 open 提交的总耗时（含 UI
-        // 线程同步 open 阻塞）。真正的出画锚点是 first-frame 事件（首次
-        // render_tick 成功），两行对照可拆出「内核就绪」与「首帧上屏」。
+        // 线程同步 open 阻塞）。**出画锚点是 `first-video-frame` 事件**
+        // （内核判定有解码帧真的上了屏）；`first-frame` 只表示渲染循环恢复，
+        // 那一刻通常还没有任何解码帧，不能当作出画时刻（见 `tick` 里的说明）。
+        // 与 `kernel-open` 一起看，就能把「等内核读流信息」「建解码器」
+        // 「首帧上屏」拆开。
         let since_open = self
             .opened_at
             .map(|t| started.duration_since(t).as_millis())
@@ -642,6 +1012,57 @@ impl Player {
                 started.elapsed().as_secs_f64() * 1000.0
             ),
         );
+        self.log_kernel_open_stages(since_open);
+    }
+
+    /// 把内核本次 open 的**内部分段耗时**打进宿主诊断日志（只打一次/每次 open）。
+    ///
+    /// 数据源是 `erika::playback::last_open_stages`（见 Erika
+    /// `ffmpeg::OpenStageTiming`）。做这件事的理由：宿主侧看 `Opening` 那几秒
+    /// 只能看到「网络在下载、`duration` 还是 0」，无从区分是链路吞吐不够、
+    /// 是 `avformat_find_stream_info` 在读流信息，还是解码器初始化——这一行
+    /// 把内核内部构成写成可读数字，重开一次就能看见钱花在哪一段。
+    fn log_kernel_open_stages(&mut self, since_open: u128) {
+        if self.kernel_open_logged {
+            return;
+        }
+        let (seq, stages) = erika::playback::last_open_stages();
+        if stages.is_empty() || seq <= self.kernel_open_seq {
+            // 槽里还是上一次 open 的读数（或本次 open 尚未走到写槽那一步）：
+            // 等下一次调用。这正是"play 在 Opening 期间排队"时的情形。
+            return;
+        }
+        self.kernel_open_logged = true;
+        let parsed_ms = stages
+            .iter()
+            .filter(|s| s.stage != "decoder_open")
+            .map(|s| s.elapsed_ms)
+            .sum::<f64>();
+        let decoder_ms = stages
+            .iter()
+            .find(|s| s.stage == "decoder_open")
+            .map(|s| s.elapsed_ms)
+            .unwrap_or(0.0);
+        let (video_bytes, audio_bytes) = stages
+            .last()
+            .map(|s| (s.video_bytes, s.audio_bytes))
+            .unwrap_or((0, 0));
+        let detail = stages
+            .iter()
+            .map(|s| format!("{}={:.0}ms", s.stage, s.elapsed_ms))
+            .collect::<Vec<_>>()
+            .join(" ");
+        crate::core::diag::event(
+            crate::core::diag::Source::Client,
+            "kernel-open",
+            format!(
+                "距open提交={since_open}ms 内核 open 解析+建解码器={:.0}ms（其中解码器={:.0}ms）| 读入 video={:.2}MB audio={:.2}MB | {detail}",
+                parsed_ms + decoder_ms,
+                decoder_ms,
+                video_bytes as f64 / 1_048_576.0,
+                audio_bytes as f64 / 1_048_576.0,
+            ),
+        );
     }
 
     /// 预载：提前缓存媒体前 `target` 时长的源数据（**不播放、不渲染、不发声**）。
@@ -653,6 +1074,9 @@ impl Player {
 
     pub fn pause(&mut self) {
         let _ = self.runtime.pause();
+        // 暂停后画面上还有"暂停那一刻的最后一段画面"要落实（内核在暂停前
+        // 可能刚吐出一帧），窗口保证它上屏，之后 tick 才停。
+        self.request_render();
     }
 
     /// 停止播放（退出详情页时调用）
@@ -664,6 +1088,9 @@ impl Player {
             format!("pos={:.2}s", self.position()),
         );
         let _ = self.runtime.stop();
+        // stop 会清空画面（Erika `clear_playback_visual_state(Clear)`）→ 补一帧
+        // 把"清屏"落上屏；`opened` 同时置空，保活随之停止（没开流就没画面要护）。
+        self.request_render();
         self.opened = None;
     }
 
@@ -698,11 +1125,18 @@ impl Player {
             ),
         );
         let _ = self.runtime.seek(Duration::from_secs_f64(secs));
+        // 暂停态 seek 必须靠这个窗口出画：seek 是异步的（demux 定位 → 解码 →
+        // 帧入队 → 上屏），给两倍窗口留够余量；宿主 `poll_tick` 在 seek 未
+        // 落定（显示位置仍锁在目标值）期间还会继续续期。
+        self.request_render_for(IDLE_RENDER_WINDOW_MS * 2);
     }
 
     pub fn set_rate(&mut self, rate: f64) {
         self.rate = rate;
         let _ = self.runtime.set_playback_rate(rate);
+        // 倍速变化会改变弹幕/字幕的推进节奏（暂停态下看不出来，但倍速面板
+        // 常与暂停同时操作），照旧补一个窗口。
+        self.request_render();
     }
 
     /// 当前播放倍速（最近一次 set_rate 的值）。轮询据此做变化检测：
@@ -727,6 +1161,8 @@ impl Player {
     /// 设置弹幕时间线（分P/视频切换时重新设置；Erika 自愈重建后会自动重设）
     pub fn set_danmaku_timeline(&mut self, timeline: erika::danmaku::DanmakuTimeline) {
         self.runtime.set_danmaku_timeline(timeline);
+        // 弹幕内容变化 → 画面变化（暂停态下也要看得见）。
+        self.request_render();
     }
 
     /// 应用弹幕样式（字号/透明度/描边/阴影）。Erika `set_danmaku_config`
@@ -744,11 +1180,30 @@ impl Player {
             config.enabled = cur.enabled;
         }
         self.runtime.set_danmaku_config(config);
+        // 字号/透明度/描边变化都要立刻反映到画面上（暂停时也常改样式）。
+        self.request_render();
     }
 
     /// 弹幕显示开关
     pub fn set_danmaku_enabled(&mut self, enabled: bool) {
         self.runtime.set_danmaku_enabled(enabled);
+        // 开关切换 = 画面上整层弹幕出现/消失，必须重绘一次。
+        self.request_render();
+    }
+
+    /// 把宿主的弹幕开关**对齐**到内核（值已一致时零开销）。
+    ///
+    /// 存在的理由：宿主 `SetDanmakuOn` 走 `try_borrow_mut`（`RefCell` 借用
+    /// 冲突时不能 panic），借用被占用就会丢掉那一次写入——而弹幕开关没有
+    /// "下一次"（用户不会再点第二次）。轮询里用它兜底：读内核当前值，不同
+    /// 才下发 `set_danmaku_enabled`。值一致时只剩一次 `danmaku_config()`
+    /// 读取，不触发任何重建。
+    pub fn sync_danmaku_enabled(&mut self, enabled: bool) {
+        if self.runtime.danmaku_config().map(|c| c.enabled) != Some(enabled) {
+            self.runtime.set_danmaku_enabled(enabled);
+            // 兜底路径同样改画面（值不同才会走到这里）→ 补一次渲染窗口
+            self.request_render();
+        }
     }
 
     /// 发送弹幕成功后立即在界面回显（自发言弹幕，带背景框）。
@@ -769,13 +1224,27 @@ impl Player {
             pts: Duration::from_secs_f64(position_secs.max(0.0)),
             text: text.to_string(),
             mode: DanmakuMode::Scroll,
-            // 0 → 使用设置页弹幕字号（effective_font_size 解析为 config 默认）
+            // 0 = "用设置页里的弹幕字号"这个**哨兵值**。真正的解析发生在 Erika 的
+            // `typography::effective_font_size`（`source <= 0` → 回落到 config 字号），
+            // 所以这里必须原样传 0，不能自己猜一个字号、更不能写死——写死会跟
+            // 用户在设置页调的字号脱钩。
+            //
+            // 注意：这条注释以前写在这里是**假的**。Erika 的
+            // `DanmakuItem::normalized` 曾在入口处 `.max(1.0)`，把 0 变成 1，
+            // 于是 1.0 被当成"相对字号"算出 `配置字号 × (1/25)` = 1 像素，
+            // 自己发的弹幕就只剩一个小方块。哨兵值必须能活着到达
+            // `effective_font_size`，那里才有"跟随配置"的策略。
             font_size: 0.0,
             color: DanmakuColor::rgb_u8(r as u8, g as u8, b as u8),
             opacity: 1.0,
             is_self: true,
+            // 自发弹幕没有发送者元数据（用户屏蔽规则不该拦自己的弹幕）。
+            user_id: String::new(),
+            user_name: String::new(),
+            user_level: 0,
         };
         let Ok(timeline) = DanmakuTimeline::new(vec![item]) else {
+            crate::core::diag::diag("[self-danmaku] 注入失败：DanmakuTimeline::new 拒绝");
             return;
         };
         let id = self.runtime.add_danmaku_track(
@@ -790,6 +1259,25 @@ impl Player {
                 self.runtime.remove_danmaku_track(old);
             }
         }
+        // 发弹幕当下就要看到它（暂停时发也同理）→ 补一次渲染窗口
+        self.request_render();
+        // **可观测性**：这条链有五个可能静默失败的点（timeline 构造被拒 / 轨道没
+        // 建上 / 活动时间线没并进去 / 规划窗口没排到 / 渲染被门控），而旧实现一条
+        // 诊断都不写——"自己发的弹幕没飘过"属于完全查不动的那类问题。
+        // 打点后从 `%TEMP%\bili-rs-diag.log` 的 `[self-danmaku]` 行可直接判定卡在
+        // 哪一步：`轨道清单` 形如 `id:条数:启用`，默认轨与 self 轨都在就说明注入
+        // 与并轨都成功了，问题在规划或渲染侧。
+        let tracks = self.runtime.danmaku_tracks();
+        crate::core::diag::diag(format!(
+            "[self-danmaku] 注入 track={id} pts={:.2}s len={} 文本={:?} | 轨道清单={:?}",
+            position_secs.max(0.0),
+            text.chars().count(),
+            text,
+            tracks
+                .iter()
+                .map(|t| format!("{}:{}:{}", t.id, t.item_count, t.enabled))
+                .collect::<Vec<_>>()
+        ));
     }
 
     /// 添加外部字幕轨（B站字幕 VTT 文本写临时 .vtt 文件后传入路径），自动选中。
@@ -802,12 +1290,15 @@ impl Player {
         self.runtime
             .select_subtitle_track(Some(config.id))
             .map_err(|e| e.to_string())?;
+        // 字幕上屏属画面变化（暂停态切字幕同样要立刻可见）
+        self.request_render();
         Ok(config.id)
     }
 
     /// 关闭字幕（None = 禁用所有字幕轨）
     pub fn disable_subtitle(&mut self) {
         let _ = self.runtime.select_subtitle_track(None);
+        self.request_render();
     }
 
     /// 应用字幕样式（字号全局缩放 + 样式配置，override 全量强制）。换视频/分P
@@ -815,21 +1306,32 @@ impl Player {
     pub fn apply_subtitle_style(&mut self, style: &crate::prefs::subtitle::SubtitleStyle) {
         self.runtime.set_subtitle_scale(style.font_scale);
         self.runtime.set_subtitle_style(style.to_erika());
+        self.request_render();
     }
 
-    /// 渲染循环（UI 渲染帧驱动；暂停期间跳过，超时自动恢复防呆）。
+    /// 渲染循环（UI 渲染帧驱动；未播放时跳过，见下）。
     ///
-    /// 满频渲染：每个 UI 帧都调用 `render_tick`（Erika 内部按媒体时间对齐，
-    /// 重复帧无害——官方 demo 即满频调用）。**不能按视频帧率节流**：
+    /// 播放中**满频渲染**：每个 UI 帧都调用 `render_tick`（Erika 内部按媒体
+    /// 时间对齐，重复帧无害——官方 demo 即满频调用）。**不能按视频帧率节流**：
     /// 节流会把 60fps 视频砍到 30fps 渲染，60Hz 屏幕上每帧停留 2 个 vsync，
     /// 视觉上"一顿一顿"。
     ///
-    /// 返回本次 `render_tick` 耗时，供 FPS 面板诊断 UI 线程负担。
+    /// **未播放（暂停 / 仅预载 / 已结束 / 已停止）时跳过**：`render_tick` 每帧
+    /// 都会 `renderer.render_current_frame` 重绘当前帧并 present，画面完全不变
+    /// 时是纯 GPU/CPU 空转——实测日志（`[perf][CLIENT][1s]`）里"仅预载未播放"
+    /// 的帧率同样是 `ui=117fps tick(n=117 avg=0.08ms)`、`视频=0.0fps`，即每秒
+    /// 117 次什么都不画的渲染。跳过后画面**不会丢**：不 present 就不会动
+    /// swapchain，交换链保持最后一帧（Erika `render_current_frame` 在无当前帧/
+    /// 无表面时直接返回、不触碰表面；也没有任何"停 tick 就清屏"的路径）。
+    ///
+    /// 两种继续渲染的例外（见 [`IDLE_RENDER_WINDOW_MS`] / [`IDLE_KEEPALIVE_MS`]）：
+    /// 1. 状态变化窗口内（`request_render`）；
+    /// 2. 已开流时的 1fps 保活（宿主感知不到的恢复场景兜底）。
+    ///
+    /// 返回本次 `render_tick` 耗时，供 FPS 面板诊断 UI 线程负担；跳过时返回
+    /// `None`（调用方据此不计入 tick 耗时聚合）。
     pub fn tick(&mut self) -> Option<Duration> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now = wall_ms_now();
         if self.render_paused.load(Ordering::Relaxed) {
             // 防呆：暂停超过 1s 自动恢复（timer 异常/丢失时避免永久黑屏/帧池耗尽——
             // 快 CDN 源 1s 内解码器会产满帧池导致解码卡死）
@@ -839,6 +1341,19 @@ impl Player {
                 return None;
             }
         }
+        // ===== 空闲跳过（"不播放就别渲染"）=====
+        // 判据见 `idle_skip_render`（纯函数 + 单测）。
+        if idle_skip_render(
+            self.runtime.is_playing(),
+            now,
+            self.render_until_ms.load(Ordering::Relaxed),
+            self.last_render_ms.load(Ordering::Relaxed),
+            self.opened.is_some(),
+        ) {
+            self.skipped_ticks.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        self.last_render_ms.store(now, Ordering::Relaxed);
         let started = std::time::Instant::now();
         // 传真实 host 时间（对齐官方 demo：`render_tick(start.elapsed().as_secs_f64())`）
         let host_secs = now as f64 / 1000.0;
@@ -847,25 +1362,38 @@ impl Player {
         // Ready 后延迟恢复状态），走到这里说明自愈也失败（如网络 open 失败），
         // 节流提示宿主，避免每帧刷屏。
         let mut render_ok = false;
-        if let Err(error) = self.runtime.render_tick(host_secs) {
-            let last = self.last_render_error_at.load(Ordering::Relaxed);
-            if now.saturating_sub(last) > 5_000 {
-                self.last_render_error_at.store(now, Ordering::Relaxed);
-                eprintln!("[player] 渲染失败（GPU 自愈未成功，请重开播放窗口）：{error}");
+        // 本拍**真的把一个新的解码帧画上屏**的次数（Erika 只在渲染器接受了新上传
+        // 的解码帧时递增；暂停、空窗、只有弹幕/字幕驱动的重绘都不增长）。它是
+        // 「画面真的出来了」的判据——与 `render_tick` 返回 Ok 是两件事。
+        let mut presented_video_frames = 0u64;
+        match self.runtime.render_tick(host_secs) {
+            Ok(stats) => {
+                presented_video_frames = stats.presented_video_frames;
+                self.last_render_error_at.store(0, Ordering::Relaxed);
+                render_ok = true;
             }
-        } else {
-            self.last_render_error_at.store(0, Ordering::Relaxed);
-            render_ok = true;
+            Err(error) => {
+                let last = self.last_render_error_at.load(Ordering::Relaxed);
+                if now.saturating_sub(last) > 5_000 {
+                    self.last_render_error_at.store(now, Ordering::Relaxed);
+                    crate::core::diag::diag(format!(
+                        "[player] 渲染失败（GPU 自愈未成功，请重开播放窗口）：{error}"
+                    ));
+                }
+            }
         }
         let elapsed = started.elapsed();
         // 帧渲染耗时聚合：每帧只做 3 次原子操作（零 IO），由播放窗 FPS
         // timer 每秒 take_ticks() 汇总输出 avg/max——逐帧写日志会在渲染
         // 热路径产生 60fps 文件 IO（见 perf_log 模块注释）。
         crate::core::diag::record_tick_us(elapsed.as_micros() as u64);
-        // 首帧渲染锚点：open 后第一次 render_tick 成功 = 客户端可感知的
-        // 「出画面」。与 open-begin/play 对照即得「点播放到出画面」全链
-        // 耗时构成；换源/重开（open 重置 opened_at/first_frame_logged）
-        // 后同样有独立锚点，可对比换源前后起播速度。
+        // 「渲染循环恢复」锚点：open 后第一次 `render_tick` 成功。
+        //
+        // ⚠️ **它不表示画面已经出来**：`render_tick` 在没有解码帧时同样返回
+        // `Ok`（把当前画面——多半是空的视频层——重新合成一次而已）。实测
+        // 2026-09-15 15:00 那次 open，提交后 417ms 就打出这一行，而内核当时
+        // 仍在 `Opening`、一个解码帧都没有。把它读成"首帧出来了"会把排查
+        // 方向带到渲染侧，真正的出画锚点是下面 `first-video-frame`。
         if render_ok && !self.first_frame_logged && self.opened_at.is_some() {
             self.first_frame_logged = true;
             let since_open = self
@@ -876,28 +1404,68 @@ impl Player {
                 crate::core::diag::Source::Client,
                 "first-frame",
                 format!(
-                    "open后首帧渲染 wall={} 距open提交={since_open}ms 本帧tick={:.2}ms",
+                    "open后渲染循环首帧（此刻通常尚无解码帧，不代表画面已出） wall={} 距open提交={since_open}ms 本帧tick={:.2}ms",
                     crate::core::diag::wall_now(),
                     elapsed.as_secs_f64() * 1000.0
                 ),
             );
+        }
+        // 真正的「出画面」锚点：首个解码帧上屏。这才是用户说"开始播放了"
+        // 那一刻的机器时间——与 open-begin / kernel-open / play 连起来就是
+        // 「点播放到出画」的完整构成。
+        if !self.first_video_frame_logged
+            && presented_video_frames > 0
+            && self.opened_at.is_some()
+        {
+            self.first_video_frame_logged = true;
+            let since_open = self
+                .opened_at
+                .map(|t| started.duration_since(t).as_millis())
+                .unwrap_or(0);
+            crate::core::diag::event(
+                crate::core::diag::Source::Client,
+                "first-video-frame",
+                format!(
+                    "首个解码帧上屏 wall={} 距open提交={since_open}ms 本帧tick={:.2}ms",
+                    crate::core::diag::wall_now(),
+                    elapsed.as_secs_f64() * 1000.0
+                ),
+            );
+            self.log_kernel_open_stages(since_open);
         }
         Some(elapsed)
     }
 
     /// 暂停渲染循环（open 前调用；记录暂停起始时间）
     pub fn pause_rendering(&self) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        self.paused_since.store(now, Ordering::Relaxed);
+        self.paused_since.store(wall_ms_now(), Ordering::Relaxed);
         self.render_paused.store(true, Ordering::Relaxed);
     }
 
     /// 恢复渲染循环
     pub fn resume_rendering(&self) {
         self.render_paused.store(false, Ordering::Relaxed);
+        // 顺带开一个渲染窗口：恢复点常常正处在"未播放但画面刚变"的瞬间
+        //（open 完成 / 换源就绪 / 自愈重建后），不加这一下会被空闲跳过挡在
+        // 门外，直到下一次 play 或 1s 保活才出画面。
+        self.request_render();
+    }
+
+    /// 请求一段渲染窗口（[`IDLE_RENDER_WINDOW_MS`]）：**任何会改变画面的动作
+    /// 都要调**——未播放时否则会被 [`Self::tick`] 的空闲跳过挡住。
+    pub fn request_render(&self) {
+        self.request_render_for(IDLE_RENDER_WINDOW_MS);
+    }
+
+    /// 同 [`Self::request_render`]，自定义窗口长度（seek 这类异步动作需要更长）。
+    pub fn request_render_for(&self, ms: u64) {
+        self.render_until_ms
+            .store(wall_ms_now().saturating_add(ms), Ordering::Relaxed);
+    }
+
+    /// 累计"因空闲被跳过"的渲染 tick 数（诊断用，见字段注释）。
+    pub fn skipped_ticks(&self) -> u64 {
+        self.skipped_ticks.load(Ordering::Relaxed)
     }
 
     /// 解码/渲染统计
@@ -924,5 +1492,135 @@ impl Player {
             video: StreamDiag::from_snapshot(video_snap),
             audio: StreamDiag::from_snapshot(audio_snap),
         }
+    }
+}
+
+/// 回归：自己发的弹幕必须**跟随设置页的弹幕字号**，不能塌成 1 像素。
+///
+/// 这条链上曾经有一个"注释说了、代码没做"的坑，两端都写得很笃定：
+/// bili-rs 传 `font_size: 0.0` 并注释"0 → 使用设置页弹幕字号"；Erika 的
+/// `DanmakuItem::normalized` 却在入口把字号 `.max(1.0)`，**把 0 变成 1**。
+/// 而 1.0 是正数，下游 `effective_font_size` 的判据是 `source > 0.0`，于是
+/// 1.0 被当成"相对字号"而不是"未指定"，算出
+/// `配置字号 × (1.0 / 25.0)` = **1 像素**。
+///
+/// 为什么只有自发弹幕中招：普通弹幕的 `source` 恰好等于基准值 25.0，
+/// `25.0 × (25.0/25.0)` 正好等于配置字号，掩盖了这个公式的毛病。
+///
+/// 断言"与显式给出基准字号的普通弹幕**完全一致**"而不是"约等于"：差一个
+/// 系数就是回归，而近似断言抓不住系数错误。
+#[cfg(test)]
+mod self_danmaku_font_size_tests {
+    use erika::danmaku::{
+        DanmakuLayoutConfig, DanmakuTextRasterizer, DanmakuTimeline, DanmakuViewport,
+        DfmLayoutEngine,
+    };
+    use std::time::Duration;
+
+    /// Erika 内部用来判定"未指定字号"的基准值（`typography::DEFAULT_SOURCE_FONT_SIZE`，
+    /// 目前是 `pub(super)`，所以这里显式复述并断言两者一致）。
+    const REFERENCE_SOURCE_FONT_SIZE: f32 = 25.0;
+
+    fn self_item(font_size: f32) -> erika::danmaku::DanmakuItem {
+        erika::danmaku::DanmakuItem {
+            id: 0,
+            pts: Duration::from_millis(500),
+            text: "自己发的弹幕".to_string(),
+            mode: erika::danmaku::DanmakuMode::Scroll,
+            font_size,
+            color: erika::danmaku::DanmakuColor::WHITE,
+            opacity: 1.0,
+            is_self: true,
+            user_id: String::new(),
+            user_name: String::new(),
+            user_level: 0,
+        }
+    }
+
+    /// 端到端：走 `DanmakuTimeline::new` → `prepare`，也就是注入路径真正经过的
+    /// 全部环节，断言落到布局里的字号就是配置字号。
+    #[test]
+    fn sentinel_font_size_resolves_to_configured_size() {
+        for configured in [18.0f32, 25.0, 30.0, 42.0] {
+            let timeline =
+                DanmakuTimeline::new(vec![self_item(0.0)]).expect("自发弹幕应被接受");
+            let config = DanmakuLayoutConfig {
+                font_size: configured,
+                ..DanmakuLayoutConfig::default()
+            };
+            let mut engine = DfmLayoutEngine::new(timeline, config);
+            let prepared = engine.prepare(DanmakuViewport::new(1920, 1080), 1);
+            let items = prepared.items();
+            assert_eq!(items.len(), 1, "配置字号 {configured} 下自发弹幕应留在布局里");
+            assert!(
+                (items[0].font_size - configured).abs() < 0.01,
+                "配置字号 {configured} 被解析成 {}（期望等于配置值本身，\
+                 曾经被算成 configured × (1/25) 而塌成 1 像素）",
+                items[0].font_size
+            );
+        }
+    }
+
+    /// 关键不变量：哨兵条目与"显式给出基准字号"的普通弹幕**逐位相同**。
+    /// 只断言"约等于配置字号"抓不住 `× (1/25)` 这类系数错误，所以要比两者。
+    #[test]
+    fn sentinel_matches_explicit_reference_size() {
+        let build = |font_size: f32| {
+            let timeline = DanmakuTimeline::new(vec![self_item(font_size)]).unwrap();
+            let config = DanmakuLayoutConfig {
+                font_size: 30.0,
+                ..DanmakuLayoutConfig::default()
+            };
+            let mut engine = DfmLayoutEngine::new(timeline, config);
+            let prepared = engine.prepare(DanmakuViewport::new(1920, 1080), 1);
+            prepared.items()[0].font_size
+        };
+        assert_eq!(
+            build(0.0),
+            build(REFERENCE_SOURCE_FONT_SIZE),
+            "哨兵 0.0 必须与显式基准字号解析出完全相同的字号"
+        );
+    }
+
+    /// 入口不变量：`0.0` 必须在 `DanmakuTimeline::new` 之后**仍是 0.0**。
+    ///
+    /// 单独钉住入口，是为了在回归时一眼分清是"哨兵又被入口吃掉了"（本条红）
+    /// 还是"下游解析策略变了"（本条绿、上一条红）。历史 bug 正是入口
+    /// `.max(1.0)` 造成的，两种失败必须能区分开。
+    #[test]
+    fn sentinel_survives_timeline_construction() {
+        let timeline = DanmakuTimeline::new(vec![self_item(0.0)]).unwrap();
+        assert_eq!(
+            timeline.items()[0].font_size, 0.0,
+            "0.0 是『跟随配置字号』的哨兵值，不能在入口被改成别的数"
+        );
+    }
+
+    /// 非有限/负数输入也必须落到同一个"跟随配置"结果，不能变成 1 像素。
+    #[test]
+    fn invalid_source_font_size_also_follows_configured_size() {
+        let build = |font_size: f32| {
+            let timeline = DanmakuTimeline::new(vec![self_item(font_size)]).unwrap();
+            let config = DanmakuLayoutConfig {
+                font_size: 30.0,
+                ..DanmakuLayoutConfig::default()
+            };
+            let mut engine = DfmLayoutEngine::new(timeline, config);
+            let prepared = engine.prepare(DanmakuViewport::new(1920, 1080), 1);
+            prepared.items()[0].font_size
+        };
+        for bad in [f32::NAN, -5.0, 0.0] {
+            assert!(
+                (build(bad) - 30.0).abs() < 0.01,
+                "非法字号 {bad} 解析成 {}，应回落到配置字号 30",
+                build(bad)
+            );
+        }
+    }
+
+    /// 只是为了确认上面引用的类型确实存在（编译期即可发现签名漂移）。
+    #[test]
+    fn rasterizer_type_is_reachable() {
+        let _ = DanmakuTextRasterizer::default();
     }
 }

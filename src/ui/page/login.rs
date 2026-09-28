@@ -17,40 +17,23 @@ use crate::api;
 use crate::api::auth::{QrLogin, QrPollState};
 use crate::ui::kit;
 
-#[allow(non_snake_case)]
-fn BILI_PINK() -> Color {
-    crate::prefs::theme::accent()
-}
-/// 弹窗文字（深色卡片上 → 浅色）
-const TEXT_PRIMARY: Color = Color {
-    a: 255,
-    r: 0xEF,
-    g: 0xEF,
-    b: 0xF3,
-};
-const TEXT_SECONDARY: Color = Color {
-    a: 255,
-    r: 0xA2,
-    g: 0xA7,
-    b: 0xB0,
-};
-/// 弹窗卡片背景：深色浮层（与主窗口亚克力一致）
-const DIALOG_BG: Color = Color {
-    a: 245,
-    r: 0x1E,
-    g: 0x1F,
-    b: 0x24,
-};
-/// 描边
-const DIALOG_BORDER: Color = Color {
-    a: 0x99,
-    r: 0xFF,
-    g: 0xFF,
-    b: 0xFF,
-};
+// 文字 / 品牌色 / 弹窗面板底色，一律走 `crate::ui::kit` 的调色板真源（跟随系统
+// 明暗的函数）。本文件此前自带一份拷贝：文字是写死的近白，面板是写死的深色，
+// 浅色主题下就成了"深底压深字"，一个字都读不出来。
 /// 短信验证码重发冷却（秒）。服务端本就按手机号限频，前端也压一段：
 /// 按钮只判 Loading 的话，发码成功后仍能连点，等于主动把手机号送进风控。
 const SMS_COOLDOWN_SECS: u32 = 60;
+
+/// 弹窗淡入里"复位 → 抬回"两拍之间的间隔（ms）。
+///
+/// 必须分成两拍：同一次渲染里直接给出终值，元素就是一帧直接出现，没有任何
+/// 属性变化可补间。16ms（≈ 一帧）足够让遮罩与卡片先完成挂载。
+/// 补间时长不在这里：走 `kit::motion(kit::MotionRole::Overlay)`，跟「外观」里的
+/// 动画档位走（标准档 180ms —— 浮层从无到有比页面切换更该被看见）。
+const DIALOG_FADE_DELAY_MS: u64 = 16;
+
+/// 卡片入场的起始下移量（DIP）：从下方 12px 补间到位，配合淡入形成"落下"感。
+const DIALOG_RISE_DIP: f64 = 12.0;
 
 /// 登录弹窗内部状态机
 #[derive(Clone, PartialEq)]
@@ -67,7 +50,13 @@ enum Phase {
     Expired { key: String, png: String },
     /// 登录成功
     Success,
-    /// 失败
+    /// **还没走到"登录"**就失败：二维码本身没生成出来（网络 / 签名 / 写临时文件）。
+    ///
+    /// 与 [`Phase::Error`] 分开是因为提示语完全不同：这里用户一次都没扫码，弹一个
+    /// "登录失败"会让他以为是自己操作错了（密码错了？码扫歪了？），而实际要做的是
+    /// 检查网络再重试。
+    QrFailed(String),
+    /// 登录失败（扫码轮询 / 短信流程里的失败）
     Error(String),
 }
 
@@ -129,6 +118,16 @@ pub struct LoginDialog {
     /// app 侧回调（父层每次渲染都可能换闭包身份，随 input 一起同步）
     on_close: Callback<()>,
     on_logged_in: Callback<()>,
+    /// 弹窗入场进度（0 = 刚打开，1 = 就位）：驱动**遮罩的 `opacity`** 与
+    /// **卡片的 `translation`**，各配合同元素上的 `*_transition` 得到补间
+    /// （见 [`LoginDialog::begin_fade_in`] 与 `view` 里的 mask / card）。
+    ///
+    /// 卡片本身**不参与**（恒定不透明，见 `view` 里 card 的说明）：这一拍即使
+    /// 不来，最坏也只是遮罩不显、卡片停在偏下 12px，弹窗依旧可用。
+    fade: f64,
+    /// 入场第二拍的定时器。`ComponentTimer` 是 `#[must_use]` 且 **drop 即取消
+    /// 投递**，必须存字段捧着；漏了它这一拍就永远不到，弹窗会停在全透明。
+    fade_timer: Option<ComponentTimer>,
 }
 
 /// 弹窗消息（要 spawn_background，因此必须 Send：共享状态一律用 Arc）
@@ -159,6 +158,8 @@ pub enum LoginMsg {
     SmsLogined(Result<(), String>),
     /// 关闭弹窗
     Close,
+    /// 入场第二拍：把 `fade` 抬回 1（见 [`LoginDialog::begin_fade_in`]）
+    FadeIn,
 }
 
 #[derive(Clone, PartialEq)]
@@ -169,8 +170,48 @@ pub struct LoginInput {
 }
 
 impl LoginDialog {
+    /// 弹窗入场的第一拍：把 `fade` 复位到 0，并排一拍定时器到 `LoginMsg::FadeIn`
+    /// 把它抬回 1。
+    ///
+    /// 这是 WinUI 的**隐式过渡**（`UIElement.OpacityTransition` /
+    /// `TranslationTransition`，reactor 只对 `Border` 暴露，见 `windows-rs`
+    /// `native/winui/generated.rs` 的 `BorderOpacityTransition` /
+    /// `BorderTranslationTransition` 分支）：遮罩以 `opacity = 0`、卡片以"下移
+    /// 12px"挂载，下一拍只改这两个属性 —— 组合层自己补间出"背景压暗 + 卡片落位"，
+    /// 时长取当前动画档位（标准档 180ms，见 `kit::motion`），不需要逐帧重渲染。
+    ///
+    /// **卡片刻意不淡入**（它恒定不透明，见 `view` 里 card 的注释）：它是弹窗的
+    /// 全部内容，以 `opacity = 0` 挂载而第二拍万一不来，就变成"点了登录按钮什么都
+    /// 没发生"。这条链路上的两个可失败点（定时器建不出来、消息没送达）现在都只
+    /// 影响外观 —— 遮罩不显 / 卡片偏下 12px —— 不影响可用性。
+    fn begin_fade_in(&mut self, cx: &ComponentContext<Self>) {
+        // 动画档位设成「关闭」：不复位、不排第二拍 —— 弹窗当帧就位（硬切）。
+        // 这里必须挡住，否则弹窗会先以全透明挂载、再等定时器把它抬起来，用户
+        // 关掉动画反而会看到一次"延迟出现"。
+        if kit::motion(kit::MotionRole::Overlay).is_none() {
+            self.fade = 1.0;
+            return;
+        }
+        if let Some(t) = self.fade_timer.take() {
+            t.cancel();
+        }
+        self.fade = 0.0;
+        match cx.set_timeout(Duration::from_millis(DIALOG_FADE_DELAY_MS), LoginMsg::FadeIn) {
+            Ok(t) => self.fade_timer = Some(t),
+            // 定时器创不出来（拿不到 DispatcherQueue）：宁可弹窗直接出现，也不能让
+            // 它停在全透明上——那就是"点了登录按钮什么都没发生"。
+            Err(e) => {
+                crate::core::diag::diag(format!("[login] 入场定时器创建失败，弹窗直接显示: {e}"));
+                self.fade = 1.0;
+            }
+        }
+    }
+
     /// 打开 / 重新打开弹窗：重置状态并生成新二维码
     fn on_open(&mut self, cx: &ComponentContext<Self>) {
+        // 入场动画：必须在状态复位之前启动（`spawn_generate` 之后的任何一条消息
+        // 都会重渲染，越早把 fade 复位到 0，首帧越确定是全透明的那一帧）。
+        self.begin_fade_in(cx);
         self.phase = Phase::Generating;
         self.poll = None;
         // 旧会话的 tick 链（可能正在 sleep）就此作废：递增代次让它在送达时被丢弃，
@@ -269,6 +310,10 @@ impl Component for LoginDialog {
             sms_timer: None,
             on_close: input.on_close.clone(),
             on_logged_in: input.on_logged_in.clone(),
+            // 1.0 = 直接就位。若挂载时弹窗已经是打开态，下面 `on_open` 会
+            // 立刻把它复位到 0 并排上第二拍（`begin_fade_in`）。
+            fade: 1.0,
+            fade_timer: None,
         };
         // 组件挂载时弹窗就已经是打开态：补一次「打开」流程
         if input.open {
@@ -307,7 +352,7 @@ impl Component for LoginDialog {
             }
             LoginMsg::QrGenerated(Err(e)) => {
                 self.poll = None;
-                self.phase = Phase::Error(e);
+                self.phase = Phase::QrFailed(e);
             }
             // 轮询 tick：有轮询任务且弹窗还开着才继续，否则链到此终止
             LoginMsg::Tick(generation) => {
@@ -427,6 +472,17 @@ impl Component for LoginDialog {
             LoginMsg::Close => {
                 self.on_close.call(());
             }
+            // 入场第二拍：`fade` 0 → 1。遮罩与卡片上已挂着各自的过渡，这一拍只改
+            // 值就够（不会重放动画：这条消息只在 `begin_fade_in` 后到达一次）。
+            // 万一这条消息没送达：遮罩不显、卡片停在偏下 12px —— 弹窗依旧可用
+            // （卡片刻意不参与淡入，见 `view` 里 card 的注释）。
+            LoginMsg::FadeIn => {
+                self.fade = 1.0;
+                // one-shot 定时器 fire 时已 `Stop()` 并取走消息（reactor
+                // `ComponentTimer::start` 的 Tick 回调），drop 不会撤掉正在处理的
+                // 这条消息；留着则每次开关弹窗捧一个已失效的 timer。
+                self.fade_timer = None;
+            }
         }
     }
 
@@ -458,7 +514,9 @@ impl Component for LoginDialog {
             !matches!(self.sms_send, SmsState::Loading) && self.sms_cooldown == 0;
         let sms_login_btn = match &self.sms_login {
             SmsState::Loading => "登录中…".to_string(),
-            SmsState::Success => "✓ 登录成功".to_string(),
+            // 不带 "✓"：按钮文案里塞一个文本符号冒充图标，字体缺字时会变成方框。
+            // 成功态本来也只在极短一瞬存在（下面立刻 `on_close`），文案说清楚即可。
+            SmsState::Success => "登录成功".to_string(),
             _ => "登录".to_string(),
         };
         // 发送/登录错误（优先显示登录错误）
@@ -473,10 +531,16 @@ impl Component for LoginDialog {
             .spacing(10.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .children((
-                kit::text_block("中国大陆手机号（短信登录可能触发人机验证，届时请用扫码）")
-                    .font_size(11.0)
-                    .foreground(TEXT_SECONDARY)
-                    .text_wrapping(TextWrapping::Wrap),
+                // 先把"这个输入框要填什么"讲清楚，再讲这条通道的已知限制。
+                // 原先是"中国大陆手机号（短信登录可能触发人机验证，届时请用扫码）"
+                // ——一句话里既说输入格式又说故障处理，读起来像"这个框可能用不了"，
+                // 而真正的处理动作（改用扫码）在失败之前没有任何可操作的入口。
+                kit::text_block(
+                    "仅支持中国大陆手机号（+86）。B 站可能要求人机验证，被拦下时请改用扫码登录。",
+                )
+                .font_size(11.0)
+                .foreground(kit::text_secondary())
+                .text_wrapping(TextWrapping::Wrap),
                 TextBox::new()
                     .text(sms_phone_val)
                     .placeholder_text("手机号")
@@ -510,14 +574,18 @@ impl Component for LoginDialog {
                 match sms_err {
                     Some(e) => kit::text_block(e)
                         .font_size(12.0)
-                        .foreground(BILI_PINK())
+                        .foreground(kit::accent())
                         .text_wrapping(TextWrapping::Wrap)
                         .into(),
                     None => {
                         if matches!(self.sms_send, SmsState::Success) {
-                            kit::text_block("验证码已发送，5 分钟内有效")
+                            // 只说能确认的事：码发出去了、去哪儿看、多久能重发
+                            // （重发倒计时在按钮上）。原先写"5 分钟内有效"是编的
+                            // ——有效期由 B 站短信模板决定，客户端拿不到，写错会
+                            // 让用户在还剩几分钟时以为已经过期。
+                            kit::text_block("验证码已发送，请查看手机短信")
                                 .font_size(12.0)
-                                .foreground(TEXT_SECONDARY)
+                                .foreground(kit::text_secondary())
                                 .into()
                         } else {
                             View::empty()
@@ -542,7 +610,7 @@ impl Component for LoginDialog {
                             .is_indeterminate(true)
                             .width(48.0)
                             .height(48.0),
-                        kit::text_block("正在生成二维码…").foreground(TEXT_SECONDARY),
+                        kit::text_block("正在生成二维码…").foreground(kit::text_secondary()),
                     )),
                 Phase::Show { png, .. } => qr_body(png, "请使用哔哩哔哩客户端扫码登录", false),
                 Phase::Scanned { png, .. } => qr_body(png, "扫码成功，请在手机上确认登录", true),
@@ -554,7 +622,7 @@ impl Component for LoginDialog {
                         kit::text_block("二维码已过期")
                             .font_size(15.0)
                             .font_weight(FontWeight::BOLD)
-                            .foreground(TEXT_PRIMARY),
+                            .foreground(kit::text_primary()),
                         Button::new()
                             .on_click(cx.message(LoginMsg::Regenerate))
                             .content("刷新二维码"),
@@ -563,11 +631,30 @@ impl Component for LoginDialog {
                     .spacing(8.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .children((
-                        kit::text_block("✓").font_size(40.0).foreground(BILI_PINK()),
+                        // 对勾走图标字体的字形，而不是正文里的 "✓"：正文字体缺这个
+                        // 码位时显示的是方框，且字重/基线会随正文字体漂（见 icon_glyph）。
+                        icon_glyph(ICON_ACCEPT, 40.0, kit::accent()),
                         kit::text_block("登录成功")
                             .font_size(16.0)
                             .font_weight(FontWeight::BOLD)
-                            .foreground(TEXT_PRIMARY),
+                            .foreground(kit::text_primary()),
+                    )),
+                // 二维码没生成出来：标题说"二维码"，不要写成"登录失败"（见 Phase 说明）
+                Phase::QrFailed(e) => StackPanel::new()
+                    .spacing(12.0)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .children((
+                        kit::text_block("二维码加载失败")
+                            .font_size(16.0)
+                            .font_weight(FontWeight::BOLD)
+                            .foreground(kit::text_primary()),
+                        kit::text_block(e.clone())
+                            .font_size(12.0)
+                            .foreground(kit::text_secondary())
+                            .text_wrapping(TextWrapping::Wrap),
+                        Button::new()
+                            .on_click(cx.message(LoginMsg::Regenerate))
+                            .content("重试"),
                     )),
                 Phase::Error(e) => StackPanel::new()
                     .spacing(12.0)
@@ -576,10 +663,10 @@ impl Component for LoginDialog {
                         kit::text_block("登录失败")
                             .font_size(16.0)
                             .font_weight(FontWeight::BOLD)
-                            .foreground(TEXT_PRIMARY),
+                            .foreground(kit::text_primary()),
                         kit::text_block(e.clone())
                             .font_size(12.0)
-                            .foreground(TEXT_SECONDARY)
+                            .foreground(kit::text_secondary())
                             .text_wrapping(TextWrapping::Wrap),
                         Button::new()
                             .on_click(cx.message(LoginMsg::Regenerate))
@@ -589,6 +676,16 @@ impl Component for LoginDialog {
         };
 
         // 遮罩 + 居中卡片（grid 叠放，最后者最上层）
+        //
+        // 入场过渡（`LoginDialog::begin_fade_in` 的两拍驱动 `self.fade`）：
+        // 遮罩从全透明补到本色、卡片从下方 12px 补到居中。两者都必须
+        // 是 **Border** —— reactor 只对 `Border` 暴露 `UIElement` 的
+        // `OpacityTransition` / `TranslationTransition`（`windows-rs`
+        // `native/winui/generated.rs` 的 `Border*Transition` 分支），换成
+        // StackPanel / Grid 就只能硬切。
+        // 关掉再打开是一次全新挂载（关闭态 `view` 直接返回空视图），所以这两个
+        // 属性在每次打开的首帧都是 `fade = 0` 的起始值 → 动画每次都会重放。
+        // **卡片不淡入**（恒定不透明，理由见下方 card 的注释）。
         let mask: View = Border::new()
             .background(Color {
                 a: 140,
@@ -596,17 +693,33 @@ impl Component for LoginDialog {
                 g: 0,
                 b: 0,
             })
+            .opacity(self.fade)
+            .opacity_transition(kit::motion(kit::MotionRole::Overlay))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
             .content(View::empty());
         let card: View = Border::new()
-            .background(DIALOG_BG)
-            .border_brush(DIALOG_BORDER)
+            .background(kit::panel_bg())
+            .border_brush(kit::card_border())
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(14.0)
             .width(340.0)
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
+            // ⚠️ 卡片**不参与淡入**：不声明 `opacity`（默认即 1）、也不挂
+            // `opacity_transition`。卡片是弹窗的全部内容，一旦它以 `opacity = 0`
+            // 挂载、而入场第二拍（`LoginMsg::FadeIn`，由 `begin_fade_in` 排的
+            // 16ms 定时器投递）因为任何原因没送达，用户看到的就是"点了登录按钮
+            // 什么都没发生"——功能不可用。淡入的视觉收益抵不上这个降级风险。
+            //
+            // 入场只保留下方 12px 的落位：这条路径最坏也只是"卡片停在偏下 12px"，
+            // 依然完整可见、可点（降级为外观问题，不是功能问题）。
+            // 位移用 `translation`（组合层属性，不参与布局、不引发重排）：
+            // `fade` 到 1 时归零。刻意不用 `scale` —— Border 的 `scale` 由 native
+            // 侧按 `ActualWidth/Height` 反算中心点，而挂载首帧元素还没测量、
+            // 尺寸是 0，缩放会从左上角展开而不是从中心展开。
+            .translation(translation_y((1.0 - self.fade) * DIALOG_RISE_DIP))
+            .translation_transition(kit::motion(kit::MotionRole::Overlay))
             .padding(24.0)
             .content(StackPanel::new().spacing(18.0).children((
                 StackPanel::new()
@@ -617,10 +730,10 @@ impl Component for LoginDialog {
                         kit::text_block(if self.sms_tab { "短信登录" } else { "扫码登录" })
                             .font_size(18.0)
                             .font_weight(FontWeight::BOLD)
-                            .foreground(TEXT_PRIMARY),
+                            .foreground(kit::text_primary()),
                         Button::new()
                             .on_click(cx.message(LoginMsg::Close))
-                            .content(kit::text_block("✕").foreground(TEXT_SECONDARY)),
+                            .content(icon_glyph(ICON_CANCEL, 14.0, kit::text_secondary())),
                     )),
                 // 登录方式切换：扫码 / 短信
                 StackPanel::new()
@@ -641,7 +754,7 @@ impl Component for LoginDialog {
                     )),
                 body,
                 kit::caption("登录后可观看 1080P 高清视频")
-                    .foreground(TEXT_SECONDARY)
+                    .foreground(kit::text_secondary())
                     .font_size(11.0),
             )));
         Grid::new().children((mask, card))
@@ -653,13 +766,16 @@ pub fn login_dialog(input: LoginInput) -> View {
     View::component::<LoginDialog>(input)
 }
 
-/// 登录方式切换按钮（选中态用 Accent 样式，即旧 `button(..).accent()`）
+/// 登录方式切换（扫码 / 短信）。
+///
+/// 形制统一走 `kit::chip`：原先这里用 `ButtonStyle::Accent` 单独写了一份"选中态
+/// 才 accent"的逻辑，与材质档/分类 tab 那两套各写各的；收敛后全站选中态只有一个
+/// 来源。`Callback` 不是 `Fn`，包一层闭包转过去（`call` 的返回值是"消息是否送达"，
+/// 这里没有可补救的后续动作，丢掉即可）。
 fn tab_button(label: &str, selected: bool, on_click: Callback<()>) -> View {
-    let mut b = Button::new().on_click(on_click);
-    if selected {
-        b = b.style(ButtonStyle::Accent);
-    }
-    b.content(label)
+    kit::chip(label, selected, move || {
+        let _ = on_click.call(());
+    })
 }
 
 /// 二维码图片（本地 PNG 路径）；加载失败降级为空视图，不让整个弹窗跟着崩
@@ -693,6 +809,29 @@ fn qr_body(png: &str, hint: &str, confirm: bool) -> View {
                 .content(qr_image(png, 200.0, 1.0, Stretch::Uniform)),
             kit::text_block(hint)
                 .font_size(13.0)
-                .foreground(if confirm { BILI_PINK() } else { TEXT_SECONDARY }),
+                .foreground(if confirm { kit::accent() } else { kit::text_secondary() }),
         ))
+}
+
+// ===================== 图标字形 =====================
+
+/// WinUI `Symbol` 的码位（与 `Symbol::Accept` / `Symbol::Cancel` 一致；图标字体里
+/// 这些码位在 Segoe MDL2 Assets（Win10）与 Segoe Fluent Icons（Win11）中相同）。
+const ICON_ACCEPT: &str = "\u{E73E}";
+const ICON_CANCEL: &str = "\u{E711}";
+
+/// 渲染图标字体里的一个字形。
+///
+/// **为什么不用 `SymbolIcon`**：reactor 的 `SymbolIcon` 只暴露 `Symbol` 与布局属性
+/// ——没有 `font_size`、也没有 `foreground`，字号只能靠"从祖先控件继承"，颜色只能
+/// 靠"祖先控件的 Foreground"。而这里两样都要明确指定（40px 的 accent 色对勾）。
+/// `TextBlock` + 图标字体是 `FontIcon` 内部做的同一件事，且两样都能设。
+///
+/// 字体名给一条回落链：Win11 是 Segoe Fluent Icons，Win10 是 Segoe MDL2 Assets。
+/// 只写前者的话，Win10 上整个字形会掉回正文字体、渲染成一个方框。
+fn icon_glyph(glyph: &str, size: f64, color: Color) -> TextBlock {
+    kit::text_block(glyph)
+        .font_family("Segoe Fluent Icons, Segoe MDL2 Assets")
+        .font_size(size)
+        .foreground(color)
 }

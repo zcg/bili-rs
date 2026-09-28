@@ -1,8 +1,10 @@
 //! 应用外壳 + 页面路由
 //!
 //! 主窗口只承载首页/我的/设置。视频详情与播放器在独立播放窗口
-//! （player_window.rs，专用 UI 线程）——播放渲染不再拖累主窗口。
+//! （`src/window/player.rs::PlayerWindow`，独立窗口线程）——播放渲染不再拖累主窗口。
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,6 +39,14 @@ const FEED_PREFETCH_MARGIN: f64 = 600.0;
 /// 直播分区列表的触底预取边距（DIP），语义同 `FEED_PREFETCH_MARGIN`。
 const LIVE_PREFETCH_MARGIN: f64 = 600.0;
 
+/// 直播列表保留上限（**只增不减会让内存随翻页线性增长**：每页 20 条卡片 +
+/// 封面缓存回调 + `live_handlers` 里的 3 个闭包都常驻）。
+///
+/// 到顶后**停止追加**（不从头丢弃）：从头部丢会让内容高度抖动、反复触发触底
+/// 判据（与 `SEARCH_MAX_ITEMS` 的处置同语义——"到顶就不再要"而不是"滑窗"）。
+/// 400 条 ≈ 20 页分区流，远超用户实际浏览深度；要看新内容回顶部下拉刷新。
+const LIVE_ROOM_CAP: usize = 400;
+
 /// 搜索结果列表保留上限：到顶就停止追加（**不从头部丢弃** —— 丢弃会让列表顶部
 /// 内容凭空消失、内容高度抖动，进而把触底判据反复打真、`search_page` 失控冲到
 /// 末页）。语义与首页 `FEED_PAGE_CAP` 的"到顶不再请求"一致。
@@ -60,7 +70,21 @@ const ME_HISTORY_CAP: usize = 3000;
 /// 调用里发起，因此根组件用一条 `set_timeout` 自唤醒链做轮询。窗口打开延迟
 /// 上限 = 本值；封面缓存完成信号的最坏可见延迟同值。链上每拍只做两次
 /// 原子读 + 一次（通常为空的）队列 drain。
-const TICK_PERIOD_MS: u64 = 120;
+/// 封面在途时的轮询间隔（ms）。
+///
+/// **空闲态不再自唤醒**：旧的 120ms 自唤醒链（8.3 次/s）在 99.99% 的拍里什么都
+/// 不做——`window_bus` 队列空、`COVER_READY` 为 false——但每条消息都会让根组件
+/// 重跑整个 `view()`（reactor 里没有"状态没变就不渲染"的路径）。现在改成
+/// **事件驱动**：
+/// - 开窗请求：`window_bus::request()` 入队成功后直接 `send(RootMsg::Tick)`
+///   （调用点都在 UI 线程，见 `window_bus::set_waker`）；
+/// - 封面完成信号：完成位由后台线程置（`on_done` 只能做 Send 安全的事），UI 侧
+///   没有跨线程唤醒原语 → 改为**按需轮询**：只要还有在途下载
+///   （`image_cache::in_flight_count() > 0`）就每本值拍一次，下载完就停链。
+///
+/// 效果：空闲态自唤醒重渲染 8.3 次/s → **0 次/s**；有封面在加载时 4 次/s，且只
+/// 持续到本批下载结束。
+const COVER_POLL_MS: u64 = 250;
 
 /// resize 去抖窗口（ms）：旧 `DispatcherTimer::new_one_shot(250ms)` 的等价物。
 /// 拖拽/最大化还原时 SizeChanged 每帧触发 → 每帧重算 content_w → cols/col_w/
@@ -142,25 +166,124 @@ impl Drop for RenderPerfGuard {
     }
 }
 
+/// 主窗口客户区尺寸的持久化文件（`%LOCALAPPDATA%\bili-rs\window.json`）。
+///
+/// 为什么单开一个文件而不是塞进 `prefs/*`：窗口几何是**窗口层（宿主）状态**，
+/// 不属于「外观 / 播放 / 弹幕 / 空降」任何一类用户偏好。`storage::init()` 的
+/// 旧目录迁移按扩展名扫描，新增文件自动跟着老用户一起迁，不必改清单。
+fn window_state_path() -> std::path::PathBuf {
+    crate::core::storage::data_dir().join("window.json")
+}
+
+/// 上次会话的主窗口客户区尺寸（DIP）。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WindowState {
+    width: f64,
+    height: f64,
+}
+
+/// 读上次窗口尺寸。文件缺失 / 解析失败 / 数值非法（非有限、非正）都返回
+/// `None`（调用方退回默认尺寸）——宁可给默认值，也不把 NaN/负值喂给
+/// `WindowVisuals::client_size`（那里会 panic）。
+fn load_window_state() -> Option<(f64, f64)> {
+    let text = std::fs::read_to_string(window_state_path()).ok()?;
+    let state: WindowState = serde_json::from_str(&text).ok()?;
+    if state.width.is_finite() && state.height.is_finite() && state.width > 0.0 && state.height > 0.0
+    {
+        Some((state.width, state.height))
+    } else {
+        None
+    }
+}
+
+/// 写上次窗口尺寸（resize 去抖后调用一次，见 `Root::commit_content_w`）。
+fn save_window_state(width: f64, height: f64) {
+    match serde_json::to_string(&WindowState { width, height }) {
+        Ok(text) => {
+            if let Err(e) = std::fs::write(window_state_path(), text) {
+                crate::core::diag::diag(format!("[window] 窗口尺寸落盘失败: {e}"));
+            }
+        }
+        Err(e) => crate::core::diag::diag(format!("[window] 窗口尺寸序列化失败: {e}")),
+    }
+}
+
 /// 主窗口视觉声明：背景材质（持久化恢复）+ 初始客户区尺寸 + 窗口图标。
 ///
 /// 旧启动参数 `App::new().title("Bili-rs").icon(extract_window_icon())
 /// .inner_size_ratio(0.7, 0.7).backdrop(Backdrop::X)` 在新版被拆成"每次发布的
 /// 窗口声明"（`cx.window_visuals(..)`），由本函数提供。
 ///
-/// - 背景材质：`crate::prefs::theme::saved_window_backdrop()`（与播放/直播/UP 窗口同一
-///   来源；设置页改完写盘，下一次发布即生效）。
-/// - 初始尺寸：`WindowVisuals` 只接受绝对 `client_size`。
-///   TODO(恢复): 旧 `inner_size_ratio(0.7, 0.7)` 是"显示器工作区 70%"的等比
-///   尺寸，新版没有 ratio 参数 → 先给固定初值；要恢复等比，可按
-///   `SystemParametersInfoW(SPI_GETWORKAREA)` 取工作区后乘 0.7 再 `client_size`。
+/// - 背景材质：`crate::prefs::appearance::get().apply(..)`（`prefs/appearance.rs`
+///   是窗口外观的唯一真源；设置页改完写盘，下一次发布即生效）。历史上这里写的是
+///   `crate::prefs::theme::saved_window_backdrop()`——那个函数已随材质重构删除，
+///   材质不再放在 prefs/theme.rs。
+/// - 初始尺寸：**上次关闭时的客户区尺寸**（`window.json`，`Root::commit_content_w`
+///   防抖落盘）。`WindowVisuals::client_size` 只在声明值**变化**时才下发
+///   `ResizeClient`（reactor `native/winui/mod.rs` 的 `changes.client_size`），
+///   所以每帧声明同一个值不会把用户手动缩放的结果拨回去。
+///   TODO(恢复): 旧 `inner_size_ratio(0.7, 0.7)`（工作区 70%）没有对应参数，
+///   首启仍用固定默认值。**位置方面已经补齐**：reactor 现有
+///   `WindowVisuals::centered()` / `client_position(x, y)` 与
+///   `primary_work_area_dip()` / `window_placement_dip(&handle)` 四个入口
+///   （旧注释写的"WindowVisuals 没有 position API"已经过时，本轮据此改写）。
+///   要"记住上次位置"就在关窗时存 `window_placement_dip(&h)`、启动时
+///   `.client_position(x, y)`；当前这一版只做了**居中 + 夹进工作区**。
 /// - 图标：`WindowVisuals::icon` 只收编译期 `&'static str`，而旧
 ///   `extract_window_icon()` 是运行时把内嵌 .ico 解到 %TEMP% 的动态路径。
 ///   TODO(恢复): 需要主窗口图标时，把解包路径缓存进 `OnceLock<&'static str>`
 ///   （`Box::leak`）后传给 `.icon(..)`；任务栏当前用 exe 资源图标
 ///   （build.rs 已把 resources/bilibili.ico 嵌进 exe）。
-fn visuals_from_saved() -> WindowVisuals {
-    crate::prefs::appearance::get().apply(WindowVisuals::new().client_size(1280.0, 800.0))
+/// 主显示器工作区尺寸（DIP），**会话内缓存一次**。
+///
+/// `visuals_from_saved` 在 `Root::view` 里**每帧**被调用，而
+/// `primary_work_area_dip()` 内部是 Win32 调用（`GetMonitorInfoW`）——每帧一次
+/// 虽不致命，但完全没必要：主显示器的工作区在会话内不会变（改分辨率/任务栏
+/// 位置后重启应用即可）。取不到时回落 1280×800。
+fn cached_primary_work_area_dip() -> (f64, f64) {
+    static CACHE: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| primary_work_area_dip().unwrap_or((1280.0, 800.0)))
+}
+
+fn visuals_from_saved(client_size: (f64, f64)) -> WindowVisuals {
+    // —— 启动时把窗口夹进屏幕并居中 ——
+    //
+    // 这两个都是用户 2026-09-14 明确提过的问题：
+    //   · "启动的时候弄成个最大化/最大的窗口，然后以一个相对偏的角度呈现，
+    //     导致窗口的右边和下边都在屏幕的外边、看不见" → 尺寸超屏 + 位置偏；
+    //   · "窗口的正中间要和屏幕的正中间重合" → 居中。
+    //
+    // `centered()` 是 reactor 的声明式位置语义：内部按**窗口所在显示器**的工作区
+    //（`GetMonitorInfoW.rcWork`，已排除任务栏）与窗口**外框**真实尺寸算坐标，
+    // 而且只在本值发生变化时才下发 —— 所以每帧声明同一个值不会跟用户拖动较劲
+    //（真机 fixture `Window_CenteredAndStickyPlacement` 实测：手动挪窗后重新
+    //  发布同一份声明，窗口纹丝不动）。
+    //
+    // 尺寸上限要留出边框与标题栏：`client_size` 是**客户区**，而工作区按**外框**
+    // 度量，客户区顶格会让外框上下溢出。留 16 / 80 DIP 余量。
+    let (work_w, work_h) = cached_primary_work_area_dip();
+    let max_w = (work_w - 16.0).max(640.0);
+    let max_h = (work_h - 80.0).max(480.0);
+    crate::prefs::appearance::get().apply(
+        WindowVisuals::new()
+            .client_size(client_size.0.min(max_w), client_size.1.min(max_h))
+            .centered(),
+    )
+}
+
+/// 虚拟化窗口用的视口高：优先用 ScrollViewer 实测的可见视口高，首帧（还没
+/// 收到第一条滚动观察）回退窗口客户区高。
+///
+/// **为什么不能一直用 `inner_h`**（旧写法）：客户区高含标题栏/导航栏/内边距，
+/// 恒大于 ScrollViewer 视口 → 虚拟化的缓冲窗口被系统性放大（滚动时多挂 1~2 行
+/// 卡）；且导航栏展开/收起改变了真实视口高时，页面手里的值不会跟着变。
+/// `240.0` 是下限兜底：极端尺寸下别把视口算成 0（虚拟窗口只剩一条线）。
+fn virtual_viewport_h(observed: f64, inner_h: f64) -> f64 {
+    if observed > 1.0 {
+        observed
+    } else {
+        inner_h.max(240.0)
+    }
 }
 
 /// 搜索请求序号（丢弃过期响应的竞态防护，见 `spawn_search`）。
@@ -184,6 +307,29 @@ pub(crate) enum Route {
     About,
 }
 
+/// 路由 → 导航项 tag。**页面身份的唯一真源**：导航栏选中态、内容区 keyed
+/// fragment 的 key、换页淡入的"是否真的换了页"判定，三处必须用同一支 tag
+/// ——各写一份 `match` 的话，加了新路由就总有一处漏，表现是"点了导航项
+/// 内容变了但选中态没变"这类错位。
+fn route_tag(route: &Route) -> &'static str {
+    match route {
+        Route::Home => "home",
+        Route::Search(_) => "search",
+        Route::Live => "live",
+        Route::Me => "me",
+        Route::Settings => "settings",
+        Route::About => "about",
+    }
+}
+
+/// 换页淡入：复位到第二拍之间的延迟（ms）。
+///
+/// 取值只要"能被下一次 DispatcherQueue 回合处理掉"即可——这一拍不承担动画
+/// 时长，补间时长由 `kit::motion(MotionRole::Page)`（标准档 150ms）决定。
+/// 给 16ms（≈ 一帧）是为了让新页元素先完成一次挂载/布局，再改透明度才是
+/// 一次"属性变化"。
+const PAGE_FADE_DELAY_MS: u64 = 16;
+
 /// 根组件消息。
 ///
 /// 新版 reactor 没有 `SetState` / `MutationState`：事件回调只能排队消息，
@@ -203,10 +349,20 @@ pub enum RootMsg {
     /// `crate::prefs::appearance::get()` 并发布新的 `window_visuals`。
     AppearanceChanged,
     SetRoute(Route),
+    /// 换页淡入的第二拍：把 `Root::page_fade` 从 0 抬到 1，触发内容区
+    /// `opacity_transition` 的隐式补间（见 `Root::begin_page_fade`）。
+    PageFadeIn,
     /// 导航栏 Pane 展开状态（`NavigationView::on_is_pane_open_changed` 回写）
     SetPaneOpen(bool),
     SetFeedPullVisible(bool),
     SetFeedScroll(f64),
+    /// 首页**鼠标/触摸下拉手势**的当前拖动距离（DIP，只会 ≥0；0 = 没在下拉）。
+    ///
+    /// 这是 `home.rs` 里那套指针手势（按下 → 拖动 → 松手判定）的状态：拖动期间
+    /// 每帧写回，列表内容靠 `translation` 跟着下移、指示器位置由它推出来；
+    /// 松手越过 `home::FEED_PULL_TRIGGER_PX` 时钉在这个阈值上（指示器停靠、转圈），
+    /// 没越过就归零弹回。刷新完成（`FeedDone`）也归零收回。
+    SetFeedPullDistance(f64),
     /// 首页 ScrollViewer 的滚动观察结果（`observe_scroll_offsets`）：滚动偏移 +
     /// 内容总高 + 视口高。同时驱动虚拟窗口 offset 与触底分页判定。
     FeedScroll(ScrollOffsets),
@@ -333,6 +489,29 @@ pub struct Root {
     content_w_committed: Option<f64>,
     feed_pull_visible: bool,
     feed_scroll: f64,
+    /// 首页下拉手势的当前拖动距离（DIP，0 = 没在下拉）。
+    ///
+    /// 由 `ui/page/home.rs` 的指针按下/移动回调写入，松手时判定是否越过阈值
+    /// （见 `home::FEED_PULL_TRIGGER_PX`）。之所以必须放在这里而不是页面内部的
+    /// `Rc<Cell>`：拖动期间每一帧都要让内容跟着下移，而"改一个 Rc"不会让组件
+    /// 重跑 `view()`——reactor 里只有消息才会。
+    feed_pull_distance: f64,
+    /// 首页下拉手势的起点（窗口坐标 y，DIP；`None` = 没在下拉）。
+    ///
+    /// 必须由本结构持有，不能让 `home_ui` 内部新建：拖动期间每写回一次距离就会
+    /// 重渲染一次，而重渲染会重建所有指针事件闭包——起点若跟着重建，第二个移动
+    /// 事件读到的就是空的，手势在第一帧之后自己断掉（松手判不出距离，刷新不触发）。
+    /// 与 `home_hover` 同理：跨渲染存活的手势状态归 app 侧。
+    pull_start: Rc<Cell<Option<f64>>>,
+    /// 首页 ScrollViewer 的**真实可见视口高**（`ScrollOffsets::viewport_height`，
+    /// 每拍随 `RootMsg::FeedScroll` 送来）。
+    ///
+    /// 虚拟化必须用它，不能拿窗口客户区高 `inner_h` 顶替：客户区高含标题栏 /
+    /// 导航栏 / 内边距，恒大于 ScrollViewer 的视口高 → 缓冲窗口被系统性放大
+    /// （滚动时多挂 1~2 行卡），而且导航栏展开/收起改变了真实视口高时，页面
+    /// 手里的值不会变。0 = 首帧还没收到观察结果，调用处回退 `inner_h`
+    /// （见 `virtual_viewport_h`）。
+    feed_viewport_h: f64,
     /// 首页 ScrollViewer 的引用（跨渲染稳定，`ElementRef` 由 reactor 在控件挂载时
     /// 发布绑定）：`Root::view` 的 `use_effect` 用它注册 `observe_scroll_offsets`，
     /// 滚动偏移 / 内容高 / 视口高经 `RootMsg::FeedScroll` 回到 `update` 驱动虚拟
@@ -343,6 +522,16 @@ pub struct Root {
     search_page: u32,
     /// 搜索结果列表 ScrollViewer 的引用（注册滚动观察 → 触底自动翻页）
     search_viewer: ElementRef<ScrollViewer>,
+    /// 搜索结果区最近一次滚动观察报来的**内容高 / 视口高**（DIP）。
+    ///
+    /// 触底判据本身在 `RootMsg::SearchScroll` 里即时算，不存这两格；这里存下来是
+    /// 为了另一条通道：`search-autofill` effect 要判断"当前内容是否**还没填满一屏**"。
+    /// 没填满就没有滚动范围（`extent <= viewport`）→ 不会产生任何滚动事件 → 触底
+    /// 通道永远不会自己再触发，结果列表会停在首屏那一页上（用户看到的就是
+    /// "搜索出来只有一屏，往下没东西也没得滚"）。视口/内容高变化本身就是 effect
+    /// 的 dep，所以存下来即可，不需要额外通知。
+    search_extent_h: f64,
+    search_viewport_h: f64,
     search_kind: SearchKind,
     search_history_collapsed: bool,
     search_history_bump: u32,
@@ -351,6 +540,8 @@ pub struct Root {
     live_hover: Option<u64>,
     live_cur: i32,
     live_scroll: f64,
+    /// 直播列表 ScrollViewer 的真实可见视口高（语义同 [`Root::feed_viewport_h`]）。
+    live_viewport_h: f64,
     /// 直播列表 ScrollViewer 的引用（同 `home_viewer`：注册滚动观察用）
     live_viewer: ElementRef<ScrollViewer>,
     home_hover: Option<String>,
@@ -377,9 +568,6 @@ pub struct Root {
     feed_refresh: Arc<Mutex<bool>>,
     feed_break_time: Arc<Mutex<Option<String>>>,
     feed_init: Arc<Mutex<bool>>,
-    /// 下拉刷新进行中槽位：`RefreshContainer` 手势触发时存事件自带的 deferral，
-    /// 后台拉取完成后在 `FeedDone` 里 `complete()` 收回系统"刷新中"指示器。
-    feed_pull: Arc<Mutex<Option<RefreshDeferral>>>,
     search_items: Arc<Mutex<Vec<CategorySearchItem>>>,
     search_total: Arc<Mutex<u64>>,
     search_error: Arc<Mutex<Option<String>>>,
@@ -395,7 +583,7 @@ pub struct Root {
     live_has_more: Arc<Mutex<bool>>,
     live_loading: Arc<Mutex<bool>>,
     live_handlers: Arc<Mutex<std::collections::HashMap<u64, ui::page::live::LiveHandlers>>>,
-    home_handlers: Arc<Mutex<std::collections::HashMap<String, ui::page::home::CardHandlers>>>,
+    home_handlers: Arc<Mutex<std::collections::HashMap<String, ui::card::CardHandlers>>>,
     me_folders: Arc<Mutex<Vec<FavFolderModel>>>,
     me_fav_videos: Arc<Mutex<Vec<FavVideoModel>>>,
     me_fav_cur: Arc<Mutex<(u64, String)>>,
@@ -405,12 +593,21 @@ pub struct Root {
     me_error: Arc<Mutex<Option<String>>>,
     me_cur_view: Arc<Mutex<MeView>>,
     me_refresh: Arc<Mutex<u32>>,
-    me_handlers: Arc<Mutex<std::collections::HashMap<String, ui::page::home::CardHandlers>>>,
+    me_handlers: Arc<Mutex<std::collections::HashMap<String, ui::card::CardHandlers>>>,
     cdn_speeds: Arc<Mutex<Vec<(String, f64, f64)>>>,
 
     /// 窗口客户区尺寸（DIP）。旧 `cx.use_inner_size()` 已删除，改由
     /// `cx.on_window_size(..)` 事件写入本槽，view 每帧读快照。
     inner_size: Arc<Mutex<(f64, f64)>>,
+    /// **上次会话**的客户区尺寸（`window.json`，启动读一次）：只用于
+    /// `WindowVisuals::client_size` 声明。刻意**不随本次会话的 resize 更新**——
+    /// 声明值一变，reactor 就会再下发一次 `ResizeClient`；而每帧声明同一个值
+    /// 是安全的（库侧 `changes.client_size` 只在值变化时应用，见
+    /// `visuals_from_saved` 注释）。
+    window_client_size: (f64, f64),
+    /// 已经写进 `window.json` 的尺寸（去重：resize 去抖提交会反复走到，
+    /// 值没变就不再写盘）。
+    last_saved_window_size: Option<(f64, f64)>,
     /// 窗口尺寸观察回调（`cx.on_window_size` 的声明值）：**必须在 `create`
     /// 里构造一次**，view 每帧 clone 同一份提交声明。
     ///
@@ -418,9 +615,14 @@ pub struct Root {
     /// `Callback::eq`（`Rc::ptr_eq` 或 identity 相等；`Callback::new` 出来的
     /// identity 是 None，见 element.rs 的 PartialEq / pump/turn.rs 的
     /// `window_size_matches`）。每帧新建 → 每帧都是新的 Rc → 永不相等 →
-    /// 本组件恒不命中 `can_skip_update` 的局部发布快速通道，每次重渲染都退回
-    /// "clone 整棵候选树 + 全量 reconcile"的慢路径。存字段后 clone 出来的是
-    /// 同一个 Rc，`Rc::ptr_eq` 命中。
+    /// 每次重渲染都要重新下发一次 `SetRoutedCallback`（替换事件回调表里的这一项）。
+    /// 存字段后 clone 出来的是同一个 Rc，`Rc::ptr_eq` 命中，这一步被省掉。
+    ///
+    /// ⚠️ 省掉的**只是回调表替换这一次写入**，不是"跳过重渲染"：reactor 里
+    /// **没有** `can_skip_update` / "未变化子树跳过 diff" 这类机制（全源码检索
+    /// 零命中），任何一条消息都会让组件重跑 `view()` 并全量 reconcile。要真正
+    /// 降低渲染成本只有两条路：① 少发消息（事件驱动 / 定时器降频）；
+    /// ② 少放元素（虚拟化 / 长列表拆子组件）。
     window_size_cb: Callback<WindowSize>,
 
     // ----- 后台任务"忙"槽（旧 `MutationState::Loading` 的等价物）-----
@@ -449,6 +651,18 @@ pub struct Root {
     pending_content_w: Option<f64>,
     /// 根组件 tick 自唤醒链的定时器（消费开窗总线 + 兜底重渲染）。
     tick_timer: Option<ComponentTimer>,
+    /// 换页淡入的第二拍定时器（`Root::begin_page_fade` 注册，到点投递
+    /// `RootMsg::PageFadeIn`）。必须存字段：`ComponentTimer` 是 `#[must_use]`
+    /// 且 **Drop 即取消投递**，就地丢弃会让这一拍永远不到、内容区停在全透明。
+    page_fade_timer: Option<ComponentTimer>,
+    /// 内容区透明度（0..=1）：换页那一拍置 0，下一拍抬回 1 —— 新页内容外层
+    /// `Border` 的 `opacity` 由它驱动，配合同元素上的 `opacity_transition`
+    /// 得到 WinUI `UIElement.OpacityTransition` 的隐式补间。
+    ///
+    /// 为什么不做成"每次渲染都从 0 开始"：同 key 的页面在同一 tag 内重渲染
+    /// （首页滚动分页、hover、每秒 FPS 等）**不该**重放淡入，只有 `page_tag`
+    /// 真的换了一支才复位（见 `Root::begin_page_fade`）。
+    page_fade: f64,
 }
 
 /// 独立 FPS 覆盖层组件：内部持有 fps 状态 + 1s 计时器。
@@ -465,14 +679,24 @@ impl Component for Root {
 
     fn create(_input: &(), cx: &ComponentContext<Self>) -> Self {
         // 外观变更广播：设置页改完，靠这条消息把主窗口叫醒重绘。
+        //
+        // 存活判据用 `is_alive()`，**不能**用 `send()` 的返回值：后者返回
+        // `false` 还有第三种原因——"队列瞬时占满"（容量 4096）。那时主窗口
+        // 明明活着，据此把订阅判死会让它**此后再也不响应外观变更**。
+        // 详见 `prefs::appearance::subscribe_checked` 的注释。
         let appearance_tx = cx.sender();
-        crate::prefs::appearance::subscribe(move || {
+        crate::prefs::appearance::subscribe_checked(move || {
+            if !appearance_tx.is_alive() {
+                return false;
+            }
             let _ = appearance_tx.send(RootMsg::AppearanceChanged);
+            true
         });
         // 窗口尺寸观察回调：构造一次（捕获尺寸共享槽 + 消息发送器），
         // 见 `Root::window_size_cb` 字段说明——每帧新建闭包会让 engine 判定
         // "尺寸观察未变化"永久落空，整树 reconcile 白跑。
-        let inner_size = Arc::new(Mutex::new((1280.0, 720.0)));
+        let window_client_size = load_window_state().unwrap_or((1280.0, 800.0));
+        let inner_size = Arc::new(Mutex::new(window_client_size));
         let window_size_cb = {
             let size = inner_size.clone();
             let sender = cx.sender();
@@ -487,12 +711,17 @@ impl Component for Root {
             pane_open: true,
             content_w_committed: None,
             feed_pull_visible: false,
+            feed_pull_distance: 0.0,
+            pull_start: Rc::new(Cell::new(None)),
             feed_scroll: 0.0,
+            feed_viewport_h: 0.0,
             home_viewer: ElementRef::new(),
             search_keyword: String::new(),
             search_input: String::new(),
             search_page: 1,
             search_viewer: ElementRef::new(),
+            search_extent_h: 0.0,
+            search_viewport_h: 0.0,
             search_kind: SearchKind::Video,
             search_history_collapsed: false,
             search_history_bump: 0,
@@ -501,6 +730,7 @@ impl Component for Root {
             live_hover: None,
             live_cur: 0,
             live_scroll: 0.0,
+            live_viewport_h: 0.0,
             live_viewer: ElementRef::new(),
             home_hover: None,
             search_hover: None,
@@ -521,7 +751,6 @@ impl Component for Root {
             feed_refresh: Arc::new(Mutex::new(false)),
             feed_break_time: Arc::new(Mutex::new(None)),
             feed_init: Arc::new(Mutex::new(false)),
-            feed_pull: Arc::new(Mutex::new(None)),
             search_items: Arc::new(Mutex::new(Vec::new())),
             search_total: Arc::new(Mutex::new(0)),
             search_error: Arc::new(Mutex::new(None)),
@@ -550,6 +779,8 @@ impl Component for Root {
             me_handlers: Arc::new(Mutex::new(std::collections::HashMap::new())),
             cdn_speeds: Arc::new(Mutex::new(Vec::new())),
             inner_size,
+            window_client_size,
+            last_saved_window_size: None,
             window_size_cb,
             feed_busy: Arc::new(Mutex::new(false)),
             search_busy: Arc::new(Mutex::new(false)),
@@ -560,8 +791,26 @@ impl Component for Root {
             resize_timer: None,
             pending_content_w: None,
             tick_timer: None,
+            page_fade_timer: None,
+            // 首屏不播淡入：启动时页面上还什么都没有，淡入只会让窗口"黑一下"。
+            page_fade: 1.0,
         };
-        // 启动 tick 自唤醒链（首拍在 create 里 arm；之后每拍在 update 里续）
+        // 事件驱动唤醒：接上 tick 链的两条触发源（见 `COVER_POLL_MS` 说明）。
+        // `LocalSender` 非 Send（内部 `Rc`），只能在 UI 线程的 thread_local 里注册。
+        {
+            let sender = cx.sender();
+            crate::core::window_bus::set_waker({
+                let sender = sender.clone();
+                move || {
+                    let _ = sender.send(RootMsg::Tick);
+                }
+            });
+            crate::core::image_cache::set_waker(move || {
+                let _ = sender.send(RootMsg::Tick);
+            });
+        }
+        // 首拍：启动时首页/直播的封面正在下载，需要一次轮询把本地 file:// URI
+        // 切上（之后按需续拍，下载完即停）。
         this.arm_tick(cx);
         this
     }
@@ -574,7 +823,20 @@ impl Component for Root {
             RootMsg::AppearanceChanged => {
                 self.appearance_rev = crate::prefs::appearance::revision();
             }
-            RootMsg::SetRoute(v) => self.route = v,
+            RootMsg::SetRoute(v) => {
+                self.begin_page_fade(cx, &v);
+                self.route = v;
+            }
+            // 换页淡入的第二拍（见 `Root::begin_page_fade`）：把内容区透明度抬回 1，
+            // 由元素上已挂着的 `opacity_transition`（时长 = 当前动画档位，
+            // `kit::motion(MotionRole::Page)`）补间出淡入。
+            RootMsg::PageFadeIn => {
+                self.page_fade = 1.0;
+                // one-shot 定时器在 fire 时已经 `Stop()` 并取走消息（reactor
+                // `ComponentTimer::start` 的 Tick 回调），此刻 drop 不会撤掉这条
+                // 正在处理的消息；留着反而会一直捧着一个已失效的 timer。
+                self.page_fade_timer = None;
+            }
             RootMsg::SetPaneOpen(v) => {
                 // 记录到诊断日志：导航栏展开/折叠异常（"展开后大片空白"）这类
                 // 问题，事后能从 %TEMP%\bili-rs-diag.log 看到是否收到控件反馈。
@@ -583,9 +845,16 @@ impl Component for Root {
             }
             RootMsg::SetFeedPullVisible(v) => self.feed_pull_visible = v,
             RootMsg::SetFeedScroll(v) => self.feed_scroll = v,
+            RootMsg::SetFeedPullDistance(d) => self.feed_pull_distance = d.max(0.0),
             RootMsg::FeedScroll(offsets) => {
                 // 虚拟窗口跟随真实滚动位置（只挂载可见窗口内的卡片）。
                 self.feed_scroll = offsets.vertical;
+                // 真实视口高（ScrollViewer 每拍都送）：页面虚拟化的正解，见
+                // `Root::feed_viewport_h` 字段说明。0/异常值不写，保留上一次的
+                // 有效值（首帧尚未测量时由 `virtual_viewport_h` 回退 inner_h）。
+                if offsets.viewport_height > 0.0 {
+                    self.feed_viewport_h = offsets.viewport_height;
+                }
                 if self.route != Route::Home {
                     return;
                 }
@@ -617,11 +886,20 @@ impl Component for Root {
                 self.search_page = 1;
                 // 清掉上一轮的失败文案：否则下次进结果页会先看到旧错误块
                 self.search_error.lock().unwrap().take();
-                self.route = Route::Search(String::new());
+                let next = Route::Search(String::new());
+                // 从别的导航项切进「搜索」也走一次换页淡入（tag 相同时本调用直接
+                // 返回，所以"结果页 → 搜索首页"这类同页重渲染不重放动画）。
+                self.begin_page_fade(cx, &next);
+                self.route = next;
             }
             RootMsg::SetSearchInput(v) => self.search_input = v,
             RootMsg::SetSearchPage(v) => self.search_page = v,
             RootMsg::SearchScroll(offsets) => {
+                // 内容高 / 视口高先落库（在路由判断**之前**，语义同 `LiveScroll`
+                // 的 `live_viewport_h`）：`search-autofill` effect 以它们为 dep，
+                // 判断"内容还没填满一屏"。滚走路由后滚动观察仍会送来最后一拍的值。
+                self.search_extent_h = offsets.extent_height;
+                self.search_viewport_h = offsets.viewport_height;
                 if !matches!(self.route, Route::Search(_)) {
                     return;
                 }
@@ -664,6 +942,11 @@ impl Component for Root {
             RootMsg::SetLiveCur(v) => self.live_cur = v,
             RootMsg::LiveScroll(offsets) => {
                 self.live_scroll = offsets.vertical;
+                // 真实视口高（语义同首页那条，见 `Root::feed_viewport_h`）：写在
+                // 路由判断之前，切走再切回来时拿到的是最新值。
+                if offsets.viewport_height > 0.0 {
+                    self.live_viewport_h = offsets.viewport_height;
+                }
                 if self.route != Route::Live {
                     return;
                 }
@@ -679,6 +962,8 @@ impl Component for Root {
                 if reached_bottom
                     && !*self.live_loading.lock().unwrap()
                     && *self.live_has_more.lock().unwrap()
+                    // 已到保留上限：不再翻页（见 `LIVE_ROOM_CAP`）
+                    && self.live_rooms.lock().unwrap().len() < LIVE_ROOM_CAP
                 {
                     // 页码 +1 后走与 LiveFire 相同的拉取通道（追加去重）
                     *self.live_page.lock().unwrap() += 1;
@@ -776,13 +1061,11 @@ impl Component for Root {
             // ===== 后台任务：完成（旧 `trigger.fire(..)` 的 on_done 半边）=====
             RootMsg::FeedDone => {
                 *self.feed_busy.lock().unwrap() = false;
-                // 下拉刷新指示器收回：完成 `RefreshContainer` 手势留下的 deferral
-                // （没有 deferral 说明本次是按钮/滚轮/分隔卡触发的刷新，此时只需
-                // 收起顶部那条自绘的"正在刷新"浮窗）。
-                if let Some(deferral) = self.feed_pull.lock().unwrap().take() {
-                    deferral.complete();
-                }
+                // 下拉指示器收回：距离归零（内容与指示器一起过渡回原位，见
+                // `home.rs` 的 `PULL_SNAP_MS`）并收起"正在刷新…"状态。三处刷新入口
+                // （下拉手势 / 右下角刷新球 / 分隔卡）都收在这一条里。
                 self.feed_pull_visible = false;
+                self.feed_pull_distance = 0.0;
             }
             RootMsg::LiveDone => {
                 *self.live_busy.lock().unwrap() = false;
@@ -807,7 +1090,8 @@ impl Component for Root {
             RootMsg::WindowResized => {
                 // resize 去抖（旧 DispatcherTimer::new_one_shot(250ms) 重启同义）：
                 // 每次尺寸变化重启定时器，停顿 RESIZE_DEBOUNCE_MS 后一次性提交
-                // content_w，拖拽期间卡片树保持稳定（can_skip_update 命中）。
+                // content_w，拖拽期间卡片尺寸/列宽参数不动（避免每帧给每张卡重设
+                // 宽高 + 全量重排），停顿后再一次性提交新尺寸。
                 let live_w = (self.inner_size.lock().unwrap().0 - 244.0).max(220.0);
                 self.pending_content_w = Some(live_w);
                 if let Some(t) = self.resize_timer.take() {
@@ -835,11 +1119,14 @@ impl Component for Root {
             RootMsg::Tick => {
                 // 1) 开窗总线：深层回调（卡片点击 / 设置页选色盘 / 播放页 UP 头像）
                 //    只入队，真正开窗必须由持有 ComponentContext 的组件发起。
-                //    同一拍内**完全相同的请求只处理第一个**：tick 周期 120ms，
-                //    双击同一张卡片会在同一周期内入队两条 `Player{bvid}`，而
-                //    `window_bus::request` 只是入队（没有任何去重）→ 不去重就会
-                //    开出两个一模一样的窗口。`WindowRequest` 已 derive PartialEq，
-                //    一拍内请求数是个位数，线性 contains 足够。
+                //
+                //    去重是**两层**：入队侧 `window_bus::request` 已按 600ms 时间窗
+                //    去重（专治双击——两次 Tapped 常跨 tick 周期，只在 drain 侧去重
+                //    吸收不掉，会开出两个一样的播放窗口）；这里再做一层"同一拍内
+                //    完全相同的请求只处理第一个"，兜底同一拍内从不同触发点到达的
+                //    相同请求（入队侧时间窗是尽力而为，不保证一拍内只出现一条）。
+                //    `WindowRequest` 已 derive PartialEq，一拍内请求数是个位数，
+                //    线性 contains 足够。
                 let mut seen: Vec<crate::core::window_bus::WindowRequest> = Vec::new();
                 for req in crate::core::window_bus::drain() {
                     if seen.contains(&req) {
@@ -848,7 +1135,15 @@ impl Component for Root {
                     seen.push(req.clone());
                     let opened = match req {
                         crate::core::window_bus::WindowRequest::Player { bvid } => {
-                            cx.open_window(View::component::<player::PlayerWindow>(bvid))
+                            // 播放窗口单实例：既有播放窗还活着就让它原地换片 +
+                            // 拉前台（复用路径能力对等：全屏/小窗/边播边看都在），
+                            // 只有没有活着的播放窗时才真正开新窗。见
+                            // `window/player.rs` 的"播放窗口单实例"节。
+                            if crate::window::player::request_player_window(bvid.clone()) {
+                                true
+                            } else {
+                                cx.open_window(View::component::<player::PlayerWindow>(bvid))
+                            }
                         }
                         crate::core::window_bus::WindowRequest::Live { room_id } => cx.open_window(
                             View::component::<crate::window::live::LiveWindow>(room_id),
@@ -861,6 +1156,16 @@ impl Component for Root {
                                 },
                             ),
                         ),
+                        // 番剧 / 影视详情窗口（搜索页「番剧」「影视」结果点开）
+                        crate::core::window_bus::WindowRequest::Pgc { season_id } => cx
+                            .open_window(View::component::<crate::window::pgc::PgcWindow>(
+                                season_id,
+                            )),
+                        // 专栏阅读窗口（搜索页「专栏」结果点开）
+                        crate::core::window_bus::WindowRequest::Article { cvid } => cx
+                            .open_window(View::component::<crate::window::article::ArticleWindow>(
+                                cvid,
+                            )),
                         crate::core::window_bus::WindowRequest::DynamicComments {
                             ctype,
                             oid,
@@ -875,11 +1180,20 @@ impl Component for Root {
                             },
                         )),
                         crate::core::window_bus::WindowRequest::ColorPicker { argb } => {
-                            cx.open_window(View::component::<crate::prefs::theme::ColorPickerWindow>(argb))
+                            cx.open_window(View::component::<
+                                crate::ui::color_picker_window::ColorPickerWindow,
+                            >(argb))
                         }
                         crate::core::window_bus::WindowRequest::Appearance => cx.open_window(
                             View::component::<crate::ui::appearance_window::AppearanceWindow>(()),
                         ),
+                        // 风控验证窗：唯一会打扰用户的恢复路径。限流类风控一律
+                        // 静默退避重放，不会走到这里。
+                        crate::core::window_bus::WindowRequest::RiskVerify { challenge } => {
+                            cx.open_window(View::component::<
+                                crate::window::risk_verify::RiskVerifyWindow,
+                            >(challenge))
+                        }
                         // 登录弹窗不是独立窗口：它由主窗口 Root 持有（`login_open`
                         // state + `ui::page::login::login_dialog`），这里只翻状态位。
                         crate::core::window_bus::WindowRequest::OpenLogin => {
@@ -894,10 +1208,31 @@ impl Component for Root {
                 // 2) 封面缓存完成（后台线程置位 COVER_READY）：本拍重渲染一次，
                 //    home_ui / live_ui 重读 img_cache::local_uri 切本地 file:// URI。
                 //    收到 Tick 本身就会让组件重跑 view，无需再改状态。
-                let _ = COVER_READY.swap(false, Ordering::Relaxed);
-                // 3) 续下一拍（ComponentTimer 不存字段会被 Drop 掉 = 取消）
-                self.arm_tick(cx);
+                let cover_ready = COVER_READY.swap(false, Ordering::Relaxed);
+                // 3) 按需续拍：还有封面在途 → 再排一拍；否则**停链**（空闲态零
+                //    自唤醒）。下一次有事时由 `window_bus` / `image_cache` 的唤醒器
+                //    直接 `send(RootMsg::Tick)`，不需要常驻轮询。
+                if cover_ready || crate::core::image_cache::in_flight_count() > 0 {
+                    self.arm_tick(cx);
+                }
             }
+        }
+
+        // 封面下载完成的续拍入口（**真正的修复点**，见 COVER_POLL_MS 文档）：
+        // `image_cache` 的唤醒器是 thread_local，只能在 UI 线程生效，而
+        // `ensure_cached_with` 的唯一调用方（feed/live/search 的 spawn_background
+        // 任务）跑在后台线程 → 唤醒器必然落空。原先没有任何路径能在"链已停"之后
+        // 重新起链：轮询链自 create 的首次 tick 起就再没续上，封面落盘信号
+        // （COVER_READY）永远不被消费，磁盘封面缓存形同虚设（实测日志里每次
+        // 都有 "[image_cache] 当前线程没有注册唤醒器"）。
+        //
+        // 每条消息都会让根组件重跑 view()，所以在消息处理末尾按需续拍是等价
+        // 且可靠的：后台任务返回消息到达时 `in_flight_count() > 0` 恒成立
+        // （URL 已在 ensure_cached_with 入口同步登记），链由此起拍；空闲时本条
+        // 不排定时器，不恢复旧的自唤醒。`arm_tick` 先 cancel 旧定时器、且其
+        // 超时回调用 `cover_ready || in_flight>0` 自终止，重复调用不会叠链。
+        if crate::core::image_cache::in_flight_count() > 0 {
+            self.arm_tick(cx);
         }
     }
     /// 旧 `app(cx)` 的整个函数体搬到这里；hooks 已换成组件字段。
@@ -908,7 +1243,7 @@ impl Component for Root {
         // 旧 App::new().title("Bili-rs").inner_size_ratio(..).backdrop(..) 拆到
         // 这里：标题 + 视觉（背景材质/初始尺寸）改为"每次发布的窗口声明"。
         cx.window_title("Bili-rs");
-        cx.window_visuals(visuals_from_saved());
+        cx.window_visuals(visuals_from_saved(self.window_client_size));
 
         // ===================== 固定 hooks 序列 =====================
         // 旧 hooks：cx.use_state(Route::Home)
@@ -927,9 +1262,8 @@ impl Component for Root {
         // 瀑布流列数 resize 去抖：直接读 inner_size 会在拖拽/最大化还原时每帧
         // 重算 content_w → cols/col_w/cover_height 全变 → 240 卡在列间全量重排 +
         // 封面高度重设 + 布局 → 掉帧到十几帧。改为 debounce：resize 持续中保持
-        // 提交的 content_w（卡片 View 稳定 → can_skip_update 命中、reconciler
-        // 不触碰 WinUI 树，STAR 列被窗口拉伸而非重排），停顿 250ms 后一次性提交
-        // 新尺寸重排。
+        // 提交的 content_w（卡片尺寸/列宽参数不动 → 不给每张卡重设宽高，STAR 列
+        // 被窗口拉伸而非重排），停顿 250ms 后一次性提交新尺寸重排。
         // 旧实现：`cx.use_effect(live_content_w, ..)` 每帧重启 DispatcherTimer；
         // 新版：尺寸事件 → update 里重启 `set_timeout`（`resize_timer`）→ 到点提交。
         let live_content_w = (inner_w - 244.0).max(220.0);
@@ -998,12 +1332,16 @@ impl Component for Root {
         // 分支取代。
         let feed_pull_visible = self.feed_pull_visible.clone();
         let set_feed_pull_visible = cx.callback(RootMsg::SetFeedPullVisible);
-        // 下拉刷新 deferral 槽（RefreshContainer 手势 → 存 → FeedDone 里 complete）
-        let feed_pull = self.feed_pull.clone();
+        // 鼠标下拉手势：拖动距离由 home.rs 的指针移动回调逐帧写回（它是本组件
+        // 的 state，因为"改一个 Rc"不会让组件重跑 view()，列表就动不起来）。
+        let feed_pull_distance = self.feed_pull_distance;
+        let set_feed_pull_distance = cx.callback(RootMsg::SetFeedPullDistance);
         // 首页滚动 offset（虚拟化窗口驱动）：滚动观察 → `RootMsg::FeedScroll` →
         // `update` 更新本 state → 重渲染，home_ui 只挂载可见窗口内的卡片。
         // 旧 hooks：cx.use_state(0.0)
         let feed_scroll = self.feed_scroll.clone();
+        // 虚拟化视口高：ScrollViewer 送来的真实值（首帧还没送到时回退窗口客户区高）
+        let feed_viewport_h = self.feed_viewport_h;
         let set_feed_scroll = cx.callback(RootMsg::SetFeedScroll);
         // 路由切回首页 → 虚拟窗口 offset 归零：ScrollViewer 离开路由后内容区
         // 被卸载，回来时控件滚动位置已归零（显示最顶部），而 feed_scroll 仍是
@@ -1139,6 +1477,8 @@ impl Component for Root {
         // 直播虚拟化滚动：state 值驱动重渲染（`RootMsg::LiveScroll` 写回）
         // 旧 hooks：cx.use_state(0.0)
         let live_scroll = self.live_scroll.clone();
+        // 虚拟化视口高：同首页（真实 ScrollViewer 视口，首帧回退窗口客户区高）
+        let live_viewport_h = self.live_viewport_h;
         // 直播列表 ScrollViewer 的引用：`Root::view` 的 use_effect 注册
         // observe_scroll_offsets（偏移 → 虚拟窗口 + 触底分页）
         {
@@ -1165,6 +1505,66 @@ impl Component for Root {
                 Some(Box::new(move || drop(observation)))
             });
         }
+        // 搜索结果的"没填满一屏就继续拉"通道。
+        //
+        // 触底加载有个结构性前提：**先得有滚动范围**（extent > viewport），否则不会
+        // 产生任何滚动事件，`RootMsg::SearchScroll` 里那条触底判据永远不会被重新评估
+        // —— 列表就停在首屏那一页，用户看到的是"只有一屏结果，往下没东西也没得滚"。
+        // 这里用反向判据补上：内容装不满一屏且还有下一页 → 直接续拉，拉到填满为止。
+        //
+        // 判据里的 extent / viewport 来自滚动观察报回的真实布局值：它们变化才重跑，
+        // 滚动本身（offset 变化）不会重跑；`loaded` 让"数据刚回来"也成为一个评估时机。
+        // 观察还没报过值（首帧，两个都是 0）时只允许补一页 —— 那一拍没有任何真实布局
+        // 信息，连拉会退化成"一口气拉到上限"。
+        {
+            let sender = cx.sender();
+            let items = search_items.clone();
+            let total = search_total.clone();
+            let busy = search_busy.clone();
+            let replace = search_replace.clone();
+            let keyword = search_keyword.clone();
+            // loaded 只是 deps 里的"评估时机"信号，真正判据在闭包内实时读 Arc
+            let loaded = items.lock().unwrap().len();
+            let extent_h = self.search_extent_h;
+            let viewport_h = self.search_viewport_h;
+            cx.use_effect(
+                "search-autofill",
+                (
+                    search_keyword.clone(),
+                    search_kind,
+                    search_page,
+                    loaded,
+                    extent_h,
+                    viewport_h,
+                ),
+                move || {
+                    if keyword.is_empty() || *busy.lock().unwrap() {
+                        return None;
+                    }
+                    if extent_h <= 0.0 || viewport_h <= 0.0 {
+                        // 布局还没报值：只补首屏那一页
+                        if search_page != 1 {
+                            return None;
+                        }
+                    } else if extent_h > viewport_h + SEARCH_PREFETCH_MARGIN {
+                        // 已经滚得动 → 交给触底通道，不在这里抢
+                        return None;
+                    }
+                    let loaded = items.lock().unwrap().len();
+                    let total_pages =
+                        (*total.lock().unwrap()).max(1).div_ceil(20) as u32;
+                    if search_page >= total_pages || loaded >= SEARCH_MAX_ITEMS {
+                        return None;
+                    }
+                    // 与 `RootMsg::SearchScroll` 同一套占坑手法：本周期就置忙，
+                    // 追加模式（replace = false），页码 +1 驱动 `search-run` effect。
+                    *busy.lock().unwrap() = true;
+                    *replace.lock().unwrap() = false;
+                    let _ = sender.send(RootMsg::SetSearchPage(search_page + 1));
+                    None
+                },
+            );
+        }
 
         // ===== 页面组件 hooks（固定序列）=====
         // 路由切换时 app() 的 match 只改变"渲染哪个页面"，不改变 hook 槽位。
@@ -1180,9 +1580,13 @@ impl Component for Root {
         let search_hover = self.search_hover.clone();
         let set_search_hover = cx.callback(RootMsg::SetSearchHover);
         // 首页卡片事件回调缓存（key = bvid）：每个 bvid 的三个 Callback 只构建一次，
-        // 跨渲染复用同一 Arc（Callback PartialEq 是 Arc::ptr_eq）→ 重渲染时
-        // can_skip_update 命中、未变化卡片跳过 diff 与事件重挂（拖拽/滚动 FPS
-        // 卡顿根因）。回调捕获的 set_hover（memo_handle 缓存，跨渲染稳定）与
+        // 跨渲染复用同一 Rc（Callback PartialEq 是 Rc::ptr_eq 或 identity 相等）→
+        // 重渲染时省掉每张卡每次的闭包构造与 `SetRoutedCallback` 表替换
+        // （数百张卡 × 每帧，是滚动/hover 的实打实开销）。
+        // **注意省的是回调表写入，不是"跳过 diff"**：reactor 没有"未变化子树跳过
+        // reconcile"的机制（不存在 `can_skip_update`），组件收到消息仍会重跑
+        // `view()` 并全量 reconcile——降本要靠少发消息、少放元素。
+        // 回调捕获的 set_hover（memo_handle 缓存，跨渲染稳定）与
         // open_player_window（无状态），不依赖列表位置。列表刷新/滑窗后死键
         // 在渲染分支惰性清理。
         // 旧 hooks：cx.use_ref(Arc::new(Mutex::new(HashMap::new())))（跨行未被脚本替换）
@@ -1263,9 +1667,10 @@ impl Component for Root {
         let set_me_hover_idx = cx.callback(RootMsg::SetMeHoverIdx);
         // 我的页卡片事件回调缓存（key = bvid），与 home_handlers 同源：历史 /
         // 收藏视频 / 稍后再看的卡片此前每次渲染都要新建三个闭包（数百张卡 =
-        // 数百次闭包分配 + 事件重挂），是滚动与 hover 掉帧的主因之一。缓存后
-        // 跨渲染复用同一 Arc（Callback 的 PartialEq 是 Arc::ptr_eq）→ 未变化
-        // 卡片命中 can_skip_update，跳过 diff 与事件重挂。
+        // 数百次闭包分配 + 每次重渲染的 `SetRoutedCallback` 表替换），是滚动与
+        // hover 的主要开销之一。缓存后跨渲染复用同一 Rc（Callback 的 PartialEq
+        // 是 Rc::ptr_eq 或 identity 相等），构造与表替换双双省掉。
+        // （同样注意：这不等于"跳过 diff"，reactor 无此机制。）
         // 旧 hooks：cx.use_ref(Arc::new(Mutex::new(HashMap::new())))（跨行未被脚本替换）
         // 同上：旧 private_tabs 路径的 bvid → CardHandlers 缓存，当前无消费方
         // （me_ui 内部自建 handlers），保留以便接回。
@@ -1380,14 +1785,14 @@ impl Component for Root {
             });
         }
 
-        // 下拉刷新指示器收回（UI 线程）：feed 拉取完成（成功或失败）→ 收起顶部
-        // "正在刷新"指示条 + 清空 pull 槽。
+        // 下拉指示器收回（UI 线程）：feed 拉取完成（成功或失败）→ 收起顶部
+        // "正在刷新…"指示器并让距离归零（内容与指示器一起过渡回原位）。
         // 旧实现是 `cx.use_effect(feed_mutation.clone(), ..)` 读
         // `MutationState::Success/Error` 后 `deferral.complete()`；`MutationState`
-        // 已删除 → 改由 `RootMsg::FeedDone`（后台任务完成消息）的 update 分支统一
-        // 处理（清忙槽 + 清 pull 槽 + 收起指示条），见 `Root::update`。
-        // TODO(恢复): reactor 的 RefreshContainer（Refresh 事件 + 完成回调）接回后，
-        // 这里改回在 UI 线程 complete() 掉 deferral。
+        // 与 `RefreshContainer` 的 deferral 一起删掉了（鼠标下拉手势走
+        // `ui/page/home.rs` 的指针事件，不经过系统手势），改由
+        // `RootMsg::FeedDone`（后台任务完成消息）的 update 分支统一处理，
+        // 见 `Root::update`。
 
         // 应用启动：拉热搜（一次；失败静默，仅影响搜索框下拉/热搜条）
         {
@@ -1494,15 +1899,9 @@ impl Component for Root {
                 ));
             }
         }
-        let selected_tag = match &route {
-            Route::Home => "home",
-            Route::Search(_) => "search",
-            Route::Live => "live",
-            Route::Me => "me",
-            Route::Settings => "settings",
-            Route::About => "about",
-        }
-        .to_string();
+        // 页面身份 tag 走 `route_tag`（唯一定义处）：导航栏选中态、内容区 keyed
+        // fragment 的 key、换页淡入的判定必须同源，不再各写一份 match。
+        let selected_tag = route_tag(&route).to_string();
 
         let _set_route = set_route.clone();
         // ===== "我的"页 / UP 空间挂载方式（无条件顶层，槽位稳定）=====
@@ -1571,8 +1970,11 @@ impl Component for Root {
                 // grid 单 cell：子元素默认 Stretch 填满 NavigationView 内容区，
                 // 否则首页 scroll_viewer 高度=内容高度，不满一屏时无法滚动/分页。
                 // 卡片事件回调：按 bvid 缓存复用稳定 Callback（Callback PartialEq 是
-                // Arc::ptr_eq）→ 重渲染时 can_skip_update 命中、未变化卡片跳过 diff
-                // 与事件重挂（拖拽/滚动 FPS 卡顿根因）。回调捕获 set_hover（hook 的
+                // Rc::ptr_eq 或 identity 相等）→ 重渲染时省掉每张卡的闭包构造与
+                // `SetRoutedCallback` 表替换（滚动/hover 的实打实开销）。
+                // 注意：**不是"跳过 diff"**——reactor 没有未变化子树跳过 reconcile
+                // 的机制（不存在 `can_skip_update`），组件收到消息仍全量 reconcile。
+                // 回调捕获 set_hover（hook 的
                 // setter 跨渲染稳定）+ bvid（稳定标识），不依赖全局索引。列表刷新/
                 // 滑窗后残留死键（旧 bvid）惰性清理——比当前列表多则清。
                 {
@@ -1587,27 +1989,28 @@ impl Component for Root {
                 let home_card_handlers = {
                     let cache = home_handlers.clone();
                     let set_hover = set_home_hover.clone();
-                    move |bvid: &str| -> ui::page::home::CardHandlers {
+                    move |bvid: &str| -> ui::card::CardHandlers {
                         let mut map = cache.lock().unwrap();
                         if let Some(h) = map.get(bvid) {
                             return h.clone();
                         }
                         // 每个 bvid 的三个回调只构建一次：tapped 打开播放窗口；
                         // enter/exit 更新 hover（捕获稳定 setter + bvid）。
-                        let id = bvid.to_string();
-                        let tapped = Callback::<()>::new(move |()| {
-                            player::open_player_window(id.clone())
-                        });
-                        let set = set_hover.clone();
-                        let id = bvid.to_string();
-                        let entered = Callback::<PointerEventInfo>::new(move |_| {
-                            let _ = set.call(Some(id.clone()));
-                        });
-                        let set = set_hover.clone();
-                        let exited = Callback::<()>::new(move |()| {
-                            let _ = set.call(None);
-                        });
-                        let h = (tapped, entered, exited);
+                        // 三个闭包各 clone 一份 bvid 再移入：直接移入同一个 `id`
+                        // 会让后续闭包无 `id` 可用（Fn 闭包不能把捕获值按值吃掉）。
+                        let id_tap = bvid.to_string();
+                        let set_enter = set_hover.clone();
+                        let id_enter = bvid.to_string();
+                        let set_exit = set_hover.clone();
+                        let h = ui::card::handlers(
+                            move || player::open_player_window(id_tap.clone()),
+                            move || {
+                                let _ = set_enter.call(Some(id_enter.clone()));
+                            },
+                            move || {
+                                let _ = set_exit.call(None);
+                            },
+                        );
                         map.insert(bvid.to_string(), h.clone());
                         h
                     }
@@ -1640,10 +2043,11 @@ impl Component for Root {
                             move || fire()
                         },
                         {
-                            // 下拉刷新（贴顶向上滚轮触发，与右下角刷新按钮同逻辑）：
+                            // 刷新入口（三处共用这一条）：下拉手势松手越过阈值、
+                            // 右下角粉色刷新球、「上次看到这里」分隔卡。
                             // 设刷新标志 + fire——PiliPlus 式：新推荐整体置顶、旧内容续尾、
-                            // 交界插"上次看到这里"分隔卡，分页游标重置。同时弹出顶部
-                            // "正在刷新"指示条（滚轮/分隔卡点击共用），异步完成后收起。
+                            // 交界插"上次看到这里"分隔卡，分页游标重置。同时把顶部
+                            // 指示器切成"正在刷新…"（转圈），异步完成后由 FeedDone 收回。
                             let fire = fire_feed.clone();
                             let refresh_flag = feed_refresh.clone();
                             // 旧写法 `matches!(&feed_mutation, MutationState::Loading)`
@@ -1651,26 +2055,43 @@ impl Component for Root {
                             // 上面已按本帧读好，与 home_ui 拿到的忙态同源同拍）
                             let loading = feed_busy_now;
                             let set_visible = set_feed_pull_visible.clone();
+                            let set_distance = set_feed_pull_distance.clone();
                             move || {
                                 if loading {
-                                    return; // 加载中忽略，防连发
+                                    // 已经在刷新：本次下拉不成立。距离必须一并归零——
+                                    // home.rs 松手时已把距离钉到阈值上（吸附），不归零
+                                    // 指示器会永远停在停靠位。
+                                    let _ = set_distance.call(0.0);
+                                    return;
                                 }
                                 *refresh_flag.lock().unwrap() = true;
                                 let _ = set_visible.call(true);
                                 fire();
                             }
                         },
-                        // 下拉刷新 deferral 槽（RefreshContainer 手势填入，
-                        // FeedDone 里 complete() 收回系统指示器）
-                        feed_pull.clone(),
                         // 滚动观察锚点（`Root::view` 的 use_effect 已注册
                         // observe_scroll_offsets：偏移 → 虚拟窗口 + 触底分页）
                         &self.home_viewer,
                         // 虚拟化：当前滚动 offset 驱动虚拟窗口，只挂载可见窗口
-                        // 内的卡片；视口高由窗口内高估算（上下各扩展一屏）。
+                        // 内的卡片；视口高用 ScrollViewer 报的真实值（首帧回退
+                        // 窗口内高）。
                         feed_scroll,
-                        inner_h.max(240.0),
+                        virtual_viewport_h(feed_viewport_h, inner_h),
                         feed_pull_visible,
+                        // 下拉手势：当前拖动距离 + 逐帧写回的回调。松手判定（越过
+                        // 阈值即刷新、否则弹回）在 home.rs 的指针回调里做，刷新走上面
+                        // 那条 `on_refresh`，不另开消息。
+                        feed_pull_distance,
+                        // `home_ui` 要 `impl Fn(f64)`，而 `cx.callback` 给的是
+                        // `Callback<f64>`——`Fn` 不是它的父 trait，所以包一层转发。
+                        {
+                            let setter = set_feed_pull_distance.clone();
+                            move |d: f64| {
+                                let _ = setter.call(d);
+                            }
+                        },
+                        // 手势起点（跨渲染存活，见 `Root::pull_start` 字段说明）
+                        &self.pull_start,
                         home_hover,
                         home_card_handlers,
                     ),))
@@ -1830,6 +2251,29 @@ impl Component for Root {
                         }
                     },
                     {
+                        // 点击【用户】结果 → 打开 UP 主空间窗口（投稿 / 动态 / 直播）。
+                        // 与「我的」页、视频作者入口共用 `open_up_window`：搜索页那一行
+                        // 只有一个头像 + 粉丝数，点进去才是能用的界面。
+                        move |mid: u64| {
+                            crate::window::up::open_up_window(mid);
+                        }
+                    },
+                    {
+                        // 点击【番剧】/【影视】结果 → 打开 PGC 详情窗口（剧集表 /
+                        // 评分 / 简介 / 演职人员 / 追番；每话点开进播放窗口）。
+                        // 与「用户」同上：结果行只是一个封面 + 标题，点进去才是界面。
+                        move |season_id: u64| {
+                            crate::window::pgc::open_pgc_window(season_id);
+                        }
+                    },
+                    {
+                        // 点击【专栏】结果 → 打开阅读窗口（标题 / 作者 / 正文含图片 /
+                        // 阅读点赞数）。正文 HTML 与 opus 富文本两种形态都支持。
+                        move |cvid: i64| {
+                            crate::window::article::open_article_window(cvid);
+                        }
+                    },
+                    {
                         // 热搜词 / 历史点击 → 直接发起搜索。同样不回写输入框 value
                         //（见提交分支注释：SetText 打断 IME 组合 → stowed exception 崩溃）。
                         let set_keyword = set_search_keyword.clone();
@@ -1916,9 +2360,10 @@ impl Component for Root {
                 let live_busy_now = *self.live_busy.lock().unwrap();
                 let live_requested = *live_init.lock().unwrap();
                 // 按 room_id 缓存稳定卡片回调（同首页 home_card_handlers）：三个
-                // Callback 只构建一次，跨渲染复用同一 Arc（Callback PartialEq 是
-                // Arc::ptr_eq）→ can_skip_update 命中、重渲染跳过 diff（虚拟化
-                // 滚动 FPS 卡顿根因消除）。
+                // Callback 只构建一次，跨渲染复用同一 Rc（Callback PartialEq 是
+                // Rc::ptr_eq 或 identity 相等）→ 省掉每张卡每次的闭包构造与
+                // `SetRoutedCallback` 表替换。注意这**不是**"跳过 diff"：reactor
+                // 不存在 `can_skip_update`，"未变化子树跳过 reconcile"本身没实现。
                 let live_card_handlers = {
                     let cache = live_handlers.clone();
                     let set_hover = set_live_hover.clone();
@@ -1993,7 +2438,8 @@ impl Component for Root {
                         // 滚动观察锚点（use_effect 已注册 observe_scroll_offsets）
                         &self.live_viewer,
                         live_scroll,
-                        inner_h.max(240.0),
+                        // 视口高：ScrollViewer 真实值（首帧回退窗口内高），同首页
+                        virtual_viewport_h(live_viewport_h, inner_h),
                         {
                             let fire = fire_live.clone();
                             move || fire()
@@ -2015,17 +2461,24 @@ impl Component for Root {
                     // 数据源与回调仍是 app.rs 原有的那套共享槽；自己的 UP 空间本体
                     // 走开窗总线（`ui::page::me::me_ui` 的 `on_open_my_space`），见上方
                     // "「我的」页 / UP 空间挂载方式" 注释。
-                    // TODO(恢复): me_ui 按值收 `Vec<...>`（旧 private_tabs 是持锁传
-                    // 切片，避免每次重渲染深拷贝整表）——若 Me 页重渲染成为热点，
-                    // 把 me_ui 的参数改成切片后这里改回持锁借用。
+                    // 持锁借用切片（**不再 clone 整表**）：guard 活到本次调用结束，
+                    // 冻结的是"这一拍渲染用的快照"。首页/直播早就是这个写法
+                    // （`home_list_ui(&feed_items)`），"我的"页此前是唯一漏网的：
+                    // ME_HISTORY_CAP=3000、每项 4 个 String → 每次重渲染约 1.2 万次
+                    // 堆分配 / 0.5MB 拷贝，而 idle 时任何一次重渲染都会走到这里。
+                    // 原来那条 TODO（me_ui 按值收 Vec）已随 `me_ui` 改切片签名消除。
+                    let me_folders_guard = me_folders.lock().unwrap();
+                    let me_fav_videos_guard = me_fav_videos.lock().unwrap();
+                    let me_history_guard = me_history.lock().unwrap();
+                    let me_toview_guard = me_toview.lock().unwrap();
                     ui::page::me::me_ui(
                         logged_in,
                         self.me_acct.clone(),
                         me_view,
-                        me_folders.lock().unwrap().clone(),
-                        me_fav_videos.lock().unwrap().clone(),
+                        me_folders_guard.as_slice(),
+                        me_fav_videos_guard.as_slice(),
                         me_fav_cur.lock().unwrap().1.clone(),
-                        me_history.lock().unwrap().clone(),
+                        me_history_guard.as_slice(),
                         me_cols,
                         me_cover_h,
                         me_history_max.lock().unwrap().is_some(),
@@ -2035,7 +2488,7 @@ impl Component for Root {
                                 let _ = set_more.call(me_history_more + 1);
                             }
                         },
-                        me_toview.lock().unwrap().clone(),
+                        me_toview_guard.as_slice(),
                         me_error.lock().unwrap().clone(),
                         *me_busy.lock().unwrap(),
                         me_hover_idx,
@@ -2115,6 +2568,20 @@ impl Component for Root {
                                 crate::window::up::open_up_window(space_mid);
                             }
                         },
+                        // 内嵌的「我的空间」视图（`UpWindow` 的内嵌模式）：**由组合根
+                        // 构造后注入**，`ui` 层因此不再直接认识 `window` 层——这正是
+                        // `ui::page::me ↔ window::up` 那个环的解（me.rs 侧只负责把它
+                        // 放进树里原来的位置）。mid 仍取已就绪的登录态（与
+                        // `me_ui` 收到的 `acct` 同源同拍）；acct 未就绪时为 None，
+                        // 概览页照旧回落到身份卡。
+                        self.me_acct.as_ref().map(|u| {
+                            View::component::<crate::window::up::UpWindow>(
+                                crate::window::up::UpInput {
+                                    mid: u.mid,
+                                    embedded: true,
+                                },
+                            )
+                        }),
                     )
                 }
             }
@@ -2146,6 +2613,25 @@ impl Component for Root {
                             crate::core::window_bus::request(
                                 crate::core::window_bus::WindowRequest::Appearance,
                             )
+                        }
+                    },
+                    {
+                        // 性能诊断浮层开关（默认关）：读改写 `appearance` 再 `set`。
+                        //
+                        // `set` 内部已经广播给所有窗口——播放窗口订阅了外观变更
+                        // （`PlayerMsg::AppearanceChanged`），所以正在播放的窗口会
+                        // **立刻**跟着显隐，不需要重开播放页。
+                        //
+                        // 这里同时 bump 一次本窗口的版本号：本拍传下去的
+                        // `current_appearance` 是渲染时读的旧值，立刻重绘才能让
+                        // `ToggleSwitch` 的受控声明值（`is_on`）跟上，否则下一拍
+                        // reconcile 会把它拨回旧状态。
+                        let set_version = set_cdn_version.clone();
+                        move |on: bool| {
+                            let mut next = crate::prefs::appearance::get();
+                            next.debug_overlay = on;
+                            crate::prefs::appearance::set(next);
+                            let _ = set_version.call(cdn_version + 1);
                         }
                     },
                     prefer_qn,
@@ -2202,6 +2688,21 @@ impl Component for Root {
                             let _ = set_version.call(cdn_version + 1);
                         }
                     },
+                    // ===== 弹幕合并（core::danmaku_merge）=====
+                    //
+                    // 传值 + 回调：本页只渲染。`save_merge` 除了落盘还会**递增
+                    // 进程内的合并版本号**——播放窗口的 500ms 轮询据此发现变化，
+                    // 用内存里的原始弹幕重新合并一次（改完设置立刻生效，不需要
+                    // 重开视频）。`load_merge` 每次渲染读一次文件（与
+                    // `sponsorblock::snapshot` 同款），保证切走再回来是磁盘真值。
+                    crate::prefs::danmaku::load_merge(),
+                    {
+                        let set_version = set_cdn_version.clone();
+                        move |m: crate::prefs::danmaku::DanmakuMergeSettings| {
+                            crate::prefs::danmaku::save_merge(&m);
+                            let _ = set_version.call(cdn_version + 1);
+                        }
+                    },
                 )
                 .into()
             }
@@ -2215,7 +2716,33 @@ impl Component for Root {
         // 页面级 key（旧 `.with_key("page:xxx")`）：新版 `.with_key` 已删除，
         // 等价写法是把页面包进 keyed fragment —— key 仍按路由取，reconciler
         // 因此能把"换页"识别为替换而非就地 diff（旧注释：避免首页重影搜索内容）。
-        let content: View = View::keyed_fragment([KeyedView::new(selected_tag.clone(), content)]);
+        //
+        // 换页淡入就挂在这一层：`Border` 是**全站唯一支持 `opacity_transition` 的
+        // 元素**（reactor 只对 `Border` 暴露 `UIElement.OpacityTransition`，见
+        // `native/winui/generated.rs` 的 `BorderOpacityTransition` 分支），所以页面
+        // 内容必须包进一个 Border 才有隐式透明度补间。key 变化 → 这层 Border 连同
+        // 页面一起被替换 → 它以 `opacity = page_fade`（换页那一拍 = 0）挂载，下一拍
+        // `RootMsg::PageFadeIn` 只改 opacity 一个属性，WinUI 组合层就把 0→1 补间出来。
+        // 时长**不写死在这里**：`kit::motion(MotionRole::Page)` 读「外观」里的动画
+        // 档位（标准档 150ms；档位设成「关闭」时它返回 `None` → 这里不挂过渡，
+        // `begin_page_fade` 也不会复位 → 换页直接硬切）。
+        // 同 tag 内重渲染时 key 不变、Border 复用、opacity 恒为 1 → 不重放动画。
+        // Stretch 必须显式写：NavigationView 的 Content 区只有一层 ContentPresenter，
+        // 包裹层一旦收缩到内容尺寸，页面里的 ScrollViewer 就没了有限高约束。
+        let content: View = View::keyed_fragment([KeyedView::new(
+            selected_tag.clone(),
+            Border::new()
+                // ⚠️ **换页淡入暂时停用**（2026-09-14 用户实测：启动后整窗黑屏 +
+                // UI 线程无响应，日志显示首页只渲染了一帧 `render 14.36ms/帧 ×
+                // 1帧/s` 就再无活动，而本轮唯一动到渲染根路径的改动就是这里）。
+                // 现在只声明 `opacity`（值恒为 1，见 `begin_page_fade`），
+                // **不挂 `opacity_transition`** —— 没有隐式过渡就不会出现"元素以
+                // 0 挂载后停在那里"的中间态。等动画专项复核给出安全实现后再恢复。
+                .opacity(self.page_fade)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .content(content),
+        )]);
 
         // 导航项：新版 `NavViewItem` 已删除 → `NavigationViewItem::new()` +
         // `.slot(NavigationViewItemSlot::Icon, SymbolIcon::new().symbol(..))`；
@@ -2395,18 +2922,27 @@ impl Component for Root {
                 .margin(16.0)
                 .horizontal_alignment(HorizontalAlignment::Right)
                 .vertical_alignment(VerticalAlignment::Bottom)
-                // 旧 `.on_tapped(..)`：新版 Tapped 路由事件整体移除 →
-                // `on_pointer_released`（鼠标/触摸抬起）等价触发。
-                .on_pointer_released({
+                // 浮动刷新按钮：**必须用 `on_tapped`**（reactor 的 Tapped 路由事件
+                // 仍在：Border/Button/StackPanel/Grid/Image 都有 `on_tapped`，
+                // 见 `window/player.rs` 里同一条说明）。不要改成
+                // `on_pointer_released`：它在**右键**、以及**按下后拖出控件再松手**
+                //（含滚动后抬手）时也会触发 → 浮动刷新按钮会多打一次刷新。
+                .on_tapped({
                     let fire = fire_feed.clone();
                     let refresh_flag = feed_refresh.clone();
                     let set_visible = set_feed_pull_visible.clone();
-                    move |_info: PointerEventInfo| {
+                    let set_distance = set_feed_pull_distance.clone();
+                    move || {
                         if loading {
-                            return; // 加载中忽略点击，防止连发刷新
+                            // 已经在刷新：本次点击不成立，别把指示器留在停靠位
+                            //（下拉手势松手时已经吸附过，这里要一并归零）。
+                            let _ = set_distance.call(0.0);
+                            return;
                         }
                         *refresh_flag.lock().unwrap() = true;
-                        let _ = set_visible.call(true); // 弹出悬浮刷新浮窗（与滚轮/分隔卡一致）
+                        // 显示"正在刷新…"指示器（与下拉手势、分隔卡同一套状态：
+                        // 内容不动，指示器滑入到停靠位后转圈，刷新完成收回）。
+                        let _ = set_visible.call(true);
                         fire();
                     }
                 })
@@ -2437,6 +2973,48 @@ impl Component for Root {
 /// `main` 的返回类型一致）——启动失败（无活动发布、线程池提交失败等）交给
 /// main 统一处理，不再在这里 unwrap 崩掉（旧写法是 `..unwrap()`）。
 pub fn run() -> windows_core::Result<()> {
+    // —— 全局形状 token（控件形状割裂的**根治**位置）——
+    //
+    // 此前宿主只能对 `Button`/`ToggleButton` 逐个数 `ControlCornerRadius`
+    // （见播放页的 `PlayerWindow::control_corner`），而 `ComboBox` / `TextBox`
+    // / `Slider` 这些**没有任何圆角入口**的控件永远停在 WinUI 默认的 4px
+    // —— 同一条播放控制条上 6px 的按钮紧挨着 4px 的下拉框，用户看到的
+    // "有的圆角有的直角"就是这么来的，应用侧无解。
+    //
+    // `App::theme_resources` 把 token 写进 `Application.Resources` 的自身条目
+    // （查找优先级高于合并进来的 `XamlControlsResources`），于是**没被显式设过
+    // 圆角的控件全部跟随**。元素级值仍优先，因此各处显式的 `corner_radius(8.0)`
+    // （卡片、`kit::chip` 胶囊）不受影响。
+    //
+    // 取值：控件 6px —— 与播放页控制条、操作栏同一档；浮层 8px —— 与卡片同一档
+    // （WinUI `OverlayCornerRadius` 默认也是 8，这里显式声明以免随系统版本漂移）。
+    // ⚠️ **全局形状 token 暂缓启用**（2026-09-14 实测定位）。
+    //
+    // 原先是：
+    //     App::theme_resources(ResourceOverrides::new()
+    //         .control_corner_radius(6.0)
+    //         .overlay_corner_radius(8.0))
+    //         .run_component::<Root>(())
+    // 目的是让 `ComboBox` / `TextBox` / `Slider` 这些**应用侧无法设置圆角**的控件
+    // 也跟随全站 6px（消除"同一条控制条上按钮 6px、紧邻的下拉框 4px"的割裂）。
+    //
+    // 但它导致**启动即崩**：`%TEMP%\bili-rs-crash.txt` 的调用栈落在
+    // `SerializeEffectDescription` → `MsgBlobCreateShared` → `CoreUICallSend`
+    // → `CallWindowProcW`（**合成器 / DWM 一侧**），UI 只渲染一帧就随进程消失。
+    // 去掉它之后同一份代码完全正常（实测：首页 40 卡片、29fps、进程
+    // `Responding=True`、RSS 210MB、无崩溃文件）。
+    //
+    // 现状（2026-09-14 复核后更新）：**不需要**这条全局注入也能做到统一——
+    // `D:\Projects\windows-rs` 侧已把元素级能力补齐：`corner_radius()` 现覆盖
+    // Border / Button / Slider / ProgressBar / ToggleSwitch / ToggleButton /
+    // ComboBox 共 7 个控件，`resource_overrides()` 覆盖 10 个。于是圆角仍由
+    // **应用侧逐处显式声明**，但已经能做到"要么全设、要么不设"：
+    // 播放页控制条统一取 `PlayerWindow::CONTROL_RADIUS_PX` = 6px（按钮走
+    // `resource_overrides`，下拉框走元素级 `CornerRadius`，两条路径同源同值），
+    // 设置页统一取 `CARD_RADIUS` = 8px。
+    //
+    // 这条全局注入路径在库侧**保留但禁止使用**：`App::theme_resources` 的文档里
+    // 已写明实测崩溃现象、调用栈与 `HRESULT 0x80040111`。**不要在应用侧再试一次**。
     App::run_component::<Root>(())
 }
 
@@ -2529,10 +3107,12 @@ fn search_history_clear() {
 
 /// 按 bvid 去重（保留首次出现顺序）。
 ///
-/// 首页瀑布流卡片的 keyed 集合 key 直接取 bvid（`src/ui/home.rs` 的
+/// 首页瀑布流卡片的 keyed 集合 key 直接取 bvid（`src/ui/page/home.rs` 的
 /// `children.push((item.bvid.clone(), ..))`），而上游 `feed_page` 不保证唯一、
 /// 刷新分支又会把游标重置回已用区间（`(13, 2)`）——重复 bvid 会撞 reactive
-/// keyed 集合的唯一约束（reactor `DuplicateKey`，**整帧渲染命令被丢弃**），
+/// keyed 集合的唯一约束（reactor `DuplicateKey`：**整个窗口被关掉**——声明期由
+/// `reject_pending_window` 关该窗口的 pump，若它是最后一个窗口则直接退出 UI
+/// 线程；运行期直接 `exit_ui_thread()`。**不是"丢一帧"那么轻**），
 /// 用户侧表现为同一张卡片出现两次、列表卡住不动。
 fn dedup_feed(list: Vec<FeedItem>) -> Vec<FeedItem> {
     // 用 bvid 的 String 副本做索引：`HashSet<&str>` 会把 `list` 借出去，
@@ -2548,16 +3128,70 @@ fn dedup_feed(list: Vec<FeedItem>) -> Vec<FeedItem> {
 // 旧 `trigger.fire(闭包)` 的"后台执行"半边：任务体跑在线程池上
 // （`spawn_background` 要求闭包 Send + 'static），完成消息由 update 处理。
 impl Root {
+    /// 换页淡入的第一拍：把内容区透明度复位到 0，并排一拍定时器到
+    /// `RootMsg::PageFadeIn` 把它抬回 1。
+    ///
+    /// 效果来源是 WinUI 的 `UIElement.OpacityTransition`（隐式动画）：新页内容
+    /// 外层 `Border` 以 `opacity = 0` + 当前档位时长的 `opacity_transition` 挂载，
+    /// 下一拍同元素只改 `opacity = 1` —— 组合层自己把 0→1 补间出来，不需要逐帧
+    /// 渲染（也就不会像 `on_rendering` 那样把整棵树拖进每帧 reconcile）。
+    ///
+    /// 只在**页面 tag 真的换了**时复位：同一 tag 内的重渲染（首页滚动分页、
+    /// hover、每秒 FPS…）若也重放淡入，整页会周期性闪。
+    ///
+    /// 时长与开关走 [`kit::motion`]：用户在「外观」里把动画档位设成「关闭」时这里
+    /// 直接不复位（`page_fade` 保持 1），换页就是硬切——不会有"挂在半透明的页面上
+    /// 等一拍"的中间态。
+    fn begin_page_fade(&mut self, _cx: &ComponentContext<Self>, _next: &Route) {
+        // ⚠️ **暂时停用换页淡入**（2026-09-14 用户实测：启动后整窗黑屏 + UI 线程
+        // 无响应，首页只渲染一帧后日志再无输出）。
+        //
+        // 原实现：内容区包一层 `Border` + `opacity_transition`，换页那一拍把
+        // `page_fade` 置 0、排一个 16ms 定时器到 `RootMsg::PageFadeIn` 再抬回 1，
+        // 靠 WinUI 的组合层补间出淡入。问题在于**它把整页挂在 0 透明度上等一拍**
+        // ——只要那一拍没来（定时器没跑 / UI 线程已忙 / 组合层没把挂载时的
+        // opacity 当作"变化"去补间），页面就永久停在不可见。
+        //
+        // 现在恒等：`page_fade` 保持 1、不排任何定时器。恢复时要先解决
+        // "定时器不来如何兜底"这个问题（例如订阅渲染帧回调校验），而不是直接
+        // 把这段打开——详见动画专项的结论。
+        self.page_fade = 1.0;
+    }
+
     /// 启动 / 续接 tick 自唤醒链：一拍 `set_timeout`，到点在 `update` 里
     /// 消费开窗总线并续下一拍。
     ///
     /// `ComponentTimer` 取出即 Drop（Drop = cancel），所以必须存在字段里；
     /// 续约前先 take() 显式取消上一拍，避免同一时刻存在两条链。
+    /// 排下一拍"封面 / 开窗"检查。
+    ///
+    /// 用 `cx.set_timeout_checked`（reactor 新增）：`decide` 在**到点时于 UI 线程**
+    /// 执行，返回 `None` 就**不投递消息、不标脏、不重渲染** —— 链的"最后一拍"
+    /// （下载刚结束、已经没有在途封面）不再白跑一次全量 `view()`。
+    ///
+    /// 三分支：
+    /// - 有新封面落盘（`COVER_READY`）→ 投递 `RootMsg::Tick`（消费 + 重渲染，
+    ///   并在 Tick 处理里续拍）；
+    /// - 还有封面在途 → 也投递：完成信号只能靠这轮轮询发现（`on_done` 在后台
+    ///   线程，UI 侧没有跨线程唤醒原语），续拍逻辑在 Tick 处理里；
+    /// - 两者都没有 → `None`，链停在这里（下一次由 `window_bus` / `image_cache`
+    ///   的唤醒器重新拉起）。
+    ///
+    /// `COVER_READY` 的 `swap(false)` 放在 `decide` 里是安全的：它只在 UI 线程跑，
+    /// 且 `Tick` 处理里仍保留一次 swap 作为"window_bus 唤醒器直接送 Tick"的兜底。
     fn arm_tick(&mut self, cx: &ComponentContext<Self>) {
         if let Some(t) = self.tick_timer.take() {
             t.cancel();
         }
-        match cx.set_timeout(Duration::from_millis(TICK_PERIOD_MS), RootMsg::Tick) {
+        let result = cx.set_timeout_checked(Duration::from_millis(COVER_POLL_MS), || {
+            let cover_ready = COVER_READY.swap(false, Ordering::Relaxed);
+            if cover_ready || crate::core::image_cache::in_flight_count() > 0 {
+                Some(RootMsg::Tick)
+            } else {
+                None
+            }
+        });
+        match result {
             Ok(t) => self.tick_timer = Some(t),
             // 定时器创建失败（ThreadPoolTimer 分配失败）：链断在本拍，之后
             // 开窗 / 封面唤醒都收不到 tick —— 留诊断便于定位。
@@ -2575,6 +3209,14 @@ impl Root {
             {
                 self.content_w_committed = Some(w);
             }
+        }
+        // 窗口尺寸记忆：resize 停顿（去抖）之后写一次盘。复用这条去抖路径而不是
+        // 另起一个定时器——`WindowResized` 每帧触发，逐帧写盘是真实的磁盘 IO。
+        // 值没变（例如只是切换了列宽提交）则不写。
+        let size = *self.inner_size.lock().unwrap();
+        if self.last_saved_window_size != Some(size) {
+            self.last_saved_window_size = Some(size);
+            save_window_state(size.0, size.1);
         }
     }
 
@@ -2652,8 +3294,9 @@ impl Root {
                             //    首屏更是多页合并来的）；
                             //  * 本分支又把游标重置回 `(13, 2)`——恰好落在首屏
                             //    已经用过的取值区间上，新旧列表重叠几乎是必然的。
-                            // 重复 bvid 会撞 keyed 集合唯一约束（DuplicateKey，
-                            // 整帧渲染命令被丢弃）→ 同一张卡片出现两次且列表卡住。
+                            // 重复 bvid 会撞 keyed 集合唯一约束（`DuplicateKey`：
+                            // 关掉整个窗口 / 退出 UI 线程，不是"丢一帧"）——
+                            // 语义见 `dedup_feed` 的文档注释。
                             let old = std::mem::take(&mut *guard);
                             let mut combined = dedup_feed(list);
                             // 分隔卡位置 = 去重后的**新内容**长度（不是原始 list
@@ -2770,11 +3413,20 @@ impl Root {
                             // 遍历整表 `iter().any`——那是 O(已加载 × 新页) 的
                             // 平方级扫描，分区翻到十几页后每次追加都是上万次比较。
                             // 同时 `into_iter` 直接搬走元素，省掉原来的逐项 clone。
+                            //
+                            // 上限：`LIVE_ROOM_CAP`（到顶不再追加，多出来的直接丢）。
+                            let room = LIVE_ROOM_CAP.saturating_sub(g.len());
+                            if room == 0 {
+                                *has_more.lock().unwrap() = false;
+                                drop(g);
+                                return RootMsg::LiveDone;
+                            }
                             let known: std::collections::HashSet<_> =
                                 g.iter().map(|x| x.room_id).collect();
                             g.extend(
                                 list.into_iter()
-                                    .filter(|item| !known.contains(&item.room_id)),
+                                    .filter(|item| !known.contains(&item.room_id))
+                                    .take(room),
                             );
                         }
                         drop(g);

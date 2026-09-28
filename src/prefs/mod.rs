@@ -8,6 +8,7 @@ pub mod appearance;
 pub mod audio;
 pub mod danmaku;
 pub mod feed_mode;
+pub mod net_adaptive;
 pub mod playback;
 pub mod sponsorblock;
 pub mod subtitle;

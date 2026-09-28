@@ -1,5 +1,16 @@
 # bili-rs 性能、交互跟手性与内存占用审查报告
 
+> ⚠️ **2026-09 订正**：本文初版多处把「按稳定键缓存 `Callback`」的收益写成"命中 `can_skip_update`
+> ／跳过 diff 与事件重挂"——**该机制在 reactor 里不存在**（全源码检索零命中），已逐处改正为事实
+> 表述。真实收益只有两项：省掉闭包构造，以及省掉一次 `SetRoutedCallback`（事件回调表
+> `routed_callbacks` 的表项插入/替换；planner 以 `callback_changed` 判定回调身份是否变化）。
+> reactor 没有"未变化子树跳过 reconcile"：`ComponentStore::drain()` 每派发一条消息都无条件把组件
+> 标脏，组件**没有**"收到消息但不重渲染"的通道（最接近的 `try_local_component_update` 只适用于
+> "组件仅渲染一个叶子控件"，本项目根组件均不满足）。降渲染成本只有两条路：① 少发消息（事件驱动
+> ／定时器降频）；② 少放元素（虚拟化／长列表拆子组件）。另：`Callback` 内部是 `Rc` 而非 `Arc`
+> （`PartialEq` = `Rc::ptr_eq` 或两侧 identity 相等；`Callback::new` 的 identity 恒为 `None`）。
+> 权威表述见 `src/app.rs:531` 与 `src/ui/page/home.rs` 的 `CardHandlers` 文档注释。
+
 ## 执行摘要
 
 对 bili-rs（B 站 Windows 客户端，纯 Rust）的 UI 层、播放器内核层、Service/依赖层进行了系统性性能审查。总体结论：该仓库的性能基调已相当扎实——瀑布流虚拟化、渲染路径持锁借用、所有无限列表设内存上限、mimalloc 配置经过深思熟虑、播放参数（帧队列 8 帧、音频 lead time 1.5s、read-ahead 24MB 只作用于视频流）均有实测注释支撑。发现的突出问题集中在依赖层（bpi-rs 禁用 HTTP keep-alive 导致每请求新建连接）与几处渲染热路径的整表克隆/重复扫描，以及两处绕过统一 block_on 的不一致实现。按严重程度，P1 级问题 3 个、P2 级 9 个、P3 级 4 个，其中 2 个 P1 需要修改 bpi-rs 依赖才能根治，其余可在 bili-rs 内落地。
@@ -17,7 +28,7 @@
 `player_window.rs` 评论区渲染路径（comment 列表、thread_replies 楼中楼）此前每次渲染都将整个 Vec 克隆后再构建 Element。**当前未提交改动已修复为持锁借用 + 新增 `COMMENTS_CAP = 300` 上限**：渲染时用 `comments.lock().unwrap()` 持锁，直接 `.iter().map(...)` 借用构建，不再先 clone 整表。验证结论：该修复正确，克隆已消除，但渲染仍会对全部 300 条逐条构建 Element 树，无可见窗口虚拟化。hover/滚动/弹幕刷新任一 mutation 触发重渲染时，300 条 Element 重建是 UI 线程的主要成本。
 
 影响：评论滚动时每次渲染约 300 次 Element 构建 + 布局，掉帧风险随滚动频率上升。
-建议（P2 后续）：评论列表按滚动位置裁剪可视区间（当前 `COMMENTS_CAP` 已控制内存，未控渲染量）；可参考首页瀑布流的 `can_skip_update` 记忆化思路，为每条评论构建结果做稳定键缓存。
+建议（P2 后续）：评论列表按滚动位置裁剪可视区间（当前 `COMMENTS_CAP` 已控制内存，未控渲染量）；可参考首页瀑布流的稳定键回调记忆化思路，为每条评论构建结果做稳定键缓存。⚠️ 原文误称此思路为"`can_skip_update` 记忆化"——reactor 没有该机制，缓存也**不会**让 `Element` 构建或 reconcile 被跳过，只能省掉闭包构造与 `SetRoutedCallback` 表替换（见文首订正）。
 
 ### P1-2 「我的」页与 UP 空间窗口列表全量 clone 构建
 
@@ -26,7 +37,7 @@
 影响：两个页面滚动时每次渲染成本与列表长度成正比，长列表下明显掉帧。
 建议：
 - 用与首页瀑布流一致的虚拟化方案（仅渲染可视区间卡片）；
-- 卡片 Element 记忆化：按 bvid/fid 稳定键缓存 `can_skip_update`（`app.rs` 首页已有同款先例可复用）。
+- 卡片事件回调记忆化：按 bvid/fid 稳定键缓存 `Callback`（`app.rs` 首页已有同款先例可复用）。⚠️ 原文写成"卡片 Element 记忆化：按稳定键缓存 `can_skip_update`"，这句里两件事都不成立——reactor 不提供 `Element` 级记忆化，也不存在 `can_skip_update`；缓存稳定回调只能省闭包构造与 `SetRoutedCallback` 表替换，卡片的 `Element` 每次渲染仍会重建（见文首订正）。
 
 ### P2-1 直播弹幕去重 O(n²) 扫描
 
@@ -48,7 +59,7 @@
 
 ### 已确认的正面设计（无需改动）
 
-- 首页瀑布流：虚拟化（仅渲染可视列卡片）+ 卡片按 bvid 记忆化 `can_skip_update` + 90 条上限，是本仓库 UI 性能范本；
+- 首页瀑布流：虚拟化（仅渲染可视列卡片）+ 卡片回调按 bvid 记忆化 + 90 条上限，是本仓库 UI 性能范本（⚠️ 原文写"记忆化 `can_skip_update`"：不存在该机制，缓存省的是闭包构造 + `SetRoutedCallback` 表替换，不是 diff；见文首订正）；
 - 渲染路径持锁借用而非 clone（detail/comments/thread_replies 已统一）；
 - 事件回调按稳定标识记忆化，不用全局索引；
 - 无限滚动数据结构全部设内存上限（首页/搜索 90、评论 300、直播弹幕 120、自发言弹幕轨 32、一次性 timer 16）。
@@ -138,7 +149,7 @@
 | P1 | service/comment.rs:255,301 | 绕过 block_on 局部建 runtime | 统一走 `Service::block_on` | bili-rs |
 | P1 | player/mod.rs open | UI 线程同步建连阻塞（最长 4s） | 后台完成探测+首段拉取，UI 只做挂载/开播；Erika open 加异步语义 | 依赖+宿主 |
 | P2 | ui/me.rs、up_window.rs | 长列表全量 clone 重建 Element | 虚拟化 + 稳定键记忆化（复用首页方案） | bili-rs |
-| P2 | player_window.rs 评论渲染 | 300 条 Element 全量重建 | 可视区间裁剪 + can_skip_update 记忆化 | bili-rs |
+| P2 | player_window.rs 评论渲染 | 300 条 Element 全量重建 | 可视区间裁剪 + 稳定键回调记忆化（⚠️ 原文写的 `can_skip_update` 不存在，见文首订正） | bili-rs |
 | P2 | ui/live.rs 弹幕去重 | O(n²) contains 扫描 | HashSet<u64> 按 dmid 去重 | bili-rs |
 | P2 | player/mod.rs 帧队列 | 硬解下 8 帧偏保守 | 按解码偏好动态调（硬解 16~24/软解 8） | bili-rs |
 | P2 | app.rs hover | hover/FPS 高频全量重渲染 | hover 用 use_ref 独立槽 + 节流 | bili-rs |
@@ -160,14 +171,14 @@ bili-rs 的客户端代码在性能上已具备清晰的方法论：所有无限
 | P1 | `src/service/comment.rs:255,301` | 两处 `new_current_thread().block_on(...)` 改为 `Service::get().block_on(...)`，与全仓库统一 runtime 一致。 | bili-rs |
 | P1 | `src/service/mod.rs` | `block_on` 由「每调用新建 current-thread runtime」改为复用**共享 multi-thread `Runtime`**（`Handle::block_on`，允许多 OS 线程并发调用）。这是 P1(bpi-rs) 连接池修复真正生效的前提——runtime 是连接池的实际载体，每调用新建 runtime 会让 `pool_max_idle_per_host` 永远命中不了。 | bili-rs |
 | P1 (player open) | `src/player/mod.rs` + Erika | 保留既有探针（`probe` 后台 HEAD + 超时 + `render_paused`）缓解 UI 阻塞；根治（Erika 异步 open / 后台先探测再 UI 只挂载）需改 Erika 内核，标记为待 Erika 侧改造。 | 依赖 |
-| P2 | `src/ui/me.rs`、`src/app.rs` | 「我的」页历史/收藏/稍后再看：卡片事件回调按 bvid 缓存为稳定 `Callback`（命中 `can_skip_update`），hover 由全局索引改为 bvid 稳定键，卡片加 `with_key(bvid)`。新增 `me_handlers` 缓存 + 死键清理（>600 清空）。 | bili-rs |
+| P2 | `src/ui/me.rs`、`src/app.rs` | 「我的」页历史/收藏/稍后再看：卡片事件回调按 bvid 缓存为稳定 `Callback`（⚠️ 原文写"命中 `can_skip_update`"——该机制不存在；缓存省的是闭包构造 + `SetRoutedCallback` 表替换，见文首订正），hover 由全局索引改为 bvid 稳定键，卡片加 `with_key(bvid)`。新增 `me_handlers` 缓存 + 死键清理（>600 清空）。 | bili-rs |
 | P2 | `src/up_window.rs` | UP 空间投稿/合集列表同款：卡片回调按 bvid（`up_video_card`）/ `coll-{id}`（`coll_card_handlers` 自由函数）缓存，hover 改稳定键，卡片加 `with_key`。修复过程中发现并规避 `SetState`/`Callback` 非 `Fn` trait 的编译陷阱（改用 `.call()` 固有方法 + 自由函数避免 FnMut 移出）。 | bili-rs |
-| P2 | `src/player_window.rs` `comment_item` | 评论卡加 `with_key(rpid.to_string())`：评论列表每渲染 `.map().collect()` 重建全部 Element 树，悬停/评论轮询/滚动触发重渲染时，reconciler 现按 rpid 复用 native 控件（含头像 Image 解码），跳过 diff 与 remount。评论已 `COMMENTS_CAP=300` 封顶，故采用 keyed 复用而非可视区间裁剪（变量高度裁剪风险高、收益相对封顶列表有限）。 | bili-rs |
+| P2 | `src/player_window.rs` `comment_item` | 评论卡加 `with_key(rpid.to_string())`：评论列表每渲染 `.map().collect()` 重建全部 Element 树，悬停/评论轮询/滚动触发重渲染时，reconciler 现按 rpid 复用 native 控件（含头像 Image 解码），remount 被避免（keyed 匹配保住控件身份，不再 unmount/重新解码头像）；⚠️ 原文的"跳过 diff"不成立——reconcile 仍全量执行（见文首订正）。评论已 `COMMENTS_CAP=300` 封顶，故采用 keyed 复用而非可视区间裁剪（变量高度裁剪风险高、收益相对封顶列表有限）。 | bili-rs |
 | P2 (O(n²)) | `src/app.rs:555` 直播分区列表去重 | `iter().any(按 room_id)` 平方扫描改为 `HashSet<u64>` 建索引后过滤；顺带 `into_iter` 消除逐项 clone。**更正报告**：原报告指 `ui/live.rs` 弹幕去重，复查发现直播弹幕路径无去重逻辑；真实的平方级去重在 `app.rs` 分区列表跨页追加去重，已修复。 | bili-rs |
 | P2 | `src/player/mod.rs` `make_config` | 帧队列容量按解码偏好动态取：软解 `8`（NV12 CPU 常驻内存≈24MB 上限），硬解 `24`（D3D11VA 仅 GPU 纹理引用，内存近乎免费，吸收解码突发）。 | bili-rs |
 | P2 | `bpi-rs/src/danmaku/danmaku_xml.rs` | `Danmaku::parse_p` 解析完元信息后将 `p_value` 置为 `String::new()`（真正 drop 原 buffer，而非仅 `clear()` 保留 capacity），消除数万弹幕的重复字符串冗余。 | 依赖 |
 | P2 | `src/service/video.rs` `cdn_speed_test` | 测速 client 由每次新建改为进程级 `OnceLock` 复用池化 client（`pool_max_idle_per_host(4)`），握手不再计入测量窗口、多 CDN 串行测速更快更准。 | bili-rs |
-| P2 (hover) | `me/up/app` 统一 | 上述 me/up 改造已将 hover 由全局索引改为 bvid/稳定 id 键，配合 `can_skip_update` 命中，避免索引漂移导致的整片重渲染。 | bili-rs |
+| P2 (hover) | `me/up/app` 统一 | 上述 me/up 改造已将 hover 由全局索引改为 bvid/稳定 id 键，配合稳定回调身份（⚠️ 原文写 `can_skip_update` 命中，该机制不存在，见文首订正），避免索引漂移导致的整片重渲染。 | bili-rs |
 | P3 | `src/service/mod.rs` | 原「每调用 50µs 保持现状」已升级为共享 runtime（见上），实测比原状态更优。 | bili-rs |
 
 备注：Erika `source.rs` 因新增整片预载特性遗留了一处编译断裂（`full_preload` 字段缺初始化 + 缺 `Arc`/`atomic` 导入），为让仓库可编译已补 `full_preload: None` 与对应 `use`；该预载特性当前为未启用死代码（字段 `never read`），不影响运行。

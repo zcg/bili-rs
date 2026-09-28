@@ -17,7 +17,7 @@
 //! 由此产生一个长视频特有的硬失效点：**播放到两小时后，所有请求开始 403。**
 //! 而自愈链（`retry_sources`）里的三个候选都是"同一个 URL 的镜像变体"——
 //! 签名与 `deadline` 完全相同，于是三跳全部 403，链耗尽后播放器停在 Error 态，
-//! 只能等用户手动点播放（`player_window.rs` 的降级重拉旁路挂在
+//! 只能等用户手动点播放（`window/player.rs` 的降级重拉旁路挂在
 //! `play_requested > 0` 上）。
 //!
 //! 本模块把"要不要重拉 play_url"的判定抽成**纯函数**（无 hooks、无 I/O、
@@ -27,7 +27,7 @@
 //!
 //! **本模块的"主动刷新"链路目前没有接入宿主**：
 //! [`needs_refresh`] / [`deadline_ms_expiring`] **没有任何非测试调用者**；
-//! `player_window` 只在 `open-effect` 里把 [`earliest_deadline_ms`] 的结果写进
+//! `window/player.rs` 只在 `open-effect` 里把 [`earliest_deadline_ms`] 的结果写进
 //! `play_url_deadline_ms`（外加清一次 `deadline_refresh_token`），**这两个字段
 //! 只有写、没有读**。
 //!

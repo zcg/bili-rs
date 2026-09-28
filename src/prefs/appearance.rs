@@ -83,6 +83,28 @@ impl Material {
     pub fn uses_opacity(self) -> bool {
         matches!(self, Self::AcrylicThin | Self::Acrylic | Self::Solid)
     }
+
+    /// 本材质对应的窗口背景声明。
+    ///
+    /// 抽成方法是为了让「声明」与「可用性判断」共用同一套映射——两处各写一遍
+    /// match，加一种材质时迟早只改其中一处。
+    fn backdrop(self) -> WindowBackdrop {
+        match self {
+            Self::AcrylicThin => WindowBackdrop::AcrylicThin,
+            Self::Acrylic => WindowBackdrop::Acrylic,
+            Self::Mica => WindowBackdrop::Mica,
+            Self::MicaAlt => WindowBackdrop::MicaAlt,
+            Self::Solid => WindowBackdrop::Solid,
+            Self::None => WindowBackdrop::None,
+        }
+    }
+
+    /// 当前系统能否渲染本材质。
+    ///
+    /// 会调用系统 API，只用在「页面底板透不透」这类低频判断里，别放进每帧路径。
+    pub fn backdrop_is_supported(self) -> bool {
+        windows_reactor::backdrop_is_supported(self.backdrop())
+    }
 }
 
 // ===================== 圆角 =====================
@@ -119,6 +141,57 @@ impl Corner {
 
 // ===================== 设置本体 =====================
 
+/// 动画档位：**全站动画时长的唯一真源**。
+///
+/// 为什么要分档、而且必须有一档"关闭"：
+///
+/// * 时长不是纯审美问题，是**可访问性**问题。前庭功能障碍 / 晕动症的用户在系统里
+///   关掉动画之后，应用还自顾自播补间就是纯粹的伤害；"关闭"档给他们一条出路。
+/// * 机器与口味两头差得很远：低端机上 180ms 的浮层淡入可能掉帧，高刷屏上
+///   150ms 又嫌太急。四档把这两端都覆盖住。
+///
+/// 档位**只负责快慢**，不负责"哪种动画"：每类动画的基准时长写在它自己的语义角色上
+/// （见 `crate::ui::kit::motion`），这里给的是缩放系数——这样"整体调慢一点"改的是
+/// 一处，而不是十处十个数。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Motion {
+    /// 关闭：所有过渡直接跳到位，不播补间
+    Off,
+    /// 快速：约标准档的 6 成
+    Fast,
+    /// 标准（默认）：蓝图 `docs/ui-blueprint.md` 定的那套时长
+    Standard,
+    /// 舒缓：约标准档的 1.7 倍
+    Relaxed,
+}
+
+impl Motion {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Fast, Self::Standard, Self::Relaxed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::Fast => "快速",
+            Self::Standard => "标准",
+            Self::Relaxed => "舒缓",
+        }
+    }
+
+    /// 时长缩放系数。`Off` 用 0 表示"不播"，调用方据此**不挂过渡属性**、
+    /// 直接渲染终值——而不是"时长为 0 的动画"：WinUI 的 `ScalarTransition` /
+    /// `Vector3Transition` 只接受正时长（reactor 的 `ExitTransition::fade` 更是
+    /// 对 0 直接 `assert!`），拿 0 去当"关闭"会在 native 侧炸掉。
+    pub fn scale(self) -> f64 {
+        match self {
+            Self::Off => 0.0,
+            Self::Fast => 0.6,
+            Self::Standard => 1.0,
+            Self::Relaxed => 1.7,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
@@ -128,6 +201,28 @@ pub struct Appearance {
     /// 背景透明度 0..1
     pub opacity: f64,
     pub corner: Corner,
+    /// 播放窗口的性能诊断浮层（视频区左上角流诊断小浮窗 + 右上角 FPS 角标）。
+    ///
+    /// **默认关闭**：这两串开发者数字此前无条件常驻，盖在画面上、全屏也在，
+    /// 用户还关不掉——产品界面不该长这样。关掉只是不画，数据**照常采集**
+    /// （`PlayerWindow::fps_tick` 每秒仍在刷新 `fps_text` 与流诊断快照），
+    /// 所以开关一打开就是当前读数，不必等采集重新热起来。
+    ///
+    /// 放在「外观」而不是播放偏好里：它管的是"画面上多不多一块叠加层"，
+    /// 与材质 / 圆角同类。
+    ///
+    /// 后向兼容：结构体带 `#[serde(default)]`，老 `appearance.json` 里没有这个
+    /// 键，反序列化取 [`Default`]（`false`）——老用户升级后同样默认看不到浮层。
+    pub debug_overlay: bool,
+    /// 动画档位（关闭 / 快速 / 标准 / 舒缓）。默认标准。
+    ///
+    /// 放在「外观」而不是某个页面的偏好里：它管的是"整个应用的过渡快慢"，
+    /// 与材质 / 圆角同样是全站性的观感开关。
+    ///
+    /// 后向兼容：结构体带 `#[serde(default)]`（同 `debug_overlay`），老
+    /// `appearance.json` 里没有这个键，反序列化取 [`Default`] = [`Motion::Standard`]
+    /// ——老用户升级后动画时长保持蓝图里的原值，不会突然变慢或变快。
+    pub motion: Motion,
 }
 
 impl Default for Appearance {
@@ -137,6 +232,11 @@ impl Default for Appearance {
             intensity: 0.66,
             opacity: 0.58,
             corner: Corner::Medium,
+            // 默认关闭：诊断浮层是排障工具，不是产品界面的一部分。
+            debug_overlay: false,
+            // 默认标准：蓝图 `docs/ui-blueprint.md` 的动画章节就是按这一档写的
+            // （hover 150ms / 页面过渡 150~200ms / 控制栏浮现 200ms）。
+            motion: Motion::Standard,
         }
     }
 }
@@ -267,8 +367,15 @@ thread_local! {
 /// 回调只需把组件叫醒（发一条自己的消息），`view()` 会重新读
 /// [`get`] 并发布新的 `window_visuals`。
 ///
-/// 这个入口拿不到"窗口是否还活着"的信息，注册进来的条目会被当成永久存活；
-/// 能报告存活状态的调用方请用 [`subscribe_checked`]。
+/// **这个入口拿不到"窗口是否还活着"的信息**：它把回调包成恒返回 `true`，于是
+/// 注册进来的条目**永不回收**。播放窗口是"一条视频一个实例"，订阅列表会随开窗
+/// 次数**线性增长**，每次改外观都要遍历并调用一堆已死窗口的 sender。
+/// 能报告存活状态的调用方（窗口组件：用 `tx.is_alive()` 判定）请用
+/// [`subscribe_checked`]（正确写法见那里的注释）。只有**进程级窗口**
+/// （如主窗口 `app.rs`，随进程存活）才适合用本入口。
+#[deprecated(
+    note = "恒返回 true 的订阅不会回收（播放窗口会线性泄漏）；能报告存活状态的调用方请用 subscribe_checked"
+)]
 pub fn subscribe(notify: impl Fn() + 'static) {
     subscribe_checked(move || {
         notify();
@@ -276,23 +383,71 @@ pub fn subscribe(notify: impl Fn() + 'static) {
     });
 }
 
-/// 注册"外观已变更"回调，并让回调自己报告是否还活着（`false` = 已失效）。
+/// 注册"外观已变更"回调，并让回调自己报告**接收方是否还存在**（`false` = 已失效）。
 ///
-/// 窗口组件直接返回 `tx.send(Msg)` 的结果即可：窗口一关 sender 就送不出去，
-/// 条目会在下一次广播时被 `notify_subscribers` 清掉。
+/// ⚠️ **不能把 `tx.send(Msg)` 的返回值直接当存活判据**——本条注释过去正是这么
+/// 写的（"窗口一关 sender 就送不出去"），已核实为**不成立**。windows-reactor 的
+/// `LocalSender::send` 返回 `false` 有三个互不相同的原因：组件已退役 / 队列已
+/// 关闭 / **队列已满**（`core/component/mod.rs` 的 `send_inner`，
+/// `LOCAL_MESSAGE_QUEUE_CAPACITY = 4096`）。队列瞬时占满时窗口**还活着**，若据此
+/// 把订阅判死，那个窗口此后**再也不响应外观变更**——现象是"改主题/圆角/动画后
+/// 只有这个窗口还是旧的，非重开不可"，比泄漏更糟。
+///
+/// 正确写法是把两件事分开（`is_alive` 决定回不回收，`send` 只管这一条投没投出去）：
+///
+/// ```ignore
+/// subscribe_checked(move || {
+///     if !tx.is_alive() {    // 只有"接收方没了"才回收订阅
+///         return false;
+///     }
+///     let _ = tx.send(Msg);  // 投递失败只是丢一条消息，下次广播还会再来
+///     true
+/// });
+/// ```
 pub fn subscribe_checked(notify: impl Fn() -> bool + 'static) {
     let _ = SUBSCRIBERS.try_with(|subs| subs.borrow_mut().push(Box::new(notify)));
 }
 
 fn notify_subscribers() {
+    retain_live_subscribers();
+}
+
+/// 回收**已关闭窗口**留下的订阅条目。
+///
+/// **为什么需要**：条目只在 [`notify_subscribers`]（= 用户真的改了外观）时才被
+/// 剔除。用户若从此不再动外观，那些死条目就一直挂着——而每个死条目的闭包都
+/// **捕获着那个窗口的 `LocalSender`**，sender 又持有组件消息队列的 `Rc`，于是
+/// "已关闭窗口的消息队列"也跟着一直不被释放。播放窗口是"一条视频一个实例"，
+/// 一次长会话翻几百个视频就攒几百条。
+///
+/// **在关窗 teardown 时调**（`window/player.rs` 的 `player-teardown` effect），
+/// 于是"关窗"这个动作本身就把自己的条目清掉，不必等下一次改外观。
+///
+/// 代价：每个存活窗口会多收一条 `AppearanceChanged`（幂等——各窗口的
+/// `AppearanceChanged` 分支只是重读 [`get`] 并重新发布同样的 visuals）。
+/// 拆不开是因为 `subscribe_checked` 的契约本身就是"回调自己查 `is_alive` 并
+/// 返回"，问存活与派发通知是同一次调用。
+pub fn prune_dead_subscribers() {
+    retain_live_subscribers();
+}
+
+/// 遍历订阅表，剔除报告"已失效"的条目。
+///
+/// `catch_unwind` 与"新注册者追加在存活之后"的顺序要求见 [`notify_subscribers`]
+/// 旧注释里的两条（① 列表先整体搬出再遍历，否则回调内再 `subscribe` 会撞
+/// `already borrowed`；② 遍历期间新注册的必须追加在存活条目之后，否则刚注册
+/// 的窗口被丢）。两处逻辑必须一致，故合并到这一个函数里。
+fn retain_live_subscribers() {
     let _ = SUBSCRIBERS.try_with(|subs| {
-        // 先把整个列表搬出来：借用在这一步就结束了。旧实现是在 `borrow()`
-        // 的遍历里直接调回调，回调内只要再 `subscribe` 一次就会撞上
-        // `already borrowed` panic。
+        // 先把整个列表搬出来：借用在这一步就结束了。
         let current = std::mem::take(&mut *subs.borrow_mut());
+        if current.is_empty() {
+            return;
+        }
 
         // 逐个调用，只有报告"还活着"的才放回列表。
         let mut alive = Vec::with_capacity(current.len());
+        let total = current.len();
         for notify in current {
             // 回调 panic 不等于窗口已关闭：捕获它、照旧把订阅者放回去，
             // 否则一个坏订阅者会让它自己和后面所有订阅者一起从列表里消失
@@ -306,6 +461,7 @@ fn notify_subscribers() {
                 alive.push(notify);
             }
         }
+        let dropped = total - alive.len();
 
         // 遍历期间新注册的订阅者（回调里调 `subscribe`）已经落在这个空列表里，
         // 追加到存活条目之后——不能直接覆盖，那会把刚注册的窗口丢掉。
@@ -313,6 +469,11 @@ fn notify_subscribers() {
         let fresh = std::mem::take(&mut *slot);
         slot.extend(alive);
         slot.extend(fresh);
+        if dropped > 0 {
+            crate::core::diag::diag(format!(
+                "[appearance] 回收 {dropped} 个已关闭窗口的外观订阅"
+            ));
+        }
     });
 }
 
@@ -390,8 +551,24 @@ fn save(value: &Appearance) {
         ));
         return;
     }
-    if let Err(err) = std::fs::write(&path, json) {
-        crate::core::diag::diag(format!("[appearance] 写入 {} 失败：{err}", path.display()));
+    // 原子替换：先写同目录临时文件再 `rename` 覆盖。
+    //
+    // 为什么不能直接 `fs::write(&path, ..)`：那是"截断 + 写入"两步，写到一半
+    // 被杀（关机 / 任务管理器 / 磁盘满）会留下**半个 JSON**——既不是旧值也不是
+    // 新值，下次启动反序列化失败 → 静默回落默认值，用户看到"外观被重置"。
+    // 临时文件 + `rename` 让"旧值"或"新值"二者必居其一（Windows 的
+    // `std::fs::rename` 走 `MOVEFILE_REPLACE_EXISTING`，可覆盖已存在文件）。
+    let tmp = path.with_extension("json.tmp");
+    if let Err(err) = std::fs::write(&tmp, json) {
+        crate::core::diag::diag(format!("[appearance] 写入临时文件 {} 失败：{err}", tmp.display()));
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        crate::core::diag::diag(format!(
+            "[appearance] 原子替换 {} 失败：{err}（保留旧文件）",
+            path.display()
+        ));
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -461,6 +638,9 @@ fn migrate_legacy_backdrop(name: &str) -> Option<Material> {
 const THEME_REREAD: Duration = Duration::from_millis(2_000);
 /// 最近一次读到的明暗结果（省掉每帧一次注册表读取）。
 static DARK: AtomicBool = AtomicBool::new(true);
+/// 是否已经真读过一次注册表。首次读取不算"主题翻转"——那时界面还没画，
+/// 广播只会换来一次无意义的全窗口重渲染。
+static FIRST_THEME_READ: AtomicBool = AtomicBool::new(true);
 /// 最近一次读注册表的时刻（相对 [`CLOCK`] 的毫秒数；0 = 本进程还没读过）。
 static THEME_READ_AT_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -480,10 +660,24 @@ static THEME_READ_AT_MS: AtomicU64 = AtomicU64::new(0);
 /// 接入观察者，属于跨文件改动，本模块不做。
 pub fn system_is_dark() -> bool {
     if should_reread_theme() {
-        DARK.store(
-            read_apps_use_light_theme().is_none_or(|light| light == 0),
-            Ordering::Relaxed,
-        );
+        let next = read_apps_use_light_theme().is_none_or(|light| light == 0);
+        let first_read = FIRST_THEME_READ.swap(false, Ordering::Relaxed);
+        let previous = DARK.load(Ordering::Relaxed);
+        DARK.store(next, Ordering::Relaxed);
+        // **翻转时广播一次**，这是"跟随系统明暗"能看到的最后一块。
+        //
+        // 调色板真源（`ui::kit::*`）是每次调用现算的，但**已经渲染出去的元素不会
+        // 自己重新声明颜色**：reactor 里组件只有收到消息才重跑 `view()`，而系统主题
+        // 变化在应用侧只是注册表某个值变了，不产生任何消息。不广播的话，用户从
+        // 「设置 → 个性化」切深浅色之后，界面要等下一次本来就会发生的重绘（滚动、
+        // 切页、改窗口尺寸）才跟着变——表现为"得动一下才好"。
+        //
+        // 只在**真的翻转**时广播：本函数被每个 `kit::text_primary()` 这类调用问到
+        // （一帧几十次），无条件广播会把每次采样都变成一次全窗口重渲染。首次读取
+        // 也不算翻转——那是初始值，界面还没画。
+        if !first_read && next != previous {
+            notify_subscribers();
+        }
     }
     DARK.load(Ordering::Relaxed)
 }
@@ -526,7 +720,8 @@ fn read_apps_use_light_theme() -> Option<u32> {
         )
     };
     // LSTATUS：0 即 ERROR_SUCCESS，其余（含键不存在）都当作"读不到"。
-    (status.0 == 0).then_some(data)
+    // （上游 LSTATUS 从元组结构体改为裸 `i32` 别名，不再有 `.0` 字段。）
+    (status == 0).then_some(data)
 }
 
 // ===================== 材质参数计算 =====================
@@ -633,10 +828,18 @@ impl Appearance {
                 } else {
                     lerp(0.16, 0.56, intensity)
                 };
-                // 透明度是整体衰减：0 时材质基本让位给桌面，1 时满强度。
+                // 两个滑块各管一个维度，互不侵占：
+                //
+                // - **浓度**决定色层厚度（`tint`），行程保持全幅；
+                // - **透明度**决定桌面的明暗能透过多少（`luminosity`），也就是通透感。
+                //
+                // 旧实现把同一个 `surface_strength` 乘在两者上，后果是「浓度滑块的
+                // 整条行程被透明度腰斩」：透明度 47% 时系数只剩 0.512，标准亚克力的
+                // 浓度行程从 0.18~0.72 缩成 0.09~0.37，拖浓度几乎看不出变化（用户
+                // 反馈的"浓度调节不深刻"）。而两个滑块管同一个量，本来也说不清谁管谁。
                 let surface_strength = lerp(0.08, 1.0, opacity);
                 Surface {
-                    tint_opacity: clamp01(tint_opacity * surface_strength),
+                    tint_opacity: clamp01(tint_opacity),
                     luminosity_opacity: clamp01(luminosity_opacity * surface_strength),
                     tint_color: Some(content_tint(dark)),
                     fallback_color: mica_fallback(dark, false),
@@ -659,12 +862,20 @@ impl Appearance {
         }
     }
 
-    /// 页面底板是否该让材质透出来：除"无"以外都要透。
+    /// 页面底板是否该让材质透出来。
     ///
-    /// 材质画在窗口最底层，任何不透明的页面底色都会把它整块盖住——这正是
-    /// 旧版"切换四种材质毫无区别"的直接原因。
+    /// 两个条件**都**要满足，少一个都会得到"整块看不见东西"：
+    ///
+    /// 1. 用户没选"无" —— 材质画在窗口最底层，任何不透明的页面底色都会把它整块
+    ///    盖住，这是旧版"切换四种材质毫无区别"的直接原因；
+    /// 2. 当前系统真的能渲染这种材质 —— 渲染不了时窗口底层只剩 `fallback_color`
+    ///    那一层纯色（reactor 的 `apply_backdrop_fallback`），页面再把底色调透明，
+    ///    看到的就不是"材质退化成纯色"而是"什么都没画"。
+    ///
+    /// 第 2 条曾经缺失：在不支持 Mica/Acrylic 的机器上（远程桌面、部分虚拟机、
+    /// 旧驱动），六种材质会一起退化成同一块空白。
     pub fn content_should_be_transparent(self) -> bool {
-        self.material != Material::None
+        self.material != Material::None && self.material.backdrop_is_supported()
     }
 
     /// 把外观写进窗口视觉声明。
@@ -674,14 +885,7 @@ impl Appearance {
         let surface = self.surface();
 
         visuals
-            .backdrop(match self.material {
-                Material::AcrylicThin => WindowBackdrop::AcrylicThin,
-                Material::Acrylic => WindowBackdrop::Acrylic,
-                Material::Mica => WindowBackdrop::Mica,
-                Material::MicaAlt => WindowBackdrop::MicaAlt,
-                Material::Solid => WindowBackdrop::Solid,
-                Material::None => WindowBackdrop::None,
-            })
+            .backdrop(self.material.backdrop())
             .backdrop_tuning(WindowBackdropTuning {
                 tint_opacity: Some(surface.tint_opacity),
                 luminosity_opacity: Some(surface.luminosity_opacity),
