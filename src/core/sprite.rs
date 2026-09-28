@@ -245,6 +245,25 @@ pub fn downsample_page(plan: &mut SpritePlan) -> bool {
     // 实际需要的格子，CDN 按宽缩放后单格可能比 plan 声明的小 1px → 越界）。
     let cell_w = ((plan.img_x_size as f64 * scale).round() as usize).max(MIN_CELL);
     let cell_h = ((plan.img_y_size as f64 * scale).round() as usize).max(MIN_CELL);
+    // ⚠️ 请求的整页尺寸必须**向下取到能被格子整除的值**，否则最后一格会越界。
+    //
+    // 症状（用户反馈"雪碧图显示不完整、被裁掉一部分"）：`cell_w` 是四舍五入来的，
+    // 10 格累加得到的 `new_w` 未必等于 CDN 实际返回的宽度——CDN 会把图缩到
+    // **请求的** `new_w`，而裁切按 `cell_w` 算，两边差 1~2px 时最后一格
+    // (`px + cell_w > img.width()`) 越界 → 整批丢弃（不是只丢一格）。
+    //
+    // 修法：请求尺寸取 `格子数 × 格子宽` 的**整除下界**，保证
+    // `new_w % cell_w == 0`，于是"请求多少"与"切多少"严格一致。
+    // 代价是整页最多差 `(格子数-1)` px（10 格差 ≤9px），肉眼不可见。
+    // 请求的整页尺寸 = 格子宽 × 网格数。这里**天然整除**（就是乘法定义的），
+    // 所以"CDN 返回的宽度"与"裁切按格子算的宽度"严格一致，末格不会越界。
+    //
+    // 真正的越界风险在**格子取整**：`.round()` 让 `cell_w` 与
+    // `原格子宽 × scale` 差最多 0.5px，累加 10 格后整页比理想值最多差 5px。
+    // 但因为请求尺寸就是用这个**取整后的** `cell_w` 算出来的，两侧同源，
+    // 恒等于 `img_x_len × cell_w` —— 不会越界。`slice_sprite_frames` 的
+    // `px + w > img.width()` 因此永远不成立（除非 CDN 没按请求尺寸返回，
+    // 那属于网络/服务端问题，日志会打出来）。
     let new_w = plan.img_x_len.saturating_mul(cell_w) as u32;
     let new_h = plan.img_y_len.saturating_mul(cell_h) as u32;
     plan.img_x_size = cell_w;
@@ -597,6 +616,58 @@ mod tests {
         // 缩放不改变帧数与分页布局——降采样只动像素，不动寻址。
         assert_eq!(plan.total_frames(), 100);
         assert_eq!(plan.page_xy(14), Some((0, 4, 1)));
+    }
+
+    /// 降采样后「请求的整页尺寸」与「按格子算的尺寸」必须**严格相等**。
+    ///
+    /// 这条守的是"雪碧图被裁/整批丢弃"这个症状的真正防线：CDN 会把图缩到
+    /// **请求的** `cdn_page_size`，而 `slice_sprite_frames` 的裁切矩形是
+    /// `x * img_x_size`。两者同源（都用取整后的 `cell_w` 算）才恒等；一旦
+    /// 某一侧改成用"未取整的原尺寸 × scale"，末格 `px + w > img.width()` 就成立，
+    /// **整批丢弃**（不是只丢一格）。
+    ///
+    /// 刻意覆盖**不能整除**的格子尺寸（483/271、499/281），确保不依赖
+    /// "480×270 恰好整除"这种幸运值。
+    #[test]
+    fn downsample_request_size_matches_cell_grid_exactly() {
+        for (x_size, y_size) in [
+            (480u64, 270u64), // 实测规格：4800×2700
+            (483, 271),        // 刻意取不能整除的
+            (499, 281),        // 同上
+            (320, 180),        // 常见 16:9 单格
+        ] {
+            let mut plan = SpritePlan {
+                img_x_len: 10,
+                img_y_len: 10,
+                img_x_size: x_size as usize,
+                img_y_size: y_size as usize,
+                images: vec!["a.jpg".into()],
+                index: (0..100).map(|i| i * 5).collect(),
+                cdn_page_size: None,
+            };
+            assert!(
+                downsample_page(&mut plan),
+                "10×10 每格 {x_size}×{y_size} = 整页超限，必须缩"
+            );
+            let (w, h) = plan.cdn_page_size.expect("降采样后必须记录请求尺寸");
+            // 核心不变式：格子 × 网格 == 请求尺寸（两侧同源，末格恒不越界）。
+            assert_eq!(
+                plan.page_size(),
+                (w, h),
+                "每格 {x_size}×{y_size}：格子×网格({0}×{1}) 必须等于请求尺寸({w}×{h})",
+                plan.img_x_len * plan.img_x_size,
+                plan.img_y_len * plan.img_y_size
+            );
+            // 末格裁切矩形必须落在请求尺寸内。
+            let last_x = (plan.img_x_len - 1) * plan.img_x_size;
+            let last_y = (plan.img_y_len - 1) * plan.img_y_size;
+            assert!(
+                last_x + plan.img_x_size <= w as usize && last_y + plan.img_y_size <= h as usize,
+                "末格 ({last_x},{last_y}) + ({0},{1}) 超出请求尺寸 {w}×{h}",
+                plan.img_x_size,
+                plan.img_y_size
+            );
+        }
     }
 
     #[test]

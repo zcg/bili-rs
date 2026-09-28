@@ -18,7 +18,7 @@
 //!   新库只暴露少数虚拟键（见快捷键段落注释中的能力缺口说明）。
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -738,6 +738,17 @@ pub enum PlayerMsg {
     SendReply,
     CancelReply,
     CommentSendDone(Res<()>),
+    /// 点赞 / 取消赞一条评论（toggle：按当前状态翻面）。
+    LikeComment(i64),
+    /// 点赞请求回来（`Err` 时前端回滚到点之前的状态）。
+    CommentLikeDone((i64, Result<(), String>)),
+    /// 展开 / 收起一条过长评论的正文（官方客户端的「查看更多」）。
+    ToggleCommentExpanded(i64),
+    /// 点头像打开该评论者的 UP 空间（`mid`）。
+    ///
+    /// 传 `mid` 而不是 `CommentItem`：事件闭包只捕获一个数字即可，不必把整条
+    /// 评论（正文可能几百字）拖进回调里。
+    OpenCommenterUp(i64),
     SetActiveTab(u32),
 
     // ── 账号互动 ──
@@ -1395,6 +1406,25 @@ pub struct PlayerWindow {
     // ── 评论 / 回复发送 ──
     comment_input: Arc<Mutex<String>>,
     reply_input: Arc<Mutex<String>>,
+    /// 本次会话里被本地改过点赞状态的评论：`rpid -> (是否已赞, 展示用计数)`。
+    ///
+    /// **为什么需要它**：接口的 `action` 字段是"打开页面那一刻"的状态，用户点完
+    /// 点赞后不重拉列表，那个字段不会变——没有这层覆盖，按钮既不会亮也不会灭。
+    /// 请求失败时 `toggle_comment_like` 会把旧值写回来（回滚）。
+    comment_like_overrides: HashMap<i64, (bool, i64)>,
+    /// 点赞请求发出**之前**的 `(是否已赞, 计数)`，只用于失败回滚。
+    ///
+    /// 为什么要单独存：成功后 `comment_like_overrides` 里的值就是新的期望值，
+    /// 没有别处能拿到"点之前长什么样"。请求回来时按 rpid 取走并清掉。
+    comment_like_rollback: HashMap<i64, (bool, i64)>,
+    /// 正在飞行的点赞请求：`rpid` 集合。用于 ① 按钮禁点（防连点打乱顺序）、
+    /// ② 响应回来时判断这条是不是最新一次请求的。
+    comment_like_inflight: HashSet<i64>,
+    /// 已被用户点开「查看更多」的评论 rpid 集合。
+    ///
+    /// 官方客户端把长评论截断到 4 行 +「查看更多」文字链，默认折叠——否则一条
+    /// 长评论会把整片列表往下推，扫读时找不到下一条。
+    expanded_comments: HashSet<i64>,
     /// 记录当前展开回复框的 (root 一级 rpid, parent 二级 rpid, 被回复用户名)
     reply_target: Option<(i64, i64, String)>,
     /// 待发送评论：(内容, root, parent, 被回复用户名)
@@ -2167,6 +2197,10 @@ impl Component for PlayerWindow {
             danmaku_was_playing: Rc::new(Cell::new(false)),
             comment_input: Arc::new(Mutex::new(String::new())),
             reply_input: Arc::new(Mutex::new(String::new())),
+            comment_like_overrides: HashMap::new(),
+            comment_like_rollback: HashMap::new(),
+            comment_like_inflight: HashSet::new(),
+            expanded_comments: HashSet::new(),
             reply_target: None,
             pending_comment: Arc::new(Mutex::new(None)),
             comment_send_req: 0,
@@ -2587,6 +2621,18 @@ impl Component for PlayerWindow {
             PlayerMsg::SendReply => self.send_reply(cx),
             PlayerMsg::CancelReply => self.reply_target = None,
             PlayerMsg::CommentSendDone(result) => self.on_comment_send_done(result, cx),
+            PlayerMsg::LikeComment(rpid) => self.toggle_comment_like(rpid, cx),
+            PlayerMsg::CommentLikeDone(payload) => {
+                self.on_comment_like_done(payload.0, payload.1)
+            }
+            PlayerMsg::ToggleCommentExpanded(rpid) => {
+                // `HashSet::insert` 返回"之前不在集合里"= 这次是展开；用它决定
+                // 是插入还是移除，省掉一次 `contains` 复查。
+                if !self.expanded_comments.insert(rpid) {
+                    self.expanded_comments.remove(&rpid);
+                }
+            }
+            PlayerMsg::OpenCommenterUp(mid) => self.open_commenter_up(mid),
             PlayerMsg::SetActiveTab(tab) => self.active_tab = tab,
 
             // ── 账号互动 ──
@@ -4650,6 +4696,80 @@ impl PlayerWindow {
     }
 
     /// 发送成功 → 重置游标刷新第一页（新评论/回复上屏）。
+    /// 打开某评论者的 UP 空间（点头像）。
+    ///
+    /// 复用全站统一入口 [`crate::window::up::open_up_window`]（走 `window_bus` 的
+    /// `WindowRequest::Up`，与首页「我的」、视频作者入口、搜索结果同一个实现），
+    /// 不在播放窗里另开一套。
+    ///
+    /// **匿名评论者（`mid <= 0`）不响应**：接口没给 mid 时点头像会开出一个 mid=0
+    /// 的空 UP 空间，比不响应更糟。渲染侧也已按 `mid` 决定要不要挂这个回调。
+    fn open_commenter_up(&self, mid: i64) {
+        if mid <= 0 {
+            crate::core::diag::diag("[comment] 匿名评论者，跳过 UP 空间（无 mid）");
+            return;
+        }
+        crate::core::diag::diag(format!("[comment] 打开评论者 UP 空间 mid={mid}"));
+        crate::window::up::open_up_window(mid as u64);
+    }
+
+    /// 评论点赞 toggle：**乐观更新 + 后台请求**。
+    ///
+    /// 「乐观」= 先按当前显示状态翻面并改计数，请求失败再回滚。理由：点赞是
+    /// 高频轻操作，等网络往返会让按钮看起来"没反应"，用户连点好几次。
+    ///
+    /// 防连点乱序：`comment_like_inflight` 里已有这条就**直接返回**——B 站的
+    /// 点赞接口是"设置"语义（`action` 二值 0/1）而不是"自增"，乱序到达会让最终
+    /// 状态与用户最后一次意图相反。
+    fn toggle_comment_like(&mut self, rpid: i64, cx: &ComponentContext<Self>) {
+        if !self.comment_like_inflight.insert(rpid) {
+            // 已有请求在飞：按钮此刻是禁点的（`is_enabled`），这条只是兜底
+            // ——防的是"禁点生效前的那一瞬间"和键盘/程序化调用。
+            return;
+        }
+        // 当前显示态 = 本地覆盖优先，否则服务端值。
+        let (cur_liked, cur_count) = self
+            .comment_like_overrides
+            .get(&rpid)
+            .copied()
+            .unwrap_or_else(|| self.comment_by_id(rpid).map_or((false, 0), |c| (c.liked, c.like)));
+        let next_liked = !cur_liked;
+        let next_count = (cur_count + if next_liked { 1 } else { -1 }).max(0);
+        self.comment_like_overrides
+            .insert(rpid, (next_liked, next_count));
+
+        let Some(aid) = self.detail.lock().unwrap().as_ref().map(|d| d.aid) else {
+            self.comment_like_inflight.remove(&rpid);
+            return;
+        };
+        let rpid_send = rpid;
+        // 回滚用的旧值：请求失败时写回。
+        let prev = (cur_liked, cur_count);
+        cx.spawn_background(move |_| {
+            let result = api::comment::set_like(aid, rpid_send, next_liked);
+            PlayerMsg::CommentLikeDone((rpid_send, result))
+        });
+        self.comment_like_rollback.insert(rpid, prev);
+    }
+
+    /// 点赞请求回来：成功就确认覆盖值，失败把按钮翻回点之前的样子。
+    fn on_comment_like_done(&mut self, rpid: i64, result: Result<(), String>) {
+        self.comment_like_inflight.remove(&rpid);
+        if let Err(e) = result {
+            if let Some(prev) = self.comment_like_rollback.remove(&rpid) {
+                self.comment_like_overrides.insert(rpid, prev);
+            }
+            crate::core::diag::diag(format!("[comment] 点赞失败 rpid={rpid}: {e}"));
+        } else {
+            self.comment_like_rollback.remove(&rpid);
+        }
+    }
+
+    /// 按 rpid 找一条评论（点赞回滚时需要它的服务端原值）。
+    fn comment_by_id(&self, rpid: i64) -> Option<CommentItem> {
+        self.comments.lock().ok()?.iter().find(|c| c.rpid == rpid).cloned()
+    }
+
     fn on_comment_send_done(&mut self, result: Res<()>, cx: &ComponentContext<Self>) {
         self.comment_send_state = req_state(result);
         if !self.comment_send_state.is_success() {
@@ -8260,19 +8380,24 @@ impl PlayerWindow {
                             .is_indeterminate(true)
                             .width(32.0)
                             .height(32.0),
-                        crate::ui::kit::text_block("正在加载视频信息…")
+                        // 就四个字（用户反馈"网络好还提示网络较慢，很离谱"）。旧文案是
+                        // 「正在加载视频信息…」+「网络较慢时可能需要几秒」两行，第二行
+                        // **无条件显示**——它把"加载中"说成"你的网不行"，网络正常时纯属
+                        // 误导（而且这个面板每次开视频都弹一次，等于每次都先给用户一句
+                        // "你网络慢"）。进度环本身已经表达了"在等"，文案只需说清在等什么；
+                        // 真要区分慢/正常，应该由**缓冲时长**驱动文案，而不是常驻一句
+                        // 免责声明。
+                        crate::ui::kit::text_block("正在缓冲")
                             .font_size(14.0)
-                            .foreground(kit::text_secondary()),
-                        crate::ui::kit::text_block("网络较慢时可能需要几秒")
-                            .font_size(12.0)
                             .foreground(kit::text_secondary()),
                     ))
                     .into()
             };
             // 主布局：左列（播放器 STAR + 简介区占位）+ 右列 400 占位，与正常
             // 布局相同的 rows/cols/padding（播放器区高度 = 正常播放页的高度）。
+            // 与正常布局取同一套列宽（400 → 440，见下方 `outer_cols` 的注释）
             let body_grid = Grid::new()
-                .columns([GridLength::Star(1.0), GridLength::Pixel(400.0)])
+                .columns([GridLength::Star(1.0), GridLength::Pixel(440.0)])
                 .column_spacing(16.0)
                 .children((
                     Grid::new()
@@ -8424,9 +8549,21 @@ impl PlayerWindow {
             )
         } else {
             (
-                // 右列 400：评论区加宽（用户反馈 360 窄 → 440 又略宽，取 400）——
-                // 正文行宽 ~330px，字号已上调（soft_wrap_column 列宽换算见其文档）
-                [GridLength::Star(1.0), GridLength::Pixel(400.0)],
+                // 右列 **440**（2026-09-28 由 400 加宽，用户反馈"评论太长显得挤"）。
+                //
+                // 逐层扣完的正文可用宽，与 `COMMENT_TEXT_COLUMNS` 的口径同源：
+                //   440 面板 − 外层 padding 12×2 = 416
+                //        − 滚动条让位 16          = 400
+                //        − 卡片 padding 12×2      = 376
+                //        − 头像 36 + 列间距 10    = **330 DIP 正文宽**
+                // 14px 中文一行约 23 字，ASCII 约 47 字符 —— 正好落在
+                // `COMMENT_TEXT_COLUMNS = 48` 上（那个常量当初就是按更宽的栏写的，
+                // 栏宽回落到 400 之后没跟着降，于是 400 状态下它偏大、预折行点比
+                // 真实边界晚 7 列；现在两者重新对齐）。
+                //
+                // 代价：视频区 STAR 从 704 收窄到 664（16:9 画面高度随之从 396 降到
+                // 373）。视频本身是 letterbox 居中的，两侧本就有黑边，实测无损失。
+                [GridLength::Star(1.0), GridLength::Pixel(440.0)],
                 // 信息区固定高度（INFO_AREA_H）：收藏/分享浮窗作为溢出层显示在
                 // 上方视频区，不撑大此行 → 打开浮窗时播放器 STAR 行稳定。
                 [GridLength::Star(1.0), GridLength::Pixel(INFO_AREA_H)],
@@ -12103,11 +12240,15 @@ fn info_section(
 
     // 收藏到收藏夹面板（fav_open 时展开在操作栏下方）
     // has_fav（relation 查询已收藏）时按钮文案带"已收藏"，配合下方 accent 高亮
+    // 收藏按钮文案。**不带 emoji**：`⭐` / `★` 是**彩色位图字形**，在一块单色 UI 里
+    // 格格不入（用户反馈"图标要白色的、不要乱七八糟颜色"）。收藏状态由左侧那个
+    // 单色 `SymbolIcon`（`Favorite` / `UnFavorite` 切换）+ accent 高亮表达，文案
+    // 只留状态词与计数。
     let fav_btn_label = match &self.fav_add_state {
         ReqState::Loading => "收藏中…".to_string(),
         ReqState::Error(e) => err_summary(e),
-        _ if self.has_fav => format!("★ 已收藏 {}", fmt_count(detail.favorite)),
-        _ => format!("⭐ {}", fmt_count(detail.favorite)),
+        _ if self.has_fav => format!("已收藏 {}", fmt_count(detail.favorite)),
+        _ => fmt_count(detail.favorite),
     };
     // 收藏浮窗内容（居中模态显示；参考 PiliPlus showFavBottomSheet + FavPanel）。
     // 打开时由下方 popup_overlay 承载，不再在操作栏下方展开占位区域。
@@ -12293,7 +12434,10 @@ fn info_section(
     // 拿不到按钮的真实宽度（`docs/research/reactor-capability-audit.md` §3/§4）。
     // 分享按钮已改用原生 `Flyout` 摆脱这条估算链；收藏面板暂时仍用（把它也
     // 改成 Flyout 要重做"点遮罩关闭"的语义，另立一轮）。
-    let like_w = est_btn_w(&format!("👍 {}", fmt_count(detail.like)));
+    // 宽度估算的输入要与真正渲染的文案**逐字一致**（`est_btn_w` 按字符数算），
+    // 否则浮窗锚点会偏移。点赞文案已去掉 👍 emoji（改用单色 SymbolIcon），这里
+    // 必须同步去掉——否则估算比实际宽出一个 emoji 的宽度。
+    let like_w = est_btn_w(&fmt_count(detail.like));
     let coin_w = est_btn_w(&format!("投币 {}", fmt_count(detail.coin)));
     let cur_fav_x = like_w + coin_w + 16.0; // +2×spacing(8)
 
@@ -12364,11 +12508,18 @@ fn info_section(
                                     .on_click(
                                         cx.callback(|_: ()| PlayerMsg::Action(PlayAction::Like)),
                                     );
-                                like_btn.content(action_btn_label(
-                                    PlayAction::Like,
-                                    &self.action_req,
-                                    &self.action_state,
-                                    format!("👍 {}", fmt_count(detail.like)),
+                                // 内容 = **单色 SymbolIcon + 纯计数**，不用 👍 emoji。
+                                // emoji 是彩色位图字形，在单色 UI 里刺眼（用户反馈
+                                // "图标要白色的"）；`SymbolIcon` 随 foreground 变色，
+                                // 已赞时按钮是 Accent 样式，图标自动跟着变主色。
+                                like_btn.content(action_btn_content(
+                                    Symbol::Like,
+                                    action_btn_label(
+                                        PlayAction::Like,
+                                        &self.action_req,
+                                        &self.action_state,
+                                        fmt_count(detail.like),
+                                    ),
                                 ))
                             },
                             // 投币：has_coin → accent 高亮（已投过币）
@@ -12415,7 +12566,16 @@ fn info_section(
                                         PlayerMsg::ToggleFav
                                     }),
                                 );
-                                fav_btn.content(fav_btn_label)
+                                // 单色 `Favorite` / `UnFavorite` 图标随收藏状态切换
+                                // （原来是 ⭐ / ★ 两个彩色 emoji，用户反馈"要白色的"）
+                                fav_btn.content(action_btn_content(
+                                    if self.has_fav {
+                                        Symbol::Favorite
+                                    } else {
+                                        Symbol::UnFavorite
+                                    },
+                                    fav_btn_label,
+                                ))
                             },
                             // 分享：**原生 `Flyout` 锚定在这一颗按钮上**。
                             //
@@ -12433,9 +12593,13 @@ fn info_section(
                             // light-dismiss。面板内各动作按钮点完不会自动收起
                             //（`Flyout` 的语义如此；`MenuFlyout` 才会自动关，
                             // 但菜单项拿不到图标且键位派发有坑，见审计报告 §5）。
+                            // 分享：单色 Share 图标 + 计数（原来 🔗 是彩色 emoji）
                             Button::new()
                                 .resource_overrides(PlayerWindow::control_corner())
-                                .content(format!("🔗 {}", fmt_count(detail.share)))
+                                .content(action_btn_content(
+                                    Symbol::Share,
+                                    fmt_count(detail.share),
+                                ))
                                 .flyout_with(
                                     Flyout::rich(share_popup_content).placement(
                                         FlyoutPlacement::BottomEdgeAlignedLeft,
@@ -12446,12 +12610,15 @@ fn info_section(
                                 .resource_overrides(PlayerWindow::control_corner())
                                 .is_enabled(logged_in)
                                 .on_click(cx.message(PlayerMsg::Toview))
-                                .content(match &self.toview_state {
-                                    ReqState::Loading => "稍后再看…".to_string(),
-                                    s if s.is_success() => "✓ 已加入".to_string(),
-                                    ReqState::Error(e) => err_summary(e),
-                                    _ => "📌 稍后再看".to_string(),
-                                }),
+                                .content(action_btn_content(
+                                    Symbol::Favorite,
+                                    match &self.toview_state {
+                                        ReqState::Loading => "稍后再看…".to_string(),
+                                        s if s.is_success() => "已加入".to_string(),
+                                        ReqState::Error(e) => err_summary(e),
+                                        _ => "稍后再看".to_string(),
+                                    },
+                                )),
                         )),
                     // 合集已并入右侧面板"合集"tab（竖直列表，条件显示）——此处不再放横条
                     // 简介：固定高度 + 内部滚动。简介特别长时不撑爆左列 → 视频区域始终固定
@@ -13434,28 +13601,30 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
                 })
                 .unwrap_or_else(|_| View::empty()),
             StackPanel::new()
-                .spacing(2.0)
+                .spacing(6.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .grid_column(1)
                 .children((
+                    // 楼根昵称：次要色 + SEMI_BOLD（与主评论同款），后面可跟 LV 药丸
                     crate::ui::kit::text_block(&root.uname)
                         .font_size(13.0)
-                        .font_weight(FontWeight::BOLD)
-                        .foreground(kit::text_primary()),
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .foreground(kit::text_secondary()),
                     crate::ui::kit::text_block(soft_wrap_column(&root.message, 48))
-                        .font_size(13.0)
+                        .font_size(14.0)
+                        .line_height(21.0)
                         .text_wrapping(TextWrapping::Wrap)
                         .is_text_selection_enabled(true)
                         .foreground(kit::text_primary()),
+                    // 页脚：单色 Like 图标 + 计数 + 时间 + 回复（原来 👍 是彩色 emoji）
                     StackPanel::new()
                         .orientation(Orientation::Horizontal)
-                        .spacing(10.0)
+                        .spacing(8.0)
+                        .vertical_alignment(VerticalAlignment::Center)
                         .children((
-                            crate::ui::kit::caption(format!(
-                                "👍 {}",
-                                fmt_count(root.like.max(0) as u64)
-                            ))
-                            .foreground(kit::text_secondary()),
+                            SymbolIcon::new().symbol(Symbol::Like),
+                            crate::ui::kit::caption(fmt_count(root.like.max(0) as u64))
+                                .foreground(kit::text_secondary()),
                             crate::ui::kit::caption(fmt_comment_time(root.ctime))
                                 .foreground(kit::text_secondary()),
                             Button::new()
@@ -13640,82 +13809,287 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     } else {
         View::empty()
     };
-    // 头像列固定（Auto）+ 文本列星号（STAR 有界宽 → message text_block 的
-    // wrap 生效）。不能用 hstack：hstack 内 vstack 宽度=内容，text_block 无界
-    // 宽不换行、长评论撑到屏幕外/被截断（用户反馈）。
+    // 属地：`reply_control.location` 归一成"纯属地值"。拿不到时（接口只回「IP属地：」
+    // 前缀、或空串）就整段不出现，不留一个光秃秃的「IP 属地：」标签。
+    //
+    // **只写地名本身**，不带前缀——页脚本来就窄，前缀在稍窄的窗口里会被截成
+    // 「IP 属」这种半截字（用户反馈"界面小一点就显示不全"）。
+    let location = normalize_comment_location(&c.location).map(str::to_string);
+    // 点赞：本地覆盖优先（用户刚点过），否则服务端值。`action == 1` 才是已赞
+    // （2=已点踩），见 `api::comment::to_item`。
+    let (liked, like_count) = self
+        .comment_like_overrides
+        .get(&rpid)
+        .copied()
+        .unwrap_or((c.liked, c.like.max(0)));
+    // UP 徽章判定：`mid` 与本视频 up_mid 比对。接口给的是字符串 mid、解析失败落 0，
+    // 0 不会等于任何真实 up_mid → 不会误标。
+    let up_mid = data.detail.as_ref().map_or(0, |d| d.up_mid);
+
+    // 赞按钮：**可点的 toggle**（点一下亮、再点一下灭，用户明确要的交互）。乐观
+    // 更新在 `toggle_comment_like` 里做，请求失败回滚，连点有 `comment_like_inflight`
+    // 去重防乱序。
+    //
+    // ⚠️ 这里**刻意只用 `corner_radius`、不用 `resource_overrides`**。
+    // 曾经写成 `.resource_overrides(PlayerWindow::control_corner())`，结果是
+    // **评论数 > 0 时点评论 tab 必崩**（评论数 = 0 走"暂无评论"分支、从不建这个
+    // 按钮，所以正常）：进程光速消失、无 hang、无任何日志，Windows 事件日志记
+    // `Microsoft.ui.xaml.dll` / `0xC000027B` / 固定偏移 `0x3a9dbd`。
+    //
+    // 定位过程（逐档二分实测，每档都"只渲染 1 条"先排除数量阈值）：
+    //   整条评论退化成纯文本            → 不崩（问题在 comment_item 内）
+    //   + 卡片 Border                  → 不崩
+    //   + 头像/LV·UP 徽章/正文          → 不崩
+    //   + 页脚整行                     → **崩**
+    //   页脚 HyperlinkButton → Button   → **仍崩**（排除 HyperlinkButton）
+    //   赞按钮 → 纯文本                 → 不崩（锁定赞按钮）
+    //   赞按钮只去掉 resource_overrides → **不崩**（确诊）
+    //
+    // 机制：`resource_overrides` 走 `FrameworkElement.Resources` 的 `IMap.Insert`
+    // （`native/winui/mod.rs::set_resource_overrides`），会触发 XAML 重新求值该子树
+    // 里所有 `{ThemeResource}`——正是 reactor 文档里记录的同一条崩溃路径
+    // （`SerializeEffectDescription → MsgBlobCreateShared → CoreUICallSend`，
+    // `0x80040111`，见 `app/mod.rs::App::theme_resources`）。动作栏那排按钮同样
+    // 只用 `resource_overrides` 却没事，差别在**时机**：它们开窗就挂好了，而这个
+    // 按钮是**切 tab 时才插进一棵已在渲染、且 Erika 交换链正在 present 的树**。
+    //
+    // `control_corner()` 文档本身给的就是两条路径：元素级 `corner_radius` 管控件
+    // 自身、`resource_overrides` 管模板里按资源键取值的子元素。这个按钮内容只有
+    // 图标 + 文字，第 1 条足够，第 2 条换不来任何观感却要赔上崩进程。
+    // **评论区里任何控件都不要加 `resource_overrides`。**
+    let like_button: View = Button::new()
+        .style(if liked {
+            ButtonStyle::Accent
+        } else {
+            ButtonStyle::Subtle
+        })
+        .is_enabled(!self.comment_like_inflight.contains(&rpid))
+        .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+        .on_click(cx.message(PlayerMsg::LikeComment(rpid)))
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(3.0)
+                .children((
+                    SymbolIcon::new().symbol(Symbol::Like),
+                    crate::ui::kit::caption(fmt_count(like_count as u64)).foreground(
+                        if liked {
+                            kit::accent()
+                        } else {
+                            kit::text_secondary()
+                        },
+                    ),
+                )),
+        )
+        .into();
+
+    // 头像：**可点开该评论者的 UP 空间**（走全站统一入口，与首页「我的」、视频作者、
+    // 搜索结果同一个 `open_up_window`）。匿名评论者（`mid <= 0`）不给回调——接口
+    // 没给 mid 时点开只会得到一个 mid=0 的空空间，比不响应更糟。
+    //
+    // 必须用 `Button` 拿点击区：`Image` / `Border` 都不是 `ButtonBase`，reactor 只
+    // 给 `Button` 暴露了 `on_click`。`Style::Subtle` 去掉按钮自身的底色与边框，让
+    // 它在视觉上仍然只是那张头像；圆角落在内层 `Border` 上（WinUI 的圆形裁剪要靠
+    // `ControlTemplate`，reactor 未开放，所以用 4px 圆角近似，不为它造控件）。
+    let avatar_view: View = match Image::new().source(avatar) {
+        Ok(img) => img
+            .decode_width(96)
+            .stretch(Stretch::UniformToFill)
+            .width(36.0)
+            .height(36.0)
+            .into(),
+        // 未进缓存时降级为空，图片到位后的重渲染会把它换回真 `Image`——这是评论
+        // 列表里唯一的结构性重排，reactor 靠 key 复用控件，不会整棵重建。
+        Err(_) => View::empty(),
+    };
+    let avatar_view: View = if c.mid > 0 {
+        Button::new()
+            .style(ButtonStyle::Subtle)
+            .padding(Thickness::uniform(0.0))
+            .on_click({
+                let mid = c.mid as i64;
+                cx.callback(move |_| PlayerMsg::OpenCommenterUp(mid))
+            })
+            .content(
+                Border::new()
+                    .corner_radius(CornerRadius::uniform(4.0))
+                    .content(avatar_view),
+            )
+            .into()
+    } else {
+        avatar_view
+    };
+
+    // 「共 N 条回复」= **进整页**（官方客户端行为）。曾经做成"就地内联展开"（回复
+    // 插在这条评论下面），用户反馈"嵌套展示很难受"：主列表被顶得七零八落、
+    // 看不出自己还在第几条、内层和主评论长得一样容易误读。整页是楼根置顶 + 下方
+    // 全是子评论 + 「← 返回评论」，层级一眼分明。收起由整页顶部那个「←」负责，
+    // 这里**不做两态**（两态正是"点开后再点收不回去"的根源）。
+    let thread_btn: View = if reply_count > 0 {
+        HyperlinkButton::new()
+            .on_click({
+                let item = c.clone();
+                cx.callback(move |_| PlayerMsg::OpenThread(Box::new(item.clone())))
+            })
+            .content(
+                crate::ui::kit::text_block(format!(
+                    "共 {} 条回复",
+                    fmt_count(reply_count.max(0) as u64)
+                ))
+                .font_size(13.0),
+            )
+            .into()
+    } else {
+        View::empty()
+    };
+    // 「回复」用 HyperlinkButton 而不是 Button：Button 有最小宽与内边距，在页脚这种
+    // 次要位置里视觉重量过大——一个"回复"不该长得像主操作按钮。
+    let reply_link: View = HyperlinkButton::new()
+        .on_click({
+            let uname = uname.clone();
+            cx.callback(move |_| PlayerMsg::OpenReply((rpid, 0, uname.clone())))
+        })
+        .content(crate::ui::kit::caption("回复").foreground(kit::text_secondary()))
+        .into();
+
+    // 长评论折叠：默认 4 行 +「查看更多」/「收起」（官方客户端的阈值）。折行宽度
+    // 与 `COMMENT_TEXT_COLUMNS` 同源，截断点数与真实显示行数才对得上。
+    let is_expanded = self.expanded_comments.contains(&rpid);
+    let collapsed = truncate_display_lines(
+        &message,
+        COMMENT_TEXT_COLUMNS,
+        COMMENT_COLLAPSED_LINES,
+    );
+    let body_text = if is_expanded {
+        soft_wrap_column(&message, COMMENT_TEXT_COLUMNS)
+    } else {
+        match &collapsed {
+            Some(short) => short.clone(),
+            None => soft_wrap_column(&message, COMMENT_TEXT_COLUMNS),
+        }
+    };
+    let expander: View = match &collapsed {
+        // 原文就放得下 → 不给「查看更多」，避免出现点了没有新内容的空链接。
+        None => View::empty(),
+        Some(_) => HyperlinkButton::new()
+            .on_click(cx.message(PlayerMsg::ToggleCommentExpanded(rpid)))
+            .content(
+                crate::ui::kit::text_block(if is_expanded { "收起" } else { "查看更多" })
+                    .font_size(13.0),
+            )
+            .into(),
+    };
+
+    // 头像列固定（Auto）+ 文本列星号（STAR 有界宽 → message text_block 的 wrap
+    // 生效）。不能用 hstack：hstack 内 vstack 宽度=内容，text_block 无界宽不换行、
+    // 长评论撑到屏幕外/被截断（用户反馈）。
+    //
+    // 外层套一个**只有内边距、没有背景也没有描边**的 `Border`。曾经给每条加
+    // `card_bg` + 1px 描边 + 8px 圆角来划分区块，用户反馈"每条评论都套个框，视觉
+    // 干扰、不清爽"——评论列表本身是连续内容流，外层已有一个大卡片，再套就是
+    // "框中框"。区块感改由**排版**承担：列表 14px 间距（原来 10px）+ 字号字重
+    // 分层（昵称 13px 次要色 / 正文 14px 主色 + 1.5 倍行高）+ 页脚整行次要色收尾。
     //
     // ⚠️ `View` 上没有 `with_key`（新版 key 走 KeyedView / keyed_children）；
     //    本函数返回 `View`，key 由调用方 `comment_section` 按 rpid 挂。
-    Grid::new()
-        .columns([GridLength::Auto, GridLength::Star(1.0)])
-        .column_spacing(6.0)
+    Border::new()
+        .padding(Thickness::uniform(12.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .children((
-            // 主评论头像显示 32px：`.decode_width(96)` 只解码 96px（全尺寸解码
-            // 浪费 100 倍）+ Stretch + 显式宽高。
-            Image::new()
-                .source(avatar)
-                .map(|img| {
-                    // 主评论头像显示 32px：只解码 96px（同上）。
-                    img.decode_width(96)
-                        .stretch(Stretch::UniformToFill)
-                        .width(32.0)
-                        .height(32.0)
-                        .into()
-                })
-                .unwrap_or_else(|_| View::empty()),
-            StackPanel::new()
-                .spacing(2.0)
-                // 文本列 Stretch：铺满 STAR 列有界宽 → 内部操作行 grid 的 STAR 才
-                // 是"剩余有限宽"（否则无约束链一路向上，回复按钮被推到列外）
+        .content(
+            Grid::new()
+                .columns([GridLength::Auto, GridLength::Star(1.0)])
+                .column_spacing(10.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .grid_column(1)
                 .children((
-                    crate::ui::kit::text_block(&uname)
-                        .font_size(13.0)
-                        .font_weight(FontWeight::BOLD)
-                        .foreground(kit::text_primary()),
-                    // soft_wrap_column：按右列文本域实际宽度提前换行。列宽节奏：
-                    // 440 − padding 24 − 头像 32 − 间距 6 − **滚动条 12+边距 8** ≈ 358px
-                    // ≈ 55 ASCII 列（13px 字）。按 48 折行保证行终点落在滚动条内侧。
-                    // 选中后可 Ctrl+C / 右键"复制"（旧 `.selectable()` → 新库改名）
-                    crate::ui::kit::text_block(soft_wrap_column(&message, 48))
-                        .font_size(13.0)
-                        .text_wrapping(TextWrapping::Wrap)
-                        .is_text_selection_enabled(true)
-                        .foreground(kit::text_primary()),
-                    // 元信息行：👍 + 时间（只两个小部件，绝无溢出）
+                    avatar_view,
                     StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(10.0)
+                        // 行内间距 2 → 6。原来一条评论内部各行只隔 2px、评论之间
+                        // 却只隔 10px，内外节奏倒挂，眼睛扫下来分不出"一条评论到
+                        // 哪结束"——这是"密密麻麻"的直接成因。
+                        .spacing(6.0)
+                        // 文本列 Stretch：铺满 STAR 列有界宽 → 内部 footer grid 的
+                        // STAR 才是"剩余有限宽"（否则无约束链一路向上，右侧操作被
+                        // 推出列外）。
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .grid_column(1)
                         .children((
-                            crate::ui::kit::caption(format!("👍 {}", fmt_count(like_n)))
-                                .foreground(kit::text_secondary()),
-                            crate::ui::kit::caption(fmt_comment_time(ctime))
-                                .foreground(kit::text_secondary()),
+                            // 昵称行：昵称 + LV 药丸 + UP 药丸，官方是**同一行内联**，
+                            // 不是独立行。药丸用稳定 key（"lv"/"up"）：等级与归属在
+                            // 同一视频内不变，key 稳定才能让 reconciler 复用同一个
+                            // native 控件，不每帧 remount。
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(4.0)
+                                .children((View::keyed_fragment(
+                                    std::iter::once(KeyedView::new(
+                                        "uname",
+                                        crate::ui::kit::text_block(&uname)
+                                            .font_size(13.0)
+                                            .font_weight(FontWeight::SEMI_BOLD)
+                                            .foreground(kit::text_secondary()),
+                                    ))
+                                    .chain(level_badge_view(c.level)
+                                        .map(|v| KeyedView::new("lv", v)))
+                                    .chain(up_badge_view(c.mid != 0 && c.mid == up_mid)
+                                        .map(|v| KeyedView::new("up", v))),
+                                ),)),
+                            // 正文：**14px = 全站正文标准**（`kit::body`）。原来这里
+                            // 是 13px，和昵称 13px 撞在一起 → 正文没有比"谁发的"
+                            // 更大，层级塌了，读起来是一片同质的小字。
+                            //
+                            // 行高 1.5×：WinUI 默认行高按字体度量算，14px 中文正文偏
+                            // 挤，连续几行会"糊"在一起——这是"密密麻麻"里最后一块拼图。
+                            //
+                            // ⚠️ 排查闪退时曾把 `.line_height(21.0)` 摘掉（怀疑无界宽
+                            // + 固定行高会让行内断行算出非法尺寸）。**二分已证明行高
+                            // 无罪**：三次都在**没有行高**的情况下恢复正常，元凶是上面
+                            // `like_button` 的 `resource_overrides`。故恢复。
+                            crate::ui::kit::text_block(body_text)
+                                .font_size(14.0)
+                                .line_height(21.0)
+                                .text_wrapping(TextWrapping::Wrap)
+                                .is_text_selection_enabled(true)
+                                .foreground(kit::text_primary()),
+                            expander,
+                            // 页脚：**元信息与操作合并成一行**（左=赞/时间/属地，
+                            // 右=回复/共N条）。原来是上下两行 → 每条白占一行高度、
+                            // 列表被拉长、扫读变慢。官方与 Pd 都是单行。
+                            //
+                            // Grid[STAR, Auto] 而不是 hstack：hstack 内各项按内容均分，
+                            // 宽内容一多就把右侧操作挤出列外。窄窗口下先被压缩的
+                            // 是左侧文字，操作区按内容宽始终完整。
+                            Grid::new()
+                                .columns([GridLength::Star(1.0), GridLength::Auto])
+                                .column_spacing(8.0)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                .children((
+                                    StackPanel::new()
+                                        .orientation(Orientation::Horizontal)
+                                        .spacing(8.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(0)
+                                        .children((
+                                            like_button,
+                                            crate::ui::kit::caption(fmt_comment_time(ctime))
+                                                .foreground(kit::text_secondary()),
+                                            // 拿不到属地就整段不出现（不留空标签）
+                                            location.as_ref().map_or_else(View::empty, |v| {
+                                                crate::ui::kit::caption(v.clone())
+                                                    .foreground(kit::text_secondary())
+                                                    .into()
+                                            }),
+                                        )),
+                                    StackPanel::new()
+                                        .orientation(Orientation::Horizontal)
+                                        .spacing(8.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .grid_column(1)
+                                        .children((reply_link, thread_btn)),
+                                )),
+                            reply_box,
                         )),
-                    // 操作行（第二行）：回复 / 查看回复——**单独一行**。按钮与时间
-                    // 挤一行时总宽 > 右列内容宽（WinUI Button 最小宽），整体溢出被
-                    // 窗口右缘裁切（用户截图那一竖排悬空"回复"）。拆行后每行宽度
-                    // 都远低于列宽，内容必然收缩进父容器。
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(8.0)
-                        .children((
-                            Button::new()
-                                .style(ButtonStyle::Subtle)
-                                .on_click({
-                                    let uname = uname.clone();
-                                    cx.callback(move |_| {
-                                        PlayerMsg::OpenReply((rpid, 0, uname.clone()))
-                                    })
-                                })
-                                .content("回复"),
-                            thread_btn,
-                        )),
-                    reply_box,
                 )),
-        ))
+        )
         .into()
 }
 
@@ -13750,6 +14124,8 @@ fn comment_reply_item(
     } else {
         View::empty()
     };
+    // 属地：与主评论同款（剥前缀 → 判空 → 只写地名）。拿不到就整段不出现。
+    let location = normalize_comment_location(&r.location).map(str::to_string);
     // 头像列固定（Auto）+ 文本列星号（STAR 有界宽 → message wrap 生效，同上）。
     // 正文选中可复制；soft_wrap 48 列与主评论一致（下钻视图全宽展示，
     // 不再缩进 36px——楼就是这里的主体列表）
@@ -13764,48 +14140,106 @@ fn comment_reply_item(
                 .column_spacing(6.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .children((
-                    // 楼中楼回复头像显示 28px：`.decode_width(96)` 只解码 96px。
-                    Image::new()
-                        .source(avatar)
-                        .map(|img| {
-                            // 楼中楼回复头像显示 28px：只解码 96px（同上）。
-                            img.decode_width(96)
+                    // 楼中楼回复头像 28px：`.decode_width(96)` 只解码 96px。
+                    // 同样**可点进 UP 空间**（与主评论同款，匿名者不给回调——
+                    // 接口没给 mid 时点开只会得到一个 mid=0 的空空间）。
+                    {
+                        let av: View = match Image::new().source(avatar) {
+                            Ok(img) => img
+                                .decode_width(96)
                                 .stretch(Stretch::UniformToFill)
                                 .width(28.0)
                                 .height(28.0)
+                                .into(),
+                            Err(_) => View::empty(),
+                        };
+                        if r.mid > 0 {
+                            Button::new()
+                                .style(ButtonStyle::Subtle)
+                                .padding(Thickness::uniform(0.0))
+                                .on_click({
+                                    let mid = r.mid as i64;
+                                    cx.callback(move |_| PlayerMsg::OpenCommenterUp(mid))
+                                })
+                                .content(
+                                    Border::new()
+                                        .corner_radius(CornerRadius::uniform(4.0))
+                                        .content(av),
+                                )
                                 .into()
-                        })
-                        .unwrap_or_else(|_| View::empty()),
+                        } else {
+                            av
+                        }
+                    },
                     StackPanel::new()
-                        .spacing(1.0)
+                        .spacing(6.0)
                         .grid_column(1)
                         .children((
-                            crate::ui::kit::text_block(&uname)
-                                .font_size(12.0)
-                                .font_weight(FontWeight::BOLD)
-                                .foreground(kit::text_primary()),
+                            // 昵称行：昵称 + LV 药丸（与主评论同款）。**不判 UP 徽章**
+                            // ——楼根才是本视频作者才有意义，子回复每条都挂 UP 药丸
+                            // 会误导。
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(4.0)
+                                .children((View::keyed_fragment(
+                                    std::iter::once(KeyedView::new(
+                                        "uname",
+                                        crate::ui::kit::text_block(&uname)
+                                            .font_size(12.0)
+                                            .font_weight(FontWeight::SEMI_BOLD)
+                                            .foreground(kit::text_secondary()),
+                                    ))
+                                    .chain(level_badge_view(r.level)
+                                        .map(|v| KeyedView::new("lv", v))),
+                                ),)),
                             crate::ui::kit::text_block(soft_wrap_column(&message, 48))
-                                .font_size(12.5)
+                                .font_size(14.0)
+                                .line_height(21.0)
                                 .text_wrapping(TextWrapping::Wrap)
                                 .is_text_selection_enabled(true)
                                 .foreground(kit::text_primary()),
+                            // 页脚：单色 Like 图标 + 计数 + 时间 + 属地 + 回复。
+                            //
+                            // **为什么用 `SymbolIcon` 而不是 👍 emoji**：emoji 是
+                            // **彩色位图字形**，在一块单色 UI 里格格不入（用户反馈
+                            // "图标要白色的、不要乱七八糟颜色"）。`SymbolIcon` 是单色
+                            // 字形、随 `foreground` 变色，天然融进主题。
                             StackPanel::new()
                                 .orientation(Orientation::Horizontal)
                                 .spacing(8.0)
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .children((
-                                    crate::ui::kit::caption(format!("👍 {}", fmt_count(like_n)))
-                                        .foreground(kit::text_secondary()),
-                                    crate::ui::kit::caption(fmt_comment_time(ctime))
-                                        .foreground(kit::text_secondary()),
-                                    Button::new()
-                                        .style(ButtonStyle::Subtle)
-                                        .on_click({
-                                            let uname = uname.clone();
-                                            cx.callback(move |_| {
-                                                PlayerMsg::OpenReply((root, rpid, uname.clone()))
+                                    // 元组里各项类型必须统一（`children` 的 `IntoViews`
+                                    // 按元组元素类型求同），所以每一项都显式转 `View`。
+                                    View::from(SymbolIcon::new().symbol(Symbol::Like)),
+                                    View::from(
+                                        crate::ui::kit::caption(fmt_count(like_n))
+                                            .foreground(kit::text_secondary()),
+                                    ),
+                                    View::from(
+                                        crate::ui::kit::caption(fmt_comment_time(ctime))
+                                            .foreground(kit::text_secondary()),
+                                    ),
+                                    // 拿不到属地就整段不出现
+                                    location.map_or_else(View::empty, |v| {
+                                        View::from(
+                                            crate::ui::kit::caption(v)
+                                                .foreground(kit::text_secondary()),
+                                        )
+                                    }),
+                                    View::from(
+                                        HyperlinkButton::new()
+                                            .on_click({
+                                                let uname = uname.clone();
+                                                cx.callback(move |_| {
+                                                    PlayerMsg::OpenReply((root, rpid, uname.clone()))
+                                                })
                                             })
-                                        })
-                                        .content("回复"),
+                                            .content(
+                                                crate::ui::kit::caption("回复")
+                                                    .foreground(kit::text_secondary()),
+                                            ),
+                                    ),
                                 )),
                             // 回复输入框：点「回复」展开（`OpenReply` 置 reply_target），
                             // 发送/取消后收起。旧实现把它排在正文之后同一列。
@@ -13960,12 +14394,99 @@ fn action_btn_label(
     }
 }
 
+/// 操作栏按钮的内容：**单色 `SymbolIcon` + 文字**。
+///
+/// 为什么不用 emoji：👍⭐🔗📌 都是**彩色位图字形**，在一块单色 UI 里刺眼、且不受
+/// 主题控制（用户反馈"图标要白色的、不要乱七八糟颜色"）。`SymbolIcon` 是单色字形、
+/// 随所在控件的 `foreground` 自动变色 —— 已赞 / 已收藏时按钮是 Accent 样式，图标
+/// 跟着变主色，不需要第二套彩色资源。
+fn action_btn_content(symbol: Symbol, label: String) -> View {
+    StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(5.0)
+        .children((
+            SymbolIcon::new().symbol(symbol),
+            crate::ui::kit::caption(label),
+        ))
+        .into()
+}
+
 /// 按**注释列实际剩余宽度**提前折行（用户要求：固定宽度内永不超过父容器）。
 ///
 /// 右列 400 − 容器 padding 12×2 − 头像 32 − 列间距 6 − 滚动条 ~12 ≈ **326px**
 /// 文本域。按视觉宽度（CJK=2、ASCII=1，13px 字 ≈ 6.5px/ASCII、13px/CJK，即
 /// 每行 ≈ 50 ASCII ≈ 25 CJK）软换行——长 URL/英文串在行宽到达前被 `\n`
 /// 强制折断，绝不溢出右缘（WinUI Wrap 对无空格长串不断行的漏洞用本函数
+/// 评论者徽章（`LV5` / `UP`）。
+///
+/// 为什么不用现成的 `InfoBadge`：它只暴露 `value: i32`、不是 `ContentControl`，
+/// 默认模板渲染的是数字点/数字胶囊，既给不出「LV5」这种带前缀的文本，也改不了
+/// 模板（reactor 未开放 `ControlTemplate`）——套上去只会得到一个数字点，和官方
+/// 的彩色药丸完全不像。所以这里用 `Border` + `TextBlock` 组合：这是 WinUI 表达
+/// "小圆角标签"的标准做法，不算另造控件。
+fn comment_badge(text: &str, background: Color, foreground: Color) -> View {
+    Border::new()
+        .background(background)
+        .corner_radius(CornerRadius::uniform(3.0))
+        .padding(Thickness::new(4.0, 1.0, 4.0, 1.0))
+        .content(
+            crate::ui::kit::caption(text)
+                .font_size(10.0)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .foreground(foreground),
+        )
+        .into()
+}
+
+/// 把接口的 `reply_control.location` 归一成"纯属地值"，拿不到就返回 `None`。
+///
+/// 两个实测出来的事实（都是踩过的坑，别再简化掉）：
+/// 1. **接口值自带前缀**：`"IP属地：湖北"`。直接拼 `"IP 属地：{value}"`
+///    会渲染成「IP 属地：IP属地：湖北」——双重前缀。
+/// 2. **拿不到属地时不是空串，而是只有前缀**：`"IP属地："`。只判 `is_empty()`
+///    就会留下一个光秃秃的「IP 属地：」标签。
+/// 所以顺序是：剥前缀 → trim → 判空。前缀变体（半角/全角冒号、有无空格）
+/// 一次列全，与其在渲染处猜，不如在这里收敛成一个出口。
+fn normalize_comment_location(raw: &str) -> Option<&str> {
+    let mut rest = raw.trim();
+    for prefix in ["IP属地：", "IP属地:", "IP 属地：", "IP 属地:"] {
+        if let Some(stripped) = rest.strip_prefix(prefix) {
+            rest = stripped;
+            break;
+        }
+    }
+    let rest = rest.trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// LV 徽章配色：按 B 站等级区间取色（0~3 灰、4~5 蓝、6 粉、>6 橙），
+/// 与官方观感一致。等级未知（0）时返回 `None` 由调用方跳过。
+fn level_badge_view(level: i64) -> Option<View> {
+    if level <= 0 {
+        return None;
+    }
+    const WHITE: Color = Color::argb(0xFF, 0xFF, 0xFF, 0xFF);
+    let background = match level {
+        0..=3 => Color::argb(0xFF, 0x88, 0x92, 0x9E),
+        4..=5 => Color::argb(0xFF, 0x7A, 0xB4, 0xF3),
+        6 => Color::argb(0xFF, 0xF1, 0x78, 0xC8),
+        _ => Color::argb(0xFF, 0xFF, 0xA5, 0x2E),
+    };
+    Some(comment_badge(&format!("LV{level}"), background, WHITE))
+}
+
+/// UP 徽章（评论者是本视频 UP 主）。用 `mid` 与 `detail.up_mid` 比对判定。
+fn up_badge_view(is_up: bool) -> Option<View> {
+    if !is_up {
+        return None;
+    }
+    Some(comment_badge(
+        "UP",
+        Color::argb(0xFF, 0xFF, 0x7A, 0x85),
+        Color::argb(0xFF, 0xFF, 0xFF, 0xFF),
+    ))
+}
+
 /// 直接从源头消除）。尊重原始换行（如 B 站评论自带的段落）。
 /// 按 **48 列**折行，留滚动条内侧余量。
 fn soft_wrap_column(text: &str, col_width: usize) -> String {
@@ -13987,6 +14508,74 @@ fn soft_wrap_column(text: &str, col_width: usize) -> String {
     }
     out
 }
+
+/// 把正文按 `col_width` 软折行后，截到 `max_lines` 个显示行；超出则末尾加省略号。
+///
+/// 返回 `None` 表示**原文本来就放得下**，调用方据此决定要不要给「查看更多」。
+/// 宽度口径必须和 [`soft_wrap_column`] 一致（CJK 记 2 列、其余记 1 列），否则
+/// "截断行数"和"实际显示行数"对不上，会出现点了展开也没有新内容。
+fn truncate_display_lines(
+    text: &str,
+    col_width: usize,
+    max_lines: usize,
+) -> Option<String> {
+    let col_width = col_width.max(1);
+    let max_lines = max_lines.max(1);
+    let mut chars = text.chars().peekable();
+    let mut out = String::with_capacity(text.len());
+    let mut width = 0usize;
+    let mut line = 0usize;
+    let mut truncated = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\n' {
+            line += 1;
+            width = 0;
+            if line >= max_lines {
+                // 后面还有正文才算需要截断；纯尾随换行不算。
+                while matches!(chars.peek(), Some('\n')) {
+                    chars.next();
+                }
+                truncated = chars.peek().is_some();
+                break;
+            }
+            out.push('\n');
+            continue;
+        }
+        let char_width = if ch as u32 >= 0x2E80 { 2usize } else { 1usize };
+        if width + char_width > col_width {
+            line += 1;
+            width = 0;
+            if line >= max_lines {
+                truncated = true;
+                break;
+            }
+            out.push('\n');
+        }
+        out.push(ch);
+        width += char_width;
+    }
+    if !truncated {
+        return None;
+    }
+    out.push('…');
+    Some(out)
+}
+
+/// 评论正文列的折行宽度。**截断与折行必须共用同一个值**，否则"显示 4 行"和
+/// "实际占几行"对不上，点了「查看更多」也没有新内容。
+///
+/// 口径 = 右栏 440 逐层扣完 padding / 滚动条让位 / 卡片 / 头像后的正文宽
+/// **330 DIP**：440 − 24(外层 padding)− 16(滚动条让位)− 24(卡片 padding)
+/// − 36(头像)− 10(列间距) = 330。14px 字体下 ASCII 约 6.9 DIP/字符
+/// → 330 / 6.9 ≈ **48** 列。
+///
+/// ⚠️ 这个常量必须跟着右栏宽度一起改。历史上栏宽从 440 回落到 400 时它没跟着降，
+/// 于是预折行比真实边界晚了 7 列 —— 长 URL 会先多占一行、「查看更多」的截断点
+/// 也比用户实际看到的行数偏晚。
+const COMMENT_TEXT_COLUMNS: usize = 48;
+
+/// 折叠时保留的显示行数（官方客户端的「查看更多」阈值）。
+const COMMENT_COLLAPSED_LINES: usize = 4;
 
 /// 评论排序切换 chip：选中高亮，点击回调 idx。
 /// 点击走 `on_tapped`（Tapped 路由事件：按下与抬起在同一元素内才算点击）；
