@@ -8,6 +8,18 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use crate::api::Service;
+use crate::core::diag::diag;
+use std::env::temp_dir;
+use std::env::var_os;
+use std::fs::create_dir_all;
+use std::fs::read_dir;
+use std::fs::remove_file;
+use std::fs::write;
+use std::rc::Rc;
+use std::thread::scope;
+use std::thread::spawn;
+use url::Url;
 
 /// 封面缓存保留期（天）：超过此天数未改动的缓存文件在启动时被删除。
 /// 使用过程中缓存全程保留；只在"定时清除/下次启动"两个时机清理。
@@ -41,12 +53,12 @@ static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// 缓存目录（%LOCALAPPDATA%\bili-rs\img_cache），惰性创建
 fn cache_dir() -> &'static Path {
     CACHE_DIR.get_or_init(|| {
-        let dir = std::env::var_os("LOCALAPPDATA")
+        let dir = var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+            .unwrap_or_else(temp_dir)
             .join("bili-rs")
             .join("img_cache");
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = create_dir_all(&dir);
         dir
     })
 }
@@ -56,7 +68,7 @@ fn cache_dir() -> &'static Path {
 /// 会阻塞首帧渲染数百 ms，没必要挡在主线程上。
 pub fn init() {
     let _ = cache_dir();
-    std::thread::spawn(cleanup);
+    spawn(cleanup);
 }
 
 /// URL → 缓存文件名：FNV-1a 64 hash（跨进程稳定，可用作 key）+ 从 URL 推断扩展名
@@ -151,7 +163,7 @@ pub fn local_uri(url: &str) -> Option<String> {
     }
     let path = path_for(&key);
     let result = if path.is_file() {
-        url::Url::from_file_path(&path).ok().map(|u| u.to_string())
+        Url::from_file_path(&path).ok().map(|u| u.to_string())
     } else {
         None
     };
@@ -184,14 +196,14 @@ thread_local! {
 
 /// 注册唤醒器：根组件在 `create` 阶段调用一次。
 pub fn set_waker(waker: impl Fn() + 'static) {
-    WAKER.with(|cell| *cell.borrow_mut() = Some(std::rc::Rc::new(waker)));
+    WAKER.with(|cell| *cell.borrow_mut() = Some(Rc::new(waker)));
 }
 
 fn wake() {
     let waker = WAKER.with(|cell| cell.borrow().clone());
     match waker {
         Some(f) => f(),
-        None => crate::core::diag::diag(
+        None => diag(
             "[image_cache] 唤醒器未命中（调用点在后台线程，thread_local 只能 UI 线程命中）：预期情况——续拍由 app.rs `update` 末尾的按需续拍负责，见 COVER_POLL_MS",
         ),
     }
@@ -238,11 +250,11 @@ pub fn ensure_cached_with(urls: Vec<String>, on_done: Option<Box<dyn Fn() + Send
     }
     // 新一批下载开始：唤醒 UI 侧开始按需轮询完成信号（见 [`in_flight_count`]）。
     wake();
-    std::thread::spawn(move || {
-        let svc = crate::api::Service::get();
+    spawn(move || {
+        let svc = Service::get();
         let queue = Arc::new(Mutex::new(VecDeque::from(pending)));
         // 固定并发下载：封面 CDN 单个连接慢，串行逐个拖首屏明显更慢
-        std::thread::scope(|scope| {
+        scope(|scope| {
             for _ in 0..DOWNLOAD_CONCURRENCY {
                 let queue = queue.clone();
                 scope.spawn(move || loop {
@@ -280,7 +292,7 @@ const DOWNLOAD_CONCURRENCY: usize = 6;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 单个封面下载：走 BpiClient（自动带 B 站默认请求头）。完成后从在途集合移除。
-fn download_one(svc: &crate::api::Service, url: &str) {
+fn download_one(svc: &Service, url: &str) {
     let bytes = match svc.block_on_timeout(
         async {
             let resp = svc.client().get(url).send().await?;
@@ -302,7 +314,7 @@ fn download_one(svc: &crate::api::Service, url: &str) {
     // 下载完成前时，local_uri 已把 (url → None) 写进缓存——不清除的话
     // on_done 触发的重渲染仍命中旧 None，本会话内永远回落网络 URL，
     // 预下载"下次渲染秒开"的目的落空。
-    if std::fs::write(path_for(url), bytes).is_ok()
+    if write(path_for(url), bytes).is_ok()
         && let Some(cache) = URI_CACHE.get()
     {
         cache.lock().unwrap().remove(url);
@@ -314,10 +326,10 @@ fn download_one(svc: &crate::api::Service, url: &str) {
 
 /// 删除超过保留期未改动的缓存文件（启动清理）
 fn cleanup() {
-    let Ok(entries) = std::fs::read_dir(cache_dir()) else {
+    let Ok(entries) = read_dir(cache_dir()) else {
         return;
     };
-    let max_age = std::time::Duration::from_secs(MAX_AGE_DAYS * 24 * 3600);
+    let max_age = Duration::from_secs(MAX_AGE_DAYS * 24 * 3600);
     for entry in entries.flatten() {
         let Ok(md) = entry.metadata() else {
             continue;
@@ -332,7 +344,7 @@ fn cleanup() {
             .map(|age| age > max_age)
             .unwrap_or(false);
         if stale {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = remove_file(entry.path());
         }
     }
 }

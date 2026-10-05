@@ -79,6 +79,60 @@ use crate::api::cdn;
 use crate::api::cdn_nodes;
 use crate::prefs::net_adaptive;
 use crate::ui::kit;
+use crate::api::cdn::clear_custom;
+use crate::api::cdn::node_name;
+use crate::api::cdn::select_custom;
+use crate::api::cdn::select_multi;
+use crate::api::risk_control;
+use crate::core::diag;
+use crate::core::window_bus::RiskChallenge;
+use crate::core::window_bus::WindowRequest;
+use crate::core::window_bus::request;
+use crate::prefs::appearance::get;
+use crate::prefs::appearance::set;
+use crate::prefs::audio;
+use crate::prefs::danmaku::DanmakuMergeSettings;
+use crate::prefs::danmaku::MERGE_COSINE_OPTIONS;
+use crate::prefs::danmaku::MERGE_DISTANCE_OPTIONS;
+use crate::prefs::danmaku::MERGE_THRESHOLD_OPTIONS;
+use crate::prefs::danmaku::MERGE_WINDOW_OPTIONS;
+use crate::prefs::danmaku::block_words_from_text;
+use crate::prefs::danmaku::block_words_to_text;
+use crate::prefs::danmaku::load;
+use crate::prefs::danmaku::rule_summary;
+use crate::prefs::danmaku::save_block_words;
+use crate::prefs::feed_mode::options;
+use crate::prefs::font::SCALE_KEY_STEP;
+use crate::prefs::font::SCALE_MAX;
+use crate::prefs::font::SCALE_MIN;
+use crate::prefs::font::choice_family;
+use crate::prefs::font::choice_index;
+use crate::prefs::font::choices;
+use crate::prefs::font::family;
+use crate::prefs::font::is_default;
+use crate::prefs::font::reset;
+use crate::prefs::font::save;
+use crate::prefs::font::scale;
+use crate::prefs::font::scale_from_step;
+use crate::prefs::font::scale_label;
+use crate::prefs::font::set_family;
+use crate::prefs::font::set_scale;
+use crate::prefs::font::step_from_pct;
+use crate::prefs::font::step_from_scale;
+use crate::prefs::playback;
+use crate::prefs::playback::default_index;
+use crate::prefs::sponsorblock::CATEGORIES;
+use crate::prefs::sponsorblock::SegmentAction;
+use crate::prefs::sponsorblock::Settings;
+use crate::prefs::theme::PRESETS;
+use crate::ui::color_picker_window::open_color_picker_window;
+use std::cmp;
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::thread::Builder;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 /// 测速结果格式化：<1 MB/s 按 KB/s 显示（整数），≥1 MB/s 按 MB/s 显示（1 位小数）。
 fn fmt_speed(mbs: f64) -> String {
@@ -279,7 +333,7 @@ const MARK_OPTIONS: &[(MarkOption, &str)] = &[
 impl MarkOption {
     /// 从持久化设置还原下拉选中项（非法组合落回默认，与
     /// `DanmakuMergeSettings::clamp_to_ui_range` 的口径一致）。
-    fn from_settings(s: &crate::prefs::danmaku::DanmakuMergeSettings) -> Self {
+    fn from_settings(s: &DanmakuMergeSettings) -> Self {
         match (s.mark_style.as_str(), s.mark_position.as_str()) {
             (_, "off") => Self::Off,
             ("bracketed", "suffix") => Self::BracketedSuffix,
@@ -290,7 +344,7 @@ impl MarkOption {
     }
 
     /// 写回设置（两个字段一起改，避免出现"下标 + 非法位置"这类中间态）。
-    fn apply(self, s: &mut crate::prefs::danmaku::DanmakuMergeSettings) {
+    fn apply(self, s: &mut DanmakuMergeSettings) {
         let (style, position) = match self {
             Self::SubscriptPrefix => ("subscript", "prefix"),
             Self::SubscriptSuffix => ("subscript", "suffix"),
@@ -452,13 +506,13 @@ fn group(title: &str, summary: &str, rows: Vec<View>) -> View {
 /// 打字不重绘是刻意的：本页每次重渲染都会重建整棵树，逐字符重绘既浪费，也会
 /// 反复 detach/attach `TextChanged`（`window/live.rs:1595` 记过这条：会打断
 /// 输入法组合）。输入框自身的显示由 WinUI 负责，不依赖重绘。
-static MANUAL_INPUT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static MANUAL_INPUT: Mutex<String> = Mutex::new(String::new());
 
 /// 上一次点「应用」的失败原因（`cdn::select_custom` 返回的中文原因）；成功后清空。
 ///
 /// 同 [`MANUAL_INPUT`]：原因要在**下一拍**的行说明里显示，而 `on_click` 里没有
 /// 可写的渲染状态，只能落在这里等下一拍读。
-static MANUAL_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static MANUAL_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 /// 「弹幕屏蔽规则」编辑框里的原始多行文本。
 ///
@@ -469,7 +523,7 @@ static MANUAL_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(No
 /// 打字**不重绘**：逐字符重绘会重建整页，也会反复 detach/attach `TextChanged`
 /// （`window/live.rs:1595` 记过这条：会打断输入法组合）。输入框自身的显示由
 /// WinUI 负责。
-static RULES_INPUT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static RULES_INPUT: Mutex<String> = Mutex::new(String::new());
 
 /// 规则框是否已经用磁盘上的真实配置初始化过（**防"加载前的空串覆盖真实配置"**）。
 ///
@@ -498,7 +552,7 @@ static NODE_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// 取这三个槽的锁（忽略 poisoning）：里面只是一段 UI 文本，某个线程早先崩掉
 /// 留下的 poison 不该让设置页跟着崩。
-fn input_lock<'a, T>(cell: &'a std::sync::Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+fn input_lock<'a, T>(cell: &'a Mutex<T>) -> MutexGuard<'a, T> {
     cell.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -524,7 +578,7 @@ fn input_lock<'a, T>(cell: &'a std::sync::Mutex<T>) -> std::sync::MutexGuard<'a,
 /// 见交付报告）之后，把本函数体换成 `set_version.call(version + 1)` 即可——
 /// 整个文件只有这一处绕道，替换点唯一。
 fn request_redraw() {
-    crate::prefs::appearance::set(crate::prefs::appearance::get());
+    set(get());
 }
 
 /// 节点表"更新于"的相对时间。`updated_ms()` 为 0（从未成功）由调用方另行处理。
@@ -532,8 +586,8 @@ fn request_redraw() {
 /// 用相对时间而不是绝对时刻：绝对时刻要转本地时区与日历（本项目没有日期时间
 /// 依赖），而用户真正关心的只是"这份表新不新"。
 fn fmt_age(updated_ms: u64) -> String {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let secs = now_ms.saturating_sub(updated_ms) / 1000;
@@ -568,7 +622,7 @@ impl Drop for RefreshFlag {
 fn start_node_refresh() {
     if !NODE_REFRESH_IN_FLIGHT.swap(true, Ordering::Relaxed) {
         let flag = RefreshFlag;
-        let spawned = std::thread::Builder::new()
+        let spawned = Builder::new()
             .name("cdn-nodes-refresh".to_string())
             .spawn(move || {
                 // 只是把守卫绑进闭包，保证它活到这次刷新结束
@@ -580,7 +634,7 @@ fn start_node_refresh() {
         if let Err(err) = spawned {
             // 起不了线程（句柄耗尽）。标志不用手工落下：闭包连同里面的守卫在这里
             // 就被丢弃，Drop 已经把它清了。
-            crate::core::diag::diag(format!("[cdn-nodes] 刷新线程创建失败：{err}"));
+            diag::diag(format!("[cdn-nodes] 刷新线程创建失败：{err}"));
         }
     }
     // 无论本次是"真起了一次刷新"还是"在途时的重复点击"，都重绘一次本页：前者
@@ -600,11 +654,11 @@ fn start_node_refresh() {
 /// 把 `select_custom` 返回的那句原因显示出来。
 fn apply_manual_input() {
     let text = input_lock(&MANUAL_INPUT).clone();
-    match crate::api::cdn::select_custom(&text) {
+    match select_custom(&text) {
         Ok(_) => *input_lock(&MANUAL_ERROR) = None,
         Err(reason) => {
             // 成功那条由 `select_custom` 自己写诊断；失败它只返回 Err，这里补一条
-            crate::core::diag::diag(format!("[cdn] 自定义节点输入无效：{reason}"));
+            diag::diag(format!("[cdn] 自定义节点输入无效：{reason}"));
             *input_lock(&MANUAL_ERROR) = Some(reason);
         }
     }
@@ -614,7 +668,7 @@ fn apply_manual_input() {
 /// 清除自定义节点（回到枚举选择）并立刻重绘。清的是 `/cdn_custom.json` 与内存
 /// 里的自定义 host；`cdn.json` 里的枚举旧值即刻恢复（`cdn::clear_custom` 语义）。
 fn clear_custom_node() {
-    crate::api::cdn::clear_custom();
+    clear_custom();
     // 上一次的校验失败已经没有意义了（自定义节点都没了）
     *input_lock(&MANUAL_ERROR) = None;
     request_redraw();
@@ -646,23 +700,23 @@ fn apply_danmaku_rules() {
         // 覆盖真实配置"的兜底保护——正常路径上渲染期已经回填过，这里只在"首帧
         // 回填还没跑到、按钮已经被点"这种竞态下兜住。
         if was_empty && !RULES_SEEDED.load(Ordering::Relaxed) {
-            *input = crate::prefs::danmaku::block_words_to_text(
-                &crate::prefs::danmaku::load().block_words,
+            *input = block_words_to_text(
+                &load().block_words,
             );
         }
         input.clone()
     };
 
-    let words = crate::prefs::danmaku::block_words_from_text(&text);
-    crate::prefs::danmaku::save_block_words(words.clone());
+    let words = block_words_from_text(&text);
+    save_block_words(words.clone());
 
     // 回填规范化结果（用户没改过的也行：这是磁盘真值）。
-    *input_lock(&RULES_INPUT) = crate::prefs::danmaku::block_words_to_text(&words);
+    *input_lock(&RULES_INPUT) = block_words_to_text(&words);
     RULES_SEEDED.store(true, Ordering::Relaxed);
 
-    crate::core::diag::diag(format!(
+    diag::diag(format!(
         "[danmaku] 屏蔽规则已应用：{}",
-        crate::prefs::danmaku::rule_summary(&words)
+        rule_summary(&words)
     ));
     request_redraw();
 }
@@ -779,10 +833,10 @@ fn ordered_cdn_entries(
         Vec::new()
     };
     rows.sort_by(|a, b| match (a.0, b.0) {
-        (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
+        (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(cmp::Ordering::Equal),
+        (Some(_), None) => cmp::Ordering::Less,
+        (None, Some(_)) => cmp::Ordering::Greater,
+        (None, None) => cmp::Ordering::Equal,
     });
     rows.into_iter().map(|(_, c)| c).collect()
 }
@@ -833,29 +887,29 @@ pub fn settings_ui(
     audio_qn: u64,
     on_audio_qn: impl Fn(u64) + Clone + 'static,
     // 空降助手（SponsorBlock）
-    sb: crate::prefs::sponsorblock::Settings,
-    on_sb: impl Fn(crate::prefs::sponsorblock::Settings) + Clone + 'static,
+    sb: Settings,
+    on_sb: impl Fn(Settings) + Clone + 'static,
     // 首页推荐算法（web/APP）
     feed_mode: u8,
     on_feed_mode: impl Fn(u8) + Clone + 'static,
     // 弹幕合并（core::danmaku_merge）：总开关 + 时间窗/字距/余弦/放大。
     // 与 sponsorblock 同款：传值 + 回调，本页不直接写盘。
-    merge: crate::prefs::danmaku::DanmakuMergeSettings,
-    on_merge: impl Fn(crate::prefs::danmaku::DanmakuMergeSettings) + Clone + 'static,
+    merge: DanmakuMergeSettings,
+    on_merge: impl Fn(DanmakuMergeSettings) + Clone + 'static,
 ) -> View {
     // ===================== 1. 播放与画质 =====================
     let mut rows_play: Vec<View> = Vec::new();
-    let qn_labels: Vec<String> = crate::prefs::playback::OPTIONS
+    let qn_labels: Vec<String> = playback::OPTIONS
         .iter()
         .map(|(_, l)| l.to_string())
         .collect();
-    let qn_idx = crate::prefs::playback::OPTIONS
+    let qn_idx = playback::OPTIONS
         .iter()
         .position(|(v, _)| *v == prefer_qn)
         // 回落按**值**反查（`default_index`），不写死魔数下标 —— `OPTIONS`
         // 加过档（9 → 12 项）之后魔数会静默指到别的画质上（原来 `unwrap_or(4)`
         // 在 9 项时指的是 1080P60，本来就不是默认的 1080P）。
-        .unwrap_or_else(crate::prefs::playback::default_index);
+        .unwrap_or_else(default_index);
     rows_play.push(row(
         "默认画质",
         "打开视频时优先使用的清晰度。选「自动」时随网速自适应升降档；选定固定档位后不再自动切换。\
@@ -870,7 +924,7 @@ pub fn settings_ui(
                 let current = prefer_qn;
                 move |i: Option<usize>| {
                     if let Some(i) = i {
-                        if let Some((v, _)) = crate::prefs::playback::OPTIONS.get(i) {
+                        if let Some((v, _)) = playback::OPTIONS.get(i) {
                             if *v != current {
                                 cb(*v);
                             }
@@ -882,11 +936,11 @@ pub fn settings_ui(
     ));
     // 解码策略：默认硬解（D3D11VA），打开失败自动回退软解（Erika 内建回退，
     // 无手动选项——用户要求策略自动化）
-    let audio_labels: Vec<String> = crate::prefs::audio::OPTIONS
+    let audio_labels: Vec<String> = audio::OPTIONS
         .iter()
         .map(|(_, l)| l.to_string())
         .collect();
-    let audio_idx = crate::prefs::audio::OPTIONS
+    let audio_idx = audio::OPTIONS
         .iter()
         .position(|(v, _)| *v == audio_qn)
         .unwrap_or(2);
@@ -906,7 +960,7 @@ pub fn settings_ui(
                 let current = audio_qn;
                 move |i: Option<usize>| {
                     if let Some(i) = i {
-                        if let Some((v, _)) = crate::prefs::audio::OPTIONS.get(i) {
+                        if let Some((v, _)) = audio::OPTIONS.get(i) {
                             if *v != current {
                                 cb(*v);
                             }
@@ -971,7 +1025,7 @@ pub fn settings_ui(
         "放大门槛",
         "一个簇里重复条数**超过**这个门槛才开始放大字号（没超过的仍然合并、仍然标条数，只是字号不变）。\
          默认 5 是 pakku 原版；PiliNara 用的是 7。门槛调到最低那档时合并弹幕明显更大。",
-        crate::prefs::danmaku::MERGE_THRESHOLD_OPTIONS,
+        MERGE_THRESHOLD_OPTIONS,
         merge.enlarge_threshold,
         {
             let cb = on_merge.clone();
@@ -986,7 +1040,7 @@ pub fn settings_ui(
     rows_dm.push(combo_row(
         "时间窗",
         "多久之内出现的相似弹幕算同一波。时间窗越大合并得越狠（默认 20 秒）。",
-        crate::prefs::danmaku::MERGE_WINDOW_OPTIONS,
+        MERGE_WINDOW_OPTIONS,
         merge.window_ms,
         {
             let cb = on_merge.clone();
@@ -1001,7 +1055,7 @@ pub fn settings_ui(
     rows_dm.push(combo_row(
         "允许的字面差异",
         "两条弹幕差几个字还算同一条。0 = 只合并完全相同的；数值越大越激进（默认 5）。",
-        crate::prefs::danmaku::MERGE_DISTANCE_OPTIONS,
+        MERGE_DISTANCE_OPTIONS,
         merge.max_distance,
         {
             let cb = on_merge.clone();
@@ -1016,7 +1070,7 @@ pub fn settings_ui(
     rows_dm.push(combo_row(
         "相似度判定",
         "字面不完全相同时，再按 2-gram 余弦判断像不像。「不计相似度」= 只按字面合并（默认 45）。",
-        crate::prefs::danmaku::MERGE_COSINE_OPTIONS,
+        MERGE_COSINE_OPTIONS,
         merge.max_cosine,
         {
             let cb = on_merge.clone();
@@ -1076,8 +1130,8 @@ pub fn settings_ui(
     if !RULES_SEEDED.load(Ordering::Relaxed) {
         let mut input = input_lock(&RULES_INPUT);
         if input.is_empty() {
-            *input = crate::prefs::danmaku::block_words_to_text(
-                &crate::prefs::danmaku::load().block_words,
+            *input = block_words_to_text(
+                &load().block_words,
             );
         }
         // 读到了内容就把标志置位（含"磁盘上本来就一条没有"的空表：那同样是
@@ -1089,7 +1143,7 @@ pub fn settings_ui(
         "一行一条。写错的规则会跳过并计数（不影响其它规则）；改完点「应用」立刻对正在播放的视频生效，\
          不必重开——正在播放的窗口最多半秒内收到新规则，屏幕上被屏蔽掉的弹幕会当场消失或重新出现。\
          当前已应用：{}。",
-        crate::prefs::danmaku::rule_summary(&crate::prefs::danmaku::load().block_words)
+        rule_summary(&load().block_words)
     );
     let rules_editor = StackPanel::new().spacing(8.0).children((
         kit::text_block("屏蔽规则")
@@ -1254,18 +1308,18 @@ pub fn settings_ui(
         },
     ));
     let action_labels = ["禁用（不跳过）", "总是跳过", "仅本次播放跳过一次", "显示手动跳过按钮"];
-    let action_idx = |a: crate::prefs::sponsorblock::SegmentAction| -> usize {
+    let action_idx = |a: SegmentAction| -> usize {
         match a {
-            crate::prefs::sponsorblock::SegmentAction::Disabled => 0,
-            crate::prefs::sponsorblock::SegmentAction::AlwaysSkip => 1,
-            crate::prefs::sponsorblock::SegmentAction::SkipOnce => 2,
-            crate::prefs::sponsorblock::SegmentAction::ManualButton => 3,
+            SegmentAction::Disabled => 0,
+            SegmentAction::AlwaysSkip => 1,
+            SegmentAction::SkipOnce => 2,
+            SegmentAction::ManualButton => 3,
         }
     };
     let cat_grid = {
-        let mut cells: Vec<View> = Vec::with_capacity(crate::prefs::sponsorblock::CATEGORIES.len());
+        let mut cells: Vec<View> = Vec::with_capacity(CATEGORIES.len());
         for (i, (cat, label, default_action)) in
-            crate::prefs::sponsorblock::CATEGORIES.iter().enumerate()
+            CATEGORIES.iter().enumerate()
         {
             // current 由本格算出（当前类别动作，Copy），供回调判值
             let current = sb.actions.get(*cat).copied().unwrap_or(*default_action);
@@ -1298,10 +1352,10 @@ pub fn settings_ui(
                                 move |i: Option<usize>| {
                                     if let Some(i) = i {
                                         let a = match i {
-                                            1 => crate::prefs::sponsorblock::SegmentAction::AlwaysSkip,
-                                            2 => crate::prefs::sponsorblock::SegmentAction::SkipOnce,
-                                            3 => crate::prefs::sponsorblock::SegmentAction::ManualButton,
-                                            _ => crate::prefs::sponsorblock::SegmentAction::Disabled,
+                                            1 => SegmentAction::AlwaysSkip,
+                                            2 => SegmentAction::SkipOnce,
+                                            3 => SegmentAction::ManualButton,
+                                            _ => SegmentAction::Disabled,
                                         };
                                         if a != current {
                                             let mut s2 = s.clone();
@@ -1315,7 +1369,7 @@ pub fn settings_ui(
                     )),
             );
         }
-        let row_count = crate::prefs::sponsorblock::CATEGORIES.len().div_ceil(2);
+        let row_count = CATEGORIES.len().div_ceil(2);
         Grid::new()
             .columns([GridLength::Star(1.0), GridLength::Star(1.0)])
             .rows((0..row_count).map(|_| GridLength::Auto).collect::<Vec<_>>())
@@ -1385,7 +1439,7 @@ pub fn settings_ui(
             .orientation(Orientation::Horizontal)
             .spacing(8.0)
             .keyed_children(
-                crate::prefs::theme::PRESETS
+                PRESETS
                     .iter()
                     .enumerate()
                     .map(|(i, p)| KeyedView::new(i as u64, preset_swatch(p))),
@@ -1398,7 +1452,7 @@ pub fn settings_ui(
             .corner_radius(CARD_RADIUS)
             .on_click({
                 let argb = accent_argb;
-                move || crate::ui::color_picker_window::open_color_picker_window(argb)
+                move || open_color_picker_window(argb)
             })
             .horizontal_alignment(HorizontalAlignment::Left)
             // 文案不带 emoji：旧版是"🎨 自定义颜色…"。emoji 不是图标体系的一部分，
@@ -1439,9 +1493,9 @@ pub fn settings_ui(
                 kit::chip(motion.label(), motion == current_appearance.motion, move || {
                     // 值没变就不写：`set()` 会 bump 版本号并请一次落盘，点同档
                     // 不该产生一次无谓的广播 + 写盘。
-                    let current = crate::prefs::appearance::get();
+                    let current = get();
                     if current.motion != motion {
-                        crate::prefs::appearance::set(Appearance {
+                        set(Appearance {
                             motion,
                             ..current
                         });
@@ -1500,8 +1554,8 @@ pub fn settings_ui(
     {
         // 字体族下拉。第 0 项是「默认（微软雅黑）」，其余是本机已装字体。
         // `choices()` 内部触发 DirectWrite 枚举（本页唯一一次，之后走 OnceLock）。
-        let family_labels = crate::prefs::font::choices();
-        let family_now = crate::prefs::font::choice_index(crate::prefs::font::family().as_deref());
+        let family_labels = choices();
+        let family_now = choice_index(family().as_deref());
         rows_look.push(row(
             "字体",
             "默认微软雅黑。想换就选本机已装的字体；挑一个缺字的也没关系，\
@@ -1516,10 +1570,10 @@ pub fn settings_ui(
                     let current = family_now;
                     move |i: Option<usize>| {
                         let Some(i) = i else { return };
-                        let picked = crate::prefs::font::choice_family(i);
-                        if crate::prefs::font::choice_index(picked.as_deref()) != current {
-                            crate::prefs::font::set_family(picked);
-                            crate::prefs::font::save();
+                        let picked = choice_family(i);
+                        if choice_index(picked.as_deref()) != current {
+                            set_family(picked);
+                            save();
                             // ⚠️ 必须借道广播：换字体**不会**改任何组件的声明属性，已经
                             // 存在的 `TextBlock` 仍带着上一个字体族。要让全站重新 `view()`
                             //（每个 TextBlock 重建、带上新族），唯一现成的唤醒链就是
@@ -1550,8 +1604,8 @@ pub fn settings_ui(
         //    这条同样写在 `row()` 的注释里（"附加属性只能挂在控件 builder 上"）：
         //    `children()` 返回 `View`，而 `View` 上没有 `grid_column`，所以每个子元素
         //    还得包一层控件来承载。
-        let pct = crate::prefs::font::scale_label(crate::prefs::font::scale());
-        let scale_now = crate::prefs::font::scale();
+        let pct = scale_label(scale());
+        let scale_now = scale();
         let mut scale_block: Vec<View> = Vec::with_capacity(3);
         scale_block.push(
             kit::text_block(format!("字号（当前 {pct}）"))
@@ -1593,13 +1647,13 @@ pub fn settings_ui(
                             Slider::new()
                                 // 方法名是 `minimum` / `maximum` / `step_frequency`，没有
                                 // `min` / `max` / `step`；写错的名字在这一层是编译错误。
-                                .minimum(crate::prefs::font::SCALE_MIN * 100.0)
-                                .maximum(crate::prefs::font::SCALE_MAX * 100.0)
+                                .minimum(SCALE_MIN * 100.0)
+                                .maximum(SCALE_MAX * 100.0)
                                 // 2.5 = 2.5%：方向键 / 滚轮一档，与鼠标拖动一格同量。
-                                .small_change(crate::prefs::font::SCALE_KEY_STEP * 100.0)
+                                .small_change(SCALE_KEY_STEP * 100.0)
                                 // PageUp/PageDown 一大步（10%）。
                                 .large_change(10.0)
-                                .step_frequency(crate::prefs::font::SCALE_KEY_STEP * 100.0)
+                                .step_frequency(SCALE_KEY_STEP * 100.0)
                                 .is_thumb_tool_tip_enabled(true)
                                 .value(scale_now * 100.0)
                                 .on_value_changed({
@@ -1608,17 +1662,17 @@ pub fn settings_ui(
                                     // `current`：滑块送来的是浮点（`110.00000000000001`
                                     // 这类），不换算就会判成"值变了" → 拖一次写一次盘。
                                     let current =
-                                        crate::prefs::font::step_from_scale(scale_now);
+                                        step_from_scale(scale_now);
                                     move |v: f64| {
-                                        let step = crate::prefs::font::step_from_pct(v);
-                                        let now = crate::prefs::font::step_from_scale(
-                                            crate::prefs::font::scale(),
+                                        let step = step_from_pct(v);
+                                        let now = step_from_scale(
+                                            scale(),
                                         );
                                         if step != current && step != now {
-                                            crate::prefs::font::set_scale(
-                                                crate::prefs::font::scale_from_step(step),
+                                            set_scale(
+                                                scale_from_step(step),
                                             );
-                                            crate::prefs::font::save();
+                                            save();
                                             // 同换字体：`set_font_scale` 只改全局原子，
                                             // **不会**把新字号推给已经存在的控件（它们
                                             // 构造时声明的是旧字号）。必须重渲染，否则滑块
@@ -1656,14 +1710,14 @@ pub fn settings_ui(
         // 所以「字体=默认、字号=100%」是绝大多数用户的终点。常驻一颗可按的按钮会
         // 让人以为"我该去按一下"，反而把默认状态变成一个待办。
         // 与「线路」的 `needs_reset` 同一套判断。
-        if !crate::prefs::font::is_default() {
+        if !is_default() {
             rows_look.push(row_button(
                 "恢复字体默认",
                 "字体回到微软雅黑、字号回到 100%。不影响弹幕样式与外观设置。",
                 "恢复默认",
                 {
                     move || {
-                        crate::prefs::font::reset();
+                        reset();
                         request_redraw();
                     }
                 },
@@ -1690,7 +1744,7 @@ pub fn settings_ui(
     // APP 推荐」，等于把接口名摆给用户看（`web`/`APP` 是实现语言）。
     // 按下标改写成用户语言——下标与 `prefs/feed_mode.rs` 的枚举顺序一致；
     // 将来加第三路时自动回落到 prefs 给的标签，不会因为下标对不上而错行。
-    let fm_labels: Vec<String> = crate::prefs::feed_mode::options()
+    let fm_labels: Vec<String> = options()
         .iter()
         .enumerate()
         .map(|(i, (_, label))| match i {
@@ -1893,7 +1947,7 @@ pub fn settings_ui(
     // 闭包里 clone 一份 `Vec<String>`（20 行 = 每帧 20 次深拷贝），改用 Rc 共享
     // （行闭包只多一次引用计数；UI 单线程，Callback 也没有 Send 约束）。
     // 上面那行"当前已选"摘要已经取过一次同样的名单，这里直接接管它，不再查第二遍。
-    let selected_names = std::rc::Rc::new(chosen_names);
+    let selected_names = Rc::new(chosen_names);
     // **按实测评分排序**（而不是固定顺序）：用户分不清 ali / hw / 08c 的差别，那就
     // 让列表顺序本身替他回答"哪个好"——测得快的排前面。排序口径见
     // [`ordered_cdn_entries`]（引擎实测优先，其次手动测速吞吐，都没测得排最后）。
@@ -1959,7 +2013,7 @@ pub fn settings_ui(
                             // 这一拍所有复选框 `is_checked` 的来源，回调里重读实时名单反而会
                             // 与屏幕上看到的状态不一致）。闭包内克隆，`on_is_checked_changed`
                             // 要求 `Fn`，不能捕获可变状态。
-                            let base = std::rc::Rc::clone(&selected_names);
+                            let base = Rc::clone(&selected_names);
                             // 命中名字用 `&'static str`（CDN_LIST 里的常量），点击时才分配 String
                             let name = cdn_entry.name;
                             move |checked: bool| {
@@ -2051,7 +2105,7 @@ pub fn settings_ui(
         count
     };
     // 回调只按下标取 host，不 clone 整份列表（362 条）：Rc 共享一份。
-    let node_hosts: std::rc::Rc<Vec<String>> = std::rc::Rc::new(
+    let node_hosts: Rc<Vec<String>> = Rc::new(
         node_items
             .iter()
             .map(|(_, host, _)| host.clone())
@@ -2091,7 +2145,7 @@ pub fn settings_ui(
                 // SelectionChanged（值没变也触发）。这里比其它几处更要命——回调体
                 // 是"换掉整条选路并落盘"，每次挂载白跑一次就会把用户的选择重写一遍。
                 // 当前正走的就是这一个节点 → 忽略。
-                let hosts = std::rc::Rc::clone(&node_hosts);
+                let hosts = Rc::clone(&node_hosts);
                 let current = sel_node_host.clone();
                 move |i: Option<usize>| {
                     let Some(host) = i.and_then(|i| hosts.get(i)) else {
@@ -2101,7 +2155,7 @@ pub fn settings_ui(
                         return;
                     }
                     // 名称即 host（`node:<host>`）：与内置枚举共用同一条多源候选链
-                    crate::api::cdn::select_multi(&[crate::api::cdn::node_name(host)]);
+                    select_multi(&[node_name(host)]);
                     request_redraw();
                 }
             })
@@ -2316,7 +2370,7 @@ pub fn settings_ui(
     // 为什么必须可观测：风控的伪装形态是 `code=0` + 空数据，不计数的话从日志和
     // 现象上都看不出发生过——用户只会说"有时候搜索结果是空的"，而我们无法判断
     // 那是接口变更、解析失败，还是风控。有了这三个数，至少能立刻区分。
-    let risk = crate::api::risk_control::diag();
+    let risk = risk_control::diag();
     let mut risk_desc = format!(
         "本次运行触发 {} 次 · 已自动恢复 {} 次",
         risk.hits, risk.recoveries
@@ -2346,9 +2400,9 @@ pub fn settings_ui(
         "打开",
         {
             move || {
-                crate::core::window_bus::request(
-                    crate::core::window_bus::WindowRequest::RiskVerify {
-                        challenge: crate::core::window_bus::RiskChallenge {
+                request(
+                    WindowRequest::RiskVerify {
+                        challenge: RiskChallenge {
                             gt: "dry-run-gt".to_string(),
                             challenge: "dry-run-challenge".to_string(),
                             token: "dry-run-token".to_string(),

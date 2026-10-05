@@ -20,6 +20,8 @@ use crate::model::{
 use crate::api::auth::LoginUser;
 use crate::ui::card::{CardHandlers, CardHover, ViewClock, fmt_view_time, video_card};
 use crate::ui::kit;
+use crate::ui::card;
+use std::iter::repeat_n;
 
 // 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
 // 本文件此前自带一份拷贝，浅色主题下就是白底白字——不要再复制回来。
@@ -104,7 +106,7 @@ pub fn me_ui(
             let id = bvid.to_string();
             let open = on_open.clone();
             // 只有 tapped 做事：进入/退出是空回调（本入口的 hover 仍是索引语义）。
-            crate::ui::card::handlers(
+            card::handlers(
                 move || open(id.clone()),
                 || {},
                 || {},
@@ -637,8 +639,8 @@ fn card_page(
         // 重影"的根因）。按 cols 列逐行排布。
         let rows = cards.len().div_ceil(cols);
         let grid_el = Grid::new()
-            .columns(std::iter::repeat_n(GridLength::STAR, cols))
-            .rows(std::iter::repeat_n(GridLength::Auto, rows.max(1)))
+            .columns(repeat_n(GridLength::STAR, cols))
+            .rows(repeat_n(GridLength::Auto, rows.max(1)))
             .column_spacing(16.0)
             .row_spacing(16.0)
             .keyed_children(cards.into_iter().enumerate().map(|(i, (key, card))| {

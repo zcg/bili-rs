@@ -8,6 +8,10 @@
 use std::time::Duration;
 
 use windows_reactor::*;
+use crate::prefs::appearance::get;
+use crate::prefs::appearance::system_is_dark;
+use crate::prefs::font::family_for_display;
+use crate::prefs::theme;
 
 /// 本文件是全站文字的**唯一构造入口**（诊断浮层那两处等宽数字是唯一例外，走
 /// [`text_block_monospace`]），所以字体族在这里设一次就等于**全局生效** —— 这是
@@ -20,7 +24,7 @@ use windows_reactor::*;
 /// 继承，比塞一个空字体名稳 —— 后者是"设成空字体族"，找不到字体就静默退回默认。
 fn new_text(text: impl Into<String>) -> TextBlock {
     let tb = TextBlock::new().text(text);
-    match crate::prefs::font::family_for_display() {
+    match family_for_display() {
         Some(f) => tb.font_family(f),
         None => tb,
     }
@@ -107,7 +111,7 @@ pub fn caption(text: impl Into<String>) -> TextBlock {
 /// 白底白字"的成因：十份拷贝里只要有一份写反或漏改，整页就废掉。
 #[inline]
 fn dark() -> bool {
-    crate::prefs::appearance::system_is_dark()
+    system_is_dark()
 }
 
 /// 主文字色：标题、正文、按钮文字。
@@ -281,7 +285,7 @@ pub fn card_border_pressed() -> Color {
 /// 只用在控件上（按钮底、选中态、进度条、图标、当前项高亮）。**不要**拿它铺
 /// 背景：全站此前有九、十份 `BILI_PINK()` 各写一遍，形态早就漂了，一律走这里。
 pub fn accent() -> Color {
-    crate::prefs::theme::accent()
+    theme::accent()
 }
 
 /// 实底面板底：登录弹窗卡片、播放器浮窗、实心列表行（热搜行）。
@@ -581,7 +585,7 @@ impl MotionRole {
 /// 设置锁 + Copy 一个 `Appearance`），不必在调用点缓存——缓存反而会让"改档位后
 /// 已经挂在元素上的过渡不跟着更新"。
 pub fn motion(role: MotionRole) -> Option<Duration> {
-    let scale = crate::prefs::appearance::get().motion.scale();
+    let scale = get().motion.scale();
     if scale <= 0.0 {
         return None;
     }

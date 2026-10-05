@@ -23,6 +23,10 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use crate::core::diag::diag;
+use std::rc::Rc;
+use std::time::Duration;
+use std::time::Instant;
 
 thread_local! {
     /// UI 线程侧的「入队即唤醒」回调（根组件在 `create` 里注册一次）。
@@ -42,7 +46,7 @@ thread_local! {
 /// 注册唤醒器：由根组件在 `create` 阶段调用一次，回调体通常是
 /// `sender.send(RootMsg::Tick)`（tick 里 drain 本队列并真正开窗）。
 pub fn set_waker(waker: impl Fn() + 'static) {
-    WAKER.with(|cell| *cell.borrow_mut() = Some(std::rc::Rc::new(waker)));
+    WAKER.with(|cell| *cell.borrow_mut() = Some(Rc::new(waker)));
 }
 
 /// 入队后唤醒消费端（一次消息投递，不阻塞）。
@@ -53,7 +57,7 @@ fn wake() {
     let waker = WAKER.with(|cell| cell.borrow().clone());
     match waker {
         Some(f) => f(),
-        None => crate::core::diag::diag(
+        None => diag(
             "[window_bus] 当前线程没有注册唤醒器：请求已入队但不会被主动消费（调用点可能在后台线程）",
         ),
     }
@@ -114,12 +118,12 @@ pub struct RiskChallenge {
 /// 做"同一拍去重"吸收不了，结果就是同一个视频开出两个播放窗口、两份 DASH
 /// 拉流（对本来就吃紧的 CDN 是叠加压力）。窗口取 600ms：远大于双击间隔，
 /// 又远小于"关掉窗口再点开同一个视频"的间隔。
-const DEDUP_WINDOW: std::time::Duration = std::time::Duration::from_millis(600);
+const DEDUP_WINDOW: Duration = Duration::from_millis(600);
 
 struct Bus {
     queue: VecDeque<WindowRequest>,
     /// 最近入队的请求（吸收时间窗内的重复），随 `request` 惰性清理。
-    recent: Vec<(WindowRequest, std::time::Instant)>,
+    recent: Vec<(WindowRequest, Instant)>,
 }
 
 static BUS: Mutex<Bus> = Mutex::new(Bus {
@@ -132,7 +136,7 @@ static BUS: Mutex<Bus> = Mutex::new(Bus {
 /// 时间窗内完全相同的请求只入队一次（见 [`DEDUP_WINDOW`]）；入队成功后**立刻
 /// 唤醒**根组件（[`set_waker`] 注册），开窗不再依赖周期轮询。
 pub fn request(req: WindowRequest) {
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     let Ok(mut bus) = BUS.lock() else {
         return;
     };

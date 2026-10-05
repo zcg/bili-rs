@@ -60,6 +60,14 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use crate::core::diag::diag;
+use crate::core::storage::data_dir;
+use std::fs::read_to_string;
+use std::fs::rename;
+use std::fs::write;
+use std::io::ErrorKind;
+use std::sync::OnceLock;
+use std::sync::RwLock;
 
 /// 字号缩放下限（0.75）：再小正文就难以辨认，而且很多固定布局（图标占位、侧栏
 /// 列宽）会先于文字出问题。
@@ -123,10 +131,10 @@ static SCALE_BITS: AtomicU64 = AtomicU64::new(1.0f64.to_bits());
 /// 这里存"用户的选择"而不是"最终生效的名字"，是为了让 `save()` 只写用户的意图：
 /// 写死一个具体族名的话，机器上没装那个字体时重启就会把它悄悄换掉，用户也会看到
 /// 配置文件里出现一个自己从没选过的名字。最终名字由 `family_for_display()` 现算。
-static FAMILY: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+static FAMILY: RwLock<Option<String>> = RwLock::new(None);
 
 fn config_path() -> PathBuf {
-    crate::core::storage::data_dir().join("font.json")
+    data_dir().join("font.json")
 }
 
 // ============================================================================
@@ -149,7 +157,7 @@ pub fn scale() -> f64 {
 /// 属性。调用方紧接着会改偏好并触发重渲染，那时才生效 —— 所以这里只管存值。
 pub fn set_scale(value: f64) -> f64 {
     if !value.is_finite() {
-        crate::core::diag::diag(format!("[font] 忽略非法字号系数 {value}"));
+        diag(format!("[font] 忽略非法字号系数 {value}"));
         return scale();
     }
     let v = value.clamp(SCALE_MIN, SCALE_MAX);
@@ -243,7 +251,7 @@ pub fn set_family(value: Option<String>) {
                 return false;
             }
             if s.contains(',') {
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[font] 字体族 {s:?} 含逗号，已按“未选择”处理（WinUI 会把整串当一个字族名）"
                 ));
                 return false;
@@ -371,7 +379,7 @@ fn norm_family(s: &str) -> String {
 ///
 /// 无需失效钩子是因为上面第 2 条：用户选定值不走这里。
 fn default_family_cached() -> Option<String> {
-    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
     CACHED.get_or_init(resolve_default_family).clone()
 }
 
@@ -468,14 +476,14 @@ pub fn load_from_disk() {
     // 读失败（非法 UTF-8 / 无权限 / 被占用）意味着用户**设过的字号丢了**，而旧写法
     // 把它和"没设过"一起静默回落 —— 现象是"我设的字号怎么又变回去了"，且诊断日志里
     // 一行都没有，正是 `set_scale` 文档里"只打点、不静默变成 1.0"要防的现象。
-    let text = match std::fs::read_to_string(config_path()) {
+    let text = match read_to_string(config_path()) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
             apply_to_reactor();
             return;
         }
         Err(e) => {
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[font] 读 {} 失败（{}），按默认字体启动：已保存的字号可能已丢失",
                 config_path().display(),
                 e
@@ -485,7 +493,7 @@ pub fn load_from_disk() {
         }
     };
     let Ok(p) = serde_json::from_str::<Persisted>(&text) else {
-        crate::core::diag::diag("[font] font.json 解析失败，按默认字体启动");
+        diag("[font] font.json 解析失败，按默认字体启动");
         apply_to_reactor();
         return;
     };
@@ -516,13 +524,13 @@ pub fn save() {
     match serde_json::to_string(&payload) {
         Ok(json) => {
             let tmp = path.with_extension("json.tmp");
-            if let Err(err) = std::fs::write(&tmp, json) {
-                crate::core::diag::diag(format!(
+            if let Err(err) = write(&tmp, json) {
+                diag(format!(
                     "[font] 写 {} 失败，字号改动未保存：{err}",
                     tmp.display()
                 ));
-            } else if let Err(err) = std::fs::rename(&tmp, &path) {
-                crate::core::diag::diag(format!(
+            } else if let Err(err) = rename(&tmp, &path) {
+                diag(format!(
                     "[font] 替换 {} 失败，字号改动未保存：{err}",
                     path.display()
                 ));
@@ -530,7 +538,7 @@ pub fn save() {
         }
         // 序列化失败在结构固定时不可能发生，但 `let _ =` 会让它彻底无痕 ——
         // 那就是"改了设置没保存"最难查的一种。
-        Err(e) => crate::core::diag::diag(format!("[font] 序列化失败，字号改动未保存：{e}")),
+        Err(e) => diag(format!("[font] 序列化失败，字号改动未保存：{e}")),
     }
     apply_to_reactor();
 }
@@ -558,18 +566,20 @@ pub fn is_default() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::sync::MutexGuard;
 
     /// 改全局状态的测试之间的互斥锁。
     ///
     /// `set_scale` / `set_family` 是**进程级**全局状态，而 `cargo test` 默认在同一
     /// 进程里多线程跑：这些测试改状态的同时，别处读同一个全局的测试会偶发失败，
     /// 表现为"单独跑通过、全量跑偶发红"。凡是既写又读这个全局的测试都必须先拿它。
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// 拿锁，且**中毒也能继续**：`poison()` 只说明"另一个测试在持锁时 panic 了"，
     /// 而本模块的每个测试都自己恢复状态（见 `with_scale`），所以锁里的数据是可信的。
     /// 直接 `.unwrap()` 会让一次无关 panic 连带炸掉整个测试二进制。
-    fn lock() -> std::sync::MutexGuard<'static, ()> {
+    fn lock() -> MutexGuard<'static, ()> {
         TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 

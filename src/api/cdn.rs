@@ -38,6 +38,19 @@
 //! 真源应当直接建在 `prefs/` 下，**不要**再回到这里。
 
 use std::sync::OnceLock;
+use crate::api::cdn_nodes::is_valid_node_host;
+use crate::core::diag::diag;
+use crate::core::storage::data_dir;
+use crate::playback::invalidate_candidates;
+use crate::prefs::net_adaptive::ranked_names_now;
+use std::fs::create_dir_all;
+use std::fs::read_to_string;
+use std::fs::remove_file;
+use std::fs::write;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use url::Url;
 
 /// 可选 CDN（name 持久化标识）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +87,7 @@ const NODE_PREFIX: &str = "node:";
 /// 名称是否为区域节点（是则返回其 host；host 非法时返回 `None`）。
 pub fn node_host_of(name: &str) -> Option<&str> {
     let host = name.strip_prefix(NODE_PREFIX)?;
-    (!host.is_empty() && crate::api::cdn_nodes::is_valid_node_host(host)).then_some(host)
+    (!host.is_empty() && is_valid_node_host(host)).then_some(host)
 }
 
 /// 构造区域节点名称（调用方保证 host 已通过 [`crate::api::cdn_nodes::is_valid_node_host`]）。
@@ -107,7 +120,7 @@ pub fn normalize_custom_host(value: &str) -> Option<String> {
         if scheme.is_empty() {
             return None;
         }
-        let parsed = url::Url::parse(trimmed).ok()?;
+        let parsed = Url::parse(trimmed).ok()?;
         let host = parsed.host_str()?;
         return (!host.is_empty()).then(|| host.to_ascii_lowercase());
     }
@@ -169,7 +182,7 @@ pub fn resolve_host(name: &str) -> Option<String> {
         // `auto` 是**模式**不是线路：`current_names()` 永远不会返回它。这里做一层
         // 防御——真有人直接拿 "auto" 取 host 时，给出"当前自适应选中的那条"的
         // host，而不是静默回落到"不替换 host"（那会让自适应看起来没生效）。
-        AUTO_NAME => crate::prefs::net_adaptive::ranked_names_now()
+        AUTO_NAME => ranked_names_now()
             .into_iter()
             .find(|n| n != AUTO_NAME)
             .and_then(|n| resolve_host(&n)),
@@ -289,11 +302,11 @@ impl Mode {
 /// "用户切到自适应 → 名单被改写 → 切回手动时选择没了"，而"名单里的一条叫
 /// auto 的伪线路"又会让 `resolve_host` 这类取 host 的地方拿到一个不是 host
 /// 的名字。分开之后：切模式只动模式文件，手动名单原样留着。
-fn mode_path() -> std::path::PathBuf {
-    crate::core::storage::data_dir().join("cdn_route_mode.json")
+fn mode_path() -> PathBuf {
+    data_dir().join("cdn_route_mode.json")
 }
 
-static MODE: OnceLock<std::sync::Mutex<Option<Mode>>> = OnceLock::new();
+static MODE: OnceLock<Mutex<Option<Mode>>> = OnceLock::new();
 
 /// 老配置 → 选路模式（**纯函数**，可单测；`None` = cdn.json 不存在）。
 ///
@@ -323,7 +336,7 @@ pub fn legacy_mode_from(legacy: Option<&[String]>) -> Mode {
 
 /// 读 cdn.json 的**原始**名单（不校验、不补默认值；迁移判据要用原样内容）。
 fn read_legacy_names() -> Option<Vec<String>> {
-    let raw = std::fs::read_to_string(config_path()).ok()?;
+    let raw = read_to_string(config_path()).ok()?;
     let raw = raw.trim().to_string();
     if raw.is_empty() {
         return None;
@@ -334,7 +347,7 @@ fn read_legacy_names() -> Option<Vec<String>> {
 /// 载入模式：优先读模式文件；没有则按 [`legacy_mode_from`] 迁移**并落盘**
 /// （一次性——否则"用户后来只勾了 `default`"会被反复改写成自适应）。
 fn load_mode() -> Option<Mode> {
-    if let Ok(raw) = std::fs::read_to_string(mode_path()) {
+    if let Ok(raw) = read_to_string(mode_path()) {
         let token: String = serde_json::from_str(raw.trim()).unwrap_or_default();
         if let Some(m) = Mode::from_token(token.trim()) {
             return Some(m);
@@ -343,7 +356,7 @@ fn load_mode() -> Option<Mode> {
     let legacy = read_legacy_names();
     let migrated = legacy_mode_from(legacy.as_deref());
     save_mode(migrated);
-    crate::core::diag::diag(format!(
+    diag(format!(
         "[cdn] 选路模式：{}（{}）",
         migrated.label(),
         if legacy.is_none() {
@@ -355,8 +368,8 @@ fn load_mode() -> Option<Mode> {
     Some(migrated)
 }
 
-fn mode_inner() -> &'static std::sync::Mutex<Option<Mode>> {
-    MODE.get_or_init(|| std::sync::Mutex::new(load_mode()))
+fn mode_inner() -> &'static Mutex<Option<Mode>> {
+    MODE.get_or_init(|| Mutex::new(load_mode()))
 }
 
 /// 当前选路模式（**默认自适应**：模式文件缺失且无老配置时就是它）。
@@ -384,24 +397,24 @@ pub fn set_mode(m: Mode) {
     // **模式变了 = 候选链的来源变了**（自适应走实测排名、手动走用户名单）：
     // 作废 `playback` 的候选缓存，否则下一次开播会沿用"上一个模式"排出来的顺序，
     // 用户会以为"切了模式没生效"。
-    crate::playback::invalidate_candidates();
-    crate::core::diag::diag(format!("[cdn] 选路模式切换为 {}", m.label()));
+    invalidate_candidates();
+    diag(format!("[cdn] 选路模式切换为 {}", m.label()));
 }
 
 fn save_mode(m: Mode) {
     let path = mode_path();
     if let Some(parent) = path.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
+        && let Err(err) = create_dir_all(parent)
     {
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[cdn] 创建目录 {} 失败（模式只在内存生效）：{err}",
             parent.display()
         ));
         return;
     }
     let json = serde_json::to_string(m.token()).unwrap_or_else(|_| format!("\"{}\"", m.token()));
-    if let Err(err) = std::fs::write(&path, json) {
-        crate::core::diag::diag(format!(
+    if let Err(err) = write(&path, json) {
+        diag(format!(
             "[cdn] 写入 {} 失败（模式只在内存生效，重启会回到旧值）：{err}",
             path.display()
         ));
@@ -411,8 +424,8 @@ fn save_mode(m: Mode) {
 // ---- 持久化（用户数据目录 JSON）----
 
 /// 内置枚举的选择（`cdn.json`，格式 `["default","ali","cos"]`）。
-fn config_path() -> std::path::PathBuf {
-    crate::core::storage::data_dir().join("cdn.json")
+fn config_path() -> PathBuf {
+    data_dir().join("cdn.json")
 }
 
 /// 自定义节点 host（`cdn_custom.json`，格式 `"cn-sh-ct-01-01.bilivideo.com"`）。
@@ -422,13 +435,13 @@ fn config_path() -> std::path::PathBuf {
 /// 分支）。若混在一个数组里，"用户之前选过 ali 且现在有自定义"就会产生两种
 /// 互斥的读法——文件里有两份真源，谁在生效取决于读的人怎么解释。分成两个
 /// 文件后，[`current_names`] 的优先级是**确定的**：自定义 > 枚举。
-fn custom_path() -> std::path::PathBuf {
-    crate::core::storage::data_dir().join("cdn_custom.json")
+fn custom_path() -> PathBuf {
+    data_dir().join("cdn_custom.json")
 }
 
-static CURRENT: OnceLock<std::sync::Mutex<Vec<String>>> = OnceLock::new();
+static CURRENT: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 /// 自定义 host 的内存缓存：`None` = 未设置（或已清除）。
-static CUSTOM: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
+static CUSTOM: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 /// 最多同时启用的 CDN 源数量（多源无缝换 host：一家死，自动切下一个）。
 pub const MAX_CDN: usize = 3;
@@ -436,13 +449,13 @@ pub const MAX_CDN: usize = 3;
 /// 从磁盘读自定义 host（**读时即校验**：文件可能被手改，非法值当作未设置，
 /// 否则一个 `"   "` 就会被当成有效 host 一路带进替换逻辑）。
 fn load_custom() -> Option<String> {
-    let raw = std::fs::read_to_string(custom_path()).ok()?;
+    let raw = read_to_string(custom_path()).ok()?;
     let val: String = serde_json::from_str(raw.trim()).ok()?;
     normalize_custom_host(&val)
 }
 
-fn custom_inner() -> &'static std::sync::Mutex<Option<String>> {
-    CUSTOM.get_or_init(|| std::sync::Mutex::new(load_custom()))
+fn custom_inner() -> &'static Mutex<Option<String>> {
+    CUSTOM.get_or_init(|| Mutex::new(load_custom()))
 }
 
 /// 当前生效的自定义节点 host（未设置返回 `None`）。
@@ -454,7 +467,7 @@ pub fn custom_host() -> Option<String> {
 }
 
 fn load_names() -> Vec<String> {
-    if let Some(s) = std::fs::read_to_string(config_path()).ok() {
+    if let Some(s) = read_to_string(config_path()).ok() {
         let s = s.trim();
         if !s.is_empty() {
             // 新格式：JSON 数组 ["default","ali","cos"]
@@ -499,7 +512,7 @@ fn is_selectable(name: &str) -> bool {
     CDN_LIST.iter().any(|c| c.name == name)
 }
 
-fn current_inner() -> &'static std::sync::Mutex<Vec<String>> {
+fn current_inner() -> &'static Mutex<Vec<String>> {
     CURRENT.get_or_init(|| {
         // 自定义节点优先：它一旦存在就完全旁路枚举选择（PiliNara 同款语义）。
         // 只给 `[CUSTOM_NAME]` 一项——此时枚举的旧值仍留在 cdn.json 里，用户
@@ -509,9 +522,9 @@ fn current_inner() -> &'static std::sync::Mutex<Vec<String>> {
         // 模式下自定义 host 仍然被保存着、但不参与选路——用户开了自适应就是
         // "交给软件挑"，一个早就填过的 host 不该偷偷夺回控制权。
         if custom_host().is_some() {
-            std::sync::Mutex::new(vec![CUSTOM_NAME.to_string()])
+            Mutex::new(vec![CUSTOM_NAME.to_string()])
         } else {
-            std::sync::Mutex::new(load_names())
+            Mutex::new(load_names())
         }
     })
 }
@@ -528,7 +541,7 @@ fn current_inner() -> &'static std::sync::Mutex<Vec<String>> {
 /// 的时候走 B 站官方直链，绝不随机挑一条。
 pub fn current_names() -> Vec<String> {
     if is_auto() {
-        return crate::prefs::net_adaptive::ranked_names_now();
+        return ranked_names_now();
     }
     manual_names()
 }
@@ -662,7 +675,7 @@ fn write_enum_file(names: &[String]) {
     // 老顺序"，直到 60s TTL 过期——那就是明显的"设置没生效"。
     // 放在函数入口（而不是"内存更新之后"）：序列化失败也会更新内存并提前返回，
     // 那种边角下同样需要作废。
-    crate::playback::invalidate_candidates();
+    invalidate_candidates();
     let valid: Vec<String> = if names.is_empty() {
         vec!["default".to_string()]
     } else {
@@ -673,7 +686,7 @@ fn write_enum_file(names: &[String]) {
     let json = match serde_json::to_string(&valid) {
         Ok(json) => json,
         Err(err) => {
-            crate::core::diag::diag(format!("[cdn] 选择结果序列化失败，未写盘：{err}"));
+            diag(format!("[cdn] 选择结果序列化失败，未写盘：{err}"));
             *current_inner().lock().unwrap_or_else(|p| p.into_inner()) = valid;
             return;
         }
@@ -683,13 +696,13 @@ fn write_enum_file(names: &[String]) {
 
     let path = config_path();
     if let Some(parent) = path.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
+        && let Err(err) = create_dir_all(parent)
     {
-        crate::core::diag::diag(format!("[cdn] 创建目录 {} 失败：{err}", parent.display()));
+        diag(format!("[cdn] 创建目录 {} 失败：{err}", parent.display()));
         return;
     }
-    if let Err(err) = std::fs::write(&path, json) {
-        crate::core::diag::diag(format!(
+    if let Err(err) = write(&path, json) {
+        diag(format!(
             "[cdn] 写入 {} 失败（本次选择只在内存生效，重启会回到旧值）：{err}",
             path.display()
         ));
@@ -723,22 +736,22 @@ pub fn select_custom(value: &str) -> Result<String, String> {
         Ok(json) => {
             let path = custom_path();
             if let Some(parent) = path.parent()
-                && let Err(err) = std::fs::create_dir_all(parent)
+                && let Err(err) = create_dir_all(parent)
             {
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[cdn] 创建目录 {} 失败：{err}",
                     parent.display()
                 ));
-            } else if let Err(err) = std::fs::write(&path, json) {
-                crate::core::diag::diag(format!(
+            } else if let Err(err) = write(&path, json) {
+                diag(format!(
                     "[cdn] 写入 {} 失败（自定义节点只在内存生效，重启会丢失）：{err}",
                     path.display()
                 ));
             }
         }
-        Err(err) => crate::core::diag::diag(format!("[cdn] 自定义节点序列化失败：{err}")),
+        Err(err) => diag(format!("[cdn] 自定义节点序列化失败：{err}")),
     }
-    crate::core::diag::diag(format!("[cdn] 已设置自定义节点：{host}"));
+    diag(format!("[cdn] 已设置自定义节点：{host}"));
     Ok(host)
 }
 
@@ -746,10 +759,10 @@ pub fn select_custom(value: &str) -> Result<String, String> {
 pub fn clear_custom() {
     *custom_inner().lock().unwrap_or_else(|p| p.into_inner()) = None;
     // 删文件（不存在不算错）
-    if let Err(err) = std::fs::remove_file(custom_path())
-        && err.kind() != std::io::ErrorKind::NotFound
+    if let Err(err) = remove_file(custom_path())
+        && err.kind() != ErrorKind::NotFound
     {
-        crate::core::diag::diag(format!("[cdn] 删除自定义节点文件失败：{err}"));
+        diag(format!("[cdn] 删除自定义节点文件失败：{err}"));
     }
     // 回到枚举选择：重新从磁盘读（而不是复用当前内存值——当前内存值此刻
     // 仍是 `[custom]`，直接复用会把自定义节点又装回来）
@@ -760,8 +773,8 @@ pub fn clear_custom() {
     // **只比候选 `base`、不比名单**（见 `playback/mod.rs` 的回退比较），所以旧
     // 顺序会一直命中到 60s 的 `CANDIDATE_CACHE_TTL` 过期为止：用户清完自定义
     // 节点，接下来一分钟多点几次播放都还在按已删掉的线路顺序试。
-    crate::playback::invalidate_candidates();
-    crate::core::diag::diag(format!(
+    invalidate_candidates();
+    diag(format!(
         "[cdn] 已清除自定义节点，回到 {}",
         current_name()
     ));

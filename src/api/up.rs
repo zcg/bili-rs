@@ -16,6 +16,17 @@
 use bpi_rs::ids::Mid;
 
 use super::Service;
+use bpi_rs::dynamic::DynamicSpaceFeedParams;
+use bpi_rs::dynamic::all::DynamicItem;
+use bpi_rs::ids::SeasonId;
+use bpi_rs::user::UserRelationStatParams;
+use bpi_rs::user::UserSpaceParams;
+use bpi_rs::user::UserUploadedVideosParams;
+use bpi_rs::video::VideoCollectionHomeSeasonsSeriesParams;
+use bpi_rs::video::VideoCollectionSeasonsArchivesParams;
+use bpi_rs::video::VideoCollectionSeriesArchivesParams;
+use bpi_rs::video::collection::Archive;
+use crate::core::diag::diag;
 
 /// B 站图片 URL 协议补全：动态/合集接口常返回 `//i0.hdslb.com/...`
 /// 协议相对路径，直接喂给 WinUI Image 加载失败（投稿接口是完整 http）。
@@ -122,20 +133,20 @@ pub fn up_space(mid: u64) -> Result<UpSpaceModel, String> {
         let info = service
             .client()
             .user()
-            .space_info(bpi_rs::user::UserSpaceParams::new(mid))
+            .space_info(UserSpaceParams::new(mid))
             .await
             .map_err(|e| super::friendly(&e, "UP 主空间加载失败"))?;
         // 关系数独立请求：失败不致命（粉丝数显示 0，头部照常渲染）
         let (following, follower) = match service
             .client()
             .user()
-            .relation_stat(bpi_rs::user::UserRelationStatParams::new(mid))
+            .relation_stat(UserRelationStatParams::new(mid))
             .await
         {
             Ok(stat) => (stat.following, stat.follower),
             Err(e) => {
                 // diag 而非 eprintln：见 core/diag.rs 模块注释（GUI stderr 可能丢弃）。
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[up_space] relation_stat mid={mid} 失败（按 0 显示）: {e}"
                 ));
                 (0, 0)
@@ -166,7 +177,7 @@ pub fn up_videos_ordered(mid: u64, page: u32, order: u8) -> Result<UpVideoPage, 
     let service = Service::get();
     service.block_on(async {
         let mid = Mid::new(mid).map_err(|e| e.to_string())?;
-        let params = bpi_rs::user::UserUploadedVideosParams::new(mid)
+        let params = UserUploadedVideosParams::new(mid)
             .with_order(order)
             .with_page(page.max(1))
             .map_err(|e| e.to_string())?;
@@ -210,7 +221,7 @@ pub fn up_collections(mid: u64) -> Result<Vec<UpCollection>, String> {
         let data = service
             .client()
             .video()
-            .home_seasons_series(bpi_rs::video::VideoCollectionHomeSeasonsSeriesParams::new(
+            .home_seasons_series(VideoCollectionHomeSeasonsSeriesParams::new(
                 mid,
             ))
             .await
@@ -252,9 +263,9 @@ pub fn up_collection_videos(
                 .client()
                 .video()
                 .seasons_archives_list(
-                    bpi_rs::video::VideoCollectionSeasonsArchivesParams::new(
+                    VideoCollectionSeasonsArchivesParams::new(
                         mid,
-                        bpi_rs::ids::SeasonId::new(coll.id).map_err(|e| e.to_string())?,
+                        SeasonId::new(coll.id).map_err(|e| e.to_string())?,
                     )
                     .with_page_num(page.max(1) as u64)
                     .map_err(|e| e.to_string())?
@@ -270,7 +281,7 @@ pub fn up_collection_videos(
                 .client()
                 .video()
                 .series_archives(
-                    bpi_rs::video::VideoCollectionSeriesArchivesParams::new(mid, coll.id)
+                    VideoCollectionSeriesArchivesParams::new(mid, coll.id)
                         .map_err(|e| e.to_string())?
                         .with_page_num(page.max(1) as u64)
                         .map_err(|e| e.to_string())?
@@ -287,7 +298,7 @@ pub fn up_collection_videos(
 }
 
 /// bpi Archive → UI 视频条目（时长秒 → "mm:ss"，播放量取 stat.view）
-fn archives_to_items(archives: Vec<bpi_rs::video::collection::Archive>) -> Vec<UpVideoItem> {
+fn archives_to_items(archives: Vec<Archive>) -> Vec<UpVideoItem> {
     archives
         .into_iter()
         .map(|a| UpVideoItem {
@@ -310,7 +321,7 @@ pub fn up_dynamics(
     let service = Service::get();
     service.block_on(async {
         let mid = Mid::new(mid).map_err(|e| e.to_string())?;
-        let mut params = bpi_rs::dynamic::DynamicSpaceFeedParams::new(mid);
+        let mut params = DynamicSpaceFeedParams::new(mid);
         if let Some(o) = &offset {
             params = params.offset(o.clone());
         }
@@ -356,7 +367,7 @@ fn collect_paragraphs_text(paragraphs: &serde_json::Value) -> String {
 }
 
 /// 被转发内容摘要（递归嵌套转发，最多 3 层；带 "@作者: " 前缀——B 站官方样式）
-fn collect_orig_summary(orig: &bpi_rs::dynamic::all::DynamicItem, depth: usize) -> String {
+fn collect_orig_summary(orig: &DynamicItem, depth: usize) -> String {
     let author = orig.modules["module_author"]["name"]
         .as_str()
         .unwrap_or_default();
@@ -392,7 +403,7 @@ fn collect_orig_summary(orig: &bpi_rs::dynamic::all::DynamicItem, depth: usize) 
     }
 }
 
-fn parse_dynamic(item: bpi_rs::dynamic::all::DynamicItem) -> UpDynamic {
+fn parse_dynamic(item: DynamicItem) -> UpDynamic {
     let modules = &item.modules;
     let author = &modules["module_author"];
     let content = &modules["module_content"];

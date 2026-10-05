@@ -3,6 +3,24 @@
 // Bili-rs：B站 Windows 客户端（MVP 核心闭环）
 // M0 播放器 surface 验证完成（见 docs/adr/0003），M1 起为应用外壳 + 首页推荐流。
 
+use crate::app::run;
+use crate::core::diag::Source;
+use crate::core::diag::diag;
+use crate::core::diag::event;
+use crate::core::diag::mem_snapshot;
+use crate::core::diag::redirect_stderr_to_file;
+use crate::core::diag::start_mem_sampler;
+use crate::core::image_cache;
+use crate::core::storage;
+use crate::window::player::open_player_window;
+use std::backtrace::Backtrace;
+use std::env::set_var;
+use std::env::temp_dir;
+use std::env::var;
+use std::env::var_os;
+use std::fs::remove_file;
+use std::fs::write;
+use std::panic::set_hook;
 mod app;
 mod api;
 mod core;
@@ -108,8 +126,8 @@ fn init_allocator() {
 /// resources/ 目录在运行目录存在；每次启动覆盖，重建后新图标立即生效。
 fn extract_window_icon() -> String {
     const ICON_BYTES: &[u8] = include_bytes!("../resources/bilibili.ico");
-    let path = std::env::temp_dir().join("bili-rs-icon.ico");
-    let _ = std::fs::write(&path, ICON_BYTES);
+    let path = temp_dir().join("bili-rs-icon.ico");
+    let _ = write(&path, ICON_BYTES);
     path.to_string_lossy().into_owned()
 }
 
@@ -127,19 +145,19 @@ fn main() -> windows_core::Result<()> {
     // `mem::forget` 句柄（句柄必须保持打开，否则后续 stderr 写入会崩），文件被
     // 打开后再删会静默失败（Windows 不允许删除已打开的文件），等于没清。
     // 分配器初始化期的错误写在重定向前、GUI 无控制台时本就不可见，不受此处顺序影响。
-    let _ = std::fs::remove_file(std::env::temp_dir().join("bili-rs-diag.log"));
-    let _ = std::fs::remove_file(std::env::temp_dir().join("bili-rs-stderr.log"));
-    crate::core::diag::diag("main: startup");
-    crate::core::diag::mem_snapshot("startup");
-    crate::core::diag::redirect_stderr_to_file();
+    let _ = remove_file(temp_dir().join("bili-rs-diag.log"));
+    let _ = remove_file(temp_dir().join("bili-rs-stderr.log"));
+    diag("main: startup");
+    mem_snapshot("startup");
+    redirect_stderr_to_file();
     // panic 捕获（GUI 程序 stderr 不可见，写文件诊断）
-    std::panic::set_hook(Box::new(|info| {
-        let msg = format!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture());
-        let _ = std::fs::write(std::env::temp_dir().join("bili-rs-panic.log"), &msg);
+    set_hook(Box::new(|info| {
+        let msg = format!("panic: {info}\n{}", Backtrace::force_capture());
+        let _ = write(temp_dir().join("bili-rs-panic.log"), &msg);
         // 这里**有意保留** eprintln（不换成 diag）：panic 是最严重的现场，
         // 值得同时留 stderr 副本；且 panic 罕见，不会造成日志文件增长。
         eprintln!("{msg}");
-        crate::core::diag::diag(&msg);
+        diag(&msg);
     }));
     // 崩溃抓取（访问违规不经过 panic hook，单独挂 VEH 写 bili-rs-crash.txt）
     #[cfg(windows)]
@@ -164,19 +182,19 @@ fn main() -> windows_core::Result<()> {
     // ERIKA_HTTP_READAHEAD_BYTES_AUDIO 覆盖。
     // 必须在任何 Erika HttpRangeSource 创建前设置（main 单线程阶段安全）。
     unsafe {
-        std::env::set_var("ERIKA_HTTP_READAHEAD_BYTES", "33554432");
+        set_var("ERIKA_HTTP_READAHEAD_BYTES", "33554432");
     }
     // HTTP 预取诊断：**默认关闭**。此前无条件开启是调试遗留——Erika 的
     // http_trace_log 在 demux 热路径上每个 cache hit（视频流 ~100 次/秒）
     // 都会 format JSON + 打开/追加/关闭 trace 文件，且文件无限增长，是
     // 播放供给线程的实打实 I/O 负担。需要排查 B 站源下载慢（缓冲建立不
     // 起来）时设 BILI_RS_HTTP_TRACE=1 启动，写 %TEMP%\erika_http_trace.jsonl。
-    if std::env::var_os("BILI_RS_HTTP_TRACE").is_some_and(|v| v != "0") {
+    if var_os("BILI_RS_HTTP_TRACE").is_some_and(|v| v != "0") {
         unsafe {
-            std::env::set_var("ERIKA_HTTP_TRACE", "1");
-            std::env::set_var(
+            set_var("ERIKA_HTTP_TRACE", "1");
+            set_var(
                 "ERIKA_HTTP_TRACE_FILE",
-                std::env::temp_dir().join("erika_http_trace.jsonl"),
+                temp_dir().join("erika_http_trace.jsonl"),
             );
         }
     }
@@ -190,16 +208,16 @@ fn main() -> windows_core::Result<()> {
     // 默认关：trace::log 每行同步 eprintln+文件 append，逐帧 stage=
     // video_frame 行在内核 worker 线程上是真实 I/O 开销（可能本身造成卡顿），
     // 排查内核侧问题时才打开。
-    if std::env::var_os("BILI_RS_KERNEL_TRACE").is_some_and(|v| v != "0") {
+    if var_os("BILI_RS_KERNEL_TRACE").is_some_and(|v| v != "0") {
         unsafe {
-            std::env::set_var("ERIKA_PLAYBACK_TRACE", "1");
-            std::env::set_var(
+            set_var("ERIKA_PLAYBACK_TRACE", "1");
+            set_var(
                 "ERIKA_PLAYBACK_TRACE_FILE",
-                std::env::temp_dir().join("bili-rs-erika-trace.log"),
+                temp_dir().join("bili-rs-erika-trace.log"),
             );
         }
-        crate::core::diag::event(
-            crate::core::diag::Source::Client,
+        event(
+            Source::Client,
             "kernel-trace",
             "已启用 Erika 内核深度 trace → %TEMP%\\bili-rs-erika-trace.log",
         );
@@ -207,7 +225,7 @@ fn main() -> windows_core::Result<()> {
     // 持久化数据目录（LOCALAPPDATA）：**必须在 Service::init 之前**——
     // Service 启动即从数据目录读 cookie/access_token 注入客户端；若先 init
     // 后迁移，迁移首启会话会以游客态运行（凭据已迁到新路径但没被读到）。
-    crate::core::storage::init();
+    storage::init();
     // 主题：强调色（设置页可调，先加载后渲染）
     prefs::theme::load_accent();
     // 播放实例计数启动值。
@@ -219,7 +237,7 @@ fn main() -> windows_core::Result<()> {
     // 内核 `cache_end`，不过这道闸门）。这个组合症状就是计数泄漏的指纹。
     //
     // 启动就打一条基线：泄漏发生时日志里会有 `实例=2` 而界面只有一个窗口。
-    crate::core::diag::diag(format!(
+    diag(format!(
         "[startup] 播放实例计数基线 = {}",
         playback::live_player_instances()
     ));
@@ -235,10 +253,10 @@ fn main() -> windows_core::Result<()> {
     prefs::feed_mode::load();
     api::Service::init();
     // 封面图片磁盘缓存：建目录 + 启动清理过期文件（使用过程中保留）
-    crate::core::image_cache::init();
+    image_cache::init();
     // 内存观测：基线快照 + 可选周期采样（BILI_RS_MI_STATS_SECS=<秒>）
-    crate::core::diag::mem_snapshot("after-init");
-    crate::core::diag::start_mem_sampler();
+    mem_snapshot("after-init");
+    start_mem_sampler();
     // 背景材质持久化到磁盘，由根组件在 view 里通过
     // `cx.window_visuals(WindowVisuals::new().backdrop(..))` 声明——新版 reactor
     // 把它从 App 启动参数挪到了「每次发布的窗口声明」，见
@@ -247,12 +265,12 @@ fn main() -> windows_core::Result<()> {
     // 该视频的播放窗，配合 `BILIRS_AUTOCOMMENT=1` 让它开窗即停在评论 tab，
     // 从而无人值守地自动复现"点评论 tab 就闪退"。没有这两个环境变量时，
     // 启动流程与原来逐字节一致。
-    if let Ok(bvid) = std::env::var("BILIRS_AUTOPLAY")
+    if let Ok(bvid) = var("BILIRS_AUTOPLAY")
         && !bvid.trim().is_empty()
     {
         let bvid = bvid.trim().to_string();
-        crate::core::diag::diag(format!("[autotest] 自动开播放窗 bvid={bvid}"));
-        crate::window::player::open_player_window(bvid);
+        diag(format!("[autotest] 自动开播放窗 bvid={bvid}"));
+        open_player_window(bvid);
     }
-    crate::app::run()
+    run()
 }

@@ -19,6 +19,10 @@ use bpi_rs::article::view::{ArticleViewData, OpusInsert, OpusOperation};
 
 use super::{Service, friendly};
 use crate::model::{ArticleBlock, ArticleDetailModel};
+use crate::core::diag::diag;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::mem::replace;
 
 /// 拉取专栏文章详情（`/x/article/view?id=cvid`，bpi-rs 侧走 wbi 签名）。
 pub fn article_detail(cvid: i64) -> Result<ArticleDetailModel, String> {
@@ -26,7 +30,7 @@ pub fn article_detail(cvid: i64) -> Result<ArticleDetailModel, String> {
         return Err(format!("专栏阅读：cvid 无效（{cvid}）"));
     }
     let service = Service::get();
-    crate::core::diag::diag(format!(
+    diag(format!(
         "[article] 拉取详情 cvid={cvid}（/x/article/view）"
     ));
     let out = service.block_on(async {
@@ -40,7 +44,7 @@ pub fn article_detail(cvid: i64) -> Result<ArticleDetailModel, String> {
         Ok::<ArticleDetailModel, String>(map_view(&data))
     });
     match &out {
-        Ok(m) => crate::core::diag::diag(format!(
+        Ok(m) => diag(format!(
             "[article] 详情完成 cvid={} title=\"{}\" 作者={} 发布={} 正文块={} 图片={} 字数={} 阅读={} 点赞={} 评论={}",
             m.cvid,
             m.title,
@@ -53,7 +57,7 @@ pub fn article_detail(cvid: i64) -> Result<ArticleDetailModel, String> {
             m.like,
             m.reply,
         )),
-        Err(e) => crate::core::diag::diag(format!("[article] 详情失败 cvid={cvid}: {e}")),
+        Err(e) => diag(format!("[article] 详情失败 cvid={cvid}: {e}")),
     }
     out
 }
@@ -143,7 +147,7 @@ fn blocks_of(d: &ArticleViewData) -> Vec<ArticleBlock> {
 
 /// 正文里出现过的图片 URL（按顺序去重）。窗口用它兜底封面 + 交给图片缓存预取。
 pub fn extract_image_urls(blocks: &[ArticleBlock]) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for b in blocks {
         if let ArticleBlock::Image { url, .. } = b
@@ -214,7 +218,7 @@ impl BlockBuilder {
         self.text.clear();
         // 容器状态**无条件**重置：留着上一段的容器会让"没有任何容器声明"的
         // 后续文本被误判成引用/列表项（`</blockquote>` 后紧跟游离文本就会这样）。
-        let open = std::mem::replace(&mut self.open, Open::None);
+        let open = replace(&mut self.open, Open::None);
         if normalized.is_empty() {
             self.in_caption = false;
             return;
@@ -504,7 +508,7 @@ pub fn parse_opus_paragraphs(content: &serde_json::Value) -> Vec<ArticleBlock> {
     for para in paras {
         let para_type = para
             .get("para_type")
-            .and_then(serde_json::Value::as_u64)
+            .and_then(Value::as_u64)
             .unwrap_or(1);
         match para_type {
             1 => {
@@ -521,7 +525,7 @@ pub fn parse_opus_paragraphs(content: &serde_json::Value) -> Vec<ArticleBlock> {
                 for node in nodes {
                     let node_type = node
                         .get("node_type")
-                        .and_then(serde_json::Value::as_u64)
+                        .and_then(Value::as_u64)
                         .unwrap_or(0);
                     match node_type {
                         1 => {
@@ -534,7 +538,7 @@ pub fn parse_opus_paragraphs(content: &serde_json::Value) -> Vec<ArticleBlock> {
                             }
                             let size = word
                                 .get("font_size")
-                                .and_then(serde_json::Value::as_u64)
+                                .and_then(Value::as_u64)
                                 .unwrap_or(0);
                             max_size = max_size.max(size);
                             if word.pointer("/style/bold").and_then(|v| v.as_bool()) != Some(true) {
@@ -613,7 +617,7 @@ pub fn parse_opus_paragraphs(content: &serde_json::Value) -> Vec<ArticleBlock> {
 /// 从任意 JSON 节点里捞可见文本（未知节点类型的兜底）。
 fn salvage_text(value: &serde_json::Value, out: &mut String, has_text: &mut bool) {
     match value {
-        serde_json::Value::Object(map) => {
+        Value::Object(map) => {
             for key in ["words", "show_text", "alt"] {
                 if let Some(s) = map.get(key).and_then(|v| v.as_str())
                     && !s.is_empty()
@@ -625,14 +629,14 @@ fn salvage_text(value: &serde_json::Value, out: &mut String, has_text: &mut bool
             for (key, child) in map {
                 if matches!(
                     child,
-                    serde_json::Value::Object(_) | serde_json::Value::Array(_)
+                    Value::Object(_) | Value::Array(_)
                 ) && !matches!(key.as_str(), "words" | "show_text" | "alt")
                 {
                     salvage_text(child, out, has_text);
                 }
             }
         }
-        serde_json::Value::Array(items) => {
+        Value::Array(items) => {
             for item in items {
                 salvage_text(item, out, has_text);
             }

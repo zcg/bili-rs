@@ -15,6 +15,18 @@ use bpi_rs::login::{
 use bpi_rs::AppSigner;
 
 use super::Service;
+use crate::core::diag::diag;
+use crate::core::storage::data_dir;
+use crate::qr::render_to_file;
+use std::env::temp_dir;
+use std::fs::create_dir_all;
+use std::fs::read_to_string;
+use std::fs::remove_file;
+use std::fs::write;
+use std::time::Duration;
+use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 /// 登录态缓存条目：值 + 回源时刻。
 ///
@@ -25,14 +37,14 @@ use super::Service;
 struct LoginCache {
     value: Option<bool>,
     /// 上次回源读 cookie 文件的时刻。
-    read_at: Option<std::time::Instant>,
+    read_at: Option<Instant>,
 }
 
 /// 缓存有效期：超过后 `is_logged_in` 回源读一次 cookie 文件。
 ///
 /// 取 30s 的权衡：`is_logged_in` 跑在渲染热路径上，不能每次读文件；而两次写
 /// 操作（点赞/投币/评论）之间的间隔通常远大于 30s，用户感知不到这次回源。
-const LOGIN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const LOGIN_CACHE_TTL: Duration = Duration::from_secs(30);
 
 static LOGGED_IN: OnceLock<Mutex<LoginCache>> = OnceLock::new();
 
@@ -49,7 +61,7 @@ fn login_cache() -> &'static Mutex<LoginCache> {
 fn set_logged_in(v: bool) {
     let mut g = login_cache().lock().unwrap();
     g.value = Some(v);
-    g.read_at = Some(std::time::Instant::now());
+    g.read_at = Some(Instant::now());
 }
 
 
@@ -91,11 +103,11 @@ pub fn qr_generate() -> Result<QrLogin, String> {
             .tv_qr_generate(params)
             .await
             .map_err(|e| e.to_string())?;
-        let png_path = std::env::temp_dir()
+        let png_path = temp_dir()
             .join("bili-rs")
             .join("login-qr.png");
-        std::fs::create_dir_all(png_path.parent().unwrap()).map_err(|e| e.to_string())?;
-        crate::qr::render_to_file(&data.url, &png_path)?;
+        create_dir_all(png_path.parent().unwrap()).map_err(|e| e.to_string())?;
+        render_to_file(&data.url, &png_path)?;
         Ok(QrLogin {
             qrcode_key: data.auth_code,
             qr_png_path: png_path,
@@ -178,8 +190,8 @@ fn extract_tv_cookie_info(cookie_info: Option<&serde_json::Value>) -> Result<Str
 const SMS_CID: &str = "86";
 
 fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
@@ -290,15 +302,15 @@ fn extract_cookie_str(raw: &serde_json::Map<String, serde_json::Value>) -> Resul
 /// 持久化 cookie 到本地
 pub fn save_cookie(cookie: &str) -> Result<(), String> {
     let path = cookie_path();
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&path, cookie).map_err(|e| e.to_string())?;
+    create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    write(&path, cookie).map_err(|e| e.to_string())?;
     set_logged_in(true);
     Ok(())
 }
 
 /// 读取已保存 cookie（无则 None）
 pub fn load_cookie() -> Option<String> {
-    std::fs::read_to_string(cookie_path())
+    read_to_string(cookie_path())
         .ok()
         .filter(|s| !s.trim().is_empty())
 }
@@ -323,7 +335,7 @@ pub fn is_logged_in() -> bool {
     }
     let v = load_cookie().is_some();
     g.value = Some(v);
-    g.read_at = Some(std::time::Instant::now());
+    g.read_at = Some(Instant::now());
     v
 }
 
@@ -409,11 +421,11 @@ pub fn nav() -> Result<Option<LoginUser>, String> {
 pub fn logout() -> Result<(), String> {
     let path = cookie_path();
     if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        remove_file(&path).map_err(|e| e.to_string())?;
     }
     let at = access_token_path();
     if at.exists() {
-        std::fs::remove_file(&at).map_err(|e| e.to_string())?;
+        remove_file(&at).map_err(|e| e.to_string())?;
     }
     // 运行时凭据：内存缓存 + client 本体一起清（两者必须同进同退，否则
     // "缓存说没登录、client 还能发评论"的错配会换个地方复现）
@@ -423,7 +435,7 @@ pub fn logout() -> Result<(), String> {
     if let Err(e) = Service::get()
         .block_on(async { Service::get().client().ensure_buvid_cookies().await })
     {
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[auth] 登出后补种 buvid 失败（本次进程内匿名请求可能更易被风控拦）：{e}"
         ));
     }
@@ -434,7 +446,7 @@ pub fn logout() -> Result<(), String> {
 }
 
 fn cookie_path() -> PathBuf {
-    crate::core::storage::data_dir().join("cookie.txt")
+    data_dir().join("cookie.txt")
 }
 
 // ===================== access_token（APP 写接口凭据） =====================
@@ -444,7 +456,7 @@ fn cookie_path() -> PathBuf {
 // 应用启动时注入 BpiClient。
 
 fn access_token_path() -> PathBuf {
-    crate::core::storage::data_dir().join("access_token.txt")
+    data_dir().join("access_token.txt")
 }
 
 /// access_token 内存缓存，语义与 [`LOGGED_IN`] 一致：**高频路径不读文件**。
@@ -480,8 +492,8 @@ fn clear_access_token_cache() {
 /// 持久化 access_token
 fn save_access_token(token: &str) -> Result<(), String> {
     let path = access_token_path();
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&path, token).map_err(|e| e.to_string())?;
+    create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    write(&path, token).map_err(|e| e.to_string())?;
     // 先落盘再进缓存：缓存写入成功而落盘失败会得到"本次运行能点赞、重启就没了"
     // 的迷惑状态，顺序反过来（落盘失败 → `?` 提前返回 → 缓存不更新）语义一致。
     set_access_token_cache(token);
@@ -495,7 +507,7 @@ pub fn load_access_token() -> Option<String> {
         return cached.clone();
     }
     // 首次访问：读一次文件（带 trim 空串过滤），结果写回缓存
-    let loaded = std::fs::read_to_string(access_token_path())
+    let loaded = read_to_string(access_token_path())
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.trim().to_string());

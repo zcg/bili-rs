@@ -20,6 +20,66 @@ use crate::api;
 use crate::api::auth::LoginUser;
 use crate::ui;
 use crate::ui::page::me::MeView;
+use crate::api::auth::is_logged_in;
+use crate::api::auth::logout;
+use crate::api::auth::my_mid_cached;
+use crate::api::cdn::CDN_LIST;
+use crate::api::cdn::select_multi;
+use crate::core::diag::diag;
+use crate::core::image_cache;
+use crate::core::image_cache::ensure_cached_with;
+use crate::core::image_cache::in_flight_count;
+use crate::core::storage::data_dir;
+use crate::core::window_bus;
+use crate::core::window_bus::WindowRequest;
+use crate::core::window_bus::drain;
+use crate::core::window_bus::request;
+use crate::prefs::appearance::get;
+use crate::prefs::appearance::revision;
+use crate::prefs::appearance::set;
+use crate::prefs::appearance::subscribe_checked;
+use crate::prefs::audio;
+use crate::prefs::danmaku::DanmakuMergeSettings;
+use crate::prefs::danmaku::load_merge;
+use crate::prefs::danmaku::save_merge;
+use crate::prefs::feed_mode::mode_u8;
+use crate::prefs::feed_mode::save_u8;
+use crate::prefs::playback;
+use crate::prefs::sponsorblock;
+use crate::prefs::sponsorblock::Settings;
+use crate::prefs::sponsorblock::snapshot;
+use crate::prefs::theme::accent_argb;
+use crate::prefs::theme::set_accent;
+use crate::ui::appearance_window::AppearanceWindow;
+use crate::ui::color_picker_window::ColorPickerWindow;
+use crate::ui::kit::text_block;
+use crate::window::article::ArticleWindow;
+use crate::window::article::open_article_window;
+use crate::window::live::LiveWindow;
+use crate::window::live::open_live_window;
+use crate::window::pgc::PgcWindow;
+use crate::window::pgc::open_pgc_window;
+use crate::window::player::request_player_window;
+use crate::window::risk_verify::RiskVerifyWindow;
+use crate::window::up::DynamicCommentsInput;
+use crate::window::up::DynamicCommentsWindow;
+use crate::window::up::UpInput;
+use crate::window::up::UpWindow;
+use crate::window::up::open_up_window;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::env::temp_dir;
+use std::fs::read_to_string;
+use std::fs::write;
+use std::mem::take;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::path::PathBuf;
+use std::result::Result;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 /// 首页首屏合并拉取页数：瀑布流需要内容远超一屏才可滚动/分页。
 /// 每页约 12 条，5 页 = 60 条（4 列下约 15 行，远超窗口高度）。
@@ -98,7 +158,7 @@ const RESIZE_DEBOUNCE_MS: u64 = 250;
 /// 一次重渲染（等价旧 `cover_trigger.fire(|| Ok(()))`：home_ui 重读
 /// `img_cache::local_uri` 命中的 file:// URI）。
 /// `true` = 有封面刚落盘，UI 值得重渲染一次。
-static COVER_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static COVER_READY: AtomicBool = AtomicBool::new(false);
 
 /// 标记"封面已落盘"（后台线程调用；只做一次原子写，无锁无分配）。
 fn mark_cover_ready() {
@@ -135,8 +195,8 @@ impl Drop for RenderPerfGuard {
     fn drop(&mut self) {
         RENDER_ELAPSED_NS.fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         RENDER_COUNT.fetch_add(1, Ordering::Relaxed);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let last = RENDER_LOG_AT_MS.load(Ordering::Relaxed);
@@ -152,7 +212,7 @@ impl Drop for RenderPerfGuard {
                 let gap_max = FRAME_GAP_MAX_MS.swap(0, Ordering::Relaxed);
                 let gap_sum = FRAME_GAP_SUM_MS.swap(0, Ordering::Relaxed);
                 let gap_n = FRAME_GAP_COUNT.swap(0, Ordering::Relaxed);
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[perf] render {:.2}ms/帧 × {n}帧/s | UI {ui_fps} fps | 帧间隔 max {gap_max}ms avg {:.0}ms",
                     total_ns as f64 / n as f64 / 1e6,
                     if gap_n > 0 {
@@ -171,8 +231,8 @@ impl Drop for RenderPerfGuard {
 /// 为什么单开一个文件而不是塞进 `prefs/*`：窗口几何是**窗口层（宿主）状态**，
 /// 不属于「外观 / 播放 / 弹幕 / 空降」任何一类用户偏好。`storage::init()` 的
 /// 旧目录迁移按扩展名扫描，新增文件自动跟着老用户一起迁，不必改清单。
-fn window_state_path() -> std::path::PathBuf {
-    crate::core::storage::data_dir().join("window.json")
+fn window_state_path() -> PathBuf {
+    data_dir().join("window.json")
 }
 
 /// 上次会话的主窗口客户区尺寸（DIP）。
@@ -186,7 +246,7 @@ struct WindowState {
 /// `None`（调用方退回默认尺寸）——宁可给默认值，也不把 NaN/负值喂给
 /// `WindowVisuals::client_size`（那里会 panic）。
 fn load_window_state() -> Option<(f64, f64)> {
-    let text = std::fs::read_to_string(window_state_path()).ok()?;
+    let text = read_to_string(window_state_path()).ok()?;
     let state: WindowState = serde_json::from_str(&text).ok()?;
     if state.width.is_finite() && state.height.is_finite() && state.width > 0.0 && state.height > 0.0
     {
@@ -200,11 +260,11 @@ fn load_window_state() -> Option<(f64, f64)> {
 fn save_window_state(width: f64, height: f64) {
     match serde_json::to_string(&WindowState { width, height }) {
         Ok(text) => {
-            if let Err(e) = std::fs::write(window_state_path(), text) {
-                crate::core::diag::diag(format!("[window] 窗口尺寸落盘失败: {e}"));
+            if let Err(e) = write(window_state_path(), text) {
+                diag(format!("[window] 窗口尺寸落盘失败: {e}"));
             }
         }
-        Err(e) => crate::core::diag::diag(format!("[window] 窗口尺寸序列化失败: {e}")),
+        Err(e) => diag(format!("[window] 窗口尺寸序列化失败: {e}")),
     }
 }
 
@@ -241,7 +301,7 @@ fn save_window_state(width: f64, height: f64) {
 /// 虽不致命，但完全没必要：主显示器的工作区在会话内不会变（改分辨率/任务栏
 /// 位置后重启应用即可）。取不到时回落 1280×800。
 fn cached_primary_work_area_dip() -> (f64, f64) {
-    static CACHE: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+    static CACHE: OnceLock<(f64, f64)> = OnceLock::new();
     *CACHE.get_or_init(|| primary_work_area_dip().unwrap_or((1280.0, 800.0)))
 }
 
@@ -264,7 +324,7 @@ fn visuals_from_saved(client_size: (f64, f64)) -> WindowVisuals {
     let (work_w, work_h) = cached_primary_work_area_dip();
     let max_w = (work_w - 16.0).max(640.0);
     let max_h = (work_h - 80.0).max(480.0);
-    crate::prefs::appearance::get().apply(
+    get().apply(
         WindowVisuals::new()
             .client_size(client_size.0.min(max_w), client_size.1.min(max_h))
             .centered(),
@@ -499,7 +559,7 @@ pub struct Root {
     /// "卡片还是很大 / 改了跟没改一样"，我第一次改了公式没检查输入是否是死值。
     ///
     /// 存位模式而非整数：`f64` 往返无损，而"×1000 取整"会引入台阶导致列宽抖动。
-    up_host_width: Arc<std::sync::atomic::AtomicU64>,
+    up_host_width: Arc<AtomicU64>,
     feed_pull_visible: bool,
     feed_scroll: f64,
     /// 首页下拉手势的当前拖动距离（DIP，0 = 没在下拉）。
@@ -595,8 +655,8 @@ pub struct Root {
     live_page: Arc<Mutex<u32>>,
     live_has_more: Arc<Mutex<bool>>,
     live_loading: Arc<Mutex<bool>>,
-    live_handlers: Arc<Mutex<std::collections::HashMap<u64, ui::page::live::LiveHandlers>>>,
-    home_handlers: Arc<Mutex<std::collections::HashMap<String, ui::card::CardHandlers>>>,
+    live_handlers: Arc<Mutex<HashMap<u64, ui::page::live::LiveHandlers>>>,
+    home_handlers: Arc<Mutex<HashMap<String, ui::card::CardHandlers>>>,
     me_folders: Arc<Mutex<Vec<FavFolderModel>>>,
     me_fav_videos: Arc<Mutex<Vec<FavVideoModel>>>,
     me_fav_cur: Arc<Mutex<(u64, String)>>,
@@ -608,7 +668,7 @@ pub struct Root {
     me_error: Arc<Mutex<Option<String>>>,
     me_cur_view: Arc<Mutex<MeView>>,
     me_refresh: Arc<Mutex<u32>>,
-    me_handlers: Arc<Mutex<std::collections::HashMap<String, ui::card::CardHandlers>>>,
+    me_handlers: Arc<Mutex<HashMap<String, ui::card::CardHandlers>>>,
     cdn_speeds: Arc<Mutex<Vec<(String, f64, f64)>>>,
 
     /// 窗口客户区尺寸（DIP）。旧 `cx.use_inner_size()` 已删除，改由
@@ -700,7 +760,7 @@ impl Component for Root {
         // 明明活着，据此把订阅判死会让它**此后再也不响应外观变更**。
         // 详见 `prefs::appearance::subscribe_checked` 的注释。
         let appearance_tx = cx.sender();
-        crate::prefs::appearance::subscribe_checked(move || {
+        subscribe_checked(move || {
             if !appearance_tx.is_alive() {
                 return false;
             }
@@ -722,10 +782,10 @@ impl Component for Root {
         };
         let mut this = Self {
             route: Route::Home,
-            appearance_rev: crate::prefs::appearance::revision(),
+            appearance_rev: revision(),
             pane_open: true,
             content_w_committed: None,
-            up_host_width: Arc::new(std::sync::atomic::AtomicU64::new(0.0f64.to_bits())),
+            up_host_width: Arc::new(AtomicU64::new(0.0f64.to_bits())),
             feed_pull_visible: false,
             feed_pull_distance: 0.0,
             pull_start: Rc::new(Cell::new(None)),
@@ -742,7 +802,7 @@ impl Component for Root {
             search_history_collapsed: false,
             search_history_bump: 0,
             login_open: false,
-            logged_in: crate::api::auth::is_logged_in(),
+            logged_in: is_logged_in(),
             live_hover: None,
             live_cur: 0,
             live_scroll: 0.0,
@@ -757,9 +817,9 @@ impl Component for Root {
             me_history_more: 0,
             cdn_test_request: 0,
             cdn_version: 0,
-            prefer_qn: crate::prefs::playback::load(),
-            audio_qn: crate::prefs::audio::load(),
-            feed_mode_state: crate::prefs::feed_mode::mode_u8(),
+            prefer_qn: playback::load(),
+            audio_qn: audio::load(),
+            feed_mode_state: mode_u8(),
             feed: Arc::new(Mutex::new(Vec::new())),
             feed_error: Arc::new(Mutex::new(None)),
             feed_break: Arc::new(Mutex::new(None)),
@@ -781,8 +841,8 @@ impl Component for Root {
             live_page: Arc::new(Mutex::new(1)),
             live_has_more: Arc::new(Mutex::new(true)),
             live_loading: Arc::new(Mutex::new(false)),
-            live_handlers: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            home_handlers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            live_handlers: Arc::new(Mutex::new(HashMap::new())),
+            home_handlers: Arc::new(Mutex::new(HashMap::new())),
             me_folders: Arc::new(Mutex::new(Vec::new())),
             me_fav_videos: Arc::new(Mutex::new(Vec::new())),
             me_fav_cur: Arc::new(Mutex::new((0u64, String::new()))),
@@ -792,7 +852,7 @@ impl Component for Root {
             me_error: Arc::new(Mutex::new(None)),
             me_cur_view: Arc::new(Mutex::new(MeView::Overview)),
             me_refresh: Arc::new(Mutex::new(0)),
-            me_handlers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            me_handlers: Arc::new(Mutex::new(HashMap::new())),
             cdn_speeds: Arc::new(Mutex::new(Vec::new())),
             inner_size,
             window_client_size,
@@ -815,13 +875,13 @@ impl Component for Root {
         // `LocalSender` 非 Send（内部 `Rc`），只能在 UI 线程的 thread_local 里注册。
         {
             let sender = cx.sender();
-            crate::core::window_bus::set_waker({
+            window_bus::set_waker({
                 let sender = sender.clone();
                 move || {
                     let _ = sender.send(RootMsg::Tick);
                 }
             });
-            crate::core::image_cache::set_waker(move || {
+            image_cache::set_waker(move || {
                 let _ = sender.send(RootMsg::Tick);
             });
         }
@@ -837,7 +897,7 @@ impl Component for Root {
             RootMsg::Refresh => {}
             // 只更新版本号：值变了 reactor 才会重绘，`view()` 自己重新读外观。
             RootMsg::AppearanceChanged => {
-                self.appearance_rev = crate::prefs::appearance::revision();
+                self.appearance_rev = revision();
             }
             RootMsg::SetRoute(v) => {
                 self.begin_page_fade(cx, &v);
@@ -856,7 +916,7 @@ impl Component for Root {
             RootMsg::SetPaneOpen(v) => {
                 // 记录到诊断日志：导航栏展开/折叠异常（"展开后大片空白"）这类
                 // 问题，事后能从 %TEMP%\bili-rs-diag.log 看到是否收到控件反馈。
-                crate::core::diag::diag(format!("[nav] pane_open -> {v}"));
+                diag(format!("[nav] pane_open -> {v}"));
                 self.pane_open = v;
             }
             RootMsg::SetFeedPullVisible(v) => self.feed_pull_visible = v,
@@ -1121,7 +1181,7 @@ impl Component for Root {
                     // 定时器不可用：直接把本次尺寸当"停顿后的最终值"提交，
                     // 免得 resize 之后列宽永远停在旧值。
                     Err(e) => {
-                        crate::core::diag::diag(format!("[resize] 去抖定时器创建失败，直接提交: {e}"));
+                        diag(format!("[resize] 去抖定时器创建失败，直接提交: {e}"));
                         self.commit_content_w();
                     }
                 }
@@ -1143,30 +1203,30 @@ impl Component for Root {
                 //    相同请求（入队侧时间窗是尽力而为，不保证一拍内只出现一条）。
                 //    `WindowRequest` 已 derive PartialEq，一拍内请求数是个位数，
                 //    线性 contains 足够。
-                let mut seen: Vec<crate::core::window_bus::WindowRequest> = Vec::new();
-                for req in crate::core::window_bus::drain() {
+                let mut seen: Vec<WindowRequest> = Vec::new();
+                for req in drain() {
                     if seen.contains(&req) {
                         continue;
                     }
                     seen.push(req.clone());
                     let opened = match req {
-                        crate::core::window_bus::WindowRequest::Player { bvid } => {
+                        WindowRequest::Player { bvid } => {
                             // 播放窗口单实例：既有播放窗还活着就让它原地换片 +
                             // 拉前台（复用路径能力对等：全屏/小窗/边播边看都在），
                             // 只有没有活着的播放窗时才真正开新窗。见
                             // `window/player.rs` 的"播放窗口单实例"节。
-                            if crate::window::player::request_player_window(bvid.clone()) {
+                            if request_player_window(bvid.clone()) {
                                 true
                             } else {
                                 cx.open_window(View::component::<player::PlayerWindow>(bvid))
                             }
                         }
-                        crate::core::window_bus::WindowRequest::Live { room_id } => cx.open_window(
-                            View::component::<crate::window::live::LiveWindow>(room_id),
+                        WindowRequest::Live { room_id } => cx.open_window(
+                            View::component::<LiveWindow>(room_id),
                         ),
-                        crate::core::window_bus::WindowRequest::Up { mid } => cx.open_window(
-                            View::component::<crate::window::up::UpWindow>(
-                                crate::window::up::UpInput {
+                        WindowRequest::Up { mid } => cx.open_window(
+                            View::component::<UpWindow>(
+                                UpInput {
                                     mid,
                                     embedded: false,
                                     // 独立窗口自己订阅 `on_window_size`，用不到宿主槽。
@@ -1175,52 +1235,52 @@ impl Component for Root {
                             ),
                         ),
                         // 番剧 / 影视详情窗口（搜索页「番剧」「影视」结果点开）
-                        crate::core::window_bus::WindowRequest::Pgc { season_id } => cx
-                            .open_window(View::component::<crate::window::pgc::PgcWindow>(
+                        WindowRequest::Pgc { season_id } => cx
+                            .open_window(View::component::<PgcWindow>(
                                 season_id,
                             )),
                         // 专栏阅读窗口（搜索页「专栏」结果点开）
-                        crate::core::window_bus::WindowRequest::Article { cvid } => cx
-                            .open_window(View::component::<crate::window::article::ArticleWindow>(
+                        WindowRequest::Article { cvid } => cx
+                            .open_window(View::component::<ArticleWindow>(
                                 cvid,
                             )),
-                        crate::core::window_bus::WindowRequest::DynamicComments {
+                        WindowRequest::DynamicComments {
                             ctype,
                             oid,
                             excerpt,
                         } => cx.open_window(View::component::<
-                            crate::window::up::DynamicCommentsWindow,
+                            DynamicCommentsWindow,
                         >(
-                            crate::window::up::DynamicCommentsInput {
+                            DynamicCommentsInput {
                                 ctype,
                                 oid,
                                 excerpt,
                             },
                         )),
-                        crate::core::window_bus::WindowRequest::ColorPicker { argb } => {
+                        WindowRequest::ColorPicker { argb } => {
                             cx.open_window(View::component::<
-                                crate::ui::color_picker_window::ColorPickerWindow,
+                                ColorPickerWindow,
                             >(argb))
                         }
-                        crate::core::window_bus::WindowRequest::Appearance => cx.open_window(
-                            View::component::<crate::ui::appearance_window::AppearanceWindow>(()),
+                        WindowRequest::Appearance => cx.open_window(
+                            View::component::<AppearanceWindow>(()),
                         ),
                         // 风控验证窗：唯一会打扰用户的恢复路径。限流类风控一律
                         // 静默退避重放，不会走到这里。
-                        crate::core::window_bus::WindowRequest::RiskVerify { challenge } => {
+                        WindowRequest::RiskVerify { challenge } => {
                             cx.open_window(View::component::<
-                                crate::window::risk_verify::RiskVerifyWindow,
+                                RiskVerifyWindow,
                             >(challenge))
                         }
                         // 登录弹窗不是独立窗口：它由主窗口 Root 持有（`login_open`
                         // state + `ui::page::login::login_dialog`），这里只翻状态位。
-                        crate::core::window_bus::WindowRequest::OpenLogin => {
+                        WindowRequest::OpenLogin => {
                             self.login_open = true;
                             true
                         }
                     };
                     if !opened {
-                        crate::core::diag::diag("[window_bus] open_window 被拒绝（当前无活动发布）");
+                        diag("[window_bus] open_window 被拒绝（当前无活动发布）");
                     }
                 }
                 // 2) 封面缓存完成（后台线程置位 COVER_READY）：本拍重渲染一次，
@@ -1230,7 +1290,7 @@ impl Component for Root {
                 // 3) 按需续拍：还有封面在途 → 再排一拍；否则**停链**（空闲态零
                 //    自唤醒）。下一次有事时由 `window_bus` / `image_cache` 的唤醒器
                 //    直接 `send(RootMsg::Tick)`，不需要常驻轮询。
-                if cover_ready || crate::core::image_cache::in_flight_count() > 0 {
+                if cover_ready || in_flight_count() > 0 {
                     self.arm_tick(cx);
                 }
             }
@@ -1249,7 +1309,7 @@ impl Component for Root {
         // （URL 已在 ensure_cached_with 入口同步登记），链由此起拍；空闲时本条
         // 不排定时器，不恢复旧的自唤醒。`arm_tick` 先 cancel 旧定时器、且其
         // 超时回调用 `cover_ready || in_flight>0` 自终止，重复调用不会叠链。
-        if crate::core::image_cache::in_flight_count() > 0 {
+        if in_flight_count() > 0 {
             self.arm_tick(cx);
         }
     }
@@ -1302,8 +1362,8 @@ impl Component for Root {
         // 从"合成帧间隔"变为"相邻两次重渲染的间隔"。
         MAIN_UI_FRAMES.fetch_add(1, Ordering::Relaxed);
         {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             let prev = FRAME_GAP_PREV_MS.load(Ordering::Relaxed);
@@ -1739,9 +1799,9 @@ impl Component for Root {
         // 保留 `Rc<dyn Fn()>` 形态：home_ui 的 load_more / on_refresh 参数是
         // `impl Fn() + Clone + 'static`，闭包捕获 `LocalSender`（Clone、跨渲染稳定），
         // 因此外层仍是 Fn。
-        let fire_feed: std::rc::Rc<dyn Fn()> = {
+        let fire_feed: Rc<dyn Fn()> = {
             let sender = cx.sender();
-            std::rc::Rc::new(move || {
+            Rc::new(move || {
                 let _ = sender.send(RootMsg::FeedFire);
             })
         };
@@ -1750,9 +1810,9 @@ impl Component for Root {
         // COVER_READY，根组件 tick 重渲染切本地 file:// URI）→ 填充列表。cur==0 走
         // 推荐（一次拉多页）；cur>0 走分区接口（每页 20 条，page==1 替换、>1 追加去重）。
         // 请求体见 `Root::spawn_live`；「加载中防连发」守卫在 update 的 LiveFire 分支。
-        let fire_live: std::rc::Rc<dyn Fn()> = {
+        let fire_live: Rc<dyn Fn()> = {
             let sender = cx.sender();
-            std::rc::Rc::new(move || {
+            Rc::new(move || {
                 let _ = sender.send(RootMsg::LiveFire);
             })
         };
@@ -1906,13 +1966,13 @@ impl Component for Root {
         // 路由诊断（节流 500ms）：确认当前渲染页面 + 搜索状态，定位"首页重影搜索内容"
         {
             static ROUTE_LOG_AT_MS: AtomicU64 = AtomicU64::new(0);
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             if now.saturating_sub(ROUTE_LOG_AT_MS.load(Ordering::Relaxed)) >= 500 {
                 ROUTE_LOG_AT_MS.store(now, Ordering::Relaxed);
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[route] {:?} kw={:?} input={:?}",
                     route, search_keyword, search_input
                 ));
@@ -1941,7 +2001,7 @@ impl Component for Root {
         // 刷新"我的"页身份卡；冷缓存时只发一次（deps 变化才会再发）。
         {
             let sender = cx.sender();
-            let cold = crate::api::auth::my_mid_cached().is_none();
+            let cold = my_mid_cached().is_none();
             cx.use_effect("me-ensure-mid", (on_me_route, cold), move || {
                 if on_me_route && cold {
                     let _ = sender.send(RootMsg::LoadAccount);
@@ -1950,7 +2010,7 @@ impl Component for Root {
             });
         }
         let space_mid = if on_me_route {
-            crate::api::auth::my_mid_cached().unwrap_or(0)
+            my_mid_cached().unwrap_or(0)
         } else {
             0
         };
@@ -1959,7 +2019,7 @@ impl Component for Root {
         // 放在**建槽之后、`me_cols` 之前**：列数要在本拍算出来，而槽里的值
         // 必须已经是本拍的宽度 —— 否则新嵌入的视图要等下一帧才对。
         self.up_host_width
-            .store(content_w.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            .store(content_w.to_bits(), Ordering::Relaxed);
         // "我的"页卡片网格（私密 Tab：历史/收藏/稍后）：**与首页同一套口径**。
         //
         // 旧值是 `clamp(3, 5)` + 列宽基数 220 —— 上限 5 列、基数比首页小，于是
@@ -1982,13 +2042,13 @@ impl Component for Root {
                 let cover_height = col_w / 1.6;
                 // 首页负载测量（每秒）：卡片数 + 列布局，定位"卡片太多/布局庞大"
                 {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
                     if now_ms.saturating_sub(HOME_LOG_AT_MS.load(Ordering::Relaxed)) >= 1000 {
                         HOME_LOG_AT_MS.store(now_ms, Ordering::Relaxed);
-                        crate::core::diag::diag(format!(
+                        diag(format!(
                             "[perf] 首页 {} 卡片 × {cols} 列 col_w={col_w:.0} cover_h={cover_height:.0} 可见 {}",
                             feed_items.len(),
                             ui::page::home::VIRTUAL_VISIBLE.swap(0, Ordering::Relaxed),
@@ -2009,7 +2069,7 @@ impl Component for Root {
                     let cache = home_handlers.clone();
                     let mut map = cache.lock().unwrap();
                     if map.len() > feed_items.len() {
-                        let alive: std::collections::HashSet<&str> =
+                        let alive: HashSet<&str> =
                             feed_items.iter().map(|i| i.bvid.as_str()).collect();
                         map.retain(|k, _| alive.contains(k.as_str()));
                     }
@@ -2147,8 +2207,8 @@ impl Component for Root {
                 // 要么都不打）。
                 let search_log = {
                     static SEARCH_LOG_AT_MS: AtomicU64 = AtomicU64::new(0);
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
                     if now.saturating_sub(SEARCH_LOG_AT_MS.load(Ordering::Relaxed)) >= 500 {
@@ -2159,7 +2219,7 @@ impl Component for Root {
                     }
                 };
                 if search_log {
-                    crate::core::diag::diag(format!(
+                    diag(format!(
                         "[render] Search START kw={keyword:?} items={} mut_loading={} err={}",
                         search_items_guard.len(),
                         search_busy_now,
@@ -2196,7 +2256,7 @@ impl Component for Root {
                             if kw.is_empty() {
                                 return;
                             }
-                            crate::core::diag::diag(format!("[search] submit \"{kw}\""));
+                            diag(format!("[search] submit \"{kw}\""));
                             search_history_push(&kw);
                             // 先标记 Loading（忙槽在 SearchRun 里置位，早于请求发出）
                             // → 渲染时忙态=true（`search_busy`，即交给 search_ui
@@ -2239,7 +2299,7 @@ impl Component for Root {
                         // 全部清除历史
                         let bump = set_search_history_bump.clone();
                         move || {
-                            crate::core::diag::diag("[search] clear history");
+                            diag("[search] clear history");
                             search_history_clear();
                             let _ = bump.call(search_history_bump + 1);
                         }
@@ -2248,7 +2308,7 @@ impl Component for Root {
                         // 删除单条历史
                         let bump = set_search_history_bump.clone();
                         move |idx: usize| {
-                            crate::core::diag::diag(format!("[search] remove history #{idx}"));
+                            diag(format!("[search] remove history #{idx}"));
                             search_history_remove(idx);
                             let _ = bump.call(search_history_bump + 1);
                         }
@@ -2275,7 +2335,7 @@ impl Component for Root {
                     {
                         // 点击直播结果 → 弹窗播放直播间
                         move |room_id: u64| {
-                            crate::window::live::open_live_window(room_id);
+                            open_live_window(room_id);
                         }
                     },
                     {
@@ -2283,7 +2343,7 @@ impl Component for Root {
                         // 与「我的」页、视频作者入口共用 `open_up_window`：搜索页那一行
                         // 只有一个头像 + 粉丝数，点进去才是能用的界面。
                         move |mid: u64| {
-                            crate::window::up::open_up_window(mid);
+                            open_up_window(mid);
                         }
                     },
                     {
@@ -2291,14 +2351,14 @@ impl Component for Root {
                         // 评分 / 简介 / 演职人员 / 追番；每话点开进播放窗口）。
                         // 与「用户」同上：结果行只是一个封面 + 标题，点进去才是界面。
                         move |season_id: u64| {
-                            crate::window::pgc::open_pgc_window(season_id);
+                            open_pgc_window(season_id);
                         }
                     },
                     {
                         // 点击【专栏】结果 → 打开阅读窗口（标题 / 作者 / 正文含图片 /
                         // 阅读点赞数）。正文 HTML 与 opus 富文本两种形态都支持。
                         move |cvid: i64| {
-                            crate::window::article::open_article_window(cvid);
+                            open_article_window(cvid);
                         }
                     },
                     {
@@ -2312,7 +2372,7 @@ impl Component for Root {
                             if kw.is_empty() {
                                 return;
                             }
-                            crate::core::diag::diag(format!("[search] word \"{kw}\""));
+                            diag(format!("[search] word \"{kw}\""));
                             search_history_push(&kw);
                             let _ = set_keyword.call(kw.clone());
                             let _ = set_page.call(1);
@@ -2335,7 +2395,7 @@ impl Component for Root {
                         let set_page = set_search_page.clone();
                         let set_replace = search_replace.clone();
                         move |p: u32| {
-                            crate::core::diag::diag(format!("[search] goto page {p}"));
+                            diag(format!("[search] goto page {p}"));
                             *set_replace.lock().unwrap() = true;
                             let _ = set_page.call(p.max(1));
                         }
@@ -2349,7 +2409,7 @@ impl Component for Root {
                     },
                 );
                 if search_log {
-                    crate::core::diag::diag("[render] Search DONE");
+                    diag("[render] Search DONE");
                 }
                 search_page_el
             }
@@ -2372,7 +2432,7 @@ impl Component for Root {
                     let cache = live_handlers.clone();
                     let mut map = cache.lock().unwrap();
                     if map.len() > live_items.len() {
-                        let alive: std::collections::HashSet<u64> =
+                        let alive: HashSet<u64> =
                             live_items.iter().map(|i| i.room_id).collect();
                         map.retain(|k, _| alive.contains(k));
                     }
@@ -2401,8 +2461,8 @@ impl Component for Root {
                             return h.clone();
                         }
                         let tapped = Callback::<()>::new(move |()| {
-                            crate::core::diag::diag(format!("[live] 点击直播卡片 room_id={room_id}，直接弹窗"));
-                            crate::window::live::open_live_window(room_id);
+                            diag(format!("[live] 点击直播卡片 room_id={room_id}，直接弹窗"));
+                            open_live_window(room_id);
                         });
                         let set = set_hover.clone();
                         let entered = Callback::<PointerEventInfo>::new(move |_| {
@@ -2535,7 +2595,7 @@ impl Component for Root {
                         {
                             let set_logged = set_logged_in.clone();
                             move || {
-                                let _ = crate::api::auth::logout();
+                                let _ = logout();
                                 let _ = set_logged.call(false);
                             }
                         },
@@ -2593,7 +2653,7 @@ impl Component for Root {
                         // 点身份卡 → 打开自己的 UP 空间独立窗口（mid 来自 nav 缓存）
                         move || {
                             if space_mid != 0 {
-                                crate::window::up::open_up_window(space_mid);
+                                open_up_window(space_mid);
                             }
                         },
                         // 内嵌的「我的空间」视图（`UpWindow` 的内嵌模式）：**由组合根
@@ -2603,8 +2663,8 @@ impl Component for Root {
                         // `me_ui` 收到的 `acct` 同源同拍）；acct 未就绪时为 None，
                         // 概览页照旧回落到身份卡。
                         self.me_acct.as_ref().map(|u| {
-                            View::component::<crate::window::up::UpWindow>(
-                                crate::window::up::UpInput {
+                            View::component::<UpWindow>(
+                                UpInput {
                                     mid: u.mid,
                                     embedded: true,
                                     // 内嵌视图的卡片列数完全由这个宽度决定，而组件
@@ -2630,7 +2690,7 @@ impl Component for Root {
                     {
                         let set_version = set_cdn_version.clone();
                         move |names: Vec<String>| {
-                            crate::api::cdn::select_multi(&names);
+                            select_multi(&names);
                             let _ = set_version.call(cdn_version + 1); // 即时反馈选中态
                         }
                     },
@@ -2640,13 +2700,13 @@ impl Component for Root {
                             let _ = set_req.call(cdn_test_request + 1);
                         }
                     },
-                    crate::prefs::appearance::get(),
+                    get(),
                     {
                         // 打开「外观」设置窗口。材质 / 浓度 / 透明度 / 边框 / 圆角
                         // 都在那边改，改完由 `appearance::set` 广播回本窗口重绘。
                         move || {
-                            crate::core::window_bus::request(
-                                crate::core::window_bus::WindowRequest::Appearance,
+                            request(
+                                WindowRequest::Appearance,
                             )
                         }
                     },
@@ -2663,9 +2723,9 @@ impl Component for Root {
                         // reconcile 会把它拨回旧状态。
                         let set_version = set_cdn_version.clone();
                         move |on: bool| {
-                            let mut next = crate::prefs::appearance::get();
+                            let mut next = get();
                             next.debug_overlay = on;
-                            crate::prefs::appearance::set(next);
+                            set(next);
                             let _ = set_version.call(cdn_version + 1);
                         }
                     },
@@ -2676,18 +2736,18 @@ impl Component for Root {
                         let set_prefer = set_prefer_qn.clone();
                         let set_version = set_cdn_version.clone();
                         move |qn: u64| {
-                            crate::prefs::playback::save(qn);
+                            playback::save(qn);
                             let _ = set_prefer.call(qn);
                             let _ = set_version.call(cdn_version + 1);
                         }
                     },
                     // ===== 主题色 / 音质偏好 =====
-                    crate::prefs::theme::accent_argb(),
+                    accent_argb(),
                     {
                         // 强调色切换（预设色块/选色盘）：持久化 + 立即生效
                         let set_version = set_cdn_version.clone();
                         move |argb: u32| {
-                            crate::prefs::theme::set_accent(argb);
+                            set_accent(argb);
                             let _ = set_version.call(cdn_version + 1);
                         }
                     },
@@ -2698,17 +2758,17 @@ impl Component for Root {
                         let set_aq = set_audio_qn.clone();
                         let set_version = set_cdn_version.clone();
                         move |aq: u64| {
-                            crate::prefs::audio::save(aq);
+                            audio::save(aq);
                             let _ = set_aq.call(aq);
                             let _ = set_version.call(cdn_version + 1);
                         }
                     },
                     // ===== 空降助手（SponsorBlock）=====
-                    crate::prefs::sponsorblock::snapshot(),
+                    snapshot(),
                     {
                         let set_version = set_cdn_version.clone();
-                        move |s: crate::prefs::sponsorblock::Settings| {
-                            crate::prefs::sponsorblock::save(s);
+                        move |s: Settings| {
+                            sponsorblock::save(s);
                             let _ = set_version.call(cdn_version + 1);
                         }
                     },
@@ -2718,7 +2778,7 @@ impl Component for Root {
                         let set_mode = set_feed_mode_state.clone();
                         let set_version = set_cdn_version.clone();
                         move |m: u8| {
-                            crate::prefs::feed_mode::save_u8(m);
+                            save_u8(m);
                             let _ = set_mode.call(m);
                             let _ = set_version.call(cdn_version + 1);
                         }
@@ -2730,11 +2790,11 @@ impl Component for Root {
                     // 用内存里的原始弹幕重新合并一次（改完设置立刻生效，不需要
                     // 重开视频）。`load_merge` 每次渲染读一次文件（与
                     // `sponsorblock::snapshot` 同款），保证切走再回来是磁盘真值。
-                    crate::prefs::danmaku::load_merge(),
+                    load_merge(),
                     {
                         let set_version = set_cdn_version.clone();
-                        move |m: crate::prefs::danmaku::DanmakuMergeSettings| {
-                            crate::prefs::danmaku::save_merge(&m);
+                        move |m: DanmakuMergeSettings| {
+                            save_merge(&m);
                             let _ = set_version.call(cdn_version + 1);
                         }
                     },
@@ -2826,7 +2886,7 @@ impl Component for Root {
         // 标题栏一条缝里看得见，这是"切换四种材质毫无区别"的直接原因。模板通过本
         // 元素的资源查找链解析这个键，所以覆写成全透明画刷即可；选"无"材质时保持
         // 原样，让系统主题底显示出来。
-        let transparent_content = crate::prefs::appearance::get().content_should_be_transparent();
+        let transparent_content = get().content_should_be_transparent();
 
         let main_content: View = Grid::new()
             .columns([GridLength::STAR])
@@ -2881,7 +2941,7 @@ impl Component for Root {
                         let set_search_home = cx.callback(|_: ()| RootMsg::SearchHome);
                         move |tag: Option<String>| {
                             let Some(tag) = tag else { return };
-                            crate::core::diag::diag(format!("[nav] selected {tag}"));
+                            diag(format!("[nav] selected {tag}"));
                             match tag.as_str() {
                                 "home" => {
                                     let _ = set_route.call(Route::Home);
@@ -2931,7 +2991,7 @@ impl Component for Root {
                     .height(22.0)
                     .into()
             } else {
-                crate::ui::kit::text_block("↻")
+                text_block("↻")
                     .font_size(22.0)
                     .foreground(Color {
                         a: 255,
@@ -3088,12 +3148,12 @@ fn now_break_time() -> String {
 
 // ---- 搜索历史（本地文件持久化：static 单例 + 写盘同步）----
 
-fn search_history_path() -> std::path::PathBuf {
-    crate::core::storage::data_dir().join("search_history.txt")
+fn search_history_path() -> PathBuf {
+    data_dir().join("search_history.txt")
 }
 
 fn search_history_load() -> Vec<String> {
-    std::fs::read_to_string(search_history_path())
+    read_to_string(search_history_path())
         .ok()
         .map(|s| {
             s.lines()
@@ -3105,9 +3165,9 @@ fn search_history_load() -> Vec<String> {
 }
 
 /// 搜索历史单例（惰性载入；供顶部搜索框下拉空态读取）
-fn search_history_cell() -> &'static std::sync::Mutex<Vec<String>> {
-    static CELL: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
-    CELL.get_or_init(|| std::sync::Mutex::new(search_history_load()))
+fn search_history_cell() -> &'static Mutex<Vec<String>> {
+    static CELL: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(search_history_load()))
 }
 
 /// 记录一条搜索历史（去重置顶 + 上限 20 + 写盘）。UI 线程调用。
@@ -3120,7 +3180,7 @@ fn search_history_push(kw: &str) {
     h.retain(|x| x != kw);
     h.insert(0, kw.to_string());
     h.truncate(20);
-    let _ = std::fs::write(search_history_path(), h.join("\n"));
+    let _ = write(search_history_path(), h.join("\n"));
 }
 
 /// 删除单条搜索历史（按索引；越界忽略）+ 写盘。UI 线程调用。
@@ -3130,14 +3190,14 @@ fn search_history_remove(idx: usize) {
         return;
     }
     h.remove(idx);
-    let _ = std::fs::write(search_history_path(), h.join("\n"));
+    let _ = write(search_history_path(), h.join("\n"));
 }
 
 /// 清空全部搜索历史 + 写盘。UI 线程调用。
 fn search_history_clear() {
     let mut h = search_history_cell().lock().unwrap();
     h.clear();
-    let _ = std::fs::write(search_history_path(), String::new());
+    let _ = write(search_history_path(), String::new());
 }
 
 /// 按 bvid 去重（保留首次出现顺序）。
@@ -3152,8 +3212,8 @@ fn search_history_clear() {
 fn dedup_feed(list: Vec<FeedItem>) -> Vec<FeedItem> {
     // 用 bvid 的 String 副本做索引：`HashSet<&str>` 会把 `list` 借出去，
     // 之后就没法把元素搬进结果集了（元素本身不复制）。
-    let mut seen: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(list.len());
+    let mut seen: HashSet<String> =
+        HashSet::with_capacity(list.len());
     list.into_iter()
         .filter(|item| seen.insert(item.bvid.clone()))
         .collect()
@@ -3220,7 +3280,7 @@ impl Root {
         }
         let result = cx.set_timeout_checked(Duration::from_millis(COVER_POLL_MS), || {
             let cover_ready = COVER_READY.swap(false, Ordering::Relaxed);
-            if cover_ready || crate::core::image_cache::in_flight_count() > 0 {
+            if cover_ready || in_flight_count() > 0 {
                 Some(RootMsg::Tick)
             } else {
                 None
@@ -3230,7 +3290,7 @@ impl Root {
             Ok(t) => self.tick_timer = Some(t),
             // 定时器创建失败（ThreadPoolTimer 分配失败）：链断在本拍，之后
             // 开窗 / 封面唤醒都收不到 tick —— 留诊断便于定位。
-            Err(e) => crate::core::diag::diag(format!("[tick] 定时器创建失败，tick 链中断: {e}")),
+            Err(e) => diag(format!("[tick] 定时器创建失败，tick 链中断: {e}")),
         }
     }
 
@@ -3272,15 +3332,15 @@ impl Root {
                 // 执行（旧列表续尾、插分隔卡、游标重置），列表与游标全乱。
                 // take() 让"谁读到谁负责"，被拒绝的任务（任务体不跑）也不会
                 // 把标志留在错误状态上。
-                let is_refresh = std::mem::take(&mut *refresh_flag.lock().unwrap());
+                let is_refresh = take(&mut *refresh_flag.lock().unwrap());
                 let (fresh_idx, fetch_row) = *cursor.lock().unwrap();
                 // 首屏（游标 (1,1)）一次拉多页合并：瀑布流需要内容远超一屏，
                 // 否则 ScrollViewer scrollable=0 → 滚轮无效、分页永不触发。
                 let is_first = !is_refresh && (fresh_idx, fetch_row) == (1, 1);
-                let fetched: std::result::Result<Vec<FeedItem>, String> = if is_first {
+                let fetched: Result<Vec<FeedItem>, String> = if is_first {
                     let mut acc = Vec::new();
                     let mut fatal = None;
-                    if crate::prefs::feed_mode::mode_u8() == 1 {
+                    if mode_u8() == 1 {
                         // APP 接口：单次请求返回 8-10 条，首屏只调一次
                         // （循环多次会触发限频导致空响应）
                         match api::video::feed_page(1, 1, is_refresh) {
@@ -3317,7 +3377,7 @@ impl Root {
                         // 后台并发预下载本页封面到磁盘缓存；完成后置 COVER_READY，
                         // 由根 tick 触发重渲染，把 Image 从网络 URI 换成本地
                         // file://（秒开）。
-                        crate::core::image_cache::ensure_cached_with(
+                        ensure_cached_with(
                             list.iter().map(|it| it.cover.clone()).collect(),
                             Some(Box::new(|| mark_cover_ready())),
                         );
@@ -3332,7 +3392,7 @@ impl Root {
                             // 重复 bvid 会撞 keyed 集合唯一约束（`DuplicateKey`：
                             // 关掉整个窗口 / 退出 UI 线程，不是"丢一帧"）——
                             // 语义见 `dedup_feed` 的文档注释。
-                            let old = std::mem::take(&mut *guard);
+                            let old = take(&mut *guard);
                             let mut combined = dedup_feed(list);
                             // 分隔卡位置 = 去重后的**新内容**长度（不是原始 list
                             // 长度：被去重掉的那几条不参与"新内容"计数）。
@@ -3346,7 +3406,7 @@ impl Root {
                             {
                                 // `known` 借用 combined，作用域内不能再改 combined
                                 // → 先筛 old、再 append。块结束即 drop 借用。
-                                let known: std::collections::HashSet<&str> =
+                                let known: HashSet<&str> =
                                     combined.iter().map(|i| i.bvid.as_str()).collect();
                                 old.retain(|i| !known.contains(i.bvid.as_str()));
                             }
@@ -3369,7 +3429,7 @@ impl Root {
                                 let filtered = {
                                     // `guard.iter()` 的借用必须在 extend 之前结束，
                                     // 所以把索引建在块作用域里，块结束即 drop。
-                                    let known: std::collections::HashSet<&str> =
+                                    let known: HashSet<&str> =
                                         guard.iter().map(|i| i.bvid.as_str()).collect();
                                     dedup_feed(list)
                                         .into_iter()
@@ -3433,7 +3493,7 @@ impl Root {
                         } else {
                             *err.lock().unwrap() = None;
                         }
-                        crate::core::image_cache::ensure_cached_with(
+                        ensure_cached_with(
                             list.iter().map(|it| it.cover.clone()).collect(),
                             Some(Box::new(|| mark_cover_ready())),
                         );
@@ -3456,7 +3516,7 @@ impl Root {
                                 drop(g);
                                 return RootMsg::LiveDone;
                             }
-                            let known: std::collections::HashSet<_> =
+                            let known: HashSet<_> =
                                 g.iter().map(|x| x.room_id).collect();
                             g.extend(
                                 list.into_iter()
@@ -3489,7 +3549,7 @@ impl Root {
                     *tabs.lock().unwrap() = list;
                     *loaded.lock().unwrap() = true;
                 }
-                Err(e) => crate::core::diag::diag(format!("[live] 分区列表拉取失败: {e}")),
+                Err(e) => diag(format!("[live] 分区列表拉取失败: {e}")),
             }
             RootMsg::Refresh
         });
@@ -3529,12 +3589,12 @@ impl Root {
         cx.spawn_background_with_rejection(
             move |_cancel| {
                 let seq = SEARCH_REQ_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[search] bg start seq={seq} kw=\"{kw}\" p{page} kind={kind:?}"
                 ));
                 // catch_unwind：后台线程 panic 不再杀进程（Rust panic 若跨 FFI
                 // 边界会以 stowed exception 崩溃），捕获记录后返回，UI 保持可用。
-                let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let guarded = catch_unwind(AssertUnwindSafe(|| {
                     api::video::search_by_kind(kind, &kw, page)
                 }));
                 let result = match guarded {
@@ -3547,13 +3607,13 @@ impl Root {
                         } else {
                             "unknown panic".into()
                         };
-                        crate::core::diag::diag(format!("[search] bg PANIC seq={seq}: {msg}"));
+                        diag(format!("[search] bg PANIC seq={seq}: {msg}"));
                         return RootMsg::SearchDone;
                     }
                 };
                 match result {
                     Ok((list, t)) => {
-                        crate::core::diag::diag(format!(
+                        diag(format!(
                             "[search] bg resp ok seq={seq} {} items",
                             list.len()
                         ));
@@ -3561,7 +3621,7 @@ impl Root {
                         // local_uri 命中直接读本地文件，避免重复网络下载 + 每次渲染 stat）。
                         // on_done 在后台线程置 COVER_READY，由根 tick 触发一次重渲染。
                         let covers: Vec<String> = list.iter().map(|it| it.cover.clone()).collect();
-                        crate::core::image_cache::ensure_cached_with(
+                        ensure_cached_with(
                             covers,
                             Some(Box::new(|| mark_cover_ready())),
                         );
@@ -3591,7 +3651,7 @@ impl Root {
                         if SEARCH_REQ_SEQ.load(Ordering::Relaxed) != seq {
                             return RootMsg::SearchDone;
                         }
-                        crate::core::diag::diag(format!("[search] bg resp err seq={seq} {e:?}"));
+                        diag(format!("[search] bg resp err seq={seq} {e:?}"));
                         *err.lock().unwrap() = Some(e);
                     }
                 }
@@ -3619,7 +3679,7 @@ impl Root {
                     *err.lock().unwrap() = Some(format!("历史: {e}"));
                 }
                 // 收藏夹 + 稍后再看
-                if let Err(e) = (|| -> std::result::Result<(), String> {
+                if let Err(e) = (|| -> Result<(), String> {
                     let mid = api::auth::nav()?.map(|u| u.mid).unwrap_or(0);
                     if mid == 0 {
                         return Err("未获取到登录用户信息".to_string());
@@ -3663,15 +3723,15 @@ impl Root {
                         // 运行期重复 key 会让 reactor 直接 `exit_ui_thread()` **退出整个
                         // 应用**（不是丢一帧）。旧写法 `g.extend(list)` 无条件追加，
                         // 一旦某页与已加载页重叠就会踩中。
-                        let known: std::collections::HashSet<String> =
-                            g.iter().map(|h: &crate::model::HistoryItemModel| h.bvid.clone()).collect();
+                        let known: HashSet<String> =
+                            g.iter().map(|h: &HistoryItemModel| h.bvid.clone()).collect();
                         let before = g.len();
                         if g.len() < ME_HISTORY_CAP {
                             g.extend(list.into_iter().filter(|h| !known.contains(&h.bvid)));
                         }
                         let added = g.len() - before;
                         drop(g);
-                        crate::core::diag::diag(format!(
+                        diag(format!(
                             "[me-history/app] 本页实际新增 {added} 条，共 {} 条，\
                              新游标={next:?}",
                             history.lock().unwrap().len()
@@ -3702,7 +3762,7 @@ impl Root {
             move |_cancel| {
                 match api::fav::fav_folder_videos(media_id) {
                     Ok(list) => *fav_videos.lock().unwrap() = list,
-                    Err(e) => crate::core::diag::diag(format!("[me] 收藏夹 {media_id} 视频拉取失败: {e}")),
+                    Err(e) => diag(format!("[me] 收藏夹 {media_id} 视频拉取失败: {e}")),
                 }
                 RootMsg::MeDone
             },
@@ -3715,7 +3775,7 @@ impl Root {
         let speeds = self.cdn_speeds.clone();
         cx.spawn_background_with_rejection(
             move |_cancel| {
-                for cdn in crate::api::cdn::CDN_LIST {
+                for cdn in CDN_LIST {
                     if cdn.host.is_empty() {
                         continue;
                     }
@@ -3728,8 +3788,8 @@ impl Root {
                             guard.push((cdn.name.to_string(), r.video_mbs, r.audio_mbs));
                         }
                         drop(guard);
-                        std::fs::write(
-                            std::env::temp_dir().join("bili-rs-cdn-test.log"),
+                        write(
+                            temp_dir().join("bili-rs-cdn-test.log"),
                             format!(
                                 "{} ok V={:.2} A={:.2} MB/s\n",
                                 cdn.name, r.video_mbs, r.audio_mbs

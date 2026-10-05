@@ -44,6 +44,20 @@ use bpi_rs::misc::gaia::{GaiaVgateRegisterParams, GaiaVgateValidateParams};
 use bpi_rs::{BpiError, RiskRecovery};
 
 use super::Service;
+use crate::core;
+use crate::core::storage::data_dir;
+use crate::core::window_bus::RiskChallenge;
+use crate::core::window_bus::WindowRequest;
+use crate::core::window_bus::request;
+use std::fs::read_to_string;
+use std::fs::write;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::MutexGuard;
+use tokio::sync::watch::Receiver;
+use tokio::sync::watch::Sender;
+use tokio::time::sleep;
+use tokio::time::timeout;
 
 /// 单次退避重试的等待时长（按尝试次数取下标，超出则用最后一档）。
 ///
@@ -159,7 +173,7 @@ struct Coordinator {
     /// 是**没有丢失唤醒**：等待方订阅后先拿到当前值，再 `changed().await`，即使
     /// 状态在订阅与首次检查之间变化也会立刻收到通知。`Notify` 需要 `enable()`
     /// 配对才等价，写错就是"永远等不到"这类极难查的挂起。
-    notify: tokio::sync::watch::Sender<u64>,
+    notify: Sender<u64>,
     /// 进程内累计风控命中次数（诊断面板读）。
     hits: AtomicU64,
     /// 进程内累计成功恢复次数（诊断面板读）。
@@ -180,7 +194,7 @@ impl Coordinator {
                 vtoken: None,
                 last_success: None,
             }),
-            notify: tokio::sync::watch::Sender::new(0),
+            notify: Sender::new(0),
             hits: AtomicU64::new(0),
             recoveries: AtomicU64::new(0),
             prompt_pending: AtomicBool::new(false),
@@ -215,7 +229,7 @@ pub fn complete_challenge(grisk_id: Option<String>) {
                 inner.state.reason = None;
                 inner.last_success = Some(Instant::now());
                 coord.recoveries.fetch_add(1, Ordering::Relaxed);
-                crate::core::diag::diag(format!(
+                core::diag::diag(format!(
                     "[risk] 验证通过，已注入 gaia 通行令牌（{} 字符）",
                     token.len()
                 ));
@@ -223,7 +237,7 @@ pub fn complete_challenge(grisk_id: Option<String>) {
             None => {
                 inner.state.cleared = false;
                 inner.state.reason = Some(UnrecoverableReason::RetriesExhausted);
-                crate::core::diag::diag("[risk] 用户取消或验证失败，本次恢复放弃");
+                core::diag::diag("[risk] 用户取消或验证失败，本次恢复放弃");
             }
         }
         inner.running = false;
@@ -283,15 +297,15 @@ pub fn restore_vtoken(token: String) {
     let coord = coordinator();
     lock(&coord.inner).vtoken = Some(token.clone());
     Service::get().client().set_gaia_vtoken(token);
-    crate::core::diag::diag("[risk] 已从本地恢复 gaia 通行令牌");
+    core::diag::diag("[risk] 已从本地恢复 gaia 通行令牌");
 }
 
 /// 通行令牌的落盘路径（`%LOCALAPPDATA%/bili-rs/gaia_vtoken.txt`）。
 ///
 /// 与 cookie 同目录同待遇：放 `%TEMP%` 会被磁盘清理周期性地清掉，用户表现是
 /// "昨天还要验证，今天每次都要验证"。
-fn vtoken_path() -> std::path::PathBuf {
-    crate::core::storage::data_dir().join("gaia_vtoken.txt")
+fn vtoken_path() -> PathBuf {
+    data_dir().join("gaia_vtoken.txt")
 }
 
 /// 持久化通行令牌，供下次启动复用（避免每次冷启动都要重新滑滑块）。
@@ -301,14 +315,14 @@ pub fn save_vtoken(token: &str) {
     if token.trim().is_empty() {
         return;
     }
-    if let Err(e) = std::fs::write(vtoken_path(), token) {
-        crate::core::diag::diag(format!("[risk] 通行令牌落盘失败（本次会话仍有效）：{e}"));
+    if let Err(e) = write(vtoken_path(), token) {
+        core::diag::diag(format!("[risk] 通行令牌落盘失败（本次会话仍有效）：{e}"));
     }
 }
 
 /// 读取已保存的通行令牌（无则 None）。
 pub fn load_vtoken() -> Option<String> {
-    std::fs::read_to_string(vtoken_path())
+    read_to_string(vtoken_path())
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -331,7 +345,7 @@ pub fn load_vtoken() -> Option<String> {
 pub async fn guarded<T, F, Fut>(operation: &str, request: F) -> Result<T, BpiError>
 where
     F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<T, BpiError>>,
+    Fut: Future<Output = Result<T, BpiError>>,
 {
     // **所有**重放共用这一个预算（静默退避与验证后重放都从这里扣）。
     //
@@ -349,7 +363,7 @@ where
                     return Err(error);
                 };
                 coordinator().hits.fetch_add(1, Ordering::Relaxed);
-                crate::core::diag::diag(format!(
+                core::diag::diag(format!(
                     "[risk] {operation} 命中风控 code={:?} 建议={recovery:?} (第 {} 次重放)",
                     error.code(),
                     replays + 1
@@ -357,7 +371,7 @@ where
 
                 // IP 被拦：客户端侧任何手段都无效，重放只会加深风控标记。
                 if recovery == RiskRecovery::ManualOnly {
-                    crate::core::diag::diag(format!(
+                    core::diag::diag(format!(
                         "[risk] {operation} 被按 IP 拦截（code={:?}），放弃重放并提示换网络",
                         error.code()
                     ));
@@ -370,7 +384,7 @@ where
                     } else {
                         UnrecoverableReason::RetriesExhausted
                     };
-                    crate::core::diag::diag(format!(
+                    core::diag::diag(format!(
                         "[risk] {operation} 重放预算用尽（{MAX_TOTAL_REPLAYS} 次）：{}",
                         reason.user_message()
                     ));
@@ -386,7 +400,7 @@ where
                             continue;
                         }
                         Recovery::Unrecoverable { reason } => {
-                            crate::core::diag::diag(format!(
+                            core::diag::diag(format!(
                                 "[risk] {operation} 人机验证未完成：{}",
                                 reason.user_message()
                             ));
@@ -397,9 +411,9 @@ where
 
                 // 静默恢复：退避后重放。
                 let delay = backoff_delay(replays);
-                crate::core::diag::diag(format!("[risk] {operation} 静默恢复：{delay:?} 后重放"));
+                core::diag::diag(format!("[risk] {operation} 静默恢复：{delay:?} 后重放"));
                 // 异步退避：让出 worker 线程，而不是 `thread::sleep` 卡住它。
-                tokio::time::sleep(delay).await;
+                sleep(delay).await;
                 replays += 1;
             }
         }
@@ -438,7 +452,7 @@ async fn challenge(v_voucher: Option<&str>) -> Recovery {
             && at.elapsed() < PROMPT_COOLDOWN
         {
             drop(inner);
-            crate::core::diag::diag("[risk] 处于弹窗冷却期，复用已有通行令牌");
+            core::diag::diag("[risk] 处于弹窗冷却期，复用已有通行令牌");
             return Recovery::Resolved;
         }
     }
@@ -461,7 +475,7 @@ async fn challenge(v_voucher: Option<&str>) -> Recovery {
     if someone_else_is_working {
         // 已有恢复流程在跑：等它出结果，绝不重复弹窗。
         if wait_for_flight(&mut rx).await.is_err() {
-            crate::core::diag::diag("[risk] 等待他人恢复流程超时，按失败处理");
+            core::diag::diag("[risk] 等待他人恢复流程超时，按失败处理");
             return Recovery::Unrecoverable {
                 reason: UnrecoverableReason::RetriesExhausted,
             };
@@ -494,7 +508,7 @@ async fn challenge(v_voucher: Option<&str>) -> Recovery {
         Ok(params) => params,
         Err(error) => {
             finish_flight(coord, false, Some(UnrecoverableReason::RetriesExhausted));
-            crate::core::diag::diag(format!("[risk] gaia 注册失败: {error}"));
+            core::diag::diag(format!("[risk] gaia 注册失败: {error}"));
             return Recovery::Unrecoverable {
                 reason: UnrecoverableReason::RetriesExhausted,
             };
@@ -503,9 +517,9 @@ async fn challenge(v_voucher: Option<&str>) -> Recovery {
 
     // 通知 UI 弹验证窗口（`request` 是非阻塞入队 + 唤醒）。
     coord.prompt_pending.store(true, Ordering::Relaxed);
-    crate::core::diag::diag("[risk] 已注册验证会话，请求弹出验证窗口");
-    crate::core::window_bus::request(crate::core::window_bus::WindowRequest::RiskVerify {
-        challenge: crate::core::window_bus::RiskChallenge {
+    core::diag::diag("[risk] 已注册验证会话，请求弹出验证窗口");
+    request(WindowRequest::RiskVerify {
+        challenge: RiskChallenge {
             gt: challenge_params.gt,
             challenge: challenge_params.challenge,
             token: challenge_params.token,
@@ -522,7 +536,7 @@ async fn challenge(v_voucher: Option<&str>) -> Recovery {
         }
         coord.prompt_pending.store(false, Ordering::Relaxed);
         coord.broadcast();
-        crate::core::diag::diag("[risk] 等待用户验证超时");
+        core::diag::diag("[risk] 等待用户验证超时");
         return Recovery::Unrecoverable {
             reason: UnrecoverableReason::RetriesExhausted,
         };
@@ -560,7 +574,7 @@ fn finish_flight(coord: &Coordinator, cleared: bool, reason: Option<Unrecoverabl
 /// 用 `watch` 的 `changed()` 而不是轮询：既不空转，又不会因为"状态变化发生在两次
 /// 检查之间"而错过唤醒（`watch` 订阅后立刻拿到当前值，`changed()` 只在版本号
 /// 变化时返回，未变化时挂起不消耗 CPU）。
-async fn wait_for_flight(rx: &mut tokio::sync::watch::Receiver<u64>) -> Result<(), ()> {
+async fn wait_for_flight(rx: &mut Receiver<u64>) -> Result<(), ()> {
     let deadline = Instant::now() + SINGLE_FLIGHT_WAIT;
     loop {
         if !lock(&coordinator().inner).running {
@@ -570,7 +584,7 @@ async fn wait_for_flight(rx: &mut tokio::sync::watch::Receiver<u64>) -> Result<(
         if now >= deadline {
             return Err(());
         }
-        if tokio::time::timeout(deadline - now, rx.changed()).await.is_err() {
+        if timeout(deadline - now, rx.changed()).await.is_err() {
             // 定时器先到：再核一次状态，避免恰好在边界上误判为超时。
             return if lock(&coordinator().inner).running {
                 Err(())
@@ -640,7 +654,7 @@ pub fn submit_challenge(geetest: GeetestResult) -> Result<(), String> {
             .ok_or_else(|| "验证未通过，请重试".to_string())
     })?;
 
-    crate::core::diag::diag(format!(
+    core::diag::diag(format!(
         "[risk] 验证已通过，令牌长度 {}",
         token.len()
     ));
@@ -671,7 +685,7 @@ impl GeetestResult {
 /// 令牌锁中毒时退回一个可用的锁，而不是 panic 带走整个进程。
 ///
 /// 理由与项目其余部分一致：风控恢复是**降级路径**，它自己出错绝不该升级成崩溃。
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 

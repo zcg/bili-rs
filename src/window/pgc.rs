@@ -20,8 +20,20 @@ use std::sync::{Arc, Mutex};
 
 use windows_reactor::*;
 
-use crate::model::{PgcDetailModel, PgcEpisodeModel, episode_labels, fmt_count};
+use crate::api::auth::is_logged_in;
+use crate::api::pgc::pgc_detail;
+use crate::api::pgc::set_pgc_follow;
+use crate::core::diag::diag;
+use crate::core::image_cache::display_uri;
+use crate::core::window_bus::request;
+use crate::core::window_bus::WindowRequest;
+use crate::model;
+use crate::model::PgcSeasonBrief;
+use crate::model::{episode_labels, fmt_count, PgcDetailModel, PgcEpisodeModel};
+use crate::prefs::appearance::get;
+use crate::prefs::appearance::subscribe_checked;
 use crate::ui::kit;
+use std::iter::repeat_n;
 
 /// 单张剧集卡片的目标宽度（DIP）与列间距：列数按窗口宽度算，见
 /// [`episode_grid_columns`]。
@@ -54,17 +66,19 @@ pub fn episode_grid_columns(content_width: f64) -> usize {
 
 /// 打开番剧 / 影视详情窗口（season_id）。
 pub fn open_pgc_window(season_id: u64) {
-    crate::core::diag::diag(format!(
+    diag(format!(
         "[pgc_window] open_pgc_window season_id={season_id}（搜索页 → PGC 详情窗口）"
     ));
-    crate::core::window_bus::request(crate::core::window_bus::WindowRequest::Pgc { season_id });
+    request(WindowRequest::Pgc { season_id });
 }
 
 /// 打开播放窗口：直接投递开窗总线请求（与 `window/up.rs` 的 `request_player` 同款；
 /// `player::open_player_window` 本身就是同一个请求的包装）。
 fn request_player(bvid: String, label: String) {
-    crate::core::diag::diag(format!("[pgc_window] 打开播放窗口 bvid={bvid} 剧集={label}"));
-    crate::core::window_bus::request(crate::core::window_bus::WindowRequest::Player { bvid });
+    diag(format!(
+        "[pgc_window] 打开播放窗口 bvid={bvid} 剧集={label}"
+    ));
+    request(WindowRequest::Player { bvid });
 }
 
 /// 番剧 / 影视详情窗口组件。
@@ -87,7 +101,9 @@ pub enum PgcMsg {
     Loaded(Result<PgcDetailModel, String>),
     Followed(Result<bool, String>),
     /// 追番点击（`target` = 目标状态：true 追 / false 取消）
-    RequestFollow { target: bool },
+    RequestFollow {
+        target: bool,
+    },
     Reload,
     Resized(f64, f64),
     /// 外观（明暗/材质/动画）变更 → 重渲染跟随
@@ -97,14 +113,12 @@ pub enum PgcMsg {
 impl PgcWindow {
     fn spawn_load(&self, cx: &ComponentContext<Self>) {
         let season_id = self.season_id;
-        cx.spawn_background(move |_cancel| PgcMsg::Loaded(crate::api::pgc::pgc_detail(season_id)));
+        cx.spawn_background(move |_cancel| PgcMsg::Loaded(pgc_detail(season_id)));
     }
 
     fn spawn_follow(&self, cx: &ComponentContext<Self>, target: bool) {
         let season_id = self.season_id;
-        cx.spawn_background(move |_cancel| {
-            PgcMsg::Followed(crate::api::pgc::set_pgc_follow(season_id, target))
-        });
+        cx.spawn_background(move |_cancel| PgcMsg::Followed(set_pgc_follow(season_id, target)));
     }
 }
 
@@ -116,7 +130,7 @@ impl Component for PgcWindow {
         // 外观变更广播（与 UP 空间窗口同一套：设置页改完，靠这条消息把窗口叫醒重绘）。
         // 判活用 `is_alive()`，不能用 `send()` 的返回值（队列瞬时占满 != 窗口已死）。
         let appearance_tx = cx.sender();
-        crate::prefs::appearance::subscribe_checked(move || {
+        subscribe_checked(move || {
             if !appearance_tx.is_alive() {
                 return false;
             }
@@ -191,9 +205,7 @@ pub fn pgc_detail_view(win: &PgcWindow, cx: &mut ViewContext<PgcWindow>) -> View
         .map(|d| d.title.clone())
         .unwrap_or_else(|| format!("番剧 {}", win.season_id));
     cx.window_title(format!("{title} - Bili-rs"));
-    cx.window_visuals(
-        crate::prefs::appearance::get().apply(WindowVisuals::new().client_size(1000.0, 760.0)),
-    );
+    cx.window_visuals(get().apply(WindowVisuals::new().client_size(1000.0, 760.0)));
     let sender = cx.sender();
     {
         let sender = sender.clone();
@@ -212,7 +224,7 @@ pub fn pgc_detail_view(win: &PgcWindow, cx: &mut ViewContext<PgcWindow>) -> View
                 followed: win.followed,
                 follow_busy: win.follow_busy,
                 follow_error: win.follow_error.as_deref(),
-                logged_in: crate::api::auth::is_logged_in(),
+                logged_in: is_logged_in(),
             },
             &sender,
         ),
@@ -232,33 +244,29 @@ pub fn pgc_detail_view(win: &PgcWindow, cx: &mut ViewContext<PgcWindow>) -> View
                 ))
                 .into(),
         ),
-        None => {
-            center_hint(
-                StackPanel::new()
-                    .spacing(12.0)
-                    .horizontal_alignment(HorizontalAlignment::Center)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((
-                        kit::text_block("番剧详情加载失败")
-                            .font_size(18.0)
-                            .font_weight(FontWeight::BOLD),
-                        kit::caption(
-                            error.unwrap_or_else(|| "接口没有返回内容".to_string()),
-                        )
+        None => center_hint(
+            StackPanel::new()
+                .spacing(12.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    kit::text_block("番剧详情加载失败")
+                        .font_size(18.0)
+                        .font_weight(FontWeight::BOLD),
+                    kit::caption(error.unwrap_or_else(|| "接口没有返回内容".to_string()))
                         .foreground(kit::text_secondary())
                         .max_lines(3),
-                        {
-                            let sender = sender.clone();
-                            Button::new()
-                                .on_click(move || {
-                                    let _ = sender.send(PgcMsg::Reload);
-                                })
-                                .content("重试")
-                        },
-                    ))
-                    .into(),
-            )
-        }
+                    {
+                        let sender = sender.clone();
+                        Button::new()
+                            .on_click(move || {
+                                let _ = sender.send(PgcMsg::Reload);
+                            })
+                            .content("重试")
+                    },
+                ))
+                .into(),
+        ),
     };
     body
 }
@@ -278,7 +286,7 @@ fn detail_body(d: &PgcDetailModel, st: PgcViewState<'_>, sender: &LocalSender<Pg
 
     // ===== 头部：竖版封面 + 信息面板 =====
     let cover = {
-        let uri = crate::core::image_cache::display_uri(&d.cover);
+        let uri = display_uri(&d.cover);
         let img = Image::new()
             .source(uri)
             .unwrap_or_else(|_| Image::new())
@@ -450,12 +458,8 @@ fn detail_body(d: &PgcDetailModel, st: PgcViewState<'_>, sender: &LocalSender<Pg
                         // 未登录：直接把"要登录"投给主窗口（与 UP 空间页的登录按钮
                         // 同一条意图通道），不要假装点成功了
                         if !logged_in {
-                            crate::core::diag::diag(format!(
-                                "[pgc_window] 未登录，{follow_label}需要登录"
-                            ));
-                            crate::core::window_bus::request(
-                                crate::core::window_bus::WindowRequest::OpenLogin,
-                            );
+                            diag(format!("[pgc_window] 未登录，{follow_label}需要登录"));
+                            request(WindowRequest::OpenLogin);
                             return;
                         }
                         let _ = sender.send(PgcMsg::RequestFollow { target });
@@ -491,13 +495,11 @@ fn detail_body(d: &PgcDetailModel, st: PgcViewState<'_>, sender: &LocalSender<Pg
         .column_spacing(18.0)
         .children((
             Border::new().grid_column(0).content(cover),
-            Border::new()
-                .grid_column(1)
-                .content(
-                    StackPanel::new()
-                        .spacing(8.0)
-                        .children((frag("info", info),)),
-                ),
+            Border::new().grid_column(1).content(
+                StackPanel::new()
+                    .spacing(8.0)
+                    .children((frag("info", info),)),
+            ),
         ));
 
     // ===== 简介 / 演职人员 =====
@@ -505,12 +507,10 @@ fn detail_body(d: &PgcDetailModel, st: PgcViewState<'_>, sender: &LocalSender<Pg
     if !d.evaluate.is_empty() {
         cards.push(section_card(
             "简介",
-            vec![
-                kit::text_block(d.evaluate.clone())
-                    .foreground(kit::text_primary())
-                    .text_wrapping(TextWrapping::Wrap)
-                    .into(),
-            ],
+            vec![kit::text_block(d.evaluate.clone())
+                .foreground(kit::text_primary())
+                .text_wrapping(TextWrapping::Wrap)
+                .into()],
         ));
     }
     {
@@ -554,11 +554,7 @@ fn detail_body(d: &PgcDetailModel, st: PgcViewState<'_>, sender: &LocalSender<Pg
 
     // ===== 相关联的季 =====
     if !d.seasons.is_empty() {
-        let tiles: Vec<View> = d
-            .seasons
-            .iter()
-            .map(|s| season_tile(s))
-            .collect();
+        let tiles: Vec<View> = d.seasons.iter().map(|s| season_tile(s)).collect();
         cards.push(section_card("相关系列", tiles));
     }
 
@@ -569,10 +565,7 @@ fn detail_body(d: &PgcDetailModel, st: PgcViewState<'_>, sender: &LocalSender<Pg
                 .padding(Thickness::new(20.0, 16.0, 20.0, 24.0))
                 .spacing(16.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .children((
-                    header,
-                    frag("card", cards),
-                )),
+                .children((header, frag("card", cards))),
         )
         .into()
 }
@@ -623,15 +616,13 @@ fn episode_section(title: String, episodes: &[PgcEpisodeModel], content_w: f64) 
     let row_count = episodes.len().div_ceil(cols);
     section_card(
         &title,
-        vec![
-            Grid::new()
-                .columns(std::iter::repeat_n(GridLength::STAR, cols))
-                .rows(std::iter::repeat_n(GridLength::Auto, row_count))
-                .column_spacing(EP_GAP)
-                .row_spacing(EP_GAP)
-                .keyed_children(cells)
-                .into(),
-        ],
+        vec![Grid::new()
+            .columns(repeat_n(GridLength::STAR, cols))
+            .rows(repeat_n(GridLength::Auto, row_count))
+            .column_spacing(EP_GAP)
+            .row_spacing(EP_GAP)
+            .keyed_children(cells)
+            .into()],
     )
 }
 
@@ -703,8 +694,8 @@ fn episode_card(ep: &PgcEpisodeModel, main: &str, sub: &str) -> View {
 }
 
 /// 关联季 / 剧场版小卡
-fn season_tile(s: &crate::model::PgcSeasonBrief) -> View {
-    let uri = crate::core::image_cache::display_uri(&s.cover);
+fn season_tile(s: &PgcSeasonBrief) -> View {
+    let uri = display_uri(&s.cover);
     let cover = Image::new()
         .source(uri)
         .unwrap_or_else(|_| Image::new())
@@ -756,7 +747,7 @@ fn center_hint(inner: View) -> View {
 
 /// 秒 → "m:ss" / "h:mm:ss"（直接走全站同一实现，不另写一份换算）
 fn fmt_duration(secs: u64) -> String {
-    crate::model::fmt_duration(secs)
+    model::fmt_duration(secs)
 }
 
 #[cfg(test)]

@@ -20,6 +20,37 @@ use erika::presenter::{PresenterConfig, PresenterRuntime};
 // Chrome 味 UA，导致"探测出的快慢"与"真正播放的身份"不一致。这里只导入别名，
 // 不要再写本地副本。
 use crate::api::http::BILI_HEADERS;
+use crate::api::cdn::current_names;
+use crate::api::video::host_error_score;
+use crate::core::diag::Source;
+use crate::core::diag::diag;
+use crate::core::diag::event;
+use crate::core::diag::record_tick_us;
+use crate::core::diag::wall_now;
+use crate::prefs::danmaku::DanmakuStyle;
+use crate::prefs::subtitle::SubtitleStyle;
+use erika::core::PlayerState;
+use erika::danmaku::DanmakuTimeline;
+use erika::playback::PlaybackSessionConfig;
+use erika::playback::PlaybackTimingConfig;
+use erika::playback::VideoDecodePreference;
+use erika::playback::last_open_stages;
+use erika::presenter::PresenterRuntimeSnapshot;
+use erika::presenter::PresenterStats;
+use erika::source::SourceDiagSnapshot;
+use erika::source::source_diag_snapshot_slot;
+use reqwest::StatusCode;
+use reqwest::blocking::Client;
+use std::cmp;
+use std::collections::VecDeque;
+use std::env::temp_dir;
+use std::fs::write;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::thread::scope;
+use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 pub mod policy;
 pub mod url_ttl;
@@ -92,8 +123,8 @@ static CURRENT_VIDEO_QN: AtomicU64 = AtomicU64::new(0);
 /// 当前墙钟毫秒（Unix epoch）。渲染节流/暂停防呆都用它做单调性不敏感的
 /// 「过去了多久」判断（与 `PlayerWindow` 的墙钟用法一致）。
 fn wall_ms_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
@@ -127,7 +158,7 @@ pub struct Player {
     /// 「点播放到出画面」的构成。**出画看 `first-video-frame`**：
     /// `first-frame` 只是渲染循环恢复（判据是 render_tick 返回 Ok），
     /// `kernel-open` 才是内核那几秒内部花在哪。
-    opened_at: Option<std::time::Instant>,
+    opened_at: Option<Instant>,
     /// 渲染循环恢复打点只发一次（open 后第一次 render_tick 成功）；换源/重开
     /// 时重置，保证每次开播链都有独立的锚点。**它不代表画面已经出来**。
     first_frame_logged: bool,
@@ -142,7 +173,7 @@ pub struct Player {
     /// open 的读数（否则读到的是上一次开播的分段，会被误当成这次的）。
     kernel_open_seq: u64,
     /// 自发言弹幕注入的 Manual 轨 id 队列（按发送顺序，超上限淘汰最旧的）
-    self_danmaku_tracks: std::collections::VecDeque<u64>,
+    self_danmaku_tracks: VecDeque<u64>,
 }
 
 /// 单条流的网络/缓冲诊断（数据来自 Erika `source` 对应诊断槽）。
@@ -239,7 +270,7 @@ pub struct StreamDiag {
 }
 
 impl StreamDiag {
-    fn from_snapshot(snap: erika::source::SourceDiagSnapshot) -> Self {
+    fn from_snapshot(snap: SourceDiagSnapshot) -> Self {
         // "有音频源" ≠ "已缓冲到数据"：content_length 由 HEAD 探测拿到（源就绪，
         // 元信息已获取），cache_end/prefetch 才是实际缓冲。慢网下源就绪但还没
         // 缓冲到数据很常见（音频源 head 成功但 dl=0）——此时应显示"已就绪、
@@ -353,7 +384,7 @@ fn unregister_player_instance() {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        crate::core::diag::diag("[player] Player drop：停止播放");
+        diag("[player] Player drop：停止播放");
         // 打点：`stop()` 与**随后**的字段析构（Erika 引擎 / 解码器 / 源 / 音频
         // 输出）全都跑在播放窗口的 **UI 线程**上——卸载顺序见
         // `window/player.rs` 的 `player-teardown` effect（reactor 的 effect 析构
@@ -365,9 +396,9 @@ impl Drop for Player {
         // 之后无任何输出。把这两段的边界打出来，才能区分"卡在 stop"和
         // "卡在字段析构"（后者由 Erika 侧的 `session_drop_begin` / `demux_drop`
         // 继续细分）。
-        let stopped_at = std::time::Instant::now();
+        let stopped_at = Instant::now();
         let _ = self.runtime.stop();
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[player] runtime.stop 完成 {:.1}ms（接着析构引擎）",
             stopped_at.elapsed().as_secs_f64() * 1000.0
         ));
@@ -383,7 +414,7 @@ impl Drop for Player {
 /// open 直接取用（"详情就绪 → 点播放"这条几百 ms 的窗口）。B 站直链签名本身
 /// 也只有几十分钟有效期，留更久没有意义；而条目里存的是带签名的候选 URL，
 /// 留太久只是在进程里堆一串再也用不到的签名串。
-const CANDIDATE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// 候选链缓存的条目上限。
 ///
@@ -402,7 +433,7 @@ const CANDIDATE_CACHE_CAP: usize = 64;
 /// 签名**的候选 URL → 换源即 403。这里只做保留期清理，不动 key。
 struct CachedCandidates {
     /// 插入时刻（TTL 判据）。
-    at: std::time::Instant,
+    at: Instant,
     /// 生成这组候选用的完整 base URL（含签名 query）。
     base: String,
     /// 生成这组候选时的 CDN 名单。命中时**优先**取名单也一致的那条（名单变了 =
@@ -419,11 +450,11 @@ struct CachedCandidates {
 /// **写入者只有一个**：[`prepare_candidates`]（后台线程）。**读取者**：
 /// [`peek_candidates`]（UI 线程，零成本）与 [`build_cdn_candidates`]（后台，避免
 /// 自愈重开时重复测速）。
-static CANDIDATE_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedCandidates>>> =
-    std::sync::OnceLock::new();
+static CANDIDATE_CACHE: OnceLock<Mutex<Vec<CachedCandidates>>> =
+    OnceLock::new();
 
-fn cache_cell() -> &'static std::sync::Mutex<Vec<CachedCandidates>> {
-    CANDIDATE_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+fn cache_cell() -> &'static Mutex<Vec<CachedCandidates>> {
+    CANDIDATE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// 清空候选链缓存。
@@ -470,7 +501,7 @@ fn cache_candidates(base: &str, names: &[String], list: &[(String, f64)]) {
         g.clear();
     }
     g.push(CachedCandidates {
-        at: std::time::Instant::now(),
+        at: Instant::now(),
         base: base.to_string(),
         names: names.to_vec(),
         list: list.to_vec(),
@@ -498,7 +529,7 @@ pub struct PreparedCandidates {
 /// [`prepare_candidates`] 并把 open 提交推迟到结果回来之后，**绝不在 UI 线程
 /// 现算**。这里的成本 = 一次名单读取 + 两次哈希/线性查找（微秒级）。
 pub fn peek_candidates(video: &str, audio: Option<&str>) -> Option<PreparedCandidates> {
-    let names = crate::api::cdn::current_names();
+    let names = current_names();
     let video_list = cached_cdn_candidates(video, &names)?;
     let audio_list = match audio {
         Some(a) => cached_cdn_candidates(a, &names)?,
@@ -516,8 +547,8 @@ pub fn peek_candidates(video: &str, audio: Option<&str>) -> Option<PreparedCandi
 /// 发 Range 探测请求测吞吐，最坏耗时 = 单候选超时（2s）× 一轮（并行，不随候选数
 /// 增长）。放在 UI 线程上就是历史上那个"点播放界面整块空白 0.67s"的复现。
 pub fn prepare_candidates(video: &str, audio: Option<&str>) -> PreparedCandidates {
-    let started = std::time::Instant::now();
-    let names = crate::api::cdn::current_names();
+    let started = Instant::now();
+    let names = current_names();
     // 视频链与音频链**并行**。
     //
     // 旧实现是串行两次 `build_cdn_candidates`，而宿主的等待上限（`player.rs` 的
@@ -527,7 +558,7 @@ pub fn prepare_candidates(video: &str, audio: Option<&str>) -> PreparedCandidate
     //
     // 两条链各自读同一份 `names`（不可变借用，`thread::scope` 保证两个 scope
     // 线程都 join 完才返回），没有共享可变状态，不需要锁。
-    let (video_list, audio_list) = std::thread::scope(|s| {
+    let (video_list, audio_list) = scope(|s| {
         let names_ref = &names;
         let vh = s.spawn(move || build_cdn_candidates(video, names_ref));
         let ah = audio.map(|a| s.spawn(move || build_cdn_candidates(a, names_ref)));
@@ -538,7 +569,7 @@ pub fn prepare_candidates(video: &str, audio: Option<&str>) -> PreparedCandidate
     // 诊断：两条链各自的候选数与本轮总耗时。UI 线程一侧的耗时由
     // `open-begin` 打点给出（应当 ≈0ms）——两者对照就能证明"测速真的不在
     // UI 线程上了"。
-    crate::core::diag::diag(format!(
+    diag(format!(
         "[prep] 候选链准备完成（后台线程）：v={} a={} 名单={:?} 耗时={:.0}ms",
         video_list.len(),
         audio_list.len(),
@@ -557,7 +588,7 @@ pub fn prepare_candidates(video: &str, audio: Option<&str>) -> PreparedCandidate
 /// 上限一到就用这份顺序开播——与"探测永远不能把能播变成播不了"同一条原则
 /// （见 `prefs::net_adaptive` 的种子探测超时）。
 pub fn candidates_without_probe(video: &str, audio: Option<&str>) -> PreparedCandidates {
-    let names = crate::api::cdn::current_names();
+    let names = current_names();
     PreparedCandidates {
         video: ranked_url_candidates(video, &names),
         audio: audio
@@ -621,12 +652,12 @@ const HISTORY_WEIGHT: f64 = 0.4;
 /// 缓存 `Option` 而非直接缓存 Client：`OnceLock::get_or_init` 无法把构建失败
 /// 传出来，把失败也记成 `None` 后，行为与旧实现一致（该候选记为 0 分、排末尾），
 /// 且不会为每个候选重试一次注定失败的构建。
-fn probe_client() -> Option<&'static reqwest::blocking::Client> {
-    static CLIENT: std::sync::OnceLock<Option<reqwest::blocking::Client>> =
-        std::sync::OnceLock::new();
+fn probe_client() -> Option<&'static Client> {
+    static CLIENT: OnceLock<Option<Client>> =
+        OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::blocking::Client::builder()
+            Client::builder()
                 .timeout(PROBE_TIMEOUT)
                 .build()
                 .ok()
@@ -658,12 +689,12 @@ fn probe_one(url: &str) -> f64 {
     for (k, v) in BILI_HEADERS.iter() {
         req = req.header(*k, *v);
     }
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let Ok(resp) = req.send() else {
         return 0.0;
     };
     let status = resp.status();
-    let ranged = status == reqwest::StatusCode::PARTIAL_CONTENT;
+    let ranged = status == StatusCode::PARTIAL_CONTENT;
     let whole_with_known_len = status.is_success() && resp.content_length().is_some();
     if !(ranged || whole_with_known_len) {
         return 0.0;
@@ -696,7 +727,7 @@ fn probe_one(url: &str) -> f64 {
 /// 并行测速（每个候选一个线程，总耗时≈单次超时，不随候选数线性增长）。
 fn probe_speeds(urls: &[String]) -> Vec<f64> {
     let mut speeds = vec![0.0f64; urls.len()];
-    std::thread::scope(|s| {
+    scope(|s| {
         let handles: Vec<_> = urls
             .iter()
             .map(|u| {
@@ -743,7 +774,7 @@ fn ranked_url_candidates(base: &str, names: &[String]) -> Vec<(String, f64)> {
     // 调 `note_host_error`，而 `cargo test` 同进程多线程，那个 host 会从此在进程
     // 余下生命周期里恒带 1 分，任何并行断言候选顺序的测试都会莫名变红，且红的原因
     // 与本测试毫无因果关系（这类"测试锁不住真正契约"的失败最难查）。
-    let fail_of = |u: &str| crate::api::video::host_error_score(u);
+    let fail_of = |u: &str| host_error_score(u);
     rank_by_failure_score(url_candidates(base, names), &fail_of)
 }
 
@@ -821,7 +852,7 @@ fn build_cdn_candidates(base: &str, names: &[String]) -> Vec<(String, f64)> {
             (u.clone(), score)
         })
         .collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(cmp::Ordering::Equal));
     cache_candidates(base, names, &scored);
     scored
 }
@@ -851,6 +882,7 @@ fn idle_skip_render(
 #[cfg(test)]
 mod candidate_cache_tests {
     use super::*;
+    use crate::api::video::cdn_candidate_url;
 
     /// 候选缓存的命中语义：**精确（同 base + 同名单）优先，宽松（同 base）兜底**，
     /// 其他 base 不命中，`invalidate_candidates` 之后全清。
@@ -906,9 +938,9 @@ mod candidate_cache_tests {
         let ranked = ranked_url_candidates(base, &names);
         assert_eq!(ranked.len(), 3, "名单里每个名字都应生成一个候选");
         // 全部失败分为 0 时，顺序**必须**等于名单顺序
-        assert_eq!(ranked[0].0, crate::api::video::cdn_candidate_url(base, "ali"));
-        assert_eq!(ranked[1].0, crate::api::video::cdn_candidate_url(base, "hw"));
-        assert_eq!(ranked[2].0, crate::api::video::cdn_candidate_url(base, "default"));
+        assert_eq!(ranked[0].0, cdn_candidate_url(base, "ali"));
+        assert_eq!(ranked[1].0, cdn_candidate_url(base, "hw"));
+        assert_eq!(ranked[2].0, cdn_candidate_url(base, "default"));
     }
 
     /// 排序规则本体（纯函数，不碰全局）：失败过的压到最后，**组内保持名单顺序**。
@@ -1048,7 +1080,7 @@ impl Player {
             first_video_frame_logged: false,
             kernel_open_logged: false,
             kernel_open_seq: 0,
-            self_danmaku_tracks: std::collections::VecDeque::new(),
+            self_danmaku_tracks: VecDeque::new(),
         })
     }
 
@@ -1071,12 +1103,12 @@ impl Player {
         let player_config = PlayerConfig {
             video_frame_queue_capacity: video_queue,
             audio_frame_queue_capacity: 16,
-            playback: erika::playback::PlaybackSessionConfig {
-                timing: erika::playback::PlaybackTimingConfig {
+            playback: PlaybackSessionConfig {
+                timing: PlaybackTimingConfig {
                     audio_lead_time: Duration::from_millis(1500),
                     ..Default::default()
                 },
-                video_decode: erika::playback::VideoDecodePreference::default(),
+                video_decode: VideoDecodePreference::default(),
                 ..Default::default()
             },
             ..Default::default()
@@ -1170,7 +1202,7 @@ impl Player {
     /// 时长），Erika 侧 flv demuxer 进入 live 模式。与 `open` 相同的前置
     /// 条件（UI 线程、先 pause_rendering）与超时策略。
     pub fn open_live(&mut self, url: &str) -> Result<(), String> {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         // 性能打点锚点重置：每次 open 都是一次新的「开播链」（open-begin →
         // open-done → play → first-frame），首帧打点随之重新武装。
         self.opened_at = Some(started);
@@ -1179,10 +1211,10 @@ impl Player {
         self.kernel_open_logged = false;
         // 记下本次 open 提交前的内核阶段序号：之后只有序号变大才说明
         // `last_open_stages()` 拿到的是**本次** open 的分段。
-        self.kernel_open_seq = erika::playback::last_open_stages().0;
+        self.kernel_open_seq = last_open_stages().0;
         // 同 `open_streams`：开流即请求渲染窗口（播放前的"最小渲染"）。
         self.request_render();
-        crate::core::diag::diag("[player] open_live 入口：构造 MediaRequest（HttpStream）");
+        diag("[player] open_live 入口：构造 MediaRequest（HttpStream）");
         let request = MediaRequest::new(url)
             .with_source_hint(MediaSourceHint::HttpStream)
             .with_http_headers(
@@ -1191,26 +1223,26 @@ impl Player {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
             );
-        crate::core::diag::diag("[player] open_live：调用 runtime.open（阻塞直到完成/超时）");
+        diag("[player] open_live：调用 runtime.open（阻塞直到完成/超时）");
         let result = self.runtime.open(request).map_err(|e| e.to_string());
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[player] open_live：runtime.open 返回 in {:.0}ms",
             started.elapsed().as_millis()
         ));
         // 性能打点：live open 提交结果（UI 线程同步阻塞时长 = 用户点进
         // 直播间到内核开始拉流的等待，过长说明 host 探测/握手慢）。
         match &result {
-            Ok(_) => crate::core::diag::event(
-                crate::core::diag::Source::Client,
+            Ok(_) => event(
+                Source::Client,
                 "open-done",
                 format!(
                     "LIVE 提交完成（异步拉流进行中） 耗时={:.0}ms wall={}",
                     started.elapsed().as_millis(),
-                    crate::core::diag::wall_now()
+                    wall_now()
                 ),
             ),
-            Err(e) => crate::core::diag::event(
-                crate::core::diag::Source::Client,
+            Err(e) => event(
+                Source::Client,
                 "open-fail",
                 format!(
                     "LIVE 耗时={:.0}ms err={e}",
@@ -1218,8 +1250,8 @@ impl Player {
                 ),
             ),
         }
-        let _ = std::fs::write(
-            std::env::temp_dir().join("bili-rs-open.log"),
+        let _ = write(
+            temp_dir().join("bili-rs-open.log"),
             match &result {
                 Ok(_) => format!(
                     "open LIVE OK in {:.0}ms: {url}\n",
@@ -1252,7 +1284,7 @@ impl Player {
         video_qn: Option<u64>,
         prepared: &PreparedCandidates,
     ) -> Result<(), String> {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         // 性能打点锚点重置（见 open_live 同名注释）。
         self.opened_at = Some(started);
         self.first_frame_logged = false;
@@ -1260,7 +1292,7 @@ impl Player {
         self.kernel_open_logged = false;
         // 记下本次 open 提交前的内核阶段序号：之后只有序号变大才说明
         // `last_open_stages()` 拿到的是**本次** open 的分段。
-        self.kernel_open_seq = erika::playback::last_open_stages().0;
+        self.kernel_open_seq = last_open_stages().0;
         // 开流即请求渲染窗口：open 期间 `render_paused` 会挡住 tick，窗口保证
         // 放行后（`resume_rendering`）到「Ready/首帧」这段仍会渲染——这正是
         // 用户说的"播放之前渲染一部分就够了"。
@@ -1278,12 +1310,12 @@ impl Player {
         // 性能打点：open-begin。这里的"耗时"现在只剩组装（应当 <1ms）——
         // 候选链的准备成本在后台线程上，由 `[prep]` 诊断单独报告。
         // 这两个数一旦又变成几百 ms，说明候选构建被挪回了 UI 线程。
-        crate::core::diag::event(
-            crate::core::diag::Source::Client,
+        event(
+            Source::Client,
             "open-begin",
             format!(
                 "{kind} wall={} 候选 v={} a={} 组装耗时={:.0}ms（候选中后台准备）",
-                crate::core::diag::wall_now(),
+                wall_now(),
                 video_candidates.len(),
                 audio_candidates.len(),
                 started.elapsed().as_millis()
@@ -1317,24 +1349,24 @@ impl Player {
         // 性能打点：open 提交结果（同步阶段耗时 = UI 线程被阻塞的时长；
         // Erika open 是异步的，提交完成 ≠ 拉流完成，拉流进度看内核状态转换）。
         match &result {
-            Ok(_) => crate::core::diag::event(
-                crate::core::diag::Source::Client,
+            Ok(_) => event(
+                Source::Client,
                 "open-done",
                 format!(
                     "{kind} 提交完成（异步拉流进行中） 耗时={:.0}ms wall={}",
                     started.elapsed().as_millis(),
-                    crate::core::diag::wall_now()
+                    wall_now()
                 ),
             ),
-            Err(e) => crate::core::diag::event(
-                crate::core::diag::Source::Client,
+            Err(e) => event(
+                Source::Client,
                 "open-fail",
                 format!("{kind} 耗时={:.0}ms err={e}", started.elapsed().as_millis()),
             ),
         }
         // open 结果日志（播放诊断；记录耗时——UI 线程阻塞时长）
-        let _ = std::fs::write(
-            std::env::temp_dir().join("bili-rs-open.log"),
+        let _ = write(
+            temp_dir().join("bili-rs-open.log"),
             match &result {
                 Ok(_) => format!(
                     "open {kind} OK in {:.0}ms: {url}\n",
@@ -1356,7 +1388,7 @@ impl Player {
     }
 
     pub fn play(&mut self) {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let result = self.runtime.play();
         // `is_playing()` 未必在本次调用内立刻翻真（内核状态机有自己的提交
         // 路径），先开一个渲染窗口兜住这段过渡，否则"点了播放不出画面"。
@@ -1371,13 +1403,13 @@ impl Player {
             .opened_at
             .map(|t| started.duration_since(t).as_millis())
             .unwrap_or(0);
-        crate::core::diag::event(
-            crate::core::diag::Source::Client,
+        event(
+            Source::Client,
             "play",
             format!(
                 "ok={} wall={} 距open提交={since_open}ms 提交耗时={:.1}ms",
                 result.is_ok(),
-                crate::core::diag::wall_now(),
+                wall_now(),
                 started.elapsed().as_secs_f64() * 1000.0
             ),
         );
@@ -1395,7 +1427,7 @@ impl Player {
         if self.kernel_open_logged {
             return;
         }
-        let (seq, stages) = erika::playback::last_open_stages();
+        let (seq, stages) = last_open_stages();
         if stages.is_empty() || seq <= self.kernel_open_seq {
             // 槽里还是上一次 open 的读数（或本次 open 尚未走到写槽那一步）：
             // 等下一次调用。这正是"play 在 Opening 期间排队"时的情形。
@@ -1421,8 +1453,8 @@ impl Player {
             .map(|s| format!("{}={:.0}ms", s.stage, s.elapsed_ms))
             .collect::<Vec<_>>()
             .join(" ");
-        crate::core::diag::event(
-            crate::core::diag::Source::Client,
+        event(
+            Source::Client,
             "kernel-open",
             format!(
                 "距open提交={since_open}ms 内核 open 解析+建解码器={:.0}ms（其中解码器={:.0}ms）| 读入 video={:.2}MB audio={:.2}MB | {detail}",
@@ -1451,8 +1483,8 @@ impl Player {
     /// 停止播放（退出详情页时调用）
     pub fn stop(&mut self) {
         // 打点在 stop 前：stop 后 position/duration 可能已清零。
-        crate::core::diag::event(
-            crate::core::diag::Source::Client,
+        event(
+            Source::Client,
             "stop",
             format!("pos={:.2}s", self.position()),
         );
@@ -1469,7 +1501,7 @@ impl Player {
 
     /// Erika 播放器状态机快照。open 是异步的（后台拉流），失败后状态回填
     /// `Error`；宿主据此感知 open 失败并换源重试，避免误显示"播放中"。
-    pub fn state(&self) -> erika::core::PlayerState {
+    pub fn state(&self) -> PlayerState {
         self.runtime.state()
     }
 
@@ -1484,13 +1516,13 @@ impl Player {
     pub fn seek(&mut self, secs: f64) {
         // seek 打点：seek 后的卡顿（重新缓冲）频发，pos 对齐 + 耗时便于
         // 区分「seek 提交慢（内核忙）」与「seek 后缓冲慢（网络）」。
-        crate::core::diag::event(
-            crate::core::diag::Source::Client,
+        event(
+            Source::Client,
             "seek",
             format!(
                 "目标={secs:.2}s 当前={:.2}s wall={}",
                 self.position(),
-                crate::core::diag::wall_now()
+                wall_now()
             ),
         );
         let _ = self.runtime.seek(Duration::from_secs_f64(secs));
@@ -1528,7 +1560,7 @@ impl Player {
     }
 
     /// 设置弹幕时间线（分P/视频切换时重新设置；Erika 自愈重建后会自动重设）
-    pub fn set_danmaku_timeline(&mut self, timeline: erika::danmaku::DanmakuTimeline) {
+    pub fn set_danmaku_timeline(&mut self, timeline: DanmakuTimeline) {
         self.runtime.set_danmaku_timeline(timeline);
         // 弹幕内容变化 → 画面变化（暂停态下也要看得见）。
         self.request_render();
@@ -1543,7 +1575,7 @@ impl Player {
     /// `enabled` 重置为 true，而开关状态由 `set_danmaku_enabled` 单独管理。
     /// 不保留的话，轮询兜底重设样式会把用户关闭的弹幕每 500ms 强制打开
     /// （视觉上"点了没反应"）。
-    pub fn apply_danmaku_style(&mut self, style: &crate::prefs::danmaku::DanmakuStyle) {
+    pub fn apply_danmaku_style(&mut self, style: &DanmakuStyle) {
         let mut config = style.to_erika();
         if let Some(cur) = self.runtime.danmaku_config() {
             config.enabled = cur.enabled;
@@ -1613,7 +1645,7 @@ impl Player {
             user_level: 0,
         };
         let Ok(timeline) = DanmakuTimeline::new(vec![item]) else {
-            crate::core::diag::diag("[self-danmaku] 注入失败：DanmakuTimeline::new 拒绝");
+            diag("[self-danmaku] 注入失败：DanmakuTimeline::new 拒绝");
             return;
         };
         let id = self.runtime.add_danmaku_track(
@@ -1637,7 +1669,7 @@ impl Player {
         // 哪一步：`轨道清单` 形如 `id:条数:启用`，默认轨与 self 轨都在就说明注入
         // 与并轨都成功了，问题在规划或渲染侧。
         let tracks = self.runtime.danmaku_tracks();
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[self-danmaku] 注入 track={id} pts={:.2}s len={} 文本={:?} | 轨道清单={:?}",
             position_secs.max(0.0),
             text.chars().count(),
@@ -1672,7 +1704,7 @@ impl Player {
 
     /// 应用字幕样式（字号全局缩放 + 样式配置，override 全量强制）。换视频/分P
     /// 或播放器自愈重建后需重设（Erika open 不清，但 presenter 重建会重置）。
-    pub fn apply_subtitle_style(&mut self, style: &crate::prefs::subtitle::SubtitleStyle) {
+    pub fn apply_subtitle_style(&mut self, style: &SubtitleStyle) {
         self.runtime.set_subtitle_scale(style.font_scale);
         self.runtime.set_subtitle_style(style.to_erika());
         self.request_render();
@@ -1723,7 +1755,7 @@ impl Player {
             return None;
         }
         self.last_render_ms.store(now, Ordering::Relaxed);
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         // 传真实 host 时间（对齐官方 demo：`render_tick(start.elapsed().as_secs_f64())`）
         let host_secs = now as f64 / 1000.0;
         // render_tick 返回 Err = 渲染失败。Erika 内部含 GPU 设备丢失自愈
@@ -1745,7 +1777,7 @@ impl Player {
                 let last = self.last_render_error_at.load(Ordering::Relaxed);
                 if now.saturating_sub(last) > 5_000 {
                     self.last_render_error_at.store(now, Ordering::Relaxed);
-                    crate::core::diag::diag(format!(
+                    diag(format!(
                         "[player] 渲染失败（GPU 自愈未成功，请重开播放窗口）：{error}"
                     ));
                 }
@@ -1755,7 +1787,7 @@ impl Player {
         // 帧渲染耗时聚合：每帧只做 3 次原子操作（零 IO），由播放窗 FPS
         // timer 每秒 take_ticks() 汇总输出 avg/max——逐帧写日志会在渲染
         // 热路径产生 60fps 文件 IO（见 perf_log 模块注释）。
-        crate::core::diag::record_tick_us(elapsed.as_micros() as u64);
+        record_tick_us(elapsed.as_micros() as u64);
         // 「渲染循环恢复」锚点：open 后第一次 `render_tick` 成功。
         //
         // ⚠️ **它不表示画面已经出来**：`render_tick` 在没有解码帧时同样返回
@@ -1769,12 +1801,12 @@ impl Player {
                 .opened_at
                 .map(|t| started.duration_since(t).as_millis())
                 .unwrap_or(0);
-            crate::core::diag::event(
-                crate::core::diag::Source::Client,
+            event(
+                Source::Client,
                 "first-frame",
                 format!(
                     "open后渲染循环首帧（此刻通常尚无解码帧，不代表画面已出） wall={} 距open提交={since_open}ms 本帧tick={:.2}ms",
-                    crate::core::diag::wall_now(),
+                    wall_now(),
                     elapsed.as_secs_f64() * 1000.0
                 ),
             );
@@ -1791,12 +1823,12 @@ impl Player {
                 .opened_at
                 .map(|t| started.duration_since(t).as_millis())
                 .unwrap_or(0);
-            crate::core::diag::event(
-                crate::core::diag::Source::Client,
+            event(
+                Source::Client,
                 "first-video-frame",
                 format!(
                     "首个解码帧上屏 wall={} 距open提交={since_open}ms 本帧tick={:.2}ms",
-                    crate::core::diag::wall_now(),
+                    wall_now(),
                     elapsed.as_secs_f64() * 1000.0
                 ),
             );
@@ -1838,14 +1870,14 @@ impl Player {
     }
 
     /// 解码/渲染统计
-    pub fn stats(&self) -> erika::presenter::PresenterStats {
+    pub fn stats(&self) -> PresenterStats {
         self.runtime.stats()
     }
 
     /// 内核运行时快照（性能 1s 汇总用）：音频输出队列时长/下溢帧等
     /// PresenterStats 没有的指标。音频队列持续走低 + 下溢增长 = 缓冲不足
     /// 型卡顿（内核侧供给跟不上消费）。
-    pub fn runtime_snapshot(&self) -> erika::presenter::PresenterRuntimeSnapshot {
+    pub fn runtime_snapshot(&self) -> PresenterRuntimeSnapshot {
         self.runtime.runtime_snapshot()
     }
 
@@ -1855,8 +1887,8 @@ impl Player {
     /// 覆盖）；各槽累计下载字节与上次采样差分得实时速度。无播放时（source
     /// 未创建/已销毁）对应槽回零——UI 据此显示"未在播放"。
     pub fn network_diag(&self) -> NetworkDiag {
-        let video_snap = erika::source::source_diag_snapshot_slot(0);
-        let audio_snap = erika::source::source_diag_snapshot_slot(1);
+        let video_snap = source_diag_snapshot_slot(0);
+        let audio_snap = source_diag_snapshot_slot(1);
         NetworkDiag {
             video: StreamDiag::from_snapshot(video_snap),
             audio: StreamDiag::from_snapshot(audio_snap),
@@ -1885,19 +1917,22 @@ mod self_danmaku_font_size_tests {
         DfmLayoutEngine,
     };
     use std::time::Duration;
+    use erika::danmaku::DanmakuColor;
+    use erika::danmaku::DanmakuItem;
+    use erika::danmaku::DanmakuMode;
 
     /// Erika 内部用来判定"未指定字号"的基准值（`typography::DEFAULT_SOURCE_FONT_SIZE`，
     /// 目前是 `pub(super)`，所以这里显式复述并断言两者一致）。
     const REFERENCE_SOURCE_FONT_SIZE: f32 = 25.0;
 
-    fn self_item(font_size: f32) -> erika::danmaku::DanmakuItem {
-        erika::danmaku::DanmakuItem {
+    fn self_item(font_size: f32) -> DanmakuItem {
+        DanmakuItem {
             id: 0,
             pts: Duration::from_millis(500),
             text: "自己发的弹幕".to_string(),
-            mode: erika::danmaku::DanmakuMode::Scroll,
+            mode: DanmakuMode::Scroll,
             font_size,
-            color: erika::danmaku::DanmakuColor::WHITE,
+            color: DanmakuColor::WHITE,
             opacity: 1.0,
             is_self: true,
             user_id: String::new(),

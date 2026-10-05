@@ -15,6 +15,12 @@ use std::time::Duration;
 use bpi_rs::BpiClient;
 use bpi_rs::err::error::ErrorCategory;
 use tokio::runtime::Runtime;
+use bpi_rs::RiskRecovery;
+use crate::core::diag::diag;
+use std::future::Future;
+use tokio::runtime::Builder;
+use tokio::runtime::Handle;
+use tokio::time;
 
 pub mod auth;
 pub mod cdn;
@@ -62,7 +68,7 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 fn shared_runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
+        Builder::new_multi_thread()
             // 服务层几乎全是 IO 等待（HTTP 往返），CPU 计算量极小；2 个
             // 工作线程足以并发驱动成百上千个在途请求，再多只是空转抢调度。
             .worker_threads(2)
@@ -91,10 +97,10 @@ static FALLBACK_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 fn fallback_runtime() -> &'static Runtime {
     FALLBACK_RUNTIME.get_or_init(|| {
-        crate::core::diag::diag(
+        diag(
             "[service] 检测到在 tokio runtime 内部调用 block_on：已切换到兜底 runtime",
         );
-        tokio::runtime::Builder::new_multi_thread()
+        Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
@@ -104,7 +110,7 @@ fn fallback_runtime() -> &'static Runtime {
 
 /// 当前线程已经在一个 tokio runtime 里（工作线程或 `block_on` 的调用线程）。
 fn inside_runtime() -> bool {
-    tokio::runtime::Handle::try_current().is_ok()
+    Handle::try_current().is_ok()
 }
 
 /// 把一个**不再关心结果的** async 任务丢到服务层 runtime 上执行
@@ -125,10 +131,10 @@ fn inside_runtime() -> bool {
 /// （`Handle::spawn` 的要求，也是 `thread::spawn` 本来就有的要求）。
 pub fn spawn_background<F>(f: F)
 where
-    F: std::future::Future + Send + 'static,
+    F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+    if let Ok(handle) = Handle::try_current() {
         // 已经在 runtime 里：直接挂到当前 runtime，不再多起一个
         handle.spawn(f);
     } else {
@@ -152,18 +158,18 @@ impl Service {
                     // 补齐游客 buvid3/buvid4：登录 cookie 不含 buvid，写接口（点赞/投币/收藏）
                     // 缺它会被 B 站风控 -352 拒绝（见 memory: bili-buvid-352-fix）。
                     if let Err(e) = client.ensure_buvid_cookies().await {
-                        crate::core::diag::diag(format!("[service] buvid cookie 补齐失败: {e}"));
+                        diag(format!("[service] buvid cookie 补齐失败: {e}"));
                     }
                     // APP 写接口（点赞/投币）的 access_key：TV 扫码/短信登录持久化。
                     match auth::load_access_token() {
                         Some(token) => {
-                            crate::core::diag::diag(format!(
+                            diag(format!(
                                 "[service] access_token 已注入 ({} 字符)",
                                 token.len()
                             ));
                             client.set_access_token(token);
                         }
-                        None => crate::core::diag::diag(
+                        None => diag(
                             "[service] 无 access_token：点赞/投币需重新扫码登录获取",
                         ),
                     }
@@ -208,7 +214,7 @@ impl Service {
     /// 检测到已在 runtime 内时改走 [`fallback_runtime`]。这是**兜底而非推荐
     /// 写法**——兜底 runtime 的连接池与共享 runtime 不共享。
     /// （旧实现直接 `Handle::block_on`，嵌套时 tokio 会 panic 整个进程。）
-    pub fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
+    pub fn block_on<F: Future>(&self, f: F) -> F::Output {
         if inside_runtime() {
             fallback_runtime().handle().block_on(f)
         } else {
@@ -226,12 +232,12 @@ impl Service {
     ///
     /// 超时后**不**保证 future 里的清理逻辑已执行：future 被 drop，代码停在
     /// 第一个 `.await` 点。调用方要按"这次尝试失败"处理（移除在途标记等）。
-    pub fn block_on_timeout<F: std::future::Future>(
+    pub fn block_on_timeout<F: Future>(
         &self,
         f: F,
         timeout: Duration,
     ) -> Option<F::Output> {
-        self.block_on(async move { tokio::time::timeout(timeout, f).await.ok() })
+        self.block_on(async move { time::timeout(timeout, f).await.ok() })
     }
 }
 
@@ -276,7 +282,7 @@ pub(crate) fn friendly(e: &bpi_rs::BpiError, prefix: &str) -> String {
     // 页面看到互相矛盾的建议。
     match e.risk_recovery() {
         // 按 IP 拦截：换设备指纹、换通行令牌都无效，唯一出路是换网络。
-        Some(bpi_rs::RiskRecovery::ManualOnly) => {
+        Some(RiskRecovery::ManualOnly) => {
             return log_and_format(
                 prefix,
                 risk_control::UnrecoverableReason::IpBlocked.user_message(),
@@ -284,7 +290,7 @@ pub(crate) fn friendly(e: &bpi_rs::BpiError, prefix: &str) -> String {
             );
         }
         // 带凭证的伪装成功：协调器已尝试过恢复，走到这说明验证没通过或被取消。
-        Some(bpi_rs::RiskRecovery::GaiaChallenge) => {
+        Some(RiskRecovery::GaiaChallenge) => {
             return log_and_format(prefix, "安全验证未完成，请重试", code);
         }
         _ => {}
@@ -320,7 +326,7 @@ pub(crate) fn friendly(e: &bpi_rs::BpiError, prefix: &str) -> String {
 
 /// 错误转写 + 统一落一行诊断。
 fn log_and_format(prefix: &str, detail: &str, code: Option<i32>) -> String {
-    crate::core::diag::diag(format!(
+    diag(format!(
         "[api] {prefix} {detail} (code={})",
         code.unwrap_or_default()
     ));

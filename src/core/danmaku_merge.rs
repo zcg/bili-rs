@@ -46,6 +46,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use pinyin::ToPinyin;
+use std::hash::Hash;
 
 /// 一条弹幕：算法用得到的字段 + 宿主转发给播放内核的发送者元数据。
 ///
@@ -544,7 +545,7 @@ pub fn char_distance(a: &Prepared, b: &Prepared) -> u32 {
 ///
 /// 对称（`d(a,b) == d(b,a)`）：第一趟覆盖 a 的每个 key（含只有 a 有的），第二趟
 /// 覆盖只有 b 有的 key——两边合起来恰好是并集，一个 key 都不会漏。
-fn bag_distance<K: std::hash::Hash + Eq>(a: &HashMap<K, u32>, b: &HashMap<K, u32>) -> u32 {
+fn bag_distance<K: Hash + Eq>(a: &HashMap<K, u32>, b: &HashMap<K, u32>) -> u32 {
     let mut dist: u32 = 0;
     for (k, x) in a {
         let y = b.get(k).copied().unwrap_or(0);

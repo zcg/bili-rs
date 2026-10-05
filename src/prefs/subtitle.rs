@@ -6,6 +6,13 @@
 use serde::{Deserialize, Serialize};
 
 use erika::subtitle::{SubtitleStyleConfig, SUBTITLE_OVERRIDE_ALL};
+use crate::core::diag::diag;
+use crate::core::storage::data_dir;
+use erika::subtitle::DEFAULT_SUBTITLE_FONT_SIZE;
+use std::fs::create_dir_all;
+use std::fs::read_to_string;
+use std::fs::write;
+use std::path::PathBuf;
 
 /// 用户字幕样式（bili-rs 层模型，独立于 Erika 便于 JSON 持久化）。
 /// 对 B站 AI 字幕（VTT 转 ASS 简单文本）用 override 全量强制，字段必生效。
@@ -53,7 +60,7 @@ impl SubtitleStyle {
             font_file_path: String::new(),
             primary_color_rgba: self.primary_color_rgba,
             outline_color_rgba: self.outline_color_rgba,
-            font_size: erika::subtitle::DEFAULT_SUBTITLE_FONT_SIZE,
+            font_size: DEFAULT_SUBTITLE_FONT_SIZE,
             outline_width: self.outline_width,
             bold: self.bold,
             italic: false,
@@ -74,8 +81,8 @@ impl SubtitleStyle {
     }
 }
 
-fn config_path() -> std::path::PathBuf {
-    crate::core::storage::data_dir().join("subtitle_style.json")
+fn config_path() -> PathBuf {
+    data_dir().join("subtitle_style.json")
 }
 
 /// 面板 UI 的可调域（与 `player.rs` 的 `style_slider_row` 调用点一一对应）。
@@ -99,7 +106,7 @@ pub const MARGIN_V_RANGE: (i32, i32) = (0, 240);
 /// **读出来就夹进 UI 域**（理由见上面各 RANGE 常量）：否则文件里的越界值会让
 /// 样式面板的 Slider 陷入"声明 → 被 clamp → 再声明"的高频循环。
 pub fn load() -> SubtitleStyle {
-    let mut style: SubtitleStyle = std::fs::read_to_string(config_path())
+    let mut style: SubtitleStyle = read_to_string(config_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -134,9 +141,9 @@ pub fn save(style: &SubtitleStyle) {
     style.clamp_to_ui_range();
     if let Ok(json) = serde_json::to_string_pretty(&style) {
         let path = config_path();
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        if let Err(e) = std::fs::write(&path, json) {
-            crate::core::diag::diag(format!("[subtitle_style] 保存失败: {e}"));
+        let _ = create_dir_all(path.parent().unwrap());
+        if let Err(e) = write(&path, json) {
+            diag(format!("[subtitle_style] 保存失败: {e}"));
         }
     }
 }

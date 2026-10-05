@@ -35,10 +35,26 @@ use std::sync::{Arc, Mutex};
 // 与 `ui/kit.rs` 同款：`LayoutControl` / `ContentControl` / `ChildrenControl` 等
 // 扩展 trait 都在 crate 根导出，逐个具名 import 反而容易漏。
 use windows_reactor::*;
-use windows_webview::{EventRegistration, WebView, webview_result};
+use windows_webview::{webview_result, EventRegistration, WebView};
 
+use crate::api::risk_control::complete_challenge;
+use crate::api::risk_control::is_recovering;
+use crate::api::risk_control::submit_challenge;
+use crate::api::risk_control::GeetestResult;
+use crate::core::diag::diag;
 use crate::core::window_bus::RiskChallenge;
+use crate::prefs::appearance::get;
+use crate::prefs::appearance::subscribe_checked;
 use crate::ui::kit;
+use std::env::var;
+use std::mem::take;
+use std::sync::MutexGuard;
+use std::sync::OnceLock;
+use std::thread::Builder;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+use windows_webview::MemoryUsageTargetLevel;
 
 /// 注入到每个文档创建时的桥脚本。
 ///
@@ -139,7 +155,7 @@ impl Component for RiskVerifyWindow {
         let appearance_tx = cx.sender();
         // 存活判据用 `is_alive()` 而非 `send()` 的返回值：队列瞬时占满时窗口还活着，
         // 据此判死会让本窗口此后再也不响应外观变更。详见 prefs::appearance 注释。
-        crate::prefs::appearance::subscribe_checked(move || {
+        subscribe_checked(move || {
             if !appearance_tx.is_alive() {
                 return false;
             }
@@ -167,14 +183,14 @@ impl Component for RiskVerifyWindow {
         match m {
             RiskVerifyMsg::Initialized(Ok(webview)) => {
                 if let Err(e) = self.on_webview_ready(&webview, cx) {
-                    crate::core::diag::diag(format!("[risk] 验证页初始化失败：{e}"));
+                    diag(format!("[risk] 验证页初始化失败：{e}"));
                     self.host_error = Some(format!("验证环境初始化失败：{e}"));
                     self.fail_and_close(cx);
                 }
             }
             RiskVerifyMsg::Initialized(Err(e)) => {
                 // WebView2 内核缺失（机器未装 Evergreen Runtime）→ 降级，绝不 panic。
-                crate::core::diag::diag(format!("[risk] WebView2 不可用：{e:?}"));
+                diag(format!("[risk] WebView2 不可用：{e:?}"));
                 self.host_error = Some(
                     "本机缺少 WebView2 组件，无法完成安全验证。请更新 Edge 浏览器或系统后重试。"
                         .to_string(),
@@ -192,12 +208,12 @@ impl Component for RiskVerifyWindow {
                 let state = lock(&self.submit).clone();
                 match state {
                     SubmitState::Done => {
-                        crate::core::diag::diag("[risk] 验证完成，关闭窗口");
+                        diag("[risk] 验证完成，关闭窗口");
                         self.resolved = true;
                         let _ = cx.window().request_close();
                     }
                     SubmitState::Failed(err) => {
-                        crate::core::diag::diag(format!("[risk] 验证提交失败：{err}"));
+                        diag(format!("[risk] 验证提交失败：{err}"));
                         self.page_error = Some(err);
                         self.status = "验证未通过，请重试".to_string();
                         *lock(&self.submit) = SubmitState::Idle;
@@ -207,9 +223,9 @@ impl Component for RiskVerifyWindow {
                 }
             }
             RiskVerifyMsg::Cancelled => {
-                crate::core::diag::diag("[risk] 用户取消安全验证");
+                diag("[risk] 用户取消安全验证");
                 self.resolved = true;
-                crate::api::risk_control::complete_challenge(None);
+                complete_challenge(None);
                 let _ = cx.window().request_close();
             }
         }
@@ -217,10 +233,7 @@ impl Component for RiskVerifyWindow {
 
     fn view(&self, _input: &RiskChallenge, cx: &mut ViewContext<Self>) -> View {
         cx.window_title("B 站安全验证");
-        cx.window_visuals(
-            crate::prefs::appearance::get()
-                .apply(WindowVisuals::new().client_size(420.0, 600.0)),
-        );
+        cx.window_visuals(get().apply(WindowVisuals::new().client_size(420.0, 600.0)));
 
         let sender = cx.sender();
         let on_cancel = {
@@ -306,14 +319,13 @@ impl RiskVerifyWindow {
         webview
             .add_script_to_execute_on_document_created(BRIDGE_SCRIPT, |result| {
                 if let Err(e) = result {
-                    crate::core::diag::diag(format!("[risk] 桥脚本注入失败：{e:?}"));
+                    diag(format!("[risk] 桥脚本注入失败：{e:?}"));
                 }
             })
             .map_err(|e| e.to_string())?;
 
         // 关窗时降内存：WebView2 内核常驻数百 MB，验证完就该还回去。
-        let _ = webview
-            .set_memory_usage_target_level(windows_webview::MemoryUsageTargetLevel::Low);
+        let _ = webview.set_memory_usage_target_level(MemoryUsageTargetLevel::Low);
 
         webview
             .navigate_to_string(&build_geetest_page(&self.challenge))
@@ -338,7 +350,7 @@ impl RiskVerifyWindow {
                 Some(mut result) => {
                     // 极验只认自己的三件套；gaia 的会话 token 由注册接口下发，
                     // 页面拿不到，必须由宿主补上，否则 `/validate` 必然失败。
-                    result.token = std::mem::take(&mut self.session_token);
+                    result.token = take(&mut self.session_token);
                     if !result.is_complete() {
                         self.page_error = Some("验证结果不完整，请重试".to_string());
                         return;
@@ -356,7 +368,7 @@ impl RiskVerifyWindow {
             return;
         }
         if let Some(payload) = raw.strip_prefix(msg::ERROR) {
-            crate::core::diag::diag(format!("[risk] 极验页面报错：{payload}"));
+            diag(format!("[risk] 极验页面报错：{payload}"));
             self.page_error = Some("验证未完成，请重试".to_string());
             return;
         }
@@ -366,13 +378,13 @@ impl RiskVerifyWindow {
     }
 
     /// 后台线程提交验证结果（网络 IO，绝不能占 UI 线程）。
-    fn spawn_submit(&mut self, result: crate::api::risk_control::GeetestResult) {
+    fn spawn_submit(&mut self, result: GeetestResult) {
         let slot = Arc::clone(&self.submit);
         // 不捕获 `LocalSender`（非 `Send`）：结果写共享槽，由 `arm_poll` 轮询取回。
-        std::thread::Builder::new()
+        Builder::new()
             .name("risk-verify".to_string())
             .spawn(move || {
-                let outcome = crate::api::risk_control::submit_challenge(result);
+                let outcome = submit_challenge(result);
                 *lock(&slot) = match outcome {
                     Ok(()) => SubmitState::Done,
                     Err(e) => SubmitState::Failed(e),
@@ -380,7 +392,7 @@ impl RiskVerifyWindow {
             })
             .map(|_| ())
             .unwrap_or_else(|e| {
-                crate::core::diag::diag(format!("[risk] 无法创建验证提交线程：{e}"));
+                diag(format!("[risk] 无法创建验证提交线程：{e}"));
                 *lock(&self.submit) = SubmitState::Failed("无法启动验证线程".to_string());
             });
     }
@@ -391,18 +403,18 @@ impl RiskVerifyWindow {
             t.cancel();
         }
         match cx.set_timeout(
-            std::time::Duration::from_millis(SUBMIT_POLL_MS),
+            Duration::from_millis(SUBMIT_POLL_MS),
             RiskVerifyMsg::PollSubmit,
         ) {
             Ok(t) => self.poll_timer = Some(t),
-            Err(e) => crate::core::diag::diag(format!("[risk] 轮询定时器启动失败：{e:?}")),
+            Err(e) => diag(format!("[risk] 轮询定时器启动失败：{e:?}")),
         }
     }
 
     /// 不可恢复：告知协调器并关窗。
     fn fail_and_close(&mut self, cx: &ComponentContext<Self>) {
         self.resolved = true;
-        crate::api::risk_control::complete_challenge(None);
+        complete_challenge(None);
         let _ = cx.window().request_close();
     }
 }
@@ -423,9 +435,9 @@ impl Drop for RiskVerifyWindow {
         // `is_recovering()` 守卫是必需的：从设置页「测试安全验证窗口」打开的窗口
         // 背后**没有**真实的恢复流程，此时若也去 `complete_challenge(None)`，就会
         // 把同期真正在等的一次挑战（可能正由搜索触发）误判为失败。
-        if !self.resolved && crate::api::risk_control::is_recovering() {
-            crate::core::diag::diag("[risk] 验证窗口未终结流程即关闭，兜底唤醒等待方");
-            crate::api::risk_control::complete_challenge(None);
+        if !self.resolved && is_recovering() {
+            diag("[risk] 验证窗口未终结流程即关闭，兜底唤醒等待方");
+            complete_challenge(None);
         }
     }
 }
@@ -507,13 +519,13 @@ function G() {{ S = 1; T(); }}
 ///
 /// 沿用项目已有的 `ERIKA_HTTP_*` env 惯例，不往设置页暴露正式入口之外的开关。
 fn dry_run_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let on = std::env::var("BILI_RISK_DRYRUN")
+        let on = var("BILI_RISK_DRYRUN")
             .map(|v| matches!(v.trim(), "1" | "true" | "on"))
             .unwrap_or(false);
         if on {
-            crate::core::diag::diag("[risk] 演练模式已启用（BILI_RISK_DRYRUN）：验证页将使用本地自测页");
+            diag("[risk] 演练模式已启用（BILI_RISK_DRYRUN）：验证页将使用本地自测页");
         }
         on
     })
@@ -561,11 +573,10 @@ setTimeout(send, 1200);
 }
 
 /// 从极验回传的 JSON 中取三件套（`token` 由宿主另行补齐）。
-fn parse_geetest_result(payload: &str) -> Option<crate::api::risk_control::GeetestResult> {
+fn parse_geetest_result(payload: &str) -> Option<GeetestResult> {
     let value: serde_json::Value = serde_json::from_str(payload).ok()?;
-    let field =
-        |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
-    Some(crate::api::risk_control::GeetestResult {
+    let field = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    Some(GeetestResult {
         validate: field("geetest_validate")?,
         seccode: field("geetest_seccode")?,
         challenge: field("geetest_challenge")?,
@@ -586,13 +597,15 @@ fn escape_js(raw: &str) -> String {
 }
 
 fn timestamp_millis() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
 }
 
 /// 锁中毒时退回可用的锁：风控恢复是降级路径，它自己 panic 不该带走整个进程。
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

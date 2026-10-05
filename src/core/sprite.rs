@@ -20,6 +20,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use crate::core::diag::diag;
+use image::codecs::jpeg::JpegEncoder;
 
 /// 整页雪碧图的**降采样上限**（像素）。
 ///
@@ -202,7 +204,7 @@ pub fn slice_sprite_frames(
                 .take(16)
                 .map(|b| format!("{b:02X}"))
                 .collect();
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[viewpoint] 雪碧图解码失败:{e} | 收到 {} 字节 | 头 {} | 计划 {}×{} 格/页 每格 {}×{} | cdn {:?}",
                 jpeg.len(),
                 head.join(" "),
@@ -220,7 +222,7 @@ pub fn slice_sprite_frames(
     let mut out = Vec::with_capacity(wanted.len());
     for &(frame, page, x, y) in wanted {
         if plan.page_xy(frame) != Some((page, x, y)) {
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[viewpoint] 批量切片坐标不一致 frame={frame} (page={page},x={x},y={y})，整批丢弃"
             ));
             return Vec::new();
@@ -228,11 +230,11 @@ pub fn slice_sprite_frames(
         let px = (x as u32).checked_mul(w);
         let py = (y as u32).checked_mul(h);
         let (Some(px), Some(py)) = (px, py) else {
-            crate::core::diag::diag(format!("[viewpoint] 批量切片格坐标溢出 x={x} y={y}"));
+            diag(format!("[viewpoint] 批量切片格坐标溢出 x={x} y={y}"));
             return Vec::new();
         };
         if px + w > img.width() || py + h > img.height() {
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[viewpoint] 批量切片矩形 ({px},{py}) {w}x{h} 超出解码图 {}x{}",
                 img.width(),
                 img.height()
@@ -242,9 +244,9 @@ pub fn slice_sprite_frames(
         let cell = img.crop_imm(px, py, w, h);
         // JPEG q85：编码耗时约为 PNG 的 1/10，产物字节约为 PNG 的 1/5~1/10。
         let mut buf = Vec::new();
-        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
+        let encoder = JpegEncoder::new_with_quality(&mut buf, 85);
         if let Err(e) = cell.write_with_encoder(encoder) {
-            crate::core::diag::diag(format!("[viewpoint] JPEG 编码失败:{e}"));
+            diag(format!("[viewpoint] JPEG 编码失败:{e}"));
             return Vec::new();
         }
         out.push((frame, Arc::from(buf.into_boxed_slice())));
@@ -443,6 +445,14 @@ impl SpriteFrameCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::Service;
+    use crate::api::video::absolutize_image_url;
+    use crate::api::video::fetch_image_bytes;
+    use crate::api::video::videoshot;
+    use image::ImageFormat;
+    use image::RgbImage;
+    use std::io::Cursor;
+    use std::time::Instant;
 
     /// 真实规格：10×10 每格 160×90，3 页，每 5 秒一格（共 100 格/页）
     fn plan_10x10() -> SpritePlan {
@@ -546,7 +556,7 @@ mod tests {
 
     /// 程序生成一片 320×180、2×2 四格纯色 JPEG（模拟真实雪碧图，含 JPEG 有损）
     fn fixture_jpeg() -> Vec<u8> {
-        let img = image::RgbImage::from_fn(320, 180, |x, y| {
+        let img = RgbImage::from_fn(320, 180, |x, y| {
             match ((x / 160) as usize, (y / 90) as usize) {
                 (0, 0) => image::Rgb([255, 0, 0]), // 红
                 (1, 0) => image::Rgb([0, 255, 0]), // 绿
@@ -554,8 +564,8 @@ mod tests {
                 _ => image::Rgb([255, 255, 255]),  // 白
             }
         });
-        let mut c = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut c, image::ImageFormat::Jpeg).unwrap();
+        let mut c = Cursor::new(Vec::new());
+        img.write_to(&mut c, ImageFormat::Jpeg).unwrap();
         c.into_inner()
     }
 
@@ -623,9 +633,9 @@ mod tests {
         assert!(slice_sprite_frames(b"not a jpeg", &plan, &[(0, 0, 0, 0)]).is_empty());
         // 真正的越界：解码图缩到 160×90（1 格），格 (1,0) 的矩形 160..320 超宽
         let tiny = {
-            let img = image::RgbImage::from_pixel(160, 90, image::Rgb([255, 0, 0]));
-            let mut c = std::io::Cursor::new(Vec::new());
-            img.write_to(&mut c, image::ImageFormat::Jpeg).unwrap();
+            let img = RgbImage::from_pixel(160, 90, image::Rgb([255, 0, 0]));
+            let mut c = Cursor::new(Vec::new());
+            img.write_to(&mut c, ImageFormat::Jpeg).unwrap();
             c.into_inner()
         };
         let got = slice_sprite_frames(&tiny, &plan, &[(1, 0, 1, 0)]);
@@ -926,13 +936,13 @@ mod tests {
     #[test]
     #[ignore = "活体探针，需要网络；手动跑"]
     fn probe_live_sprite_pipeline() {
-        crate::api::Service::init();
+        Service::init();
         for (bvid, cid) in [
             ("BV1zqhJ6qE9W", 42108125341u64), // 用户实际反馈的那条：2 页
             ("BV1NGZtBwELa", 36085892352u64), // 1 页
         ] {
             println!("\n===== {bvid}/{cid} =====");
-            let shot = match crate::api::video::videoshot(bvid, cid) {
+            let shot = match videoshot(bvid, cid) {
                 Ok(s) => s,
                 Err(e) => {
                     println!("  videoshot 失败: {e}");
@@ -947,7 +957,7 @@ mod tests {
                 images: shot
                     .image
                     .iter()
-                    .map(|u| crate::api::video::absolutize_image_url(u))
+                    .map(|u| absolutize_image_url(u))
                     .collect(),
                 index: shot.index,
                 cdn_page_size: None,
@@ -967,7 +977,7 @@ mod tests {
             // **逐页**比对：CDN 对不同图的处理可能不一样（第一页认缩放、第二页不认）。
             for page in 0..plan.images.len() {
                 let url = sprite_page_url(&plan, page).expect("URL");
-                let bytes = match crate::api::video::fetch_image_bytes(&url) {
+                let bytes = match fetch_image_bytes(&url) {
                     Ok(b) => b,
                     Err(e) => {
                         println!("[3] 页{page} 下载失败: {e}");
@@ -1005,7 +1015,7 @@ mod tests {
                         let last = page * pp + (pp - 1);
                         if let Some((p, x, y)) = plan.page_xy(last) {
                             debug_assert_eq!(p, page, "帧号必须落在本页");
-                            let t0 = std::time::Instant::now();
+                            let t0 = Instant::now();
                             let n = slice_sprite_frames(&bytes, &plan, &[(last, p, x, y)]).len();
                             let ms = t0.elapsed().as_secs_f64() * 1000.0;
                             let verdict = if ms <= 150.0 { "✅" } else { "⚠️ 偏慢" };

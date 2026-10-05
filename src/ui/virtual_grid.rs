@@ -17,6 +17,7 @@
 //! 搬迁前的两份实现逐字等价，行为必须完全不变（见 [`visible_bounds`] 的提醒）。
 
 use windows_reactor::*;
+use std::cmp::Ordering;
 
 /// 列分配结果：每列挂哪些 item、每列的累积高度、列总高。
 pub struct GridLayout {
@@ -54,7 +55,7 @@ pub fn build_layout(
         let col = col_heights
             .iter()
             .enumerate()
-            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(Ordering::Equal))
             .map(|(c, _)| c)
             .unwrap_or(0);
         col_indices[col].push(i);

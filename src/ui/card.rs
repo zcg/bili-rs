@@ -19,6 +19,11 @@ use windows_reactor::*;
 
 use crate::model::fmt_duration;
 use crate::ui::kit;
+use crate::core::image_cache::display_uri;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 /// hover 时卡片的上浮量（DIP）。负值 = 向上。
 ///
@@ -145,7 +150,7 @@ pub fn video_card(
         b: 0xFF,
     };
     let duration = fmt_duration(duration_secs);
-    let cover_uri = crate::core::image_cache::display_uri(cover);
+    let cover_uri = display_uri(cover);
     // 稳定 key（bvid）改由调用方交给 `keyed_children`（新版没有 `.with_key`），
     // 因此函数体内不再直接使用 bvid。
     let _ = bvid;
@@ -283,7 +288,7 @@ pub fn video_card(
 /// "现在"提到循环外只算一次，逐卡复用（每卡只剩 1 次 `to_zoned`）。
 pub struct ViewClock {
     /// 系统本地时区（jiff 的 `TimeZone` 内部是 Arc，clone 只加引用计数）
-    tz: jiff::tz::TimeZone,
+    tz: TimeZone,
     /// 当前时间（秒）所在的 UTC 天序号（沿用原实现的"今天/昨天"判定口径）
     today: u64,
     /// "现在"所在年份（本地时区；跨年时用来决定要不要显示年份）
@@ -292,11 +297,11 @@ pub struct ViewClock {
 
 impl ViewClock {
     pub fn new() -> Self {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let tz = jiff::tz::TimeZone::system();
+        let tz = TimeZone::system();
         Self {
             now_year: local_parts(now, &tz).map(|(y, _, _, _, _)| y),
             today: now / 86_400,
@@ -307,8 +312,8 @@ impl ViewClock {
 
 /// 秒级时间戳 → 本地时区的 (年, 月, 日, 时, 分)
 /// （jiff 的 year 为 i16、month/day/hour/minute 为 i8，统一转成 i32/u32 便于格式化）
-fn local_parts(secs: u64, tz: &jiff::tz::TimeZone) -> Option<(i32, u32, u32, u32, u32)> {
-    let ts = jiff::Timestamp::from_second(secs as i64).ok()?;
+fn local_parts(secs: u64, tz: &TimeZone) -> Option<(i32, u32, u32, u32, u32)> {
+    let ts = Timestamp::from_second(secs as i64).ok()?;
     let z = ts.to_zoned(tz.clone());
     Some((
         z.date().year() as i32,

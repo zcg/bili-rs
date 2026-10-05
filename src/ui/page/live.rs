@@ -18,6 +18,8 @@ use crate::model::{LiveAreaTab, LiveRoomItem, fmt_count};
 use crate::ui::card::CardHover;
 use crate::ui::kit;
 use crate::ui::virtual_grid;
+use crate::core::image_cache::display_uri;
+use std::iter::repeat_n;
 
 // 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
 // 本文件此前自带一份拷贝，浅色主题下就是白底白字——不要再复制回来。
@@ -348,7 +350,7 @@ where
         ));
     }
     Grid::new()
-        .columns(std::iter::repeat_n(GridLength::STAR, cols))
+        .columns(repeat_n(GridLength::STAR, cols))
         .column_spacing(16.0)
         .keyed_children(col_elems)
 }
@@ -378,7 +380,7 @@ fn live_card(
         g: 0xFF,
         b: 0xFF,
     };
-    let cover_uri = crate::core::image_cache::display_uri(&item.cover);
+    let cover_uri = display_uri(&item.cover);
 
     // 封面（grid 叠放：灰底占位 + 图片 + 在线角标右上角）
     // `Image::source` 返回 Result：URI 不合法时不渲染图片，灰底占位与角标仍在。

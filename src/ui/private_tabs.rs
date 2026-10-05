@@ -15,6 +15,7 @@ use windows_reactor::*;
 use crate::model::{FavFolderModel, FavVideoModel, HistoryItemModel, ToViewItemModel, fmt_count, fmt_duration};
 use crate::ui::card::{CardHandlers, CardHover, ViewClock, fmt_view_time, video_card};
 use crate::ui::kit;
+use std::iter::repeat_n;
 
 /// 私密 Tab 内容：历史 / 收藏夹 / 稍后再看（返回顺序固定，按序取用）。
 /// 纯渲染：数据由调用方 hooks 管理（进入"我的"页一次性拉取）。
@@ -59,8 +60,8 @@ pub fn private_tabs(
     let grid_of = |cards: Vec<(String, View)>| -> View {
         let rows = cards.len().div_ceil(cols);
         Grid::new()
-            .columns(std::iter::repeat_n(GridLength::STAR, cols))
-            .rows(std::iter::repeat_n(GridLength::Auto, rows.max(1)))
+            .columns(repeat_n(GridLength::STAR, cols))
+            .rows(repeat_n(GridLength::Auto, rows.max(1)))
             .column_spacing(16.0)
             .row_spacing(16.0)
             .keyed_children(cards.into_iter().enumerate().map(|(i, (key, card))| {
@@ -262,8 +263,8 @@ pub fn private_tabs(
         let mut sections: Vec<(String, View)> = vec![(
             "folders".to_string(),
             Grid::new()
-                .columns(std::iter::repeat_n(GridLength::STAR, cols))
-                .rows(std::iter::repeat_n(GridLength::Auto, rows.max(1)))
+                .columns(repeat_n(GridLength::STAR, cols))
+                .rows(repeat_n(GridLength::Auto, rows.max(1)))
                 .column_spacing(16.0)
                 .row_spacing(16.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)

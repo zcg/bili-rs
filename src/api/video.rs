@@ -30,6 +30,48 @@ use crate::model::{
     SubtitleTrackModel, VideoDetailModel,
 };
 use super::Service;
+use bpi_rs::danmaku::DanmakuSendParams;
+use bpi_rs::danmaku::DanmakuViewSubtitleItem;
+use bpi_rs::danmaku::danmaku_xml;
+use bpi_rs::user::RelationAction;
+use bpi_rs::user::RelationSource;
+use bpi_rs::user::UserModifyRelationParams;
+use bpi_rs::user::UserRelationQueryParams;
+use bpi_rs::user::params::UserCardParams;
+use bpi_rs::video::VideoFeedIndexAppParams;
+use bpi_rs::video::VideoRelationStatus;
+use bpi_rs::video::VideoShot;
+use bpi_rs::video::VideoWatchProgressParams;
+use bpi_rs::video::params::VideoTagsParams;
+use bpi_rs::video::player::SubtitleItem;
+use crate::api::auth::is_logged_in;
+use crate::api::cdn::resolve_host;
+use crate::api::http::BILI_HEADERS;
+use crate::api::spawn_background;
+use crate::core::danmaku_merge;
+use crate::core::danmaku_merge::apply_count_mark;
+use crate::core::diag::diag;
+use crate::model::CollectionVideoModel;
+use crate::model::UpCardModel;
+use crate::model::VideoCollectionModel;
+use crate::model::VideoTagModel;
+use crate::model::parse_duration_clock;
+use crate::model::strip_html;
+use crate::playback::diag_trusted;
+use crate::prefs::danmaku::describe_params;
+use crate::prefs::feed_mode::mode_u8;
+use crate::prefs::playback::resolve_request_qn;
+use erika::danmaku::dfm_core::retainer::placement_report;
+use reqwest::Client;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+use tokio::time::sleep;
+use tokio::time::timeout;
+use url::Url;
+use url::form_urlencoded::Serializer;
 
 /// 测速样本视频（固定 BVID/cid，参考 PiliPlus）
 const SPEED_TEST_BVID: &str = "BV1fK4y1t7hj";
@@ -41,10 +83,10 @@ const SPEED_TEST_CID: u64 = 196_018_899;
 /// `fetch_row` 每次 +1。首页 fresh_idx=1, fetch_row=1。
 pub fn feed_page(fresh_idx: u32, fetch_row: u32, is_refresh: bool) -> Result<Vec<FeedItem>, String> {
     // 推荐模式：app 接口走独立通道
-    if crate::prefs::feed_mode::mode_u8() == 1 {
+    if mode_u8() == 1 {
         // APP 接口：pull=true 拉新内容；idx 用时间戳（毫秒）保证每次不同
-        let idx = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let idx = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let payload = feed_index_app_raw(idx, is_refresh)?;
@@ -86,15 +128,15 @@ pub fn feed_index_app_raw(idx: u64, pull: bool) -> Result<serde_json::Value, Str
         let result = service
             .client()
             .video()
-            .feed_index_app(bpi_rs::video::VideoFeedIndexAppParams::new(idx, pull))
+            .feed_index_app(VideoFeedIndexAppParams::new(idx, pull))
             .await;
         match &result {
-            Ok(v) => crate::core::diag::diag(format!(
+            Ok(v) => diag(format!(
                 "[app-feed] OK keys={:?} items={}",
                 v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
                 v["items"].as_array().map(|a| a.len()).unwrap_or(0),
             )),
-            Err(e) => crate::core::diag::diag(format!("[app-feed] ERR: {e}")),
+            Err(e) => diag(format!("[app-feed] ERR: {e}")),
         }
         result.map_err(|e| e.to_string())
     })
@@ -105,10 +147,10 @@ pub fn feed_index_app_raw(idx: u64, pull: bool) -> Result<serde_json::Value, Str
 pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
     let mut out = Vec::new();
     let Some(items) = payload["items"].as_array() else {
-        crate::core::diag::diag("[sb-app] items 不存在");
+        diag("[sb-app] items 不存在");
         return out;
     };
-    crate::core::diag::diag(format!("[sb-app] APP 推荐流返回 {} 条", items.len()));
+    diag(format!("[sb-app] APP 推荐流返回 {} 条", items.len()));
     for it in items {
         if it["goto"].as_str() != Some("av") {
             continue;
@@ -143,7 +185,7 @@ pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
                 .map(|s| format!("APP·{s}播放")),
         });
     }
-    crate::core::diag::diag(format!("[sb-app] 解析出 {} 个视频卡片", out.len()));
+    diag(format!("[sb-app] 解析出 {} 个视频卡片", out.len()));
     out
 }
 
@@ -192,6 +234,14 @@ fn aid_to_bvid(aid: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bpi_rs::danmaku::DanmakuViewResponseData;
+    use bpi_rs::danmaku::DanmakuViewSubtitleItem;
+    use bpi_rs::danmaku::danmaku_xml;
+    use crate::core::danmaku_merge::CountMarkPosition;
+    use crate::core::danmaku_merge::CountMarkStyle;
+    use crate::prefs::danmaku::DanmakuMergeSettings;
+    use crate::prefs::danmaku::describe_params;
+    use std::ptr::eq;
 
     // ---- dmView 回退链路：固定字节样本离线回归（不依赖联网）----
     //
@@ -210,8 +260,8 @@ mod tests {
 
     /// 按 bili-rs 的 `subtitle_tracks` 回退分支同路径解码：bpi-rs 的
     /// `ApiEnvelope` → `data.subtitle.subtitles`。
-    fn dmview_tracks(bytes: &[u8]) -> Vec<bpi_rs::danmaku::DanmakuViewSubtitleItem> {
-        let data = bpi_rs::response::ApiEnvelope::<bpi_rs::danmaku::DanmakuViewResponseData>::from_slice(
+    fn dmview_tracks(bytes: &[u8]) -> Vec<DanmakuViewSubtitleItem> {
+        let data = bpi_rs::response::ApiEnvelope::<DanmakuViewResponseData>::from_slice(
             bytes,
         )
         .expect("fixture 应能解码")
@@ -426,7 +476,7 @@ mod tests {
         let sorted = vec![dm(0, "a"), dm(100, "b"), dm(100, "c")];
         let borrowed = merge_input_order(&sorted);
         assert!(matches!(borrowed, Cow::Borrowed(_)));
-        assert!(std::ptr::eq(borrowed.as_ptr(), sorted.as_ptr()));
+        assert!(eq(borrowed.as_ptr(), sorted.as_ptr()));
 
         // 乱序：才付一次拷贝，并按 progress_ms 稳定排序
         let unsorted = vec![dm(300, "c"), dm(100, "a"), dm(200, "b"), dm(200, "d")];
@@ -494,13 +544,13 @@ mod tests {
         let mut p = MergeParams::default();
 
         // pakku 的另一种形式 + 后缀
-        p.mark_style = crate::core::danmaku_merge::CountMarkStyle::Bracketed;
-        p.mark_position = crate::core::danmaku_merge::CountMarkPosition::Suffix;
+        p.mark_style = CountMarkStyle::Bracketed;
+        p.mark_position = CountMarkPosition::Suffix;
         let (t, _) = danmaku_build(&raw, Some(&p)).unwrap();
         assert_eq!(t.items()[0].text, "666[x6]");
 
         // 关掉标记：条数统计照旧，只是不写进文本
-        p.mark_position = crate::core::danmaku_merge::CountMarkPosition::Off;
+        p.mark_position = CountMarkPosition::Off;
         let (t2, stats2) = danmaku_build(&raw, Some(&p)).unwrap();
         assert_eq!(t2.items()[0].text, "666");
         assert_eq!(stats2.after, 1, "标记关掉不影响合并本身");
@@ -620,7 +670,7 @@ mod tests {
     fn raw_from_xml_takes_the_hash_and_leaves_name_level_unknown() {
         // 走 bpi-rs 真实的 `p` 属性解析（`parse_p`），而不是手搓 `meta`：
         // 钉住"user_id 来自第 7 段"这一事实。
-        let mut xml_item = bpi_rs::danmaku::danmaku_xml::Danmaku {
+        let mut xml_item = danmaku_xml::Danmaku {
             content: "哈哈哈哈".to_string(),
             // 时间、模式、字号、颜色、发送时间戳、弹幕池、用户 hash、dmid、第 9 段
             p_value: "1.50000,1,25,16777215,1606037087,0,f11e5b6c-abc,41363655793049605,10"
@@ -644,7 +694,7 @@ mod tests {
 
         // `meta` 缺失（`p` 不足 9 段的坏行）→ 整条丢弃，不产出半条弹幕
         assert!(
-            raw_from_xml(bpi_rs::danmaku::danmaku_xml::Danmaku {
+            raw_from_xml(danmaku_xml::Danmaku {
                 content: "坏了".to_string(),
                 p_value: "1,1,25".to_string(),
                 meta: None,
@@ -657,9 +707,9 @@ mod tests {
     fn merge_param_summary_hides_disabled_cosine_level() {
         let mut p = MergeParams::default();
         p.max_cosine = 101; // >100 = 关闭该级判定
-        assert!(crate::prefs::danmaku::describe_params(&p).contains("余弦 关"));
+        assert!(describe_params(&p).contains("余弦 关"));
         // 关掉合并时摘要不列任何数字（那些参数根本没参与计算）
-        let mut s = crate::prefs::danmaku::DanmakuMergeSettings::default();
+        let mut s = DanmakuMergeSettings::default();
         s.enabled = false;
         assert_eq!(s.describe(), "未启用");
     }
@@ -825,7 +875,7 @@ pub fn search_by_kind(
                     .into_iter()
                     .map(|v| CategorySearchItem {
                         kind: SearchKind::Video,
-                        title: crate::model::strip_html(&v.title),
+                        title: strip_html(&v.title),
                         cover: v.pic,
                         desc: String::new(),
                         bvid: Some(v.bvid),
@@ -834,7 +884,7 @@ pub fn search_by_kind(
                         season_id: None,
                         cvid: None,
                         up_name: v.author,
-                        duration_secs: crate::model::parse_duration_clock(&v.duration),
+                        duration_secs: parse_duration_clock(&v.duration),
                         view: v.play,
                         danmaku: v.danmaku,
                         pubdate_secs: v.pubdate,
@@ -870,7 +920,7 @@ pub fn search_by_kind(
                     .into_iter()
                     .map(|b| CategorySearchItem {
                         kind: SearchKind::Bangumi,
-                        title: crate::model::strip_html(&b.title),
+                        title: strip_html(&b.title),
                         cover: b.cover,
                         desc: b.desc,
                         bvid: None,
@@ -917,7 +967,7 @@ pub fn search_by_kind(
                     .into_iter()
                     .map(|m| CategorySearchItem {
                         kind: SearchKind::Movie,
-                        title: crate::model::strip_html(&m.title),
+                        title: strip_html(&m.title),
                         cover: m.cover,
                         desc: m.desc,
                         bvid: None,
@@ -963,7 +1013,7 @@ pub fn search_by_kind(
                     .into_iter()
                     .map(|r| CategorySearchItem {
                         kind: SearchKind::Live,
-                        title: crate::model::strip_html(&r.title),
+                        title: strip_html(&r.title),
                         cover: r.cover,
                         desc: r.cate_name.clone(),
                         bvid: None,
@@ -1008,7 +1058,7 @@ pub fn search_by_kind(
                     .into_iter()
                     .map(|u| CategorySearchItem {
                         kind: SearchKind::User,
-                        title: crate::model::strip_html(&u.uname),
+                        title: strip_html(&u.uname),
                         cover: u.upic,
                         desc: u.usign,
                         bvid: None,
@@ -1053,7 +1103,7 @@ pub fn search_by_kind(
                     .into_iter()
                     .map(|a| CategorySearchItem {
                         kind: SearchKind::Article,
-                        title: crate::model::strip_html(&a.title),
+                        title: strip_html(&a.title),
                         cover: a.image_urls.into_iter().next().unwrap_or_default(),
                         desc: a.desc,
                         bvid: None,
@@ -1147,7 +1197,7 @@ pub fn video_detail(bvid: &str, prefer_qn: u64) -> Result<VideoDetailModel, Stri
     const RETRY_BACKOFF: Duration = Duration::from_secs(1);
     for attempt in 1..=MAX_ATTEMPTS {
         let result = service.block_on(async {
-            tokio::time::timeout(ATTEMPT_TIMEOUT, async {
+            timeout(ATTEMPT_TIMEOUT, async {
                 video_detail_inner(service, bvid, prefer_qn).await
             })
             .await
@@ -1155,13 +1205,13 @@ pub fn video_detail(bvid: &str, prefer_qn: u64) -> Result<VideoDetailModel, Stri
         match result {
             Ok(Ok(model)) => return Ok(model),
             Ok(Err(e)) => {
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[detail] 失败 第{}次 bvid={bvid}: {e}",
                     attempt
                 ));
                 // 永久性错误（不存在/无权限/需登录/风控）：立刻返回，不重试
                 if !is_retryable_detail_error(&e) {
-                    crate::core::diag::diag(format!(
+                    diag(format!(
                         "[detail] 判定为不可重试错误，跳过剩余 {attempt}/{MAX_ATTEMPTS} 次尝试: bvid={bvid}"
                     ));
                     return Err(e);
@@ -1183,19 +1233,19 @@ pub fn video_detail(bvid: &str, prefer_qn: u64) -> Result<VideoDetailModel, Stri
                     // 直到 future 完成，"不占调用线程"并不成立（它省掉的只是"另起一个
                     // runtime"）。它确实比 `std::thread::sleep` 好在：这个 future 由
                     // runtime 驱动，中途可以被丢弃。
-                    service.block_on(async { tokio::time::sleep(RETRY_BACKOFF).await });
+                    service.block_on(async { sleep(RETRY_BACKOFF).await });
                     continue;
                 }
                 return Err(e);
             }
             Err(_) => {
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[detail] 整体超时 第{}次 bvid={bvid}（12s）",
                     attempt
                 ));
                 if attempt < MAX_ATTEMPTS {
                     // 同上：必须包在 async 块里，否则 panic
-                    service.block_on(async { tokio::time::sleep(RETRY_BACKOFF).await });
+                    service.block_on(async { sleep(RETRY_BACKOFF).await });
                     continue;
                 }
                 return Err("视频信息获取超时，请检查网络后重试".to_string());
@@ -1211,7 +1261,7 @@ async fn video_detail_inner(
     prefer_qn: u64,
 ) -> Result<VideoDetailModel, String> {
         let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
-        crate::core::diag::diag(format!("[detail] view 开始 bvid={}", bvid.as_str()));
+        diag(format!("[detail] view 开始 bvid={}", bvid.as_str()));
         let view = service
             .client()
             .video()
@@ -1222,7 +1272,7 @@ async fn video_detail_inner(
             // 透传的 `API错误 [-404]: ...` 既匹配不上"网络异常"，也会把
             // 网络抖动误判成不可重试。同时用户看到的也是中文原因而非技术串。
             .map_err(|e| super::friendly(&e, "视频详情加载失败"))?;
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[detail] view 完成 bvid={} aid={} cid={}",
             bvid.as_str(),
             view.aid,
@@ -1243,15 +1293,15 @@ async fn video_detail_inner(
             .user()
             // `view.owner.mid` 已经是 bpi-rs 的 `Mid` 新类型（bili-rs 别处用
             // `.get()` 取裸 u64），这里直接传，不要再包一层。
-            .card(bpi_rs::user::params::UserCardParams::new(view.owner.mid))
+            .card(UserCardParams::new(view.owner.mid))
             .await
         {
-            Ok(c) => Some(crate::model::UpCardModel {
+            Ok(c) => Some(UpCardModel {
                 follower: c.follower,
                 archive_count: c.archive_count,
             }),
             Err(e) => {
-                crate::core::diag::diag(format!("[detail] UP 名片加载失败（忽略）: {e}"));
+                diag(format!("[detail] UP 名片加载失败（忽略）: {e}"));
                 None
             }
         };
@@ -1264,19 +1314,19 @@ async fn video_detail_inner(
         let tags = match service
             .client()
             .video()
-            .tags(bpi_rs::video::params::VideoTagsParams::from_bvid(bvid.clone()))
+            .tags(VideoTagsParams::from_bvid(bvid.clone()))
             .await
         {
             Ok(list) => list
                 .into_iter()
-                .map(|t| crate::model::VideoTagModel {
+                .map(|t| VideoTagModel {
                     name: t.tag_name,
                     kind: t.tag_type,
                 })
                 .filter(|t| !t.name.trim().is_empty())
                 .collect(),
             Err(e) => {
-                crate::core::diag::diag(format!("[detail] 标签加载失败（忽略）: {e}"));
+                diag(format!("[detail] 标签加载失败（忽略）: {e}"));
                 Vec::new()
             }
         };
@@ -1300,7 +1350,7 @@ async fn video_detail_inner(
         let bvid_ps = bvid.clone();
         let bvid_ol = bvid.clone();
         let cid_ol = cid;
-        crate::core::diag::diag("[detail] 四路并发开始（desc/related/play_url/online）");
+        diag("[detail] 四路并发开始（desc/related/play_url/online）");
         let (desc, related, (play_stream, qualities), online) = tokio::join!(
             // 视频简介（锦上添花，失败空串）
             async {
@@ -1345,7 +1395,7 @@ async fn video_detail_inner(
                         service,
                         &bvid_ps,
                         first.cid,
-                        crate::prefs::playback::resolve_request_qn(prefer_qn).max(16),
+                        resolve_request_qn(prefer_qn).max(16),
                         None,
                     )
                     .await
@@ -1365,7 +1415,7 @@ async fn video_detail_inner(
                     .unwrap_or(0)
             },
         );
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[detail] 四路并发完成 bvid={} play_error={:?} dash_v={} dash_a={}",
             bvid.as_str(),
             play_stream.error,
@@ -1390,7 +1440,7 @@ async fn video_detail_inner(
         // 游客是这个客户端最常见的状态（不登录也能看视频），所以这条"必败
         // 请求"的命中率很高，值得在发请求之前就判掉。
         let server_progress_secs = async {
-            if !crate::api::auth::is_logged_in() {
+            if !is_logged_in() {
                 return None;
             }
             let params = HistoryListParams::new().with_page_size(20).ok()?;
@@ -1433,7 +1483,7 @@ async fn video_detail_inner(
             tags,
             pages,
             related,
-            collection: view.ugc_season.map(|s| crate::model::VideoCollectionModel {
+            collection: view.ugc_season.map(|s| VideoCollectionModel {
                 id: s.id,
                 title: s.title,
                 cover: s.cover,
@@ -1441,7 +1491,7 @@ async fn video_detail_inner(
                     .sections
                     .iter()
                     .flat_map(|sec| sec.episodes.iter())
-                    .map(|e| crate::model::CollectionVideoModel {
+                    .map(|e| CollectionVideoModel {
                         bvid: e.bvid.as_str().to_string(),
                         title: e.arc.as_ref().map(|a| a.title.clone()).unwrap_or_else(|| e.title.clone()),
                         cover: e.arc.as_ref().map(|a| a.pic.clone()).unwrap_or_default(),
@@ -1470,7 +1520,7 @@ trait SubtitleTrackLike {
     fn is_ai(&self) -> bool;
 }
 
-impl SubtitleTrackLike for bpi_rs::video::player::SubtitleItem {
+impl SubtitleTrackLike for SubtitleItem {
     fn id(&self) -> u64 {
         self.id
     }
@@ -1488,7 +1538,7 @@ impl SubtitleTrackLike for bpi_rs::video::player::SubtitleItem {
     }
 }
 
-impl SubtitleTrackLike for bpi_rs::danmaku::DanmakuViewSubtitleItem {
+impl SubtitleTrackLike for DanmakuViewSubtitleItem {
     fn id(&self) -> u64 {
         self.id
     }
@@ -1526,13 +1576,13 @@ pub fn subtitle_tracks(bvid: &str, cid: u64) -> Result<Vec<SubtitleTrackModel>, 
         {
             Ok(info) => info.subtitle.map(|sub| sub.subtitles).unwrap_or_default(),
             Err(e) => {
-                crate::core::diag::diag(format!("[subtitle] playinfo 失败，转 dmView 回退：{e}"));
+                diag(format!("[subtitle] playinfo 失败，转 dmView 回退：{e}"));
                 Vec::new()
             }
         };
         if !playinfo_tracks.is_empty() {
             let (manual, ai) = split_manual_ai(&playinfo_tracks);
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[subtitle] playinfo 拉取成功：{} 条轨道（人工 {manual} / AI {ai}）",
                 playinfo_tracks.len()
             ));
@@ -1548,7 +1598,7 @@ pub fn subtitle_tracks(bvid: &str, cid: u64) -> Result<Vec<SubtitleTrackModel>, 
         {
             Ok(view) => view,
             Err(e) => {
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[subtitle] dmView 拉取失败 bvid={} cid={}：{e}",
                     bvid.as_str(),
                     cid.get()
@@ -1560,13 +1610,13 @@ pub fn subtitle_tracks(bvid: &str, cid: u64) -> Result<Vec<SubtitleTrackModel>, 
         let tracks = view.subtitle.map(|sub| sub.subtitles).unwrap_or_default();
         let (manual, ai) = split_manual_ai(&tracks);
         if tracks.is_empty() {
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[subtitle] dmView 无字幕轨道 bvid={} cid={}（该稿件确实没有字幕）",
                 bvid.as_str(),
                 cid.get()
             ));
         } else {
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[subtitle] dmView 拉取成功：{} 条轨道（人工 {manual} / AI {ai}）",
                 tracks.len()
             ));
@@ -1758,10 +1808,10 @@ impl DanmakuMergeStats {
 /// `playback/mod.rs` 的 `LIVE_PLAYERS`），这里与它保持同一套——**不可信就
 /// 整段不显示**，不要另立一套判据。
 fn placement_brief() -> Option<String> {
-    if !crate::playback::diag_trusted() {
+    if !diag_trusted() {
         return None;
     }
-    let report = erika::danmaku::dfm_core::retainer::placement_report();
+    let report = placement_report();
     let round = report.last_round?;
     if report.rounds <= PLACEMENT_ROUND_BASELINE.load(Ordering::Relaxed) {
         return None;
@@ -1852,7 +1902,7 @@ pub fn danmaku_raw(cid: u64) -> Result<Vec<Danmaku>, String> {
 /// 等级"），但它**不是发送者属性**：真实样本里同一个 `user_hash` 的多条弹幕
 /// 该值并不相同（`bpi-rs/tests/contracts/danmaku/xml-read/list-so` 的 307 条
 /// 样本中 `700665d9` 的 13 条各不相同），所以不拿它冒充 `user_level`。
-fn raw_from_xml(d: bpi_rs::danmaku::danmaku_xml::Danmaku) -> Option<Danmaku> {
+fn raw_from_xml(d: danmaku_xml::Danmaku) -> Option<Danmaku> {
     let meta = d.meta?;
     Some(Danmaku {
         id: meta.dmid,
@@ -1891,7 +1941,7 @@ pub fn danmaku_build(
             // 让所有 XML 事件复用同一个 `Vec<u8>`，`ass_writer.rs:171` 用
             // `Cow` + `memchr` 只在真要转义时才分配。
             let ordered = merge_input_order(raw);
-            let merged = crate::core::danmaku_merge::merge(ordered.as_ref(), params);
+            let merged = danmaku_merge::merge(ordered.as_ref(), params);
             let after = merged.len();
             let stats = DanmakuMergeStats {
                 before: raw.len(),
@@ -1912,7 +1962,7 @@ pub fn danmaku_build(
                     .fold(1.0f64, f64::max),
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                 enabled: true,
-                params: crate::prefs::danmaku::describe_params(params),
+                params: describe_params(params),
             };
             let items: Vec<DanmakuItem> = merged
                 .iter()
@@ -1942,7 +1992,7 @@ pub fn danmaku_build(
     // 记下"本次加载开始时"的排布轮数：Erika 的排布读数要在这一轮跑完之后
     // 才算数（见 `placement_brief`），否则浮窗会把上一次视频的数字当成本次的。
     PLACEMENT_ROUND_BASELINE.store(
-        erika::danmaku::dfm_core::retainer::placement_report().rounds,
+        placement_report().rounds,
         Ordering::Relaxed,
     );
     Ok((timeline, stats))
@@ -2014,7 +2064,7 @@ fn raw_to_item(d: &Danmaku) -> DanmakuItem {
 /// 发送者元数据（`user_id` / `user_name` / `user_level`）不是换算而是**搬运**：
 /// [`Merged::item`] 的三个字段原样落到内核条目上，来源与可得性见 [`raw_from_xml`]。
 fn merged_to_item(m: &Merged, params: &MergeParams) -> DanmakuItem {
-    let text = crate::core::danmaku_merge::apply_count_mark(&m.item.content, m.count, params);
+    let text = apply_count_mark(&m.item.content, m.count, params);
     // 源字号异常（0 / 负数，XML 里不该出现，但也不能拿它去乘出一个鬼字号）时
     // 按 B 站标准 25 兜底：`DanmakuItem::normalized` 会把非有限值换成默认、把
     // 下限抬到 1.0，直接给 0 只会得到 1px 的弹幕。
@@ -2114,7 +2164,7 @@ async fn pgc_fallback_stream(
     let data = match service.client().bangumi().video_stream(params).await {
         Ok(d) => d.base,
         Err(e) => {
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[play_url] PGC 兜底未成功 cid={}: {e}",
                 cid.get()
             ));
@@ -2169,7 +2219,7 @@ async fn pgc_fallback_stream(
     if stream.dash_video.is_none() {
         return None;
     }
-    crate::core::diag::diag(format!(
+    diag(format!(
         "[play_url] PGC 兜底成功 cid={} 请求qn={qn} 生效qn={} 音频={}",
         cid.get(),
         stream.actual_qn,
@@ -2283,7 +2333,7 @@ async fn fetch_play_stream(
                             >= 3
                     });
                 if mirror_dead && let Some(h) = active_host.as_deref() {
-                    crate::core::diag::diag(format!(
+                    diag(format!(
                         "[play_url] 镜像 {h} 本会话已失败多次 → 本视频改用官方选路"
                     ));
                 }
@@ -2323,7 +2373,7 @@ async fn fetch_play_stream(
                         // 随后被 `filter(|a| a != primary)` 丢掉 → 自愈链塌缩成
                         // 只剩一跳，主源一挂就"无源可换"（表现为暂停/停止播放）。
                         // 截断到 4 条：排序只取前 2，再多候选纯属浪费。
-                        let mut seen = std::collections::HashSet::new();
+                        let mut seen = HashSet::new();
                         cands.retain(|u| seen.insert(u.clone()));
                         cands.truncate(4);
                         // 该流至少有一个可播地址才参与择优；全 TF 流由下方兜底处理
@@ -2366,11 +2416,11 @@ async fn fetch_play_stream(
                     });
                     let (primary_class, _, primary_idx, primary_raw) = &ranked[0];
                     if *primary_class == SourceClass::Pcdn {
-                        crate::core::diag::diag(
+                        diag(
                             "[play_url] 全部候选均为 PCDN/MCDN → 主源强制替换镜像 host",
                         );
                     } else if *primary_idx != 0 {
-                        crate::core::diag::diag(
+                        diag(
                             "[play_url] base_url 为 PCDN/MCDN 节点 → 主源改用官方 backup 直链",
                         );
                     }
@@ -2384,7 +2434,7 @@ async fn fetch_play_stream(
                     // `%TEMP%\bili-rs-diag.log` 同机任意进程都能读——等于把一段
                     // 短期凭据平铺在磁盘上。host + 路径足以回答"走的是镜像还是
                     // 官方、是不是 mcdn/PCDN 路径"，签名字段对排查没有增量。
-                    crate::core::diag::diag(format!(
+                    diag(format!(
                         "[play_url] 主源: {}",
                         redact_url_for_log(&primary)
                     ));
@@ -2397,7 +2447,7 @@ async fn fetch_play_stream(
                         .map(|(_, _, _, u)| strip_bw(u))
                         .filter(|a| a.as_str() != primary.as_str());
                     if let Some(alt) = stream.alt_video_url.clone() {
-                        crate::core::diag::diag(format!(
+                        diag(format!(
                             "[play_url] 备用: {}",
                             redact_url_for_log(&alt)
                         ));
@@ -2456,7 +2506,7 @@ async fn fetch_play_stream(
                     (false, true) => "音频流缺失",
                     (false, false) => unreachable!("guard 已排除双流齐全"),
                 };
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[play_url] DASH 不完整 bvid={} cid={} qn={qn}: {missing}",
                     bvid.as_str(),
                     cid.get()
@@ -2464,7 +2514,7 @@ async fn fetch_play_stream(
                 stream.error = Some(missing.to_string());
             }
             } else {
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[play_url] DASH 无流数据 bvid={} cid={} qn={qn}",
                     bvid.as_str(),
                     cid.get()
@@ -2474,7 +2524,7 @@ async fn fetch_play_stream(
         }
         Err(e) => {
             let msg = friendly_play_error(&e, "DASH 拉流失败");
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[play_url] DASH 拉流失败 bvid={} cid={} qn={qn}: {e}",
                 bvid.as_str(),
                 cid.get()
@@ -2530,7 +2580,7 @@ pub fn probe_url(url: &str) -> Result<(), String> {
     let service = Service::get();
     service.block_on(async {
         let client = URL_PROBE_CLIENT.get_or_init(|| {
-            reqwest::Client::builder()
+            Client::builder()
                 .connect_timeout(Duration::from_secs(3))
                 .timeout(Duration::from_secs(3))
                 .build()
@@ -2539,7 +2589,7 @@ pub fn probe_url(url: &str) -> Result<(), String> {
         let mut req = client.head(url);
         // 身份头必须与真正拉流时一致（见 `api::http` 模块注释）：探测结论要
         // 代表播放表现，否则会挑到"探测快、拉流被限速"的地址。
-        for (k, v) in crate::api::http::BILI_HEADERS {
+        for (k, v) in BILI_HEADERS {
             req = req.header(*k, *v);
         }
         let resp = req
@@ -2576,7 +2626,7 @@ fn is_tf_direct(url: &str) -> bool {
 
 /// 把 TF 直链包装为官方代理转发地址（PiliPlus `_proxyTf` 同款）
 fn wrap_tf_proxy(url: &str) -> String {
-    let encoded = url::form_urlencoded::Serializer::new(String::new())
+    let encoded = Serializer::new(String::new())
         .append_pair("url", url)
         .finish();
     format!("https://{MCDN_TF_PROXY}/?{encoded}")
@@ -2600,7 +2650,7 @@ enum SourceClass {
 /// `mcdn\.bilivideo|edge\.mountaintoys\.cn` + bilibili-accelerator 的
 /// P2P 后缀/302/裸IP 黑名单 + PiliPlus mirror 正则，并按实测扩充）。
 fn classify_source(url: &str) -> SourceClass {
-    let parsed = url::Url::parse(url).ok();
+    let parsed = Url::parse(url).ok();
     let host = parsed
         .as_ref()
         .and_then(|u| u.host_str())
@@ -2687,11 +2737,11 @@ fn is_pcdn_host(parsed: Option<&url::Url>, host: &str) -> bool {
 /// 官方/兜底镜像，不再每个视频都先撞一次死源）；② 镜像熔断——用户所选
 /// 镜像本会话失败 ≥2 次 → 该视频改用官方选路（见 fetch_play_stream）。
 /// 进程级（不持久化）——下次启动给镜像"改过自新"的机会。
-fn host_errors_cell() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+fn host_errors_cell() -> &'static Mutex<HashMap<String, u32>> {
     use std::sync::OnceLock;
-    static CELL: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+    static CELL: OnceLock<Mutex<HashMap<String, u32>>> =
         OnceLock::new();
-    CELL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    CELL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// 失败计分表的 key 上限。
@@ -2716,7 +2766,7 @@ const HOST_ERRORS_CAP: usize = 256;
 
 /// 记一次 host 失败（url 取 host 计数；进程内累加，封顶防溢出）
 pub fn note_host_error(url: &str) {
-    let host = url::Url::parse(url)
+    let host = Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_default();
@@ -2726,7 +2776,7 @@ pub fn note_host_error(url: &str) {
     let mut map = host_errors_cell().lock().unwrap();
     if map.len() >= HOST_ERRORS_CAP && !map.contains_key(&host) {
         // 见 HOST_ERRORS_CAP：满表整体清空，保住"当下有问题的 host"的排序质量
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[play_url] host 失败计分表达到上限 {HOST_ERRORS_CAP}，清空重新累计"
         ));
         map.clear();
@@ -2737,7 +2787,7 @@ pub fn note_host_error(url: &str) {
 
 /// 候选 URL 的 host 失败分（无记录 = 0）
 pub fn host_error_score(url: &str) -> u32 {
-    let host = url::Url::parse(url)
+    let host = Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_default();
@@ -2755,7 +2805,7 @@ pub fn host_error_score(url: &str) -> u32 {
 /// 解析失败（罕见）时连 host 都给不出来，返回固定的占位串而不是原样输出——
 /// 宁可少一条排查线索，也不把带签名的串写进磁盘。
 fn redact_url_for_log(url: &str) -> String {
-    let Ok(parsed) = url::Url::parse(url) else {
+    let Ok(parsed) = Url::parse(url) else {
         return "<无法解析的 URL，已省略>".to_string();
     };
     let host = parsed.host_str().unwrap_or("?");
@@ -2788,7 +2838,7 @@ pub(crate) fn replace_mirror_host(url: &str, mirror_host: &str) -> String {
     if !url.contains("/upgcxcode/") {
         return strip_bw(url);
     }
-    match url::Url::parse(url) {
+    match Url::parse(url) {
         Ok(mut u) => {
             if u.set_host(Some(mirror_host)).is_ok() {
                 // mirror 域名标准 443；原 mcdn URL 的 :4483 端口必须清掉
@@ -2849,7 +2899,7 @@ fn finish_video_url_with(url: &str, mirror_host: Option<&str>, force_official: b
 /// `cdn_name` 可以是内置枚举名、[`cdn::CUSTOM_NAME`] 或 `node:<host>`
 /// ——后者是 PiliNara 的区域节点表选路（`cdn::resolve_host` 统一解析）。
 pub(crate) fn cdn_candidate_url(base: &str, cdn_name: &str) -> String {
-    match crate::api::cdn::resolve_host(cdn_name) {
+    match resolve_host(cdn_name) {
         Some(host) => replace_mirror_host(base, &host),
         None => base.to_string(),
     }
@@ -2882,7 +2932,7 @@ fn strip_bw(url: &str) -> String {
     if !url.contains("bw=") {
         return url.to_string();
     }
-    match url::Url::parse(url) {
+    match Url::parse(url) {
         Ok(mut u) => {
             let filtered: Vec<(String, String)> = u
                 .query_pairs()
@@ -2921,7 +2971,7 @@ fn pick_audio_url(candidates: &[String]) -> Option<String> {
     let mut last: Option<String> = None;
     for url in candidates {
         last = Some(url.clone());
-        let parsed = url::Url::parse(url).ok();
+        let parsed = Url::parse(url).ok();
         let host = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("");
         let is_mcdn_os = parsed.as_ref().is_some_and(|u| {
             u.query_pairs().any(|(k, v)| k == "os" && v == "mcdn")
@@ -2961,7 +3011,7 @@ fn pick_audio_url(candidates: &[String]) -> Option<String> {
 ///
 /// 对应 PiliPlus `VideoHttp.videoRelation`：一次请求返回 like/coin/favorite，
 /// 播放页进入/换视频时查询，用于点赞/收藏按钮的状态显示（灰→亮）与取消点赞。
-pub fn video_relation(bvid: &str) -> Result<bpi_rs::video::VideoRelationStatus, String> {
+pub fn video_relation(bvid: &str) -> Result<VideoRelationStatus, String> {
     let service = Service::get();
     service.block_on(async {
         let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
@@ -3017,7 +3067,7 @@ pub fn send_danmaku(bvid: &str, cid: u64, msg: &str, progress_ms: u32) -> Result
     service.block_on(async {
         let cid = Cid::new(cid).map_err(|e| e.to_string())?;
         let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
-        let params = bpi_rs::danmaku::DanmakuSendParams::new(cid, msg)
+        let params = DanmakuSendParams::new(cid, msg)
             .map_err(|e| e.to_string())?
             .bvid(bvid)
             .progress(progress_ms);
@@ -3054,12 +3104,12 @@ pub fn report_watch_progress(aid: u64, cid: u64, progress_secs: u64) {
     if aid == 0 || cid == 0 {
         return;
     }
-    if !crate::api::auth::is_logged_in() {
+    if !is_logged_in() {
         return;
     }
-    crate::api::spawn_background(async move {
+    spawn_background(async move {
         let service = Service::get();
-        let Ok(params) = bpi_rs::video::VideoWatchProgressParams::new(aid, cid) else {
+        let Ok(params) = VideoWatchProgressParams::new(aid, cid) else {
             return;
         };
         let params = params.progress(progress_secs);
@@ -3121,14 +3171,14 @@ pub fn follow_up(fid: u64, follow: bool) -> Result<(), String> {
     let service = Service::get();
     service.block_on(async {
         let action = if follow {
-            bpi_rs::user::RelationAction::Follow
+            RelationAction::Follow
         } else {
-            bpi_rs::user::RelationAction::Unfollow
+            RelationAction::Unfollow
         };
-        let params = bpi_rs::user::UserModifyRelationParams::new(fid, action)
+        let params = UserModifyRelationParams::new(fid, action)
             .map_err(|e| e.to_string())?
             // 来源：视频页（B站会按来源统计，页面右上角关注按钮即此来源）
-            .source(bpi_rs::user::RelationSource::Video);
+            .source(RelationSource::Video);
         service
             .client()
             .user()
@@ -3145,7 +3195,7 @@ pub fn up_followed(fid: u64) -> Result<bool, String> {
     let service = Service::get();
     service.block_on(async {
         let mid = Mid::new(fid).map_err(|e| e.to_string())?;
-        let params = bpi_rs::user::UserRelationQueryParams::new(mid);
+        let params = UserRelationQueryParams::new(mid);
         let detail = service
             .client()
             .user()
@@ -3172,7 +3222,7 @@ static SPEED_TEST_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 pub(crate) fn speed_test_client() -> &'static reqwest::Client {
     SPEED_TEST_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(12))
             // 池化：测速虽然串行，但同一 host 的后续请求（重测、同 CDN
@@ -3194,7 +3244,7 @@ pub(crate) fn prepare_sample_url(sample_url: &str, host: &str) -> Option<String>
     if host.is_empty() || !sample_url.contains("/upgcxcode/") {
         return None;
     }
-    let mut u = url::Url::parse(sample_url).ok()?;
+    let mut u = Url::parse(sample_url).ok()?;
     u.set_host(Some(host)).ok()?;
     // 节点都是标准 443（原 mcdn 直链可能带 :4483）
     let _ = u.set_port(None);
@@ -3249,10 +3299,10 @@ pub fn cdn_speed_test(cdn: &Cdn) -> Result<CdnSpeedTest, String> {
         //
         //    host 走 `resolve_host`：内置枚举 / 自定义节点 / 区域节点三种选路
         //    都能测（早期读 `cdn.host` 会把后两种测成"官方直链速度"）
-        let target_host = crate::api::cdn::resolve_host(cdn.name);
+        let target_host = resolve_host(cdn.name);
         let apply_cdn = |base: &str| -> String {
             let mut test_url = base.to_string();
-            if let Ok(mut u) = url::Url::parse(&test_url) {
+            if let Ok(mut u) = Url::parse(&test_url) {
                 if let Some(host) = target_host.as_deref() {
                     let _ = u.set_host(Some(host));
                 }
@@ -3292,7 +3342,7 @@ pub fn cdn_speed_test(cdn: &Cdn) -> Result<CdnSpeedTest, String> {
 /// 见 [`crate::api::http`]。
 async fn measure_speed(test_url: &str) -> Result<f64, String> {
     let mut req = speed_test_client().get(test_url);
-    for (k, v) in crate::api::http::BILI_HEADERS {
+    for (k, v) in BILI_HEADERS {
         req = req.header(*k, *v);
     }
     let mut resp = req.send().await.map_err(|e| e.to_string())?;
@@ -3318,7 +3368,7 @@ async fn measure_speed(test_url: &str) -> Result<f64, String> {
 
 /// 进度条预览雪碧图元数据（未登录可用；失败一律 Err，调用方降级）。
 /// 用法见 window\player.rs 的 sprite 接线；响应字段以 bpi_rs::video::VideoShot 为准。
-pub fn videoshot(bvid: &str, cid: u64) -> Result<bpi_rs::video::VideoShot, String> {
+pub fn videoshot(bvid: &str, cid: u64) -> Result<VideoShot, String> {
     let service = Service::get();
     service.block_on(async {
         let bvid: Bvid = bvid.parse().map_err(|e: bpi_rs::BpiError| e.to_string())?;
@@ -3333,7 +3383,7 @@ pub fn videoshot(bvid: &str, cid: u64) -> Result<bpi_rs::video::VideoShot, Strin
         if shot.image.is_empty() || shot.img_x_len == 0 || shot.img_y_len == 0 {
             return Err("该视频无进度条预览雪碧图".to_string());
         }
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[viewpoint] videoshot 响应：{} 张雪碧图 {}×{} 格，每格 {}×{}，采样 {} 点",
             shot.image.len(),
             shot.img_x_len,
@@ -3385,11 +3435,12 @@ pub fn absolutize_image_url(url: &str) -> String {
 #[cfg(test)]
 mod videoshot_tests {
     use super::*;
+    use crate::api;
 
     /// 临时实测探针（跑完删除）
     #[test]
     fn probe_videoshot_index_live() {
-        crate::api::Service::init();
+        api::Service::init();
         for (bvid, cid) in [("BV1NGZtBwELa", 36085892352u64), ("BV1RxDVYcEKZ", 26644776245u64)] {
             match videoshot(bvid, cid) {
                 Ok(shot) => println!(

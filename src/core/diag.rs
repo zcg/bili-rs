@@ -55,6 +55,27 @@
 //! 稳态 ~1 行/秒（1s 汇总）+ 罕见事件行；长时间观看不膨胀（无逐帧行）。
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use better_mimalloc_rs::ProcessInfo;
+use better_mimalloc_rs::StatsJson;
+use jiff::Zoned;
+use std::collections::HashMap;
+use std::env::temp_dir;
+use std::env::var;
+use std::ffi::c_void;
+use std::fmt;
+use std::fs::OpenOptions;
+use std::fs::write;
+use std::mem::forget;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::sync_channel;
+use std::thread::Builder;
+use std::thread::sleep;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 /// 日志来源：区分客户端逻辑与播放器内核。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,14 +98,14 @@ impl Source {
 /// 事件级打点：立即经 diag 落盘。用于低频关键步骤（open/play/seek/
 /// 内核状态转换/1s 汇总），**不用于热路径**（热路径走 [`record_tick_us`]
 /// 原子聚合，每秒汇总一次，避免 60fps 文件 IO）。
-pub fn event(source: Source, step: &str, msg: impl std::fmt::Display) {
+pub fn event(source: Source, step: &str, msg: impl fmt::Display) {
     diag(format!("[perf][{}][{step}] {msg}", source.as_str()));
 }
 
 /// 本地墙钟时间（HH:MM:SS.mmm）。「播放开始时间」锚点用——diag 行首的
 /// 时间戳是进程启动起的毫秒数，无法直接对应钟表时间。
 pub fn wall_now() -> String {
-    let z = jiff::Zoned::now();
+    let z = Zoned::now();
     format!(
         "{:02}:{:02}:{:02}.{:03}",
         z.hour(),
@@ -129,7 +150,7 @@ pub fn take_ticks() -> (u64, f64, f64) {
 /// 内存观测打点：mimalloc 进程级快照写入 diag 日志。
 /// rss = 工作集（真实物理占用），commit = 已提交（含换出/未触碰页）。
 pub fn mem_snapshot(tag: &str) {
-    let i = better_mimalloc_rs::ProcessInfo::get();
+    let i = ProcessInfo::get();
     diag(format!(
         "[mem:{tag}] rss={:.1}MB peak_rss={:.1}MB commit={:.1}MB peak_commit={:.1}MB",
         i.current_rss as f64 / 1048576.0,
@@ -143,17 +164,17 @@ pub fn mem_snapshot(tag: &str) {
 /// 每 N 秒写一条快照到 diag 日志——用应用一段时间后回看曲线即可验证
 /// 「峰值回落、常驻低位」。不开销任何资源（未设变量时不启动线程）。
 pub fn start_mem_sampler() {
-    let Some(secs) = std::env::var("BILI_RS_MI_STATS_SECS")
+    let Some(secs) = var("BILI_RS_MI_STATS_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&s| s > 0)
     else {
         return;
     };
-    std::thread::Builder::new()
+    Builder::new()
         .name("mem-sampler".into())
         .spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(secs));
+            sleep(Duration::from_secs(secs));
             mem_snapshot("tick");
             dump_mi_stats();
         })
@@ -170,11 +191,11 @@ pub fn start_mem_sampler() {
 /// 用独立文件而不是 diag 日志：JSON 每个 size class 一条，体积远超一行汇总，
 /// 混进日志会把真正的高频打点淹没。只在采样线程里调用（默认关闭）。
 fn dump_mi_stats() {
-    let Ok(stats) = better_mimalloc_rs::StatsJson::capture() else {
+    let Ok(stats) = StatsJson::capture() else {
         return;
     };
-    let path = std::env::temp_dir().join("bili-rs-mi-stats.json");
-    let _ = std::fs::write(path, stats.as_bytes());
+    let path = temp_dir().join("bili-rs-mi-stats.json");
+    let _ = write(path, stats.as_bytes());
 }
 
 /// 将 stderr 重定向到临时文件（GUI 程序 stderr 不可见，
@@ -182,11 +203,11 @@ fn dump_mi_stats() {
 pub fn redirect_stderr_to_file() {
     use std::os::windows::io::AsRawHandle;
     unsafe extern "system" {
-        fn SetStdHandle(n_std_handle: u32, h_handle: *mut std::ffi::c_void) -> i32;
+        fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
     }
     const STD_ERROR_HANDLE: u32 = u32::MAX - 11; // -12 = 0xFFFFFFF4
-    let path = std::env::temp_dir().join("bili-rs-stderr.log");
-    if let Ok(file) = std::fs::OpenOptions::new()
+    let path = temp_dir().join("bili-rs-stderr.log");
+    if let Ok(file) = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
@@ -195,7 +216,7 @@ pub fn redirect_stderr_to_file() {
             let _ = SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle() as *mut _);
         }
         // 句柄必须保持打开（drop 会导致后续 stderr 写入崩溃）
-        std::mem::forget(file);
+        forget(file);
     }
 }
 
@@ -217,23 +238,23 @@ pub fn redirect_stderr_to_file() {
 /// **关键：发送端必须用 `try_send` 而不是 `send`**。有界 channel 满时 `send`
 /// 会**阻塞调用线程**，而调用方是 UI 线程与若干后台线程——为了几条诊断日志把
 /// 界面卡住，比丢日志严重得多。满了就丢这条（见各调用点的注释）。
-fn async_logger(path: std::path::PathBuf) -> std::sync::mpsc::SyncSender<String> {
-    static LOGGERS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::mpsc::SyncSender<String>>>,
-    > = std::sync::OnceLock::new();
-    let map = LOGGERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+fn async_logger(path: PathBuf) -> SyncSender<String> {
+    static LOGGERS: OnceLock<
+        Mutex<HashMap<PathBuf, SyncSender<String>>>,
+    > = OnceLock::new();
+    let map = LOGGERS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap();
     guard
         .entry(path.clone())
         .or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(DIAG_QUEUE_CAP);
-            std::thread::Builder::new()
+            let (tx, rx) = sync_channel::<String>(DIAG_QUEUE_CAP);
+            Builder::new()
                 .name("diag-writer".into())
                 .spawn(move || {
                     use std::io::Write;
                     // 句柄只开一次（append 模式），channel 关闭或线程退出即止。
                     // 打开失败则静默丢弃（诊断日志不阻断功能）。
-                    let mut file = std::fs::OpenOptions::new()
+                    let mut file = OpenOptions::new()
                         .create(true)
                         .append(true)
                         .open(&path)
@@ -262,7 +283,7 @@ fn async_logger(path: std::path::PathBuf) -> std::sync::mpsc::SyncSender<String>
 const DIAG_QUEUE_CAP: usize = 8192;
 
 /// 指定路径的异步诊断日志（供播放窗全屏/控制条诊断 bili-rs-fullscreen.log 等复用）。
-pub fn diag_file(path: std::path::PathBuf, msg: &str) {
+pub fn diag_file(path: PathBuf, msg: &str) {
     let tx = async_logger(path);
     // 队列满 = 写线程已经跟不上了（磁盘卡顿/线程被抢占）。丢这一条而不是
     // 阻塞调用方：调用方可能是 UI 线程。诊断日志丢几行不影响任何功能。
@@ -281,19 +302,19 @@ pub fn diag_file(path: std::path::PathBuf, msg: &str) {
 /// 启动时对 `bili-rs-diag.log` 的清空——Windows 不允许删除已被打开的文件，
 /// 顺序颠倒会让清空静默失败（日志跨会话累积）。若将来要在启动更早处调 `diag`，
 /// 需把清空改成写线程内的截断。
-static DIAG_SINK: std::sync::OnceLock<std::sync::mpsc::SyncSender<String>> =
-    std::sync::OnceLock::new();
+static DIAG_SINK: OnceLock<SyncSender<String>> =
+    OnceLock::new();
 
 /// 诊断日志：追加写 `%TEMP%\bili-rs-diag.log`（毫秒时间戳）。
 /// 不依赖 stderr 重定向——GUI 程序 eprintln 可能因句柄问题丢弃，卡死/闪退
 /// 排查时必须保证日志一定落盘。写入走后台线程（见 [`async_logger`]），
 /// Sender 经 [`DIAG_SINK`] 复用，UI 线程调用方零文件 IO、零路径解析。
 pub fn diag(msg: impl AsRef<str>) {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let tx = DIAG_SINK.get_or_init(|| async_logger(std::env::temp_dir().join("bili-rs-diag.log")));
+    let tx = DIAG_SINK.get_or_init(|| async_logger(temp_dir().join("bili-rs-diag.log")));
     // `try_send` 而非 `send`：队列满时 `send` 会阻塞，而本函数在 UI 线程与
     // 多个后台线程上都被调用。理由见 `async_logger` 的说明。
     let _ = tx.try_send(format!("[{ms}] {}", msg.as_ref()));
@@ -312,6 +333,11 @@ pub mod crash_dump {
     use std::path::PathBuf;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::env::temp_dir;
+    use std::fs::File;
+    use std::fs::OpenOptions;
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
 
     #[repr(C)]
     struct ExceptionRecord {
@@ -404,7 +430,7 @@ code=0xC0000005 fault_address=0x";
                 n += hex_into(&mut buf[n..], rec.exception_address as u64);
                 buf[n] = b'\n';
                 n += 1;
-                if let Ok(mut f) = std::fs::File::create(path) {
+                if let Ok(mut f) = File::create(path) {
                     let _ = f.write_all(&buf[..n]);
                 }
             }
@@ -414,7 +440,7 @@ code=0xC0000005 fault_address=0x";
             let mut out = String::from("stack (deepest = fault site):\n");
             // backtrace::trace 自行处理符号解析所需的链接，避免直接调 Win32 API 的
             // 链接问题；VEH 运行在故障线程上下文，回溯栈包含了故障点。
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
                 backtrace::trace(|frame| {
                     let addr = frame.ip();
                     let mut sym_line = String::new();
@@ -437,7 +463,7 @@ code=0xC0000005 fault_address=0x";
             }));
             {
                 use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
+                if let Ok(mut f) = OpenOptions::new().append(true).open(path) {
                     let _ = f.write_all(out.as_bytes());
                 }
             }
@@ -448,7 +474,7 @@ code=0xC0000005 fault_address=0x";
 
     pub fn install() {
         // 路径在安装时（正常线程、可安全分配）定好，handler 只读它。
-        let _ = CRASH_PATH.set(std::env::temp_dir().join("bili-rs-crash.txt"));
+        let _ = CRASH_PATH.set(temp_dir().join("bili-rs-crash.txt"));
         unsafe {
             AddVectoredExceptionHandler(1, handler);
         }

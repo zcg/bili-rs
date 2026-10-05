@@ -22,6 +22,9 @@
 //! 真正需要本地时区的地方（如把创建时间显示给用户）另算，别把这个函数当 UTC ↔
 //! 本地时间的转换器用。
 
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
 /// 当前时间戳（Unix **毫秒**）。
 ///
 /// 墙钟（`SystemTime`），不是单调时钟：这两个用途都问的是"现在几点/过了多久
@@ -30,8 +33,8 @@
 /// 时钟被用户改动时会跳变，只影响冷却计数的精度，不产生正确性风险 —— 唯一
 /// 关心单调性的地方（播放策略）另有 `Instant` 口径，不走这里。
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }

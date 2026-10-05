@@ -32,6 +32,26 @@
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
+use crate::api::Service;
+use crate::api::http::BILI_HEADERS;
+use crate::api::http::BILI_UA;
+use crate::api::video::prepare_sample_url;
+use crate::api::video::speed_test_client;
+use crate::core::diag::diag;
+use crate::core::storage::data_dir;
+use reqwest::Client as ReqwestClient;
+use reqwest::StatusCode;
+use reqwest::blocking;
+use std::collections::BTreeMap;
+use std::fs::create_dir_all;
+use std::fs::read_to_string;
+use std::fs::write;
+use std::path::PathBuf;
+use std::time::Duration;
+use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+use url::Url;
 
 /// 数据源（逐个回退）。顺序 = 可达性优先级：jsdelivr 直连最稳，其余两个
 /// 是镜像与官方 raw——后者在国内网络常被墙，故排最后。
@@ -56,7 +76,7 @@ pub const REGION_ORDER: &[&str] = &[
 pub const ALLOWED_SUFFIXES: &[&str] = &[".bilivideo.com", ".bilivideo.cn", ".akamaized.net"];
 
 /// 地区 → host 列表。`BTreeMap` 让序列化结果稳定（同内容不产生 diff 噪声）。
-pub type Nodes = std::collections::BTreeMap<String, Vec<String>>;
+pub type Nodes = BTreeMap<String, Vec<String>>;
 
 /// 磁盘缓存里的节点表包装（`version` 为将来格式变更留位；当前只认 1）。
 #[derive(Debug, Serialize, Deserialize)]
@@ -69,8 +89,8 @@ struct CacheFile {
 
 const CACHE_VERSION: u32 = 1;
 
-fn cache_path() -> std::path::PathBuf {
-    crate::core::storage::data_dir().join("cdn_nodes.json")
+fn cache_path() -> PathBuf {
+    data_dir().join("cdn_nodes.json")
 }
 
 // 内存缓存：`None` = 尚未从磁盘读（或磁盘无有效数据）。
@@ -91,7 +111,7 @@ fn updated_cell() -> &'static Mutex<u64> {
 /// 一律当作"没有节点表"，不返回部分结果——半张表会让"上海"有节点而"北京"
 /// 凭空消失，用户看到的是随机缺口而非"表没加载"这个明确状态。
 fn load_from_disk() -> Option<(Nodes, u64)> {
-    let raw = std::fs::read_to_string(cache_path()).ok()?;
+    let raw = read_to_string(cache_path()).ok()?;
     let parsed: CacheFile = serde_json::from_str(&raw).ok()?;
     if parsed.version != CACHE_VERSION {
         return None;
@@ -309,27 +329,27 @@ pub fn flat_items() -> Vec<(String, String, String)> {
 /// **必须是同步阻塞调用**（要走网络），因此只能由后台线程调用——UI 线程调用
 /// 会卡住消息循环。错误信息是给用户看的中文。
 pub fn refresh() -> Result<usize, String> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
+    let client = ReqwestClient::builder()
+        .connect_timeout(Duration::from_secs(10))
         // 整请求超时（不只是首字节）：某个源黑洞时不能让刷新挂死
-        .timeout(std::time::Duration::from_secs(25))
+        .timeout(Duration::from_secs(25))
         .build()
         .map_err(|e| format!("创建请求失败：{e}"))?;
 
     let mut last_err = String::new();
     for url in SOURCES {
         let host = url.split('/').nth(2).unwrap_or(url);
-        let text = match crate::api::Service::get().block_on(async {
+        let text = match Service::get().block_on(async {
             // 拉取的是 GitHub 数据，**不能带 B 站 referer/UA**（会触发跨域策略
             // 且无必要），用普通 UA 即可
             client
                 .get(*url)
-                .header("User-Agent", crate::api::http::BILI_UA)
+                .header("User-Agent", BILI_UA)
                 .send()
                 .await
                 .and_then(|r| r.error_for_status())
         }) {
-            Ok(resp) => match crate::api::Service::get()
+            Ok(resp) => match Service::get()
                 .block_on(async { resp.text().await })
             {
                 Ok(body) => body,
@@ -360,8 +380,8 @@ pub fn refresh() -> Result<usize, String> {
         };
 
         let count: usize = parsed.values().map(|v| v.len()).sum();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         // 内存先行（本次刷新立即生效，与磁盘成败解耦——与 `cdn::select_multi`
@@ -369,14 +389,14 @@ pub fn refresh() -> Result<usize, String> {
         *nodes_cell().lock().unwrap_or_else(|p| p.into_inner()) = Some(parsed.clone());
         *updated_cell().lock().unwrap_or_else(|p| p.into_inner()) = now_ms;
         save_to_disk(&parsed, now_ms);
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[cdn-nodes] 节点表已更新：{count} 个节点 / {} 个地区（来源 {host}）",
             parsed.len()
         ));
         return Ok(count);
     }
 
-    crate::core::diag::diag(format!("[cdn-nodes] 刷新失败：{last_err}"));
+    diag(format!("[cdn-nodes] 刷新失败：{last_err}"));
     Err(if last_err.is_empty() {
         "更新失败，请检查网络后重试".to_string()
     } else {
@@ -394,19 +414,19 @@ fn save_to_disk(nodes: &Nodes, updated_ms: u64) {
     let json = match serde_json::to_string(&file) {
         Ok(j) => j,
         Err(err) => {
-            crate::core::diag::diag(format!("[cdn-nodes] 序列化失败，未写盘：{err}"));
+            diag(format!("[cdn-nodes] 序列化失败，未写盘：{err}"));
             return;
         }
     };
     let path = cache_path();
     if let Some(parent) = path.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
+        && let Err(err) = create_dir_all(parent)
     {
-        crate::core::diag::diag(format!("[cdn-nodes] 创建目录 {} 失败：{err}", parent.display()));
+        diag(format!("[cdn-nodes] 创建目录 {} 失败：{err}", parent.display()));
         return;
     }
-    if let Err(err) = std::fs::write(&path, json) {
-        crate::core::diag::diag(format!(
+    if let Err(err) = write(&path, json) {
+        diag(format!(
             "[cdn-nodes] 写入 {} 失败（本次刷新只在内存生效）：{err}",
             path.display()
         ));
@@ -426,19 +446,19 @@ fn save_to_disk(nodes: &Nodes, updated_ms: u64) {
 /// `sample_url` 必须是 `/upgcxcode/` 形态的直链（否则替换 host 无意义，
 /// 见 [`crate::api::video`] 的 `prepare_sample_url` 说明）。
 pub fn speed_test_host(sample_url: &str, host: &str) -> Result<f64, String> {
-    let prepared = crate::api::video::prepare_sample_url(sample_url, host)
+    let prepared = prepare_sample_url(sample_url, host)
         .ok_or_else(|| "样本地址不可用".to_string())?;
-    crate::api::Service::get().block_on(async { measure_first_byte(&prepared).await })
+    Service::get().block_on(async { measure_first_byte(&prepared).await })
 }
 
 /// 首包计时测速核心（`pub(crate)`，供 `video.rs` 复用同一口径）。
 pub(crate) async fn measure_first_byte(url: &str) -> Result<f64, String> {
     const MAX_BYTES: u64 = 2 * 1024 * 1024;
-    const MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
+    const MAX_DURATION: Duration = Duration::from_secs(5);
 
-    let client = crate::api::video::speed_test_client();
+    let client = speed_test_client();
     let mut req = client.get(url);
-    for (k, v) in crate::api::http::BILI_HEADERS {
+    for (k, v) in BILI_HEADERS {
         req = req.header(*k, *v);
     }
     let mut resp = req.send().await.map_err(|e| format!("请求失败：{e}"))?;
@@ -460,7 +480,7 @@ pub(crate) async fn measure_first_byte(url: &str) -> Result<f64, String> {
         Ok(None) => return Ok(0.0), // 空响应体：无从测速，按 0 处理
         Err(e) => return Err(format!("读取失败：{e}")),
     };
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     downloaded += first.len() as u64;
     while downloaded < MAX_BYTES && start.elapsed() < MAX_DURATION {
         match resp.chunk().await {
@@ -560,17 +580,17 @@ pub fn measured_mbps(bytes: u64, secs: f64) -> Option<f64> {
 /// 代价；若复用连接，同一 host 的第二次探测建连段会趋近 0，把一条"换过去要
 /// 付 300ms 握手"的线路显示成"延迟 5ms"。探测频率很低（分钟级），冷连接的
 /// 额外开销只在探测自己身上。
-fn probe_client() -> Option<&'static reqwest::blocking::Client> {
-    static CLIENT: std::sync::OnceLock<Option<reqwest::blocking::Client>> =
-        std::sync::OnceLock::new();
+fn probe_client() -> Option<&'static blocking::Client> {
+    static CLIENT: OnceLock<Option<blocking::Client>> =
+        OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::blocking::Client::builder()
+            blocking::Client::builder()
                 .pool_max_idle_per_host(0)
-                .connect_timeout(std::time::Duration::from_secs(4))
+                .connect_timeout(Duration::from_secs(4))
                 // 默认超时给足（普通复测用）；种子探测按请求覆盖成更小的值。
                 // 必须 ≥ `net_adaptive::PROBE_TIMEOUT_MS`，否则普通探测会被这里截断。
-                .timeout(std::time::Duration::from_secs(8))
+                .timeout(Duration::from_secs(8))
                 .build()
                 .ok()
         })
@@ -583,7 +603,7 @@ fn strip_bw_param(url: &str) -> String {
     if !url.contains("bw=") {
         return url.to_string();
     }
-    match url::Url::parse(url) {
+    match Url::parse(url) {
         Ok(mut u) => {
             let filtered: Vec<(String, String)> = u
                 .query_pairs()
@@ -602,7 +622,7 @@ pub fn fetch_sample_streams() -> Result<SampleStreams, String> {
     use bpi_rs::ids::{Bvid, Cid};
     use bpi_rs::video::params::VideoPlayUrlParams;
 
-    let service = crate::api::Service::get();
+    let service = Service::get();
     service.block_on(async {
         let bvid: Bvid = SAMPLE_BVID
             .parse()
@@ -641,7 +661,7 @@ pub fn fetch_sample_streams() -> Result<SampleStreams, String> {
             .find(preferred)
             .or_else(|| dash.audio.iter().map(|s| &s.base_url).find(usable))
             .map(|u| strip_bw_param(u));
-        let video_host = url::Url::parse(&video)
+        let video_host = Url::parse(&video)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
             .unwrap_or_default();
@@ -675,7 +695,7 @@ pub fn probe_route(
     let budget = budget_bytes.max(MIN_BUDGET);
     let url = match host {
         // 只有 `/upgcxcode/` 直链可以换 host（见 video::prepare_sample_url）
-        Some(h) => crate::api::video::prepare_sample_url(sample_url, h)
+        Some(h) => prepare_sample_url(sample_url, h)
             .ok_or_else(|| "样本地址不可用（非 upgcxcode 直链）".to_string())?,
         None => strip_bw_param(sample_url),
     };
@@ -684,17 +704,17 @@ pub fn probe_route(
         .get(&url)
         .header(RANGE, format!("bytes=0-{}", budget - 1))
         // 请求级超时覆盖客户端的默认值（种子探测只有 2s）
-        .timeout(std::time::Duration::from_millis(timeout_ms.max(500)));
-    for (k, v) in crate::api::http::BILI_HEADERS {
+        .timeout(Duration::from_millis(timeout_ms.max(500)));
+    for (k, v) in BILI_HEADERS {
         req = req.header(*k, *v);
     }
 
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     let resp = req.send().map_err(|e| format!("请求失败：{e}"))?;
     // 建连段在此结算：响应头到达 = DNS+TCP+TLS+请求往返+服务器首响应都做完了
     let connect_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let status = resp.status();
-    let usable = status == reqwest::StatusCode::PARTIAL_CONTENT
+    let usable = status == StatusCode::PARTIAL_CONTENT
         || (status.is_success() && resp.content_length().is_some());
     if !usable {
         return Err(if status.as_u16() >= 400 {
@@ -716,7 +736,7 @@ pub fn probe_route(
                 if total == 0 {
                     // 首个数据字节：延迟计时终点、吞吐计时起点
                     ttfb_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    t_first = std::time::Instant::now();
+                    t_first = Instant::now();
                 }
                 total += n as u64;
                 if total >= budget {

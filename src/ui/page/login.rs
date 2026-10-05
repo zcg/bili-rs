@@ -16,6 +16,8 @@ use windows_reactor::*;
 use crate::api;
 use crate::api::auth::{QrLogin, QrPollState};
 use crate::ui::kit;
+use crate::core::diag::diag;
+use std::thread::sleep;
 
 // 文字 / 品牌色 / 弹窗面板底色，一律走 `crate::ui::kit` 的调色板真源（跟随系统
 // 明暗的函数）。本文件此前自带一份拷贝：文字是写死的近白，面板是写死的深色，
@@ -201,7 +203,7 @@ impl LoginDialog {
             // 定时器创不出来（拿不到 DispatcherQueue）：宁可弹窗直接出现，也不能让
             // 它停在全透明上——那就是"点了登录按钮什么都没发生"。
             Err(e) => {
-                crate::core::diag::diag(format!("[login] 入场定时器创建失败，弹窗直接显示: {e}"));
+                diag(format!("[login] 入场定时器创建失败，弹窗直接显示: {e}"));
                 self.fade = 1.0;
             }
         }
@@ -272,7 +274,7 @@ impl LoginDialog {
         // 把当前代次烙进这一环：on_open 之后旧环送达时会被丢弃
         let generation = self.tick_gen;
         cx.spawn_background(move |_cancel| {
-            std::thread::sleep(Duration::from_secs(2));
+            sleep(Duration::from_secs(2));
             LoginMsg::Tick(generation)
         });
     }

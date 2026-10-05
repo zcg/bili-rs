@@ -29,6 +29,22 @@ use serde::{Deserialize, Serialize};
 use windows_reactor::{
     Color, WindowBackdrop, WindowBackdropTuning, WindowCorner, WindowVisuals,
 };
+use crate::core::diag::diag;
+use crate::core::storage::data_dir;
+use std::fs::create_dir_all;
+use std::fs::read_to_string;
+use std::fs::remove_file;
+use std::fs::rename;
+use std::fs::write;
+use std::iter::once;
+use std::mem::size_of;
+use std::mem::take;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::path::PathBuf;
+use std::ptr::from_mut;
+use std::sync::mpsc::channel;
+use std::thread::spawn;
 
 // ===================== 材质 =====================
 
@@ -440,7 +456,7 @@ pub fn prune_dead_subscribers() {
 fn retain_live_subscribers() {
     let _ = SUBSCRIBERS.try_with(|subs| {
         // 先把整个列表搬出来：借用在这一步就结束了。
-        let current = std::mem::take(&mut *subs.borrow_mut());
+        let current = take(&mut *subs.borrow_mut());
         if current.is_empty() {
             return;
         }
@@ -452,9 +468,9 @@ fn retain_live_subscribers() {
             // 回调 panic 不等于窗口已关闭：捕获它、照旧把订阅者放回去，
             // 否则一个坏订阅者会让它自己和后面所有订阅者一起从列表里消失
             // （列表此刻已被整体搬走）。
-            let alive_now = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify()));
+            let alive_now = catch_unwind(AssertUnwindSafe(|| notify()));
             let alive_now = alive_now.unwrap_or_else(|_| {
-                crate::core::diag::diag("[appearance] 外观订阅回调 panic，已忽略并保留该订阅");
+                diag("[appearance] 外观订阅回调 panic，已忽略并保留该订阅");
                 true
             });
             if alive_now {
@@ -466,11 +482,11 @@ fn retain_live_subscribers() {
         // 遍历期间新注册的订阅者（回调里调 `subscribe`）已经落在这个空列表里，
         // 追加到存活条目之后——不能直接覆盖，那会把刚注册的窗口丢掉。
         let mut slot = subs.borrow_mut();
-        let fresh = std::mem::take(&mut *slot);
+        let fresh = take(&mut *slot);
         slot.extend(alive);
         slot.extend(fresh);
         if dropped > 0 {
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[appearance] 回收 {dropped} 个已关闭窗口的外观订阅"
             ));
         }
@@ -485,8 +501,8 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 /// 写盘请求通道：首次 [`request_save`] 时创建，同时起唯一一个写盘线程。
 static SAVE_TX: OnceLock<Sender<()>> = OnceLock::new();
 
-fn appearance_path() -> std::path::PathBuf {
-    crate::core::storage::data_dir().join("appearance.json")
+fn appearance_path() -> PathBuf {
+    data_dir().join("appearance.json")
 }
 
 /// 请求把当前外观落盘（合并写，不在 UI 线程上做 IO）。
@@ -506,8 +522,8 @@ fn appearance_path() -> std::path::PathBuf {
 /// 才会丢最后一步。
 fn request_save() {
     let tx = SAVE_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || save_loop(rx));
+        let (tx, rx) = channel::<()>();
+        spawn(move || save_loop(rx));
         tx
     });
     // 通道断掉（写盘线程意外退出）时忽略即可：值仍在内存里，下一次 set 会再试。
@@ -534,7 +550,7 @@ fn save(value: &Appearance) {
     let json = match serde_json::to_string_pretty(value) {
         Ok(json) => json,
         Err(err) => {
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[appearance] 序列化失败，保留磁盘上的旧文件：{err}"
             ));
             return;
@@ -543,9 +559,9 @@ fn save(value: &Appearance) {
 
     let path = appearance_path();
     if let Some(parent) = path.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
+        && let Err(err) = create_dir_all(parent)
     {
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[appearance] 创建目录 {} 失败：{err}",
             parent.display()
         ));
@@ -559,23 +575,23 @@ fn save(value: &Appearance) {
     // 临时文件 + `rename` 让"旧值"或"新值"二者必居其一（Windows 的
     // `std::fs::rename` 走 `MOVEFILE_REPLACE_EXISTING`，可覆盖已存在文件）。
     let tmp = path.with_extension("json.tmp");
-    if let Err(err) = std::fs::write(&tmp, json) {
-        crate::core::diag::diag(format!("[appearance] 写入临时文件 {} 失败：{err}", tmp.display()));
+    if let Err(err) = write(&tmp, json) {
+        diag(format!("[appearance] 写入临时文件 {} 失败：{err}", tmp.display()));
         return;
     }
-    if let Err(err) = std::fs::rename(&tmp, &path) {
-        crate::core::diag::diag(format!(
+    if let Err(err) = rename(&tmp, &path) {
+        diag(format!(
             "[appearance] 原子替换 {} 失败：{err}（保留旧文件）",
             path.display()
         ));
-        let _ = std::fs::remove_file(&tmp);
+        let _ = remove_file(&tmp);
     }
 }
 
 /// 读取外观：优先 `appearance.json`；没有就迁移旧 `backdrop.json` / `backdrop.txt`；
 /// 都没有就用默认值。
 fn load_from_disk() -> Appearance {
-    if let Ok(text) = std::fs::read_to_string(appearance_path())
+    if let Ok(text) = read_to_string(appearance_path())
         && let Ok(value) = serde_json::from_str::<Appearance>(&text)
     {
         return value;
@@ -605,8 +621,8 @@ fn load_from_disk() -> Appearance {
 /// 老用户的一次性迁移输入存在，迁完即不再参与。
 fn read_legacy_backdrop() -> Option<String> {
     for name in ["backdrop.json", "backdrop.txt"] {
-        let path = crate::core::storage::data_dir().join(name);
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let path = data_dir().join(name);
+        let Ok(text) = read_to_string(path) else {
             continue;
         };
         let value = text.trim().trim_matches('"').trim().to_lowercase();
@@ -701,13 +717,13 @@ fn read_apps_use_light_theme() -> Option<u32> {
     use windows::core::PCWSTR;
 
     fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
+        s.encode_utf16().chain(once(0)).collect()
     }
 
     let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
     let value = wide("AppsUseLightTheme");
     let mut data: u32 = 0;
-    let mut size = std::mem::size_of::<u32>() as u32;
+    let mut size = size_of::<u32>() as u32;
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -715,8 +731,8 @@ fn read_apps_use_light_theme() -> Option<u32> {
             PCWSTR(value.as_ptr()),
             RRF_RT_DWORD as u32,
             None,
-            Some(std::ptr::from_mut(&mut data).cast()),
-            Some(std::ptr::from_mut(&mut size)),
+            Some(from_mut(&mut data).cast()),
+            Some(from_mut(&mut size)),
         )
     };
     // LSTATUS：0 即 ERROR_SUCCESS，其余（含键不存在）都当作"读不到"。

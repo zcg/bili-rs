@@ -8,6 +8,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use crate::core::diag::diag;
+use std::env::temp_dir;
+use std::env::var_os;
+use std::fs::create_dir_all;
+use std::fs::read;
+use std::fs::read_dir;
+use std::fs::remove_file;
+use std::fs::write;
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -30,11 +38,11 @@ const NON_STATE_FILES: &[&str] = &["clipboard.txt"];
 /// 应用数据目录（惰性创建）。LOCALAPPDATA 不可用时回退 %TEMP%（退化回旧行为）。
 pub fn data_dir() -> &'static Path {
     DATA_DIR.get_or_init(|| {
-        let dir = std::env::var_os("LOCALAPPDATA")
+        let dir = var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+            .unwrap_or_else(temp_dir)
             .join("bili-rs");
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = create_dir_all(&dir);
         dir
     })
 }
@@ -49,8 +57,8 @@ pub fn data_dir() -> &'static Path {
 /// 所以不特殊处理。
 pub fn init() {
     let _ = data_dir();
-    let old_dir = std::env::temp_dir().join("bili-rs");
-    let Ok(entries) = std::fs::read_dir(&old_dir) else {
+    let old_dir = temp_dir().join("bili-rs");
+    let Ok(entries) = read_dir(&old_dir) else {
         // 旧目录不存在 = 全新安装（或早已迁完并清理过）：无迁移可做。
         return;
     };
@@ -77,7 +85,7 @@ pub fn init() {
             // 不动目标，也不删源——留给用户自己判断。
             continue;
         }
-        let Ok(bytes) = std::fs::read(&from) else {
+        let Ok(bytes) = read(&from) else {
             continue;
         };
         // **写成功才删源文件**：旧写法 `let _ = write(); let _ = remove();`
@@ -85,11 +93,11 @@ pub fn init() {
         // 时一样会把源文件删掉——而 `cookie.txt` / `access_token.txt` 是
         // 用户凭据在**本机的唯一副本**，删掉即"莫名掉登录且无从恢复"。
         // 失败时保留源文件（下次启动还能再迁一次）并留一条诊断。
-        match std::fs::write(&to, bytes) {
+        match write(&to, bytes) {
             Ok(()) => {
-                let _ = std::fs::remove_file(&from);
+                let _ = remove_file(&from);
             }
-            Err(e) => crate::core::diag::diag(format!(
+            Err(e) => diag(format!(
                 "[storage] 迁移 {name} 失败，保留源文件 {}：{e}（下次启动重试）",
                 from.display()
             )),

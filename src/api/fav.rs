@@ -15,6 +15,7 @@ use bpi_rs::ids::{Bvid, MediaId, Mid};
 
 use crate::model::{FavFolderModel, FavVideoModel, HistoryItemModel, ToViewItemModel};
 use super::Service;
+use crate::core::diag::diag;
 
 /// 当前用户创建的收藏夹列表（未登录报错）
 pub fn fav_folders(mid: u64) -> Result<Vec<FavFolderModel>, String> {
@@ -78,7 +79,7 @@ pub fn folders_containing_aid(aid: u64, folder_ids: &[u64]) -> FavProbe {
                 }
                 Err(e) => {
                     failed += 1;
-                    crate::core::diag::diag(format!(
+                    diag(format!(
                         "[fav] 反查收藏夹 {mid} 失败，跳过: {e}"
                     ));
                 }
@@ -157,7 +158,7 @@ pub fn fav_folder_videos(media_id: u64) -> Result<Vec<FavVideoModel>, String> {
         // 所以只落诊断——排查"收藏数对不上"时至少有一条线索。
         let dropped = raw_len.saturating_sub(items.len());
         if dropped > 0 {
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[fav] 收藏夹 media_id={media_id} 返回 {raw_len} 条，其中 {dropped} 条无 bvid（番剧/课程等非稿件内容）已跳过"
             ));
         }
@@ -308,7 +309,7 @@ pub fn history_list(cursor: Option<HistoryCursor>) -> Result<(Vec<HistoryItemMod
                         && *view_at == returned.view_at
                         && *business == returned.business =>
                 {
-                    crate::core::diag::diag(format!(
+                    diag(format!(
                         "[fav] history_list：游标未推进（max={} view_at={} business={:?}），视同到底",
                         returned.max, returned.view_at, returned.business
                     ));
@@ -322,7 +323,7 @@ pub fn history_list(cursor: Option<HistoryCursor>) -> Result<(Vec<HistoryItemMod
         // 打点：游标三元组是这个接口唯一的状态，而"游标没推进"在界面上完全看不出来
         // （请求成功、无报错、按钮照常可点）。打出三条就能立刻分辨"翻页正常推进"
         // 与"又拿到同一页"。
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[fav] history_list：原始 {raw_len} 条 → archive {} 条 满页={full_page} \
              游标 max={} view_at={} business={:?}",
             items.len(),

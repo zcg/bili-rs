@@ -23,6 +23,10 @@ use crate::ui::virtual_grid;
 // （app.rs 首页缓存 / 我的页 / UP 空间窗口三处共用），不该住在本页面模块里
 // ——否则 window 层为了一个类型别名就得依赖某个页面（见 ui/card.rs 的模块说明）。
 use crate::ui::card::{CardHandlers, CardHover};
+use crate::core::image_cache::display_uri;
+use std::iter::repeat_n;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 /// 瀑布流虚拟化：列内卡间距（与 vstack spacing 一致，估算累积高度用）。
 const CARD_SPACING: f64 = 12.0;
@@ -55,7 +59,7 @@ const PULL_PROGRESS_SPAN: f64 = 0.75;
 /// 虚拟化估算精确、缩放中布局稳定。推荐徽标移除后按 播放量+标题2行+UP主+间距 取 104。
 const TEXT_AREA_HEIGHT: f64 = 104.0;
 /// 虚拟化可见卡数统计（app.rs 每秒打印，验证虚拟窗口大小与缓冲是否过大）。
-pub static VIRTUAL_VISIBLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static VIRTUAL_VISIBLE: AtomicUsize = AtomicUsize::new(0);
 
 /// 首页渲染：规则多列网格 + 时间轴分隔标记 + 滚动分页。
 ///
@@ -572,11 +576,11 @@ where
     // 窗口拉伸）。列宽 = 视口/列数，窗口变化时由 WinUI 自动重排（虚拟化后只
     // 涉及可见的十几张卡）。
     let grid_el: View = Grid::new()
-        .columns(std::iter::repeat_n(GridLength::Star(1.0), cols))
+        .columns(repeat_n(GridLength::Star(1.0), cols))
         .column_spacing(16.0)
         .keyed_children(col_elems);
     // 累加（break_at 时 new/old 两段各调用一次，store 会被后段覆盖为 0）
-    VIRTUAL_VISIBLE.fetch_add(visible, std::sync::atomic::Ordering::Relaxed);
+    VIRTUAL_VISIBLE.fetch_add(visible, Ordering::Relaxed);
     (grid_el, layout.total)
 }
 
@@ -700,7 +704,7 @@ fn feed_card(
     // 优先读本地磁盘缓存（首次渲染后由 ensure_cached 落盘），避免重复走网络。
     // `Image::new().source(uri)` 返回 `Result`（URI 校验）；`decode_width` 限制解码
     // 宽度，避免按原始分辨率解码整张封面。
-    let cover_uri = crate::core::image_cache::display_uri(&item.cover);
+    let cover_uri = display_uri(&item.cover);
     let cover_image: View = match Image::new().source(cover_uri) {
         Ok(img) => img
             .decode_width(320)

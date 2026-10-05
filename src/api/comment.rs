@@ -15,6 +15,12 @@ use bpi_rs::comment::{
 
 use crate::model::{CommentEmote, CommentItem, CommentPicture};
 use crate::api::Service;
+use bpi_rs::BpiClient;
+use bpi_rs::BpiError;
+use bpi_rs::comment::CommentListParams;
+use crate::core::diag::diag;
+use std::result::Result;
+use std::sync::OnceLock;
 
 /// B 站图片 URL 协议补全：评论接口的 `pictures[].img_src` / `emote[].url` 走
 /// hdslb 图床，常返回协议相对路径 `//i0.hdslb.com/...`，直接喂 WinUI Image 会加载
@@ -202,10 +208,10 @@ pub fn list_typed(
                 Err(main_err) => {
                     // 走 diag 落盘（不是 eprintln）：GUI 进程 stderr 句柄可能失效丢弃，
                     // 且 stderr 重定向文件不参与启动清理（见 core/diag.rs 模块注释）。
-                    crate::core::diag::diag(format!(
+                    diag(format!(
                         "[comment] wbi/main 失败，回退老接口 x/v2/reply: {main_err}"
                     ));
-                    let lp = bpi_rs::comment::CommentListParams::new(
+                    let lp = CommentListParams::new(
                         CommentTarget::new(comment_type as i32, oid).map_err(|e| e.to_string())?,
                     );
                     let legacy = service
@@ -369,8 +375,8 @@ pub fn set_like(aid: u64, rpid: i64, like: bool) -> Result<(), String> {
 /// 惰性构建一次复用（reqwest 连接池跨 runtime 共享安全，见 `api/mod.rs` 的
 /// `shared_runtime()` 注释）。
 fn guest_client() -> &'static bpi_rs::BpiClient {
-    static GUEST: std::sync::OnceLock<bpi_rs::BpiClient> = std::sync::OnceLock::new();
-    GUEST.get_or_init(|| bpi_rs::BpiClient::builder().build().expect("guest client"))
+    static GUEST: OnceLock<bpi_rs::BpiClient> = OnceLock::new();
+    GUEST.get_or_init(|| BpiClient::builder().build().expect("guest client"))
 }
 
 /// 游客视角：在评论列表（时间序，含置顶）里找自己的 rpid。
@@ -403,7 +409,7 @@ fn guest_find_in_replies(
     aid: u64,
     root_rpid: i64,
     needle_rpid: u64,
-) -> std::result::Result<bool, i64> {
+) -> Result<bool, i64> {
     find_in_replies(guest_client(), aid, root_rpid, needle_rpid)
 }
 
@@ -417,7 +423,7 @@ fn self_find_in_replies(
     aid: u64,
     root_rpid: i64,
     needle_rpid: u64,
-) -> std::result::Result<bool, i64> {
+) -> Result<bool, i64> {
     find_in_replies(Service::get().client(), aid, root_rpid, needle_rpid)
 }
 
@@ -428,7 +434,7 @@ fn find_in_replies(
     aid: u64,
     root_rpid: i64,
     needle_rpid: u64,
-) -> std::result::Result<bool, i64> {
+) -> Result<bool, i64> {
     let params = CommentRepliesParams::new(
         CommentTarget::new(1, aid as i64).expect("valid aid"),
         root_rpid,
@@ -445,7 +451,7 @@ fn find_in_replies(
             .unwrap_or_default()
             .iter()
             .any(|c| c.rpid as u64 == needle_rpid)),
-        Err(bpi_rs::BpiError::Api { code, .. }) => Err(code as i64),
+        Err(BpiError::Api { code, .. }) => Err(code as i64),
         Err(_) => Err(-1),
     }
 }
@@ -566,6 +572,7 @@ pub fn check_comment(
 #[cfg(test)]
 mod live_probes {
     use super::*;
+    use crate::api::video::video_detail;
 
     /// **活体探针**：比对"同一条评论的回复数"在三个不同来源里的取值。
     ///
@@ -586,7 +593,7 @@ mod live_probes {
         Service::init();
         // 用 bvid 起步：aid 得先从详情换（直接猜 aid 会拿到 -404，探针白跑）。
         for bvid in ["BV1w8ew6cE6t", "BV1NGZtBwELa"] {
-            let detail = match crate::api::video::video_detail(bvid, 0) {
+            let detail = match video_detail(bvid, 0) {
                 Ok(d) => d,
                 Err(e) => {
                     println!("\n {bvid}：详情失败 {e}");

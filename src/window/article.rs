@@ -23,6 +23,28 @@ use windows_reactor::*;
 
 use crate::model::{ArticleBlock, ArticleDetailModel, CommentItem, fmt_count};
 use crate::ui::kit;
+use crate::api::article::article_detail;
+use crate::api::comment::CommentPage;
+use crate::api::comment::list_typed;
+use crate::core::diag::diag;
+use crate::core::image_cache::display_uri;
+use crate::core::shell::image_stem;
+use crate::core::shell::save_image;
+use crate::core::window_bus::WindowRequest;
+use crate::core::window_bus::request;
+use crate::prefs::appearance::get;
+use crate::prefs::appearance::subscribe_checked;
+use crate::window::player::comment_emote_strip;
+use crate::window::player::comment_picture_row;
+use crate::window::player::fmt_comment_time;
+use crate::window::player::level_badge_view;
+use crate::window::player::normalize_comment_location;
+use crate::window::player::soft_wrap_column;
+use crate::window::player::strip_emote_tokens;
+use crate::window::up::open_up_window;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use std::iter::once;
 
 /// B 站评论体系的 `type`：**12 = 文章 / 专栏**（`oid` 传 cvid）。
 ///
@@ -33,10 +55,10 @@ const ARTICLE_COMMENT_TYPE: i64 = 12;
 
 /// 打开专栏阅读窗口（cvid = `Article.id`）。
 pub fn open_article_window(cvid: i64) {
-    crate::core::diag::diag(format!(
+    diag(format!(
         "[article_window] open_article_window cvid={cvid}（搜索页 → 专栏阅读窗口）"
     ));
-    crate::core::window_bus::request(crate::core::window_bus::WindowRequest::Article { cvid });
+    request(WindowRequest::Article { cvid });
 }
 
 /// 专栏阅读窗口组件
@@ -100,7 +122,7 @@ pub enum ArticleMsg {
         /// 请求代号 = 发起时的 [`ArticleWindow::comment_gen`]。
         /// （不叫 `gen`：Edition 2024 把它列为保留字。）
         req_gen: u64,
-        page: Result<crate::api::comment::CommentPage, String>,
+        page: Result<CommentPage, String>,
     },
     /// 拉下一页
     LoadMoreComments,
@@ -128,7 +150,7 @@ impl ArticleWindow {
     fn spawn_load(&self, cx: &ComponentContext<Self>) {
         let cvid = self.cvid;
         cx.spawn_background(move |_cancel| {
-            ArticleMsg::Loaded(crate::api::article::article_detail(cvid))
+            ArticleMsg::Loaded(article_detail(cvid))
         });
     }
 
@@ -150,7 +172,7 @@ impl ArticleWindow {
         cx.spawn_background(move |_cancel| {
             ArticleMsg::CommentsPage {
                 req_gen,
-                page: crate::api::comment::list_typed(ARTICLE_COMMENT_TYPE, cvid, hot, offset),
+                page: list_typed(ARTICLE_COMMENT_TYPE, cvid, hot, offset),
             }
         });
     }
@@ -162,7 +184,7 @@ impl Component for ArticleWindow {
 
     fn create(input: &i64, cx: &ComponentContext<Self>) -> Self {
         let appearance_tx = cx.sender();
-        crate::prefs::appearance::subscribe_checked(move || {
+        subscribe_checked(move || {
             if !appearance_tx.is_alive() {
                 return false;
             }
@@ -298,19 +320,19 @@ impl Component for ArticleWindow {
                 };
                 // 与播放页同一出口、同一目录（`%USERPROFILE%\Pictures\Bili-rs`），
                 // 前缀用 cv 号 —— 专栏和视频的图在相册里分得开。
-                let stem = crate::core::shell::image_stem(&format!("cv{}", self.cvid));
+                let stem = image_stem(&format!("cv{}", self.cvid));
                 cx.spawn_background(move |_| {
-                    ArticleMsg::ImageSaved(crate::core::shell::save_image(&url, &stem))
+                    ArticleMsg::ImageSaved(save_image(&url, &stem))
                 });
             }
             ArticleMsg::ImageSaved(result) => {
                 let text = match result {
                     Ok(p) => {
-                        crate::core::diag::diag(format!("[article] 已保存图片：{p}"));
+                        diag(format!("[article] 已保存图片：{p}"));
                         format!("已保存：{p}")
                     }
                     Err(e) => {
-                        crate::core::diag::diag(format!("[article] 保存图片失败：{e}"));
+                        diag(format!("[article] 保存图片失败：{e}"));
                         format!("保存失败：{e}")
                     }
                 };
@@ -333,7 +355,7 @@ pub fn article_view(win: &ArticleWindow, cx: &mut ViewContext<ArticleWindow>) ->
         .unwrap_or_else(|| format!("专栏 {}", win.cvid));
     cx.window_title(format!("{title} - Bili-rs"));
     cx.window_visuals(
-        crate::prefs::appearance::get().apply(WindowVisuals::new().client_size(900.0, 800.0)),
+        get().apply(WindowVisuals::new().client_size(900.0, 800.0)),
     );
     let sender = cx.sender();
     {
@@ -468,7 +490,7 @@ fn article_image_viewer_layer(win: &ArticleWindow, cx: &mut ViewContext<ArticleW
                             .children((
                                 // 原图（不限解码宽）+ 等比缩放：用户点进来就是要看清。
                                 Image::new()
-                                    .source(crate::core::image_cache::display_uri(url))
+                                    .source(display_uri(url))
                                     .map(|img| img.stretch(Stretch::Uniform))
                                     .unwrap_or_else(|_| Image::new()),
                                 Button::new()
@@ -555,7 +577,7 @@ fn article_body(
     // ===== 头图 =====
     let cover = d.cover();
     if !cover.is_empty() {
-        let uri = crate::core::image_cache::display_uri(cover);
+        let uri = display_uri(cover);
         rows.push(
             Border::new()
                 .corner_radius(10.0)
@@ -585,7 +607,7 @@ fn article_body(
 
     // ===== 作者行（点击进 UP 空间窗口）=====
     {
-        let face_uri = crate::core::image_cache::display_uri(&d.author_face);
+        let face_uri = display_uri(&d.author_face);
         let name = if d.author_name.is_empty() {
             "未知作者".to_string()
         } else {
@@ -651,7 +673,7 @@ fn article_body(
                 .padding(Thickness::new(0.0, 0.0, 0.0, 0.0))
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .automation_name(format!("打开作者空间 {mid}"))
-                .on_click(move || crate::window::up::open_up_window(mid))
+                .on_click(move || open_up_window(mid))
                 .content(author_row)
                 .into()
         } else {
@@ -700,7 +722,7 @@ fn article_body(
 
     // ===== 正文 =====
     if d.blocks.is_empty() {
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[article_window] 正文块为空 cvid={cvid}：文章可能只有 HTML/opus 之外的形态，降级显示摘要"
         ));
         rows.push(
@@ -953,14 +975,14 @@ fn article_comment_row(
     cx: &mut ViewContext<ArticleWindow>,
 ) -> View {
     // 属地：与播放页同一出口（剥「IP属地：」前缀 + 判空 + 只写地名）。
-    let location = crate::window::player::normalize_comment_location(&c.location)
+    let location = normalize_comment_location(&c.location)
         .map(str::to_string);
     // 表情先剥：转义串不剥会在正文里留下 `[doge]` 这种占位符，旁边又挂一张图，
     // 看起来像没渲染成功。
-    let text = crate::window::player::strip_emote_tokens(&c.message, &c.emotes).unwrap_or_default();
+    let text = strip_emote_tokens(&c.message, &c.emotes).unwrap_or_default();
     let text = text.as_str();
     let mid = c.mid;
-    let avatar: View = match Image::new().source(crate::core::image_cache::display_uri(&c.avatar)) {
+    let avatar: View = match Image::new().source(display_uri(&c.avatar)) {
         Ok(img) => img
             .decode_width(80)
             .stretch(Stretch::UniformToFill)
@@ -976,7 +998,7 @@ fn article_comment_row(
         Button::new()
             .style(ButtonStyle::Subtle)
             .padding(Thickness::uniform(0.0))
-            .on_click(move || crate::window::up::open_up_window(mid))
+            .on_click(move || open_up_window(mid))
             .content(Border::new().corner_radius(4.0).content(avatar))
             .into()
     } else {
@@ -1004,20 +1026,20 @@ fn article_comment_row(
                                 .orientation(Orientation::Horizontal)
                                 .spacing(4.0)
                                 .children((View::keyed_fragment(
-                                    std::iter::once(KeyedView::new(
+                                    once(KeyedView::new(
                                         "uname",
                                         kit::text_block(&c.uname)
                                             .font_size(13.0)
                                             .font_weight(FontWeight::SEMI_BOLD)
                                             .foreground(kit::text_secondary()),
                                     ))
-                                    .chain(crate::window::player::level_badge_view(c.level)
+                                    .chain(level_badge_view(c.level)
                                         .map(|v| KeyedView::new("lv", v))),
                                 ),)),
                             if text.is_empty() {
                                 View::empty()
                             } else {
-                                kit::text_block(crate::window::player::soft_wrap_column(text, cols))
+                                kit::text_block(soft_wrap_column(text, cols))
                                     .font_size(14.0)
                                     .line_height(21.0)
                                     .text_wrapping(TextWrapping::Wrap)
@@ -1031,7 +1053,7 @@ fn article_comment_row(
                             // 的浮层，专栏窗接过去要另做一套"——那是对的，但"另做一套"
                             // 一直没做，于是同一批评论的图在专栏里是死的。现在
                             // `article_image_viewer_layer` 把那一套补上了。
-                            crate::window::player::comment_picture_row(
+                            comment_picture_row(
                                 &c.pictures,
                                 text_w,
                                 Some(&|url: &str| {
@@ -1049,7 +1071,7 @@ fn article_comment_row(
                                     cx.callback(move |_: ()| ArticleMsg::OpenImage(url.clone()))
                                 }),
                             ),
-                            crate::window::player::comment_emote_strip(&c.emotes),
+                            comment_emote_strip(&c.emotes),
                             // 元信息行：赞数 + 时间 + 属地。**只读**——专栏评论区
                             // 不做点赞 toggle（没有 `aid` 可传给点赞接口，专栏
                             // 点赞走的是另一套接口），所以赞数是纯文字而不是按钮。
@@ -1064,7 +1086,7 @@ fn article_comment_row(
                                             .foreground(kit::text_secondary()),
                                     ),
                                     View::from(
-                                        kit::caption(crate::window::player::fmt_comment_time(c.ctime))
+                                        kit::caption(fmt_comment_time(c.ctime))
                                             .foreground(kit::text_secondary()),
                                     ),
                                     location.map_or_else(View::empty, |v| {
@@ -1168,7 +1190,7 @@ fn render_block(block: &ArticleBlock, content_w: f64) -> Option<View> {
             if url.is_empty() {
                 return None;
             }
-            let uri = crate::core::image_cache::display_uri(url);
+            let uri = display_uri(url);
             let img = Image::new()
                 .source(uri)
                 .unwrap_or_else(|_| Image::new())
@@ -1201,9 +1223,9 @@ fn format_pub_time(secs: u64) -> String {
     if secs == 0 {
         return String::new();
     }
-    let ts = jiff::Timestamp::from_second(secs as i64)
-        .unwrap_or_else(|_| jiff::Timestamp::from_second(0).expect("epoch"));
-    let z = ts.to_zoned(jiff::tz::TimeZone::system());
+    let ts = Timestamp::from_second(secs as i64)
+        .unwrap_or_else(|_| Timestamp::from_second(0).expect("epoch"));
+    let z = ts.to_zoned(TimeZone::system());
     format!(
         "{}-{:02}-{:02} {:02}:{:02}",
         z.date().year(),

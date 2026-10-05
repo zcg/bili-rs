@@ -217,6 +217,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::api::cdn::{self, Mode};
 use crate::api::cdn_nodes;
+use crate::api::cdn::AUTO_NAME;
+use crate::core::diag::diag;
+use crate::playback::diag_trusted;
+use crate::playback::policy::last_supply_decision;
+use crate::playback::video_read_ahead_bytes;
+use erika::source::source_diag_snapshot_slot;
+use std::cmp;
+use std::sync::MutexGuard;
+use std::thread::Builder;
+use std::thread::scope;
+use std::thread::sleep;
+use std::time::Instant;
+use tokio::runtime::Handle;
 
 // ===================== 参数（每个都有理由，见模块头对应的说明） =====================
 
@@ -442,7 +455,7 @@ impl LinkStats {
         // 这里，否则会污染 EMA（NaN 会把整条线路永久变成 NaN）、或者把一条线路
         // 刷成天文数字的第 1 名。
         if !physically_plausible(mbps) {
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[net] 丢弃坏样本（吞吐 {mbps} MB/s 不在物理区间 {}~{}）：host={host}",
                 PHYSICAL_MIN_MBPS, PHYSICAL_MAX_MBPS
             ));
@@ -690,17 +703,17 @@ pub fn score_of(s: &LinkStats) -> f64 {
 
 /// f64 的全序比较（NaN 视为最小）；避免 `partial_cmp` 返回 `None` 时
 /// 排序结果不确定（那会让同一份数据两次排序得到不同顺序）。
-fn cmp_f64(a: f64, b: f64) -> std::cmp::Ordering {
+fn cmp_f64(a: f64, b: f64) -> cmp::Ordering {
     match a.partial_cmp(&b) {
         Some(o) => o,
         None => {
             let a_nan = a.is_nan();
             let b_nan = b.is_nan();
             match (a_nan, b_nan) {
-                (true, true) => std::cmp::Ordering::Equal,
-                (true, false) => std::cmp::Ordering::Less,
-                (false, true) => std::cmp::Ordering::Greater,
-                (false, false) => std::cmp::Ordering::Equal,
+                (true, true) => cmp::Ordering::Equal,
+                (true, false) => cmp::Ordering::Less,
+                (false, true) => cmp::Ordering::Greater,
+                (false, false) => cmp::Ordering::Equal,
             }
         }
     }
@@ -907,11 +920,11 @@ pub fn evaluate_switch(
 /// `None`（**未知，不是 0 bps，也不是无限**）。多播放窗口并存时内核诊断槽
 /// 归属不明（进程级 2 槽），此时返回 `None`（口径见 `playback::diag_trusted`）。
 fn kernel_fill_bps() -> Option<f64> {
-    if !crate::playback::diag_trusted() {
+    if !diag_trusted() {
         return None;
     }
-    let v = erika::source::source_diag_snapshot_slot(0).fill_throughput_bps;
-    let a = erika::source::source_diag_snapshot_slot(1).fill_throughput_bps;
+    let v = source_diag_snapshot_slot(0).fill_throughput_bps;
+    let a = source_diag_snapshot_slot(1).fill_throughput_bps;
     let alive = |x: f64| x.is_finite() && x > 0.0;
     if alive(v) {
         return Some(v * 8.0);
@@ -1050,7 +1063,7 @@ pub fn supply_line() -> String {
         v.map(|b| format!("{:.1} Mbps", b / 1_000_000.0))
             .unwrap_or_else(|| "未知".to_string())
     };
-    let policy_txt = match crate::playback::policy::last_supply_decision() {
+    let policy_txt = match last_supply_decision() {
         Some(d) => {
             // **不许把"不需要下载"显示成"没有了"**：整片已缓冲完时判据采用的
             // 供给必然是 0（后边没有要下的字节了），直接显示 `0.0 Mbps` 会让
@@ -1160,11 +1173,11 @@ struct StreamProbe {
 /// 读一拍内核诊断槽。多播放窗口并存时槽位归属不明（进程级 2 槽）→ 当作"无源"
 /// （口径见 `playback::diag_trusted`）。
 fn stream_probe() -> StreamProbe {
-    if !crate::playback::diag_trusted() {
+    if !diag_trusted() {
         return StreamProbe::default();
     }
-    let v = erika::source::source_diag_snapshot_slot(0);
-    let a = erika::source::source_diag_snapshot_slot(1);
+    let v = source_diag_snapshot_slot(0);
+    let a = source_diag_snapshot_slot(1);
     let active = v.content_length.is_some()
         || v.cache_end > 0
         || v.prefetch_in_flight > 0
@@ -1299,7 +1312,7 @@ impl Default for Engine {
 
 static ENGINE: OnceLock<Mutex<Engine>> = OnceLock::new();
 
-fn lock() -> std::sync::MutexGuard<'static, Engine> {
+fn lock() -> MutexGuard<'static, Engine> {
     ENGINE
         .get_or_init(|| Mutex::new(Engine::default()))
         .lock()
@@ -1319,18 +1332,18 @@ pub fn ensure_worker() {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let spawned = std::thread::Builder::new()
+    let spawned = Builder::new()
         .name("net-adaptive".to_string())
         .spawn(|| {
-            crate::core::diag::diag("[net] 自适应测量线程已启动（后台，5s 一跳）");
+            diag("[net] 自适应测量线程已启动（后台，5s 一跳）");
             loop {
-                std::thread::sleep(Duration::from_millis(TICK_MS));
+                sleep(Duration::from_millis(TICK_MS));
                 step();
             }
         });
     if let Err(err) = spawned {
         STARTED.store(false, Ordering::SeqCst);
-        crate::core::diag::diag(format!("[net] 自适应测量线程启动失败：{err}"));
+        diag(format!("[net] 自适应测量线程启动失败：{err}"));
     }
 }
 
@@ -1359,7 +1372,7 @@ fn step() {
         // 增长**且缓冲窗已被吃空**才是"用户正看着转圈"。只看"没字节"会把
         // "暂停 / 预读窗口填满"也算成体验差（那两件事恰恰是正常的、也是我们
         // 允许复测的时机），于是每按一次暂停都报一次假警。
-        let starved = probe.window_bytes < crate::playback::video_read_ahead_bytes() / 4;
+        let starved = probe.window_bytes < video_read_ahead_bytes() / 4;
         if probe.active
             && growth_age >= BAD_EXPERIENCE_STALL_SEC
             && starved
@@ -1367,7 +1380,7 @@ fn step() {
         {
             e.bad_mark_ms = now;
             e.reprobe_wanted = true;
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[net] 检测到播放停滞 {growth_age:.0}s（缓冲窗只剩 {}MB）：标记「需要重测」，将在暂停/空闲/下次开播前执行（播放中不抢带宽）",
                 probe.window_bytes / 1_048_576
             ));
@@ -1388,7 +1401,7 @@ fn step() {
             e.net_fp = fp;
             if changed {
                 e.reprobe_wanted = true;
-                crate::core::diag::diag(
+                diag(
                     "[net] 网络环境变化（连接配置/SSID/连通级别）：排名作废，本轮重测",
                 );
             }
@@ -1513,7 +1526,7 @@ impl Engine {
             .collect();
         top.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .unwrap_or(cmp::Ordering::Equal)
                 .then_with(|| a.0.cmp(&b.0))
         });
         for (name, score) in top.into_iter().take(3) {
@@ -1679,7 +1692,7 @@ fn probe_targets(plan: &ProbePlan, now: u64) {
     // 而不在线路）。这种情况老实跳过，等下次取到可用样本。
     let replaceable = sample.video.contains("/upgcxcode/");
     if !replaceable {
-        crate::core::diag::diag(
+        diag(
             "[net] 样本直链不是 /upgcxcode/ 形态：本轮只测官方直链（跳过换 host 探测）",
         );
     }
@@ -1707,7 +1720,7 @@ fn probe_targets(plan: &ProbePlan, now: u64) {
             }
             Err(reason) => {
                 entry.observe_fail(now);
-                crate::core::diag::diag(format!("[net] 探测失败 {name}：{reason}"));
+                diag(format!("[net] 探测失败 {name}：{reason}"));
             }
         }
         // 探测目标里的 host 也要被记下（展示用）
@@ -1732,7 +1745,7 @@ fn ensure_sample(now: u64) -> Option<cdn_nodes::SampleStreams> {
     }
     match cdn_nodes::fetch_sample_streams() {
         Ok(s) => {
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[net] 已取得测速样本直链 host={}（{} 分钟内复用）",
                 s.video_host,
                 SAMPLE_TTL_MS / 60_000
@@ -1746,7 +1759,7 @@ fn ensure_sample(now: u64) -> Option<cdn_nodes::SampleStreams> {
             let mut e = lock();
             e.sample_fail_ms = now;
             drop(e);
-            crate::core::diag::diag(format!("[net] 取样本直链失败（60s 内不重试）：{reason}"));
+            diag(format!("[net] 取样本直链失败（60s 内不重试）：{reason}"));
             None
         }
     }
@@ -1790,7 +1803,7 @@ fn evaluate(now: u64, mode: Mode, phase: Phase) {
                 format!("已从 {prev_txt} 切到 {name}")
             };
             drop(e);
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[net] {kind}：{prev_txt} → {name}（{host}，评分 {score:.2}；相位 {phase:?}）"
             ));
         }
@@ -1827,7 +1840,7 @@ fn evaluate(now: u64, mode: Mode, phase: Phase) {
 /// 允许它们悄悄各说各话——分歧必须出现在日志里，才谈得上"是一体的"。
 fn cross_check(now: u64) {
     let snap = supply_snapshot();
-    let policy_chosen = crate::playback::policy::last_supply_decision()
+    let policy_chosen = last_supply_decision()
         .map(|d| d.chosen)
         .filter(|v| v.is_finite() && *v > 0.0);
     // 三处里可用者（未知一律跳过）
@@ -1862,7 +1875,7 @@ fn cross_check(now: u64) {
         .map(|(n, v)| format!("{n} {:.2} MB/s", v / 8.0 / 1_048_576.0))
         .collect::<Vec<_>>()
         .join(" · ");
-    crate::core::diag::diag(format!(
+    diag(format!(
         "[net] 口径分歧：线路 {} 的三处估计相差 {ratio:.1} 倍（{detail}）——三者口径不同（主动探测=独立连接实测；内核填窗=窗口未满时的真实到达；升降档采用=policy 三源取小后的结果），差这么多说明其中至少一处已经不代表当下链路",
         snap.route.as_deref().unwrap_or("?")
     ));
@@ -1905,13 +1918,13 @@ pub fn kick_seed_probe() {
     if INFLIGHT.swap(true, Ordering::SeqCst) {
         return; // 已有一条在跑：不排队、不重复（重复测只会抢带宽）
     }
-    let spawned = std::thread::Builder::new()
+    let spawned = Builder::new()
         .name("net-seed-probe".to_string())
         .spawn(|| {
             let ok = seed_probe(now_ms());
             INFLIGHT.store(false, Ordering::SeqCst);
             if ok {
-                crate::core::diag::diag("[net] 开播前探测收工（后台线程）");
+                diag("[net] 开播前探测收工（后台线程）");
             }
         });
     if spawned.is_err() {
@@ -1943,7 +1956,7 @@ fn seed_probe(now: u64) -> bool {
     // API 请求（`Service::block_on` 的兜底 runtime 只是"不 panic"，并不解决占用）。
     // 宿主经 [`kick_seed_probe`] 起的专用线程不在任何 runtime 里，这道守卫不会
     // 挡住那次探测。
-    if tokio::runtime::Handle::try_current().is_ok() {
+    if Handle::try_current().is_ok() {
         return false;
     }
     let targets: Vec<String> = {
@@ -1978,7 +1991,7 @@ fn seed_probe(now: u64) -> bool {
 
 /// 种子探测主体（网络调用全在锁外；`targets` 由 [`seed_probe`] 在锁内备好）。
 fn seed_probe_body(targets: &[String], now: u64) -> bool {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let Some(sample) = ensure_sample(now) else {
         // 样本都拿不到（未登录/网络不通）：直接用当前排名开播
         return false;
@@ -1991,7 +2004,7 @@ fn seed_probe_body(targets: &[String], now: u64) -> bool {
     // 所以整段 ≈ max(单条) ≤ SEED_PROBE_TIMEOUT_MS ✔
     let mut ok_count = 0usize;
     let total = targets.len();
-    std::thread::scope(|scope| {
+    scope(|scope| {
         let handles: Vec<_> = targets
             .iter()
             .map(|name| {
@@ -2041,7 +2054,7 @@ fn seed_probe_body(targets: &[String], now: u64) -> bool {
         (best, churn)
     };
     let elapsed = started.elapsed().as_millis();
-    crate::core::diag::diag(format!(
+    diag(format!(
         "[net] 开播前探测：{total} 条候选并行测速（成功 {ok_count} 条，耗时 {elapsed}ms，上限 {SEED_TOTAL_MAX_MS}ms）→ {}（评分 {:.2}）{}",
         chosen.host_or_name(),
         chosen.score,
@@ -2175,7 +2188,7 @@ pub fn panel_rows_for(
         Mode::Manual => {
             let desc = manual
                 .iter()
-                .filter(|n| *n != crate::api::cdn::AUTO_NAME)
+                .filter(|n| *n != AUTO_NAME)
                 .map(|n| match live.iter().find(|r| &r.name == n) {
                     Some(r) => describe_row(r),
                     None => format!(

@@ -20,6 +20,8 @@ use bpi_rs::ids::SeasonId;
 
 use super::{Service, friendly};
 use crate::model::{PgcDetailModel, PgcEpisodeModel, PgcSeasonBrief, PgcSectionModel};
+use crate::core::diag::diag;
+use std::collections::HashSet;
 
 /// 拉取番剧 / 影视详情（`/pgc/view/web/season?season_id=`）。
 ///
@@ -31,7 +33,7 @@ pub fn pgc_detail(season_id: u64) -> Result<PgcDetailModel, String> {
         return Err("番剧详情：season_id 无效（0）".to_string());
     }
     let service = Service::get();
-    crate::core::diag::diag(format!(
+    diag(format!(
         "[pgc] 拉取详情 season_id={season_id}（/pgc/view/web/season）"
     ));
     let out = service.block_on(async {
@@ -45,7 +47,7 @@ pub fn pgc_detail(season_id: u64) -> Result<PgcDetailModel, String> {
         Ok::<PgcDetailModel, String>(map_detail(&data))
     });
     match &out {
-        Ok(m) => crate::core::diag::diag(format!(
+        Ok(m) => diag(format!(
             "[pgc] 详情完成 season_id={} title=\"{}\" 正片={}话 分组={}组 总话数={} 评分={} 评分人数={} 追番={} 播放={} 弹幕={} 简介={}字",
             m.season_id,
             m.title,
@@ -59,7 +61,7 @@ pub fn pgc_detail(season_id: u64) -> Result<PgcDetailModel, String> {
             m.danmakus,
             m.evaluate.chars().count(),
         )),
-        Err(e) => crate::core::diag::diag(format!("[pgc] 详情失败 season_id={season_id}: {e}")),
+        Err(e) => diag(format!("[pgc] 详情失败 season_id={season_id}: {e}")),
     }
     out
 }
@@ -69,7 +71,7 @@ pub fn pgc_detail(season_id: u64) -> Result<PgcDetailModel, String> {
 /// 未登录时 bpi-rs 取不到 csrf，会给出可读错误——不要在这里"假装成功"。
 pub fn set_pgc_follow(season_id: u64, follow: bool) -> Result<bool, String> {
     let service = Service::get();
-    crate::core::diag::diag(format!(
+    diag(format!(
         "[pgc] {} season_id={season_id}",
         if follow { "追番" } else { "取消追番" }
     ));
@@ -86,10 +88,10 @@ pub fn set_pgc_follow(season_id: u64, follow: bool) -> Result<bool, String> {
         Ok::<bool, String>(result.relation)
     });
     match &out {
-        Ok(rel) => crate::core::diag::diag(format!(
+        Ok(rel) => diag(format!(
             "[pgc] 追番请求完成 season_id={season_id} relation={rel}"
         )),
-        Err(e) => crate::core::diag::diag(format!("[pgc] 追番请求失败 season_id={season_id}: {e}")),
+        Err(e) => diag(format!("[pgc] 追番请求失败 season_id={season_id}: {e}")),
     }
     out
 }
@@ -122,7 +124,7 @@ pub fn map_detail(d: &BangumiDetailResult) -> PgcDetailModel {
         .unwrap_or_default();
     // 关联季：跳掉自己（点自己等于原地不动），并按 season_id 去重（同一季接口里
     // 可能既出现在 seasons 又在 series 里重复给）
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let seasons = d
         .seasons
         .iter()

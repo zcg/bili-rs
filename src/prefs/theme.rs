@@ -20,6 +20,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows_reactor::Color;
+use crate::core::diag::diag;
+use crate::core::storage::data_dir;
+use std::fs::read_to_string;
+use std::fs::write;
+use std::sync::OnceLock;
+use windows::Win32::dwrite::IDWriteFontCollection;
+use windows_core::BOOL;
+use windows_core::HSTRING;
 
 /// 默认强调色：B 站粉
 pub const DEFAULT_ACCENT: u32 = 0xFF_FB72_99;
@@ -27,7 +35,7 @@ pub const DEFAULT_ACCENT: u32 = 0xFF_FB72_99;
 static ACCENT: AtomicU32 = AtomicU32::new(DEFAULT_ACCENT);
 
 fn accent_path() -> PathBuf {
-    crate::core::storage::data_dir().join("accent.json")
+    data_dir().join("accent.json")
 }
 
 /// 当前强调色（启动时 load_accent 注入；设置页改动时 set_accent）
@@ -50,13 +58,13 @@ pub fn accent_argb() -> u32 {
 pub fn set_accent(argb: u32) {
     ACCENT.store(argb, Ordering::Relaxed);
     if let Ok(json) = serde_json::to_string(&argb) {
-        let _ = std::fs::write(accent_path(), json);
+        let _ = write(accent_path(), json);
     }
 }
 
 /// 启动时读取持久化强调色（main 调用；文件缺失保持默认粉）
 pub fn load_accent() {
-    if let Some(v) = std::fs::read_to_string(accent_path())
+    if let Some(v) = read_to_string(accent_path())
         .ok()
         .and_then(|s| serde_json::from_str::<u32>(&s).ok())
     {
@@ -86,7 +94,7 @@ pub const PRESETS: [(&str, u32); 6] = [
 /// `font.rs`，是因为它只依赖 `windows::Win32::dwrite` 这一项 Cargo feature；
 /// 将来若字体偏好被整个删掉，删这一处连带那条 feature 即可。
 pub fn system_fonts() -> &'static Vec<String> {
-    static FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static FONTS: OnceLock<Vec<String>> = OnceLock::new();
     FONTS.get_or_init(|| {
         use windows::Win32::dwrite::{
             DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
@@ -104,9 +112,9 @@ pub fn system_fonts() -> &'static Vec<String> {
             let Ok(factory) = unk.cast::<IDWriteFactory>() else {
                 return out;
             };
-            let mut coll: Option<windows::Win32::dwrite::IDWriteFontCollection> = None;
+            let mut coll: Option<IDWriteFontCollection> = None;
             if factory.GetSystemFontCollection(&mut coll, false).is_err() {
-                crate::core::diag::diag("[fonts] GetSystemFontCollection 失败");
+                diag("[fonts] GetSystemFontCollection 失败");
                 return out;
             }
             let Some(coll) = coll else { return out };
@@ -114,7 +122,7 @@ pub fn system_fonts() -> &'static Vec<String> {
             let mut fail_family = 0u32;
             let mut fail_names = 0u32;
             let mut fail_string = 0u32;
-            crate::core::diag::diag(format!("[fonts] DirectWrite 枚举到 {count} 个字体族"));
+            diag(format!("[fonts] DirectWrite 枚举到 {count} 个字体族"));
             for i in 0..count {
                 let Ok(family) = coll.GetFontFamily(i) else {
                     fail_family += 1;
@@ -126,13 +134,13 @@ pub fn system_fonts() -> &'static Vec<String> {
                 };
                 // 优先中文名（zh-cn 命中即用）；未命中再试 en-us，最后第 0 个
                 let mut index = 0u32;
-                let mut exists = windows_core::BOOL::default();
+                let mut exists = BOOL::default();
                 // 新签名收 `*const u16`（PCWSTR），不再接受 `&HSTRING`；临时
                 // HSTRING 必须活到调用结束，故用命名变量而非临时值。
-                let zh_cn = windows_core::HSTRING::from("zh-cn");
+                let zh_cn = HSTRING::from("zh-cn");
                 let _ = ls.FindLocaleName(zh_cn.as_ptr(), &mut index, &mut exists);
                 if !exists.as_bool() {
-                    let en_us = windows_core::HSTRING::from("en-us");
+                    let en_us = HSTRING::from("en-us");
                     let _ = ls.FindLocaleName(en_us.as_ptr(), &mut index, &mut exists);
                 }
                 if !exists.as_bool() {
@@ -153,7 +161,7 @@ pub fn system_fonts() -> &'static Vec<String> {
                     fail_string += 1;
                 }
             }
-            crate::core::diag::diag(format!(
+            diag(format!(
                 "[fonts] 枚举完成：成功 {} 失败(family={fail_family} names={fail_names} string={fail_string})",
                 out.len()
             ));

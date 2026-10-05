@@ -9,6 +9,18 @@
 use serde::{Deserialize, Serialize};
 
 use erika::danmaku::{DanmakuLayoutConfig, DanmakuShadowStyle};
+use crate::core::danmaku_merge::MergeParams;
+use crate::core::diag::diag;
+use crate::core::storage::data_dir;
+use std::collections::HashSet;
+use std::env::var_os;
+use std::fs::create_dir_all;
+use std::fs::read_to_string;
+use std::fs::write;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 /// 首选弹幕字体的**候选表**：`(字体族名, 它在 %WINDIR%\Fonts 下的文件名)`。
 ///
@@ -47,11 +59,11 @@ const FONT_CANDIDATES: &[(&str, &str)] = &[
 /// 结果缓存：本函数在配置构造路径上（`to_erika`）被反复调用，探测结果在一次
 /// 运行内不会变。
 fn preferred_font_family() -> String {
-    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static CACHED: OnceLock<String> = OnceLock::new();
     CACHED
         .get_or_init(|| {
             let Some(fonts_dir) =
-                std::env::var_os("WINDIR").map(|windir| std::path::PathBuf::from(windir).join("Fonts"))
+                var_os("WINDIR").map(|windir| PathBuf::from(windir).join("Fonts"))
             else {
                 return String::new();
             };
@@ -187,8 +199,8 @@ fn legacy_regex_rule(text: &str) -> bool {
     first != last && last == text.len() - 1 && last > first + 1
 }
 
-fn config_path() -> std::path::PathBuf {
-    crate::core::storage::data_dir().join("danmaku_style.json")
+fn config_path() -> PathBuf {
+    data_dir().join("danmaku_style.json")
 }
 
 /// 面板 UI 的可调域（与 `player.rs` 的 `style_slider_row` 调用点一一对应）。
@@ -215,7 +227,7 @@ pub const RULE_MAX: usize = 4096;
 /// **读出来就夹进 UI 域**（理由见上面各 RANGE 常量）：否则文件里的越界值会让
 /// 样式面板的 Slider 陷入"声明 → 被 clamp → 再声明"的高频循环。
 pub fn load() -> DanmakuStyle {
-    let mut style: DanmakuStyle = std::fs::read_to_string(config_path())
+    let mut style: DanmakuStyle = read_to_string(config_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -236,7 +248,7 @@ impl DanmakuStyle {
         // 规则表：去掉空白项、去掉重复项、限条数。前两项是**正确性**（空规则在
         // 内核里会被报成 `RuleError::Empty`，重复项只会白白多编译一次），第三项
         // 是资源保护——每条正则都要编译成自动机，无上限的表会把准备阶段拖长。
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         self.block_words = self
             .block_words
             .iter()
@@ -311,7 +323,7 @@ pub struct DanmakuMergeSettings {
 
 impl Default for DanmakuMergeSettings {
     fn default() -> Self {
-        let p = crate::core::danmaku_merge::MergeParams::default();
+        let p = MergeParams::default();
         Self {
             enabled: true,
             window_ms: p.window_ms,
@@ -334,9 +346,9 @@ pub const MERGE_MARK_POSITIONS: &[&str] = &["prefix", "suffix", "off"];
 impl DanmakuMergeSettings {
     /// 转成引擎参数（其余字段——代表位置/分桶/跳过清单/条数标记门槛/对数底/
     /// 模式提升——沿用引擎默认，本层不暴露）。
-    pub fn to_params(&self) -> crate::core::danmaku_merge::MergeParams {
+    pub fn to_params(&self) -> MergeParams {
         use crate::core::danmaku_merge::{CountMarkPosition, CountMarkStyle};
-        crate::core::danmaku_merge::MergeParams {
+        MergeParams {
             window_ms: self.window_ms,
             max_distance: self.max_distance,
             max_cosine: self.max_cosine,
@@ -397,7 +409,7 @@ impl DanmakuMergeSettings {
 
 /// 引擎参数的摘要文本（**只列真正影响判定的项**）；`max_cosine > 100` 按
 /// 引擎语义显示为"关"（那一级判定关闭，展示 101 只会让人以为"阈值很大"）。
-pub fn describe_params(p: &crate::core::danmaku_merge::MergeParams) -> String {
+pub fn describe_params(p: &MergeParams) -> String {
     format!(
         "窗口 {}s · 字距 {} · 余弦 {} · 谐音{} · 放大{}{}",
         p.window_ms / 1000,
@@ -472,8 +484,8 @@ pub const MERGE_COSINE_OPTIONS: &[(i32, &str)] = &[
     (30, "30 · 激进（不太像的也算重复）"),
 ];
 
-fn merge_config_path() -> std::path::PathBuf {
-    crate::core::storage::data_dir().join("danmaku_merge.json")
+fn merge_config_path() -> PathBuf {
+    data_dir().join("danmaku_merge.json")
 }
 
 /// 进程内的合并设置版本号：`save_merge` 每次写入都 +1。
@@ -482,16 +494,16 @@ fn merge_config_path() -> std::path::PathBuf {
 /// 轮询比对版本号，发现变化就用内存里的原始弹幕重新合并一次（不需要重新
 /// 联网）。设置页与播放窗口在同一个进程里，所以进程内计数器足够；重启后
 /// 归零也无害（重启本来就要重新读文件）。
-static MERGE_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MERGE_REV: AtomicU64 = AtomicU64::new(0);
 
 /// 当前合并设置版本号（见 [`MERGE_REV`]）。
 pub fn merge_rev() -> u64 {
-    MERGE_REV.load(std::sync::atomic::Ordering::Relaxed)
+    MERGE_REV.load(Ordering::Relaxed)
 }
 
 /// 读取已保存的合并设置（文件缺失/损坏回退默认值）。
 pub fn load_merge() -> DanmakuMergeSettings {
-    let mut s: DanmakuMergeSettings = std::fs::read_to_string(merge_config_path())
+    let mut s: DanmakuMergeSettings = read_to_string(merge_config_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -505,12 +517,12 @@ pub fn save_merge(settings: &DanmakuMergeSettings) {
     s.clamp_to_ui_range();
     if let Ok(json) = serde_json::to_string_pretty(&s) {
         let path = merge_config_path();
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        if let Err(e) = std::fs::write(&path, json) {
-            crate::core::diag::diag(format!("[danmaku_merge] 保存失败: {e}"));
+        let _ = create_dir_all(path.parent().unwrap());
+        if let Err(e) = write(&path, json) {
+            diag(format!("[danmaku_merge] 保存失败: {e}"));
         }
     }
-    MERGE_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    MERGE_REV.fetch_add(1, Ordering::Relaxed);
 }
 
 /// 规则列表 → 编辑框的多行文本（设置页首次渲染时用来回填输入框）。
@@ -533,7 +545,7 @@ pub fn block_words_to_text(words: &[String]) -> String {
 /// - 去掉重复项、限制 `RULE_MAX` 条，且**保持用户书写的顺序**；
 /// - 行内的空格**保留**（`ci: 文本` 这类写法里空格是规则的一部分，不在这里改）。
 pub fn block_words_from_text(text: &str) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     text.lines()
         .map(|line| line.trim())
         .filter(|line| !line.is_empty())
@@ -554,11 +566,11 @@ pub fn block_words_from_text(text: &str) -> Vec<String> {
 /// 规则属于 `DanmakuStyle`，而播放窗口只在弹幕面板被调节时才写
 /// `danmaku_style_ref`、没有任何一处重读磁盘——所以这条版本号是设置页 → 播放窗口
 /// 的唯一通道，删掉它就等于把"改完规则立刻生效"重新变回"重开视频才生效"。
-static RULE_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RULE_REV: AtomicU64 = AtomicU64::new(0);
 
 /// 当前屏蔽规则版本号（见 [`RULE_REV`]）。消费者见那里的说明。
 pub fn block_words_rev() -> u64 {
-    RULE_REV.load(std::sync::atomic::Ordering::Relaxed)
+    RULE_REV.load(Ordering::Relaxed)
 }
 
 /// 保存**仅屏蔽规则**（设置页的规则编辑框点击「应用」时调用）。
@@ -575,7 +587,7 @@ pub fn save_block_words(words: Vec<String>) {
     let mut style = load();
     style.block_words = words;
     save(&style);
-    RULE_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    RULE_REV.fetch_add(1, Ordering::Relaxed);
 }
 
 /// 保存**仅外观字段**（播放窗口的弹幕面板调节字号/透明度/描边/阴影时调用）。
@@ -601,9 +613,9 @@ pub fn save(style: &DanmakuStyle) {
     style.clamp_to_ui_range();
     if let Ok(json) = serde_json::to_string_pretty(&style) {
         let path = config_path();
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        if let Err(e) = std::fs::write(&path, json) {
-            crate::core::diag::diag(format!("[danmaku_style] 保存失败: {e}"));
+        let _ = create_dir_all(path.parent().unwrap());
+        if let Err(e) = write(&path, json) {
+            diag(format!("[danmaku_style] 保存失败: {e}"));
         }
     }
 }

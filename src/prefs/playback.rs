@@ -14,6 +14,9 @@
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use crate::core::storage::data_dir;
+use std::fs::read_to_string;
+use std::fs::write;
 
 /// 「自动」偏好代号：ABR 按网络自适应升降档（仅用户显式选择后生效）
 pub const QN_AUTO: u64 = 0;
@@ -90,7 +93,7 @@ pub fn resolve_request_qn(prefer_qn: u64) -> u64 {
 }
 
 fn config_path() -> PathBuf {
-    crate::core::storage::data_dir().join("playback_pref.json")
+    data_dir().join("playback_pref.json")
 }
 
 static PREF: OnceLock<Mutex<u64>> = OnceLock::new();
@@ -106,7 +109,7 @@ pub fn load() -> u64 {
 
 /// 启动时从磁盘加载（main 调用一次）
 pub fn load_from_disk() {
-    if let Some(qn) = std::fs::read_to_string(config_path())
+    if let Some(qn) = read_to_string(config_path())
         .ok()
         .and_then(|s| serde_json::from_str::<u64>(&s).ok())
         .filter(|q| OPTIONS.iter().any(|(v, _)| v == q))
@@ -119,6 +122,6 @@ pub fn load_from_disk() {
 pub fn save(qn: u64) {
     *pref_cell().lock().unwrap() = qn;
     if let Ok(json) = serde_json::to_string(&qn) {
-        let _ = std::fs::write(config_path(), json);
+        let _ = write(config_path(), json);
     }
 }

@@ -27,6 +27,18 @@
 // 反复改 Cargo.toml（改错 feature 只会让依赖解析整个失败，更难查）。
 use windows::Win32::shellapi::ShellExecuteW;
 use windows_core::w;
+use crate::api::video::absolutize_image_url;
+use crate::api::video::fetch_image_bytes;
+use crate::core::datetime::now_ms;
+use crate::core::diag::diag;
+use crate::core::storage::data_dir;
+use std::env::var_os;
+use std::fs::create_dir_all;
+use std::fs::write;
+use std::path::Path;
+use std::path::PathBuf;
+use windows_core::HSTRING;
+use windows_core::PCWSTR;
 
 /// `ShellExecuteW` 的 `nShowCmd`：正常显示。
 const SW_SHOWNORMAL: i32 = 1;
@@ -45,7 +57,7 @@ pub fn open_url(hwnd: Option<isize>, url: &str) -> Result<(), String> {
     let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         let scheme = url.split(':').next().unwrap_or("<无>");
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[shell] 拒绝打开非 http(s) 链接（协议 {scheme}）：{url}"
         ));
         return Err("只允许打开 http/https 链接".to_string());
@@ -63,19 +75,19 @@ pub fn open_url(hwnd: Option<isize>, url: &str) -> Result<(), String> {
     // ShellExecuteW 对长度有上限（经典 Win32 限制，约 2048 字符）；超长链接
     // 会被截断成另一个地址 —— 与其截断成一个错误的 URL，不如明确拒绝。
     if url.chars().count() > 2000 {
-        crate::core::diag::diag("[shell] 链接过长，已拒绝");
+        diag("[shell] 链接过长，已拒绝");
         return Err("链接过长".to_string());
     }
-    crate::core::diag::diag(format!("[shell] 打开外部链接: {url}"));
+    diag(format!("[shell] 打开外部链接: {url}"));
     let result = unsafe {
         ShellExecuteW(
             // `hwnd` 收 `Option<HWND>`；`HWND` 是裸指针 type alias，所以
             // `None`（而不是 `Some(null_mut())`）才表示"没有父窗口"。
             hwnd.map(|h| h as *mut _),
             w!("open"),
-            &windows_core::HSTRING::from(url),
-            windows_core::PCWSTR::null(),
-            windows_core::PCWSTR::null(),
+            &HSTRING::from(url),
+            PCWSTR::null(),
+            PCWSTR::null(),
             SW_SHOWNORMAL,
         )
     };
@@ -106,11 +118,11 @@ pub fn open_url(hwnd: Option<isize>, url: &str) -> Result<(), String> {
 /// **必须在后台线程调用**：内部会发一次 HTTP 请求取原图（`fetch_image_bytes`
 /// 自带 8s 超时）。
 pub fn save_image(url: &str, stem: &str) -> Result<String, String> {
-    let url = crate::api::video::absolutize_image_url(url.trim());
+    let url = absolutize_image_url(url.trim());
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("图片地址不是 http/https，拒绝保存".to_string());
     }
-    let bytes = crate::api::video::fetch_image_bytes(&url)?;
+    let bytes = fetch_image_bytes(&url)?;
     if bytes.is_empty() {
         return Err("取到的图片是空的".to_string());
     }
@@ -121,11 +133,11 @@ pub fn save_image(url: &str, stem: &str) -> Result<String, String> {
         .or_else(|| image_ext_from_magic(&bytes))
         .unwrap_or("jpg");
     let dir = pictures_dir()?;
-    std::fs::create_dir_all(&dir)
+    create_dir_all(&dir)
         .map_err(|e| format!("创建目录失败（{}）：{e}", dir.display()))?;
     let path = unique_path(&dir, stem, ext);
-    std::fs::write(&path, &bytes).map_err(|e| format!("写入失败：{e}"))?;
-    crate::core::diag::diag(format!(
+    write(&path, &bytes).map_err(|e| format!("写入失败：{e}"))?;
+    diag(format!(
         "[shell] 已保存图片 {} 字节 → {}",
         bytes.len(),
         path.display()
@@ -140,10 +152,10 @@ pub fn save_image(url: &str, stem: &str) -> Result<String, String> {
 ///
 /// `USERPROFILE` / `Pictures` 在个别精简系统上不存在（用 OneDrive 重定向过、或
 /// 域账号没 profile 目录），所以逐级回落，最后退到 `data_dir`。
-fn pictures_dir() -> Result<std::path::PathBuf, String> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(std::path::PathBuf::from);
+fn pictures_dir() -> Result<PathBuf, String> {
+    let home = var_os("USERPROFILE")
+        .or_else(|| var_os("HOME"))
+        .map(PathBuf::from);
     if let Some(home) = home {
         // Windows 10+ 的"图片"可能被重定向到 OneDrive，实体的
         // `Known Folder` 才是真位置；查不到就用约定路径。
@@ -153,14 +165,14 @@ fn pictures_dir() -> Result<std::path::PathBuf, String> {
         }
         return Ok(pics.join("Bili-rs"));
     }
-    Ok(crate::core::storage::data_dir().join("images"))
+    Ok(data_dir().join("images"))
 }
 
 /// 目标已存在就加序号（`name-1.jpg` / `name-2.jpg` …）。
 ///
 /// **绝不覆盖**：同名就加后缀，比"悄悄覆盖用户上一张同名图"安全 —— 后者丢的是
 /// 用户自己的文件，而我们连它存过都不知道。
-fn unique_path(dir: &std::path::Path, stem: &str, ext: &str) -> std::path::PathBuf {
+fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let mut path = dir.join(format!("{stem}.{ext}"));
     let mut n = 1u32;
     while path.exists() {
@@ -168,7 +180,7 @@ fn unique_path(dir: &std::path::Path, stem: &str, ext: &str) -> std::path::PathB
         n += 1;
         if n > 9999 {
             // 理论上到不了；真到了就用时间戳兜底，避免死循环。
-            path = dir.join(format!("{stem}-{}.{ext}", crate::core::datetime::now_ms()));
+            path = dir.join(format!("{stem}-{}.{ext}", now_ms()));
             break;
         }
     }
@@ -438,6 +450,11 @@ fn is_bvid(s: &str) -> bool {
 #[cfg(test)]
 mod save_tests {
     use super::*;
+    use crate::api::video::absolutize_image_url;
+    use std::env::temp_dir;
+    use std::fs::create_dir_all;
+    use std::fs::remove_dir_all;
+    use std::fs::write;
 
     /// 只放行 http/https —— 与 `open_url` 同一条安全边界：URL 来自第三方评论内容。
     #[test]
@@ -454,7 +471,7 @@ mod save_tests {
     #[test]
     fn absolutizes_protocol_relative_urls() {
         // 走不到网络也能验的只有"没有在 URL 校验处被拒"这一步。
-        let out = image_ext_from_url(&crate::api::video::absolutize_image_url(
+        let out = image_ext_from_url(&absolutize_image_url(
             "//i0.hdslb.com/bfs/archive/x.jpg",
         ));
         assert_eq!(out, Some("jpg"));
@@ -500,19 +517,19 @@ mod save_tests {
     /// 存过都不知道。
     #[test]
     fn unique_path_never_overwrites() {
-        let dir = std::env::temp_dir().join("bili-rs-save-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir().join("bili-rs-save-test");
+        let _ = remove_dir_all(&dir);
+        create_dir_all(&dir).unwrap();
         let p1 = unique_path(&dir, "x", "jpg");
-        std::fs::write(&p1, b"1").unwrap();
+        write(&p1, b"1").unwrap();
         let p2 = unique_path(&dir, "x", "jpg");
         assert_ne!(p1, p2, "第二次必须换个名字");
         assert!(p1.exists() && !p2.exists());
-        std::fs::write(&p2, b"2").unwrap();
+        write(&p2, b"2").unwrap();
         let p3 = unique_path(&dir, "x", "jpg");
         assert_ne!(p3, p1);
         assert_ne!(p3, p2);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = remove_dir_all(&dir);
     }
 }
 

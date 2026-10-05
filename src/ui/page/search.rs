@@ -20,6 +20,10 @@ use crate::model::{
 // hover 上浮量与「我的」页 / 直播页卡片同源（见 `ui/card.rs` 的常量说明）。
 use crate::ui::card::CARD_HOVER_LIFT_DIP;
 use crate::ui::kit;
+use crate::core::diag::diag;
+use crate::core::image_cache::display_uri;
+use std::iter::repeat_n;
+use std::rc::Rc;
 
 // 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
 // 本文件此前自带一份拷贝，浅色主题下就是白底白字——不要再复制回来。
@@ -732,8 +736,8 @@ fn video_cards_grid(
     // 行数，第 2+ 行才有布局空间正常排布。
     let row_count = items.len().div_ceil(COLS);
     Grid::new()
-        .columns(std::iter::repeat_n(GridLength::STAR, COLS))
-        .rows(std::iter::repeat_n(GridLength::Auto, row_count))
+        .columns(repeat_n(GridLength::STAR, COLS))
+        .rows(repeat_n(GridLength::Auto, row_count))
         .column_spacing(16.0)
         .row_spacing(16.0)
         .keyed_children(placed)
@@ -748,7 +752,7 @@ fn search_video_card(
     exited: impl Fn() + Clone + 'static,
 ) -> View {
     let duration = fmt_duration(item.duration_secs);
-    let cover_uri = crate::core::image_cache::display_uri(&item.cover);
+    let cover_uri = display_uri(&item.cover);
     // 封面（grid 叠放：灰底占位 + 图片 + 时长角标 + hover 播放浮层）
     let cover: View = Grid::new()
         .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -911,11 +915,11 @@ fn category_row(
     let tap_cvid = item.cvid;
     // 失败日志要能指出"哪一条点不开"，但绝大多数 kind 用不到标题 → 只有
     // 番剧/影视/专栏这三类才共享一份标题（`Rc<str>`：每行一次分配，不是深拷贝）。
-    let tap_title: Option<std::rc::Rc<str>> = matches!(
+    let tap_title: Option<Rc<str>> = matches!(
         tap_kind,
         SearchKind::Bangumi | SearchKind::Movie | SearchKind::Article
     )
-    .then(|| std::rc::Rc::from(item.title.as_str()));
+    .then(|| Rc::from(item.title.as_str()));
     Border::new()
         .corner_radius(10.0)
         .background(kit::card_bg())
@@ -964,7 +968,7 @@ fn category_row(
                     } else {
                         // 接口没给 season_id（老数据/异常返回）：点不开就留一行日志，
                         // 不静默失败——用户反馈"点了没反应"时至少能查
-                        crate::core::diag::diag(format!(
+                        diag(format!(
                             "[search] PGC 结果缺少 season_id，无法打开详情: {}",
                             tap_title.as_deref().unwrap_or("")
                         ));
@@ -978,7 +982,7 @@ fn category_row(
                     {
                         on_open_article(cvid);
                     } else {
-                        crate::core::diag::diag(format!(
+                        diag(format!(
                             "[search] 专栏结果缺少 cvid，无法打开阅读窗口: {}",
                             tap_title.as_deref().unwrap_or("")
                         ));
@@ -1000,7 +1004,7 @@ fn category_row(
 
 /// 横版封面（可带右下角时长角标）
 fn cover_block(uri: &str, w: f64, h: f64, duration: Option<String>) -> View {
-    let cover_uri = crate::core::image_cache::display_uri(uri);
+    let cover_uri = display_uri(uri);
     let img = Image::new()
         .source(cover_uri)
         .unwrap_or_else(|_| Image::new())
@@ -1037,7 +1041,7 @@ fn cover_block(uri: &str, w: f64, h: f64, duration: Option<String>) -> View {
 
 /// 圆形头像（用户）
 fn avatar_block(uri: &str, size: f64) -> View {
-    let cover_uri = crate::core::image_cache::display_uri(uri);
+    let cover_uri = display_uri(uri);
     Border::new()
         .corner_radius(size / 2.0)
         .border_brush(kit::card_border())
@@ -1470,7 +1474,7 @@ fn history_block(
         let row_count = history_row_count(history.len(), COLS);
         Grid::new()
             .columns(vec![GridLength::STAR; COLS])
-            .rows(std::iter::repeat_n(GridLength::Auto, row_count))
+            .rows(repeat_n(GridLength::Auto, row_count))
             .row_spacing(8.0)
             .column_spacing(8.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)

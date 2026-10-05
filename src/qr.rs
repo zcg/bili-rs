@@ -4,6 +4,7 @@ use std::path::Path;
 
 use image::Rgba;
 use qrcode::QrCode;
+use image::ImageFormat;
 
 /// 把文本渲染成二维码 PNG 写入 `path`。
 ///
@@ -18,18 +19,21 @@ pub fn render_to_file(text: &str, path: &Path) -> Result<(), String> {
         .min_dimensions(360, 360)
         .build();
     image
-        .save_with_format(path, image::ImageFormat::Png)
+        .save_with_format(path, ImageFormat::Png)
         .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env::temp_dir;
+    use std::fs::create_dir_all;
+    use std::fs::remove_file;
 
     #[test]
     fn renders_png_that_decodes() {
-        let dir = std::env::temp_dir().join("bili-rs-test");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir().join("bili-rs-test");
+        create_dir_all(&dir).unwrap();
         let path = dir.join("qr-test.png");
         render_to_file(
             "https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1&qrcode_key=test",
@@ -39,6 +43,6 @@ mod tests {
         // 用 image crate 重新解码，确认是有效 PNG 且尺寸达标
         let img = image::open(&path).unwrap();
         assert!(img.width() >= 360 && img.height() >= 360);
-        std::fs::remove_file(&path).unwrap();
+        remove_file(&path).unwrap();
     }
 }

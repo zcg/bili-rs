@@ -20,6 +20,24 @@ use crate::model::LiveRoomDetail;
 use crate::playback::Player;
 use crate::api::live::{start_danmaku_stream, LiveDanmakuEvent, LiveDanmakuStream};
 use crate::ui::kit;
+use crate::api::auth::is_logged_in;
+use crate::api::live::live_room_detail;
+use crate::api::live::send_live_danmaku;
+use crate::core::diag::diag;
+use crate::core::storage::data_dir;
+use crate::core::window_bus::WindowRequest;
+use crate::core::window_bus::request;
+use crate::prefs::appearance::get;
+use crate::prefs::appearance::subscribe_checked;
+use std::fs::create_dir_all;
+use std::fs::read_to_string;
+use std::fs::write;
+use std::path::PathBuf;
+use std::ptr::null_mut;
+use std::result::Result;
+use std::sync::atomic::AtomicBool;
+use std::thread::sleep;
+use std::time::Instant;
 
 // 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
 // 本文件此前自带一份拷贝，浅色主题下就是白底白字——不要再复制回来。
@@ -91,11 +109,11 @@ struct AutoReconnectState {
     /// 本轮断流的连续自动重连次数（达到 AUTO_RECONNECT_MAX 后放弃本轮，转手动）
     attempts: u32,
     /// 延迟触发时刻
-    fire_at: std::time::Instant,
+    fire_at: Instant,
     /// 预算窗口内累计的自动重开次数（跨"恢复又断"；达 AUTO_RECONNECT_BUDGET 即耗尽）
     window_reopens: u32,
     /// 被判定为"稳定播放"的起点（连续 playing 到超过 AUTO_RECONNECT_STABLE 才算）
-    stable_since: Option<std::time::Instant>,
+    stable_since: Option<Instant>,
     /// 预算耗尽：不再自动重开，overlay 转手动"重新连接"（重拉详情换新流地址）
     exhausted: bool,
 }
@@ -104,7 +122,7 @@ impl Default for AutoReconnectState {
         Self {
             pending: false,
             attempts: 0,
-            fire_at: std::time::Instant::now(),
+            fire_at: Instant::now(),
             window_reopens: 0,
             stable_since: None,
             exhausted: false,
@@ -177,7 +195,7 @@ static DANMAKU_ALPHA: OnceLock<Mutex<f64>> = OnceLock::new();
 
 fn danmaku_alpha_inner() -> &'static Mutex<f64> {
     DANMAKU_ALPHA.get_or_init(|| {
-        let saved = std::fs::read_to_string(danmaku_alpha_path())
+        let saved = read_to_string(danmaku_alpha_path())
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
             .map(|v| v.clamp(0.0, 1.0))
@@ -186,8 +204,8 @@ fn danmaku_alpha_inner() -> &'static Mutex<f64> {
     })
 }
 
-fn danmaku_alpha_path() -> std::path::PathBuf {
-    crate::core::storage::data_dir().join("danmaku_alpha.json")
+fn danmaku_alpha_path() -> PathBuf {
+    data_dir().join("danmaku_alpha.json")
 }
 
 /// 当前弹幕面板透明度（0-1）
@@ -209,10 +227,10 @@ fn persist_danmaku_alpha() {
     let v = danmaku_alpha();
     let path = danmaku_alpha_path();
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        let _ = create_dir_all(dir);
     }
-    if let Err(e) = std::fs::write(&path, format!("{v}")) {
-        crate::core::diag::diag(format!("[live_window] 弹幕透明度落盘失败: {e}"));
+    if let Err(e) = write(&path, format!("{v}")) {
+        diag(format!("[live_window] 弹幕透明度落盘失败: {e}"));
     }
 }
 
@@ -273,7 +291,7 @@ unsafe extern "system" fn proxy_query_interface(
     // Erika 从不 QI 面板对象；明确返回 E_NOINTERFACE。
     if !out.is_null() {
         // SAFETY: out 非空且调用方保证可写。
-        unsafe { *out = std::ptr::null_mut() };
+        unsafe { *out = null_mut() };
     }
     windows_core::HRESULT(0x8000_4002u32 as i32)
 }
@@ -324,7 +342,7 @@ unsafe extern "system" fn proxy_set_swap_chain(this: *mut c_void, chain: *const 
             // 返回 false = 面板当前未绑定，或 native-work 队列已满拒绝入队。
             // 两种情况下面板都**没有**拿到这条链，必须让 Erika 知道。
             if !proxy.surface.request_set_swap_chain(owned, |_| {}) {
-                crate::core::diag::diag(
+                diag(
                     "[live_window] 交换链挂载入队被拒（面板未绑定或 native-work 队列满）\
                      → 上报 E_FAIL（否则面板无链、黑屏且无错误码）",
                 );
@@ -337,7 +355,7 @@ unsafe extern "system" fn proxy_set_swap_chain(this: *mut c_void, chain: *const 
             // 故一律如实上报失败（Erika 收到失败会按"panel 已失效"继续释放旧链，
             // 这正是它注释里写明的兜底策略）。
             if !proxy.surface.request_clear_swap_chain(|_| {}) {
-                crate::core::diag::diag(
+                diag(
                     "[live_window] 交换链摘除入队被拒（面板未绑定或 native-work 队列满）\
                      → 上报 E_FAIL：异步摘链本就不保证在旧链 drop 前生效",
                 );
@@ -366,8 +384,8 @@ static PANEL_PROXY_VTBL: PanelProxyVtbl = PanelProxyVtbl {
 pub fn open_live_window(room_id: u64) {
     // 只留 diag：这里原本还有一条同内容的 eprintln!，等于把同一行日志写两份，
     // 且 stderr 那份会进不参与启动清理的 %TEMP%\bili-rs-stderr.log（无限增长）。
-    crate::core::diag::diag(format!("[live_window] open_live_window room_id={room_id}"));
-    crate::core::window_bus::request(crate::core::window_bus::WindowRequest::Live { room_id });
+    diag(format!("[live_window] open_live_window room_id={room_id}"));
+    request(WindowRequest::Live { room_id });
 }
 
 /// 直播窗口消息。
@@ -404,9 +422,9 @@ pub enum LiveMsg {
     /// 发送弹幕（点击"发送"）
     SendDanmaku,
     /// 后台拉取详情完成
-    DetailLoaded(std::result::Result<LiveRoomDetail, String>),
+    DetailLoaded(Result<LiveRoomDetail, String>),
     /// 后台发送弹幕完成
-    DanmakuSent(std::result::Result<(), String>),
+    DanmakuSent(Result<(), String>),
 }
 
 /// 直播窗口组件：旧 `live_window(cx, room_id)` 根渲染函数的组件化。
@@ -437,7 +455,7 @@ pub struct LiveWindow {
     open_error: Option<String>,
     /// 连接宽限期起点（Player 创建 / open_live 成功 / 重连时刷新）。宽限期内
     /// 轮询不报断流——open 为异步提交，真正 Playing 前 is_playing=false。
-    open_grace: Option<std::time::Instant>,
+    open_grace: Option<Instant>,
     /// 直播间详情（后台拉取）：标题/主播/流地址
     detail: Arc<Mutex<Option<LiveRoomDetail>>>,
     /// 详情拉取错误
@@ -479,7 +497,7 @@ pub struct LiveWindow {
     ///
     /// 注意显式 `std::result::Result`：windows_reactor::* 的 `Result` 别名只收
     /// 1 个泛型参数（错误类型固定），两个泛型的发送结果必须用 std 的。
-    send_status: Option<std::result::Result<String, String>>,
+    send_status: Option<Result<String, String>>,
     /// 弹幕发送是否进行中（发送中按钮 disabled，不重复触发）
     send_loading: bool,
     /// **已删除**：`send_clear_key`（"发送成功就自增、逼 reconciler 重建一个空
@@ -507,7 +525,7 @@ pub struct LiveWindow {
     /// 每帧一条 `Surface(Rendering)` 消息 = 一次 `update` + 一次全树重建；
     /// 重建比一帧慢时消息会无限堆积。置位由事件回调做，复位在 `view()` 末尾。
     /// `Arc<AtomicBool>`：回调要跨渲染持有（`Fn + 'static`）。
-    render_msg_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    render_msg_in_flight: Arc<AtomicBool>,
     /// 500ms 轮询 timer（自唤醒链：每次 tick 末尾 arm 下一个）
     poll_timer: Option<ComponentTimer>,
     /// resize 去抖 timer（一次性）
@@ -534,7 +552,7 @@ struct LiveSurfaceGuard {
 
 impl Drop for LiveSurfaceGuard {
     fn drop(&mut self) {
-        crate::core::diag::diag("[live_window] 卸载：解绑交换链 + 停渲染循环 + release 播放器");
+        diag("[live_window] 卸载：解绑交换链 + 停渲染循环 + release 播放器");
         // 卸载前必须摘除交换链（未挂也安全：面板已解绑时 request 返回 false）
         let _ = self.surface.request_clear_swap_chain(|_| {});
         Self::teardown(&self.player, &self.danmaku_stream);
@@ -556,7 +574,7 @@ impl LiveSurfaceGuard {
         *guard = None;
         drop(guard);
         if let Some(s) = danmaku_stream.lock().unwrap().take() {
-            crate::core::diag::diag("[live_window] 关闭实时弹幕流");
+            diag("[live_window] 关闭实时弹幕流");
             s.stop();
         }
     }
@@ -586,7 +604,7 @@ impl LiveWindow {
         *slot = None;
         match cx.set_timeout(delay, msg) {
             Ok(t) => *slot = Some(t),
-            Err(e) => crate::core::diag::diag(format!("[live_window] set_timeout 失败: {e}")),
+            Err(e) => diag(format!("[live_window] set_timeout 失败: {e}")),
         }
     }
 
@@ -606,11 +624,11 @@ impl LiveWindow {
 
     /// 后台拉取直播间详情（进入窗口 / 重试）。
     fn spawn_detail(cx: &ComponentContext<Self>, room_id: u64) {
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[live_window] live_room_detail 后台开始 room_id={room_id}"
         ));
         let _ = cx.spawn_background(move |_cancel| {
-            LiveMsg::DetailLoaded(crate::api::live::live_room_detail(room_id))
+            LiveMsg::DetailLoaded(live_room_detail(room_id))
         });
     }
 
@@ -620,7 +638,7 @@ impl LiveWindow {
         // Player take 出去做网络 IO），但面板仍是绑定状态——重建会再挂一条交换链
         // 到同一块面板，并与在飞的 open 互相覆盖（放回时谁赢、谁的链被丢都不确定）。
         if self.open_in_flight {
-            crate::core::diag::diag("[live_window] open 进行中，跳过 Player 重建");
+            diag("[live_window] open 进行中，跳过 Player 重建");
             return;
         }
         if self.player.lock().unwrap().is_some() {
@@ -631,30 +649,30 @@ impl LiveWindow {
         // 转发给 `ElementRef<SwapChainPanel>::request_set_swap_chain`（见文件顶部
         // "交换链桥" 一节，与 `window/player.rs` 同款）。代理在 `create` 里就已就位。
         let Some(proxy) = self.panel_proxy.as_ref() else {
-            crate::core::diag::diag("[live_window] 面板代理缺失，跳过创建 Player");
+            diag("[live_window] 面板代理缺失，跳过创建 Player");
             return;
         };
         let raw = (&**proxy as *const PanelProxy) as *mut c_void;
-        crate::core::diag::diag("[live_window] 面板就绪：开始创建 Player");
+        diag("[live_window] 面板就绪：开始创建 Player");
         let mut p = match Player::new() {
             Ok(p) => p,
             Err(e) => {
-                crate::core::diag::diag(format!("[live] Player::new failed: {e}"));
+                diag(format!("[live] Player::new failed: {e}"));
                 return;
             }
         };
-        crate::core::diag::diag("[live_window] Player::new 完成，attach_panel（交换链经代理挂到面板）");
+        diag("[live_window] Player::new 完成，attach_panel（交换链经代理挂到面板）");
         // 初始尺寸只是占位：Metrics 一到就会用真实（DIP + 合成缩放）resize。
         // 缩放取待处理值，没有就用 1.0（首次 Metrics 通常早于本轮创建）。
         let init_scale = self.pending_size.map_or(1.0, |(_, _, scale)| scale);
         if let Err(e) = p.attach_panel(raw, 960, 540, init_scale) {
             // 同样只留 diag：下面那条已是等价信息，eprintln 是重复的第二份。
-            crate::core::diag::diag(format!("[live_window] attach_panel 失败: {e}"));
+            diag(format!("[live_window] attach_panel 失败: {e}"));
             return;
         }
         *self.player.lock().unwrap() = Some(p);
         // 从 Player 创建起进入连接宽限期（open 前 / 异步 open 期间不断流）
-        self.open_grace = Some(std::time::Instant::now());
+        self.open_grace = Some(Instant::now());
         // Player 就绪 → 若详情已就绪则真正 open（旧实现递增 open_req 后由 open
         // effect 执行；详情未就绪时静默跳过，等详情到达再触发）。
         self.try_open_live();
@@ -678,7 +696,7 @@ impl LiveWindow {
     /// 而 `open_in_flight` 拦住重入 open 与 Player 重建。
     fn try_open_live(&mut self) {
         if self.open_in_flight {
-            crate::core::diag::diag("[live_window] open 已在进行中，跳过重入请求");
+            diag("[live_window] open 已在进行中，跳过重入请求");
             return;
         }
         let url = self
@@ -688,18 +706,18 @@ impl LiveWindow {
             .as_ref()
             .and_then(|d| d.stream_url.clone());
         let Some(url) = url else {
-            crate::core::diag::diag("[live_window] open：流地址未就绪，静默跳过");
+            diag("[live_window] open：流地址未就绪，静默跳过");
             return;
         };
         // 取出：锁只在这一条语句里被持有，之后整个 open 都不持锁。
         let Some(mut p) = self.player.lock().unwrap().take() else {
-            crate::core::diag::diag("[live_window] Player 未创建（SwapChainPanel 未挂载）");
+            diag("[live_window] Player 未创建（SwapChainPanel 未挂载）");
             return;
         };
         self.open_in_flight = true;
-        crate::core::diag::diag("[live_window] open：执行 open_live（已把 Player take 出槽位，不持锁）");
+        diag("[live_window] open：执行 open_live（已把 Player take 出槽位，不持锁）");
         p.pause_rendering();
-        crate::core::diag::diag("[live_window] open_live 开始（UI 线程同步网络 IO，期间不持播放器锁）");
+        diag("[live_window] open_live 开始（UI 线程同步网络 IO，期间不持播放器锁）");
         let result = p.open_live(&url);
         match result {
             Ok(_) => {
@@ -707,7 +725,7 @@ impl LiveWindow {
                 p.play();
                 self.paused = false;
                 // 刷新连接宽限期：open 为异步提交，真正 Playing 前不断流
-                self.open_grace = Some(std::time::Instant::now());
+                self.open_grace = Some(Instant::now());
                 self.disconnected = false;
                 self.open_error = None;
                 // 音量：open 期间槽位为空，用户若此时拖过音量就先补写内核，再回读
@@ -724,11 +742,11 @@ impl LiveWindow {
                     volume,
                     paused_by_user: false,
                 };
-                crate::core::diag::diag("[live_window] 直播已连接（等 bg_open + 首帧）");
+                diag("[live_window] 直播已连接（等 bg_open + 首帧）");
             }
             Err(e) => {
                 p.resume_rendering();
-                crate::core::diag::diag(format!("[live_window] open 失败: {e}"));
+                diag(format!("[live_window] open 失败: {e}"));
                 self.open_error = Some(e);
             }
         }
@@ -740,7 +758,7 @@ impl LiveWindow {
         if slot.is_none() {
             *slot = Some(p);
         } else {
-            crate::core::diag::diag("[live_window] open 期间播放器已被重建，丢弃本次取出的实例");
+            diag("[live_window] open 期间播放器已被重建，丢弃本次取出的实例");
         }
     }
 
@@ -781,8 +799,8 @@ impl LiveWindow {
             {
                 self.reconnect_state.pending = true;
                 self.reconnect_state.fire_at =
-                    std::time::Instant::now() + AUTO_RECONNECT_DELAY;
-                crate::core::diag::diag(format!(
+                    Instant::now() + AUTO_RECONNECT_DELAY;
+                diag(format!(
                     "[live_window] 断流 state={p_state:?} pos={:.2}s → {:.1}s 后自动重连 (attempt {}/{} 预算 {}/{})",
                     p.position(),
                     AUTO_RECONNECT_DELAY.as_secs_f64(),
@@ -793,14 +811,14 @@ impl LiveWindow {
                 ));
             } else if self.reconnect_state.pending
                 && self.reconnect_state.attempts < AUTO_RECONNECT_MAX
-                && std::time::Instant::now() >= self.reconnect_state.fire_at
+                && Instant::now() >= self.reconnect_state.fire_at
             {
                 // 真正开之前再查一次全局预算：用完就放弃自动重开（overlay 转手动），
                 // 不然抖动流会永远"恢复几秒→再断→再自动开"地打服务器。
                 if self.reconnect_state.window_reopens >= AUTO_RECONNECT_BUDGET {
                     self.reconnect_state.pending = false;
                     self.reconnect_state.exhausted = true;
-                    crate::core::diag::diag(format!(
+                    diag(format!(
                         "[live_window] 自动重连预算用尽（{}/{AUTO_RECONNECT_BUDGET} 次，未连续稳定播放 {:.0}s）→ 转手动重连",
                         self.reconnect_state.window_reopens,
                         AUTO_RECONNECT_STABLE.as_secs_f64()
@@ -809,9 +827,9 @@ impl LiveWindow {
                     self.reconnect_state.pending = false;
                     self.reconnect_state.attempts += 1;
                     self.reconnect_state.window_reopens += 1;
-                    self.open_grace = Some(std::time::Instant::now());
+                    self.open_grace = Some(Instant::now());
                     want_open = true;
-                    crate::core::diag::diag(format!(
+                    diag(format!(
                         "[live_window] 自动重连 open_live (attempt {}，预算 {}/{AUTO_RECONNECT_BUDGET})",
                         self.reconnect_state.attempts, self.reconnect_state.window_reopens
                     ));
@@ -826,11 +844,11 @@ impl LiveWindow {
             let since = *self
                 .reconnect_state
                 .stable_since
-                .get_or_insert_with(std::time::Instant::now);
+                .get_or_insert_with(Instant::now);
             self.reconnect_state.pending = false;
             if since.elapsed() >= AUTO_RECONNECT_STABLE {
                 if self.reconnect_state.attempts > 0 || self.reconnect_state.window_reopens > 0 {
-                    crate::core::diag::diag(format!(
+                    diag(format!(
                         "[live_window] 稳定播放 {:.0}s，自动重连计数清零（本轮 {} 次 / 累计 {} 次）",
                         since.elapsed().as_secs_f64(),
                         self.reconnect_state.attempts,
@@ -843,7 +861,7 @@ impl LiveWindow {
             } else if self.reconnect_state.attempts > 0 {
                 // 恢复了但还没到"稳定"：只清本轮连续失败次数（这一轮允许再来，
                 // 预算是跨轮次的）。累计预算保留，正是抖动流的判定依据。
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[live_window] 播放恢复（{:.1}s，未达稳定阈值），本轮计数清零、累计预算保留 {}/{}",
                     since.elapsed().as_secs_f64(),
                     self.reconnect_state.window_reopens,
@@ -862,7 +880,7 @@ impl LiveWindow {
             return want_open;
         }
         self.last_state_key = key;
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[live_window] 轮询状态翻转 playing={playing} paused={user_paused} grace={within_grace} disc={disc} state={p_state:?} pos={:.2}s",
             p.position()
         ));
@@ -926,7 +944,7 @@ impl Component for LiveWindow {
         // 判死会让它此后再也不响应外观变更。详见
         // `prefs::appearance::subscribe_checked` 的注释。
         let appearance_tx = cx.sender();
-        crate::prefs::appearance::subscribe_checked(move || {
+        subscribe_checked(move || {
             if !appearance_tx.is_alive() {
                 return false;
             }
@@ -965,7 +983,7 @@ impl Component for LiveWindow {
                 static LAST_LEN: AtomicUsize = AtomicUsize::new(usize::MAX);
                 let len = s.chars().count();
                 if len != LAST_LEN.swap(len, Ordering::Relaxed) {
-                    crate::core::diag::diag(format!(
+                    diag(format!(
                         "[live_window] 弹幕输入回调到达 len={len}"
                     ));
                 }
@@ -979,7 +997,7 @@ impl Component for LiveWindow {
             reconnect_state: AutoReconnectState::default(),
             pending_size: None,
             surface: ElementRef::new(),
-            render_msg_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            render_msg_in_flight: Arc::new(AtomicBool::new(false)),
             poll_timer: None,
             resize_timer: None,
             danmaku_alpha_timer: None,
@@ -991,7 +1009,7 @@ impl Component for LiveWindow {
             surface: this.surface.clone(),
         }));
         // 进入直播间 → 启动实时弹幕后台线程（断线自动重连；窗口关闭时 stop）
-        crate::core::diag::diag(format!("[live_window] 启动实时弹幕流 room_id={room_id}"));
+        diag(format!("[live_window] 启动实时弹幕流 room_id={room_id}"));
         *this.danmaku_stream.lock().unwrap() = Some(Arc::new(start_danmaku_stream(room_id)));
         // 拉取直播间详情（旧 detail_req 初始为 1 的 effect）
         Self::spawn_detail(cx, room_id);
@@ -1068,7 +1086,7 @@ impl Component for LiveWindow {
                     // "画面只剩左上角一块 / 被拉伸"那类 bug 的成因；而 Metrics 只
                     // 在尺寸变化时到达，丢了就没人再来提醒。放回待处理值 + 重新
                     // 计时（open 完成即放回播放器，重试自然接上）。
-                    crate::core::diag::diag("[live_window] resize 推迟：open 进行中，播放器暂不在槽位");
+                    diag("[live_window] resize 推迟：open 进行中，播放器暂不在槽位");
                     self.pending_size = Some((w, h, scale));
                     Self::rearm(
                         &mut self.resize_timer,
@@ -1093,8 +1111,8 @@ impl Component for LiveWindow {
                     if let Some(p) = guard.as_mut() {
                         if disc {
                             // 断流 → 重新 open（重连）；刷新宽限期等待 bg_open + 首帧
-                            crate::core::diag::diag("[live_window] 断流重连（控制条，复用当前流地址）");
-                            self.open_grace = Some(std::time::Instant::now());
+                            diag("[live_window] 断流重连（控制条，复用当前流地址）");
+                            self.open_grace = Some(Instant::now());
                             // 用户的显式操作重新武装自动重连：否则自动重连预算
                             // 耗尽后，这条路径只会一次次在旧地址上失败，
                             // 用户看不到任何"自动恢复"的可能（overlay 的
@@ -1102,7 +1120,7 @@ impl Component for LiveWindow {
                             self.reconnect_state = AutoReconnectState::default();
                             open_now = true;
                         } else if p.is_playing() {
-                            crate::core::diag::diag("[live_window] 用户点击暂停");
+                            diag("[live_window] 用户点击暂停");
                             p.pause();
                             self.paused = true;
                             self.play_state = LivePlayState {
@@ -1111,7 +1129,7 @@ impl Component for LiveWindow {
                                 paused_by_user: true,
                             };
                         } else {
-                            crate::core::diag::diag("[live_window] 用户点击播放");
+                            diag("[live_window] 用户点击播放");
                             p.play();
                             self.paused = false;
                             self.play_state = LivePlayState {
@@ -1186,11 +1204,11 @@ impl Component for LiveWindow {
                 *self.detail_err.lock().unwrap() = None;
                 self.detail_loading = true;
                 // 进入宽限期：拉详情期间不报断流，也别让自动重连插进来又开一次。
-                self.open_grace = Some(std::time::Instant::now());
+                self.open_grace = Some(Instant::now());
                 // 手动重试重新武装自动重连（本轮次数 + 跨轮预算都清零）
                 self.reconnect_state = AutoReconnectState::default();
                 self.detail_req += 1;
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[live_window] 拉取详情 detail_req={}",
                     self.detail_req
                 ));
@@ -1200,7 +1218,7 @@ impl Component for LiveWindow {
                 if self.send_loading {
                     return;
                 }
-                if !crate::api::auth::is_logged_in() {
+                if !is_logged_in() {
                     self.send_status =
                         Some(Err("未登录：请先在「我的」页扫码/短信登录".to_string()));
                     return;
@@ -1210,18 +1228,18 @@ impl Component for LiveWindow {
                     self.send_status = Some(Err("弹幕内容为空".to_string()));
                     return;
                 }
-                crate::core::diag::diag(format!("[live_window] 发送弹幕: {msg}"));
+                diag(format!("[live_window] 发送弹幕: {msg}"));
                 self.send_loading = true;
                 let rid = self.room_id;
                 let _ = cx.spawn_background(move |_cancel| {
-                    LiveMsg::DanmakuSent(crate::api::live::send_live_danmaku(rid, &msg))
+                    LiveMsg::DanmakuSent(send_live_danmaku(rid, &msg))
                 });
             }
             LiveMsg::DetailLoaded(result) => {
                 self.detail_loading = false;
                 match result {
                     Ok(d) => {
-                        crate::core::diag::diag(format!(
+                        diag(format!(
                             "[live_window] live_room_detail 完成 live_status={}",
                             d.live_status
                         ));
@@ -1241,7 +1259,7 @@ impl Component for LiveWindow {
                                         color: 0xFFFFFF,
                                     });
                                 }
-                                crate::core::diag::diag(format!(
+                                diag(format!(
                                     "[live_window] 合并历史弹幕 {} 条",
                                     d.danmaku.len()
                                 ));
@@ -1258,16 +1276,16 @@ impl Component for LiveWindow {
                         *self.detail.lock().unwrap() = Some(d);
                         *self.detail_err.lock().unwrap() = None;
                         if has_stream {
-                            crate::core::diag::diag("[live_window] 详情成功且有流，触发 open_live");
+                            diag("[live_window] 详情成功且有流，触发 open_live");
                             self.try_open_live();
                         } else {
-                            crate::core::diag::diag("[live_window] 未开播或无流地址");
+                            diag("[live_window] 未开播或无流地址");
                             self.open_error =
                                 Some("主播当前未开播，或直播流地址获取失败".to_string());
                         }
                     }
                     Err(e) => {
-                        crate::core::diag::diag(format!("[live_window] live_room_detail 失败: {e}"));
+                        diag(format!("[live_window] live_room_detail 失败: {e}"));
                         *self.detail.lock().unwrap() = None;
                         *self.detail_err.lock().unwrap() = Some(e);
                     }
@@ -1277,7 +1295,7 @@ impl Component for LiveWindow {
                 self.send_loading = false;
                 match result {
                     Ok(()) => {
-                        crate::core::diag::diag("[live_window] 弹幕发送成功");
+                        diag("[live_window] 弹幕发送成功");
                         // 清本窗口的输入缓存（不是进程级 static：多窗口会串）。
                         // 受控输入框：置空真源即可，下一帧 `.text("")` 自动生效，
                         // **不需要**旧实现那句 `send_clear_key += 1` 去逼 reconciler
@@ -1286,7 +1304,7 @@ impl Component for LiveWindow {
                         self.send_status = Some(Ok("已发送".to_string()));
                     }
                     Err(e) => {
-                        crate::core::diag::diag(format!("[live_window] 弹幕发送失败: {e}"));
+                        diag(format!("[live_window] 弹幕发送失败: {e}"));
                         self.send_status = Some(Err(format!("发送失败：{e}")));
                     }
                 }
@@ -1297,7 +1315,7 @@ impl Component for LiveWindow {
     fn view(&self, _room_id: &u64, cx: &mut ViewContext<Self>) -> View {
         cx.window_title("Bili-rs 直播");
         cx.window_visuals(
-            crate::prefs::appearance::get().apply(WindowVisuals::new().client_size(1120.0, 720.0)),
+            get().apply(WindowVisuals::new().client_size(1120.0, 720.0)),
         );
 
         // 交换链表面：每个 mount 注册一次事件观察（Metrics / Rendering），
@@ -1645,7 +1663,7 @@ impl Component for LiveWindow {
         // `danmaku_input` 置空，下一帧自动声明空串。
         let danmaku_input: View = TextBox::new()
             .text(self.danmaku_input.lock().unwrap().clone())
-            .placeholder_text(if crate::api::auth::is_logged_in() {
+            .placeholder_text(if is_logged_in() {
                 "发条弹幕，参与直播互动……"
             } else {
                 "登录后即可发送弹幕……"
@@ -1819,7 +1837,7 @@ impl DanmakuPanel {
                     return DanmakuPanelMsg::Noop;
                 }
                 // 合并窗口：等这一波到达的弹幕攒齐一起搬，避免逐条重渲染。
-                std::thread::sleep(DANMAKU_BATCH_WINDOW);
+                sleep(DANMAKU_BATCH_WINDOW);
                 DanmakuPanelMsg::Batch(s.drain())
             },
             DanmakuPanelMsg::WakeRejected,
@@ -1878,12 +1896,12 @@ impl Component for DanmakuPanel {
                 self.wake_in_flight = false;
                 let added = self.append(events);
                 if added > 0 {
-                    crate::core::diag::diag(format!("[live_window] 弹幕搬入 {added} 条"));
+                    diag(format!("[live_window] 弹幕搬入 {added} 条"));
                 }
                 self.arm(cx);
             }
             DanmakuPanelMsg::WakeRejected => {
-                crate::core::diag::diag("[live_window] 弹幕批量投递被拒，重建等待链");
+                diag("[live_window] 弹幕批量投递被拒，重建等待链");
                 self.wake_in_flight = false;
                 self.arm(cx);
             }

@@ -18,6 +18,11 @@ use bpi_rs::AppSigner;
 use crate::model::{LiveAreaTab, LiveDanmakuLine, LiveRoomDetail, LiveRoomItem};
 
 use super::Service;
+use crate::api::auth::load_access_token;
+use crate::core::diag::diag;
+use std::collections::HashSet;
+use std::thread::sleep;
+use std::thread::spawn;
 
 /// 直播推荐列表（Web 首页推荐，未登录可用）。
 ///
@@ -28,7 +33,7 @@ const LIVE_RECOMMEND_PAGES: i32 = 5;
 pub fn live_recommend() -> Result<Vec<LiveRoomItem>, String> {
     let service = Service::get();
     service.block_on(async {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut out: Vec<LiveRoomItem> = Vec::new();
         for page in 0..LIVE_RECOMMEND_PAGES {
             let data = service
@@ -93,9 +98,9 @@ pub fn live_room_by_area(parent_area_id: i32, page: u32) -> Result<Vec<LiveRoomI
         // 滚动每翻一页都会到这里，一次 `fs::read_to_string` 看着便宜，但它把
         // 磁盘 IO 放进了翻页的关键路径上；而 `auth::LOGGED_IN` 早就确立了
         // "高频路径不读文件"的口径，token 这条路径当时漏了。
-        let token = crate::api::auth::load_access_token()
+        let token = load_access_token()
             .ok_or_else(|| "分区直播需登录（TV 扫码或短信登录）".to_string())?;
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[live] live_room_by_area area={parent_area_id} page={page} token_len={}",
             token.len()
         ));
@@ -114,7 +119,7 @@ pub fn live_room_by_area(parent_area_id: i32, page: u32) -> Result<Vec<LiveRoomI
             .map_err(|e| super::friendly(&e, "分区直播加载失败"))?;
         let code = data.get("code").and_then(|v| v.as_i64());
         let msg = data.get("message").and_then(|v| v.as_str()).unwrap_or("");
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[live] second_list area={parent_area_id} page={page} code={code:?} msg={msg}"
         ));
         // 解析房间列表。B 站此接口有两种响应形态：
@@ -133,7 +138,7 @@ pub fn live_room_by_area(parent_area_id: i32, page: u32) -> Result<Vec<LiveRoomI
                 // 也就是用户最容易撞上的那条路（一次日志埋点把整个进程带走）。
                 let body = serde_json::to_string(&data).unwrap_or_default();
                 let preview: String = body.chars().take(300).collect();
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[live] second_list 业务错误 code={c} body={preview}"
                 ));
                 return Err(format!("分区直播接口返回错误 code={c}（{msg}）"));
@@ -151,7 +156,7 @@ pub fn live_room_by_area(parent_area_id: i32, page: u32) -> Result<Vec<LiveRoomI
                 .cloned()
                 .unwrap_or_default()
         };
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[live] second_list area={parent_area_id} 解析出 {} 条房间",
             rooms.len()
         ));
@@ -400,7 +405,7 @@ pub fn start_danmaku_stream(room_id: u64) -> LiveDanmakuStream {
     let q = queue.clone();
     let r = ready.clone();
     let s = stop.clone();
-    std::thread::spawn(move || {
+    spawn(move || {
         // 连接故障提示按"故障轮"节流：连续失败（3 秒一次自动重连）只提示一次，
         // 重新连上时再提示一次。不节流的话断网期间弹幕面板会被"连接失败"刷满，
         // 反而把真正的弹幕挤走。
@@ -411,7 +416,7 @@ pub fn start_danmaku_stream(room_id: u64) -> LiveDanmakuStream {
                     match Service::get().client().live().message_stream(room_id).await {
                         Ok(s) => s,
                         Err(e) => {
-                            crate::core::diag::diag(format!("[danmaku] 连接失败: {e}"));
+                            diag(format!("[danmaku] 连接失败: {e}"));
                             // 反馈给用户：此前这里只有 diag 日志，界面上弹幕只是
                             // 悄悄不再更新，"连接挂了"和"房间没人说话"看起来一样。
                             if !failure_notified {
@@ -429,7 +434,7 @@ pub fn start_danmaku_stream(room_id: u64) -> LiveDanmakuStream {
                             return true; // 需要重连（sleep 后重试）
                         }
                     };
-                crate::core::diag::diag(format!("[danmaku] 已连接 room_id={room_id}"));
+                diag(format!("[danmaku] 已连接 room_id={room_id}"));
                 if failure_notified {
                     failure_notified = false;
                     enqueue_danmaku(
@@ -473,7 +478,7 @@ pub fn start_danmaku_stream(room_id: u64) -> LiveDanmakuStream {
                         }                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                     }
                 }
-                crate::core::diag::diag(format!("[danmaku] 连接断开 room_id={room_id}"));
+                diag(format!("[danmaku] 连接断开 room_id={room_id}"));
                 if !s.load(Ordering::Relaxed) {
                     // 非主动停止 → 断开提示 + 进入下一轮重连。置位 `failure_notified`
                     // 让紧随其后的"连接失败"不再重复提示同一次故障。
@@ -491,7 +496,7 @@ pub fn start_danmaku_stream(room_id: u64) -> LiveDanmakuStream {
                 !s.load(Ordering::Relaxed) // 非主动停止 → 重连
             });
             if keep {
-                std::thread::sleep(Duration::from_secs(DANMAKU_RECONNECT_DELAY));
+                sleep(Duration::from_secs(DANMAKU_RECONNECT_DELAY));
             }
         }
     });
@@ -552,6 +557,8 @@ fn format_cmd_message(cmd: &str, data: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::diag::diag;
+    use std::thread::sleep;
 
     /// 实时弹幕流生命周期集成测试：Service::init → 启动弹幕流（真实 WS）→
     /// 等待 → drain → stop。验证后台线程能连上真实直播间并把事件写进队列。
@@ -563,9 +570,9 @@ mod tests {
         let room_id = 25016488; // 长期直播的公共直播间
         let stream = start_danmaku_stream(room_id);
         // bpi-rs real_connect 已验证 5s 内能收到消息；这里放宽到 8s
-        std::thread::sleep(Duration::from_secs(8));
+        sleep(Duration::from_secs(8));
         let events = stream.drain();
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[test] danmaku_stream_lifecycle: 收到 {} 条事件",
             events.len()
         ));
@@ -584,14 +591,14 @@ mod tests {
     fn area_list_diag() {
         Service::init();
         let tabs = live_area_list().expect("area list 失败");
-        crate::core::diag::diag(format!(
+        diag(format!(
             "[test] area_tabs={:?}",
             tabs.iter().map(|t| (t.id, t.name.clone())).collect::<Vec<_>>()
         ));
         for t in tabs.iter().take(3) {
-            crate::core::diag::diag(format!("[test] 拉分区 id={} name={} page=1", t.id, t.name));
+            diag(format!("[test] 拉分区 id={} name={} page=1", t.id, t.name));
             match live_room_by_area(t.id, 1) {
-                Ok(rooms) => crate::core::diag::diag(format!(
+                Ok(rooms) => diag(format!(
                     "[test] OK {} 条: {:?}",
                     rooms.len(),
                     rooms
@@ -600,7 +607,7 @@ mod tests {
                         .map(|r| (r.room_id, r.title.clone()))
                         .collect::<Vec<_>>()
                 )),
-                Err(e) => crate::core::diag::diag(format!("[test] ERR {e}")),
+                Err(e) => diag(format!("[test] ERR {e}")),
             }
         }
     }

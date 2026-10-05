@@ -35,16 +35,51 @@ use std::sync::{Arc, Mutex};
 
 use windows_reactor::*;
 
-use crate::model::{CommentItem, FavFolderModel, FavVideoModel, HistoryItemModel, ToViewItemModel};
+use crate::api::auth::is_logged_in;
+use crate::api::auth::logout;
+use crate::api::auth::my_mid_cached;
+use crate::api::comment::list_typed;
+use crate::api::fav::fav_folder_videos;
+use crate::api::fav::fav_folders;
+use crate::api::fav::history_list;
+use crate::api::fav::toview_list;
+use crate::api::fav::HistoryCursor;
+use crate::api::up::up_collection_videos;
+use crate::api::up::up_collections;
+use crate::api::up::up_dynamics;
+use crate::api::up::up_space;
+use crate::api::up::up_videos_ordered;
+use crate::api::up::UpVideoPage;
 use crate::api::up::{UpCollection, UpDynamic, UpSpaceModel, UpVideoItem};
+use crate::api::video::follow_up;
+use crate::core::diag::diag;
+use crate::core::image_cache::display_uri;
+use crate::core::window_bus::request;
+use crate::core::window_bus::WindowRequest;
+use crate::model::fmt_count;
+use crate::model::{CommentItem, FavFolderModel, FavVideoModel, HistoryItemModel, ToViewItemModel};
+use crate::prefs::appearance::get;
+use crate::prefs::appearance::subscribe_checked;
+use crate::ui::card::handlers;
+use crate::ui::card::CardHandlers;
 use crate::ui::card::CardHover;
 use crate::ui::kit;
+use crate::ui::private_tabs::private_tabs;
+use crate::window::article::open_article_window;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::iter::repeat_n;
+use std::sync::atomic::AtomicU64;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 /// 打开播放窗口：直接投递开窗总线请求（`crate::window::player::open_player_window`
 /// 本身就是 `WindowRequest::Player` 的入队包装；此处直接入队，语义等价且不耦合
 /// 播放器组件尚未就绪的导出符号）。
 fn request_player(bvid: String) {
-    crate::core::window_bus::request(crate::core::window_bus::WindowRequest::Player { bvid });
+    request(WindowRequest::Player { bvid });
 }
 
 // 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
@@ -102,8 +137,8 @@ fn cap_truncate<T>(list: &mut Vec<T>, cap: usize) {
 /// **原「单窗口约束 / 关闭已有窗口」逻辑随之删除**（开/关窗由开窗总线与各窗口
 /// `cx.window().request_close()` 决定，跨窗口不再共享句柄）。
 pub fn open_up_window(mid: u64) {
-    crate::core::diag::diag(format!("[up_window] open_up_window mid={mid}"));
-    crate::core::window_bus::request(crate::core::window_bus::WindowRequest::Up { mid });
+    diag(format!("[up_window] open_up_window mid={mid}"));
+    request(WindowRequest::Up { mid });
 }
 
 /// 打开动态评论窗口（图文/文字动态的评论区；视频动态直接走播放器）。
@@ -112,7 +147,7 @@ pub fn open_up_window(mid: u64) {
 /// ⚠️ 迁移：同 [`open_up_window`]，改为投入 [`crate::core::window_bus`]；原「单窗口约束 /
 /// 关闭已有窗口」逻辑删除。
 pub fn open_dynamic_comments(ctype: i64, oid: i64, excerpt: String) {
-    crate::core::window_bus::request(crate::core::window_bus::WindowRequest::DynamicComments {
+    request(WindowRequest::DynamicComments {
         ctype,
         oid,
         excerpt,
@@ -171,7 +206,7 @@ pub struct UpWindow {
     // PartialEq = Rc::ptr_eq 或 identity 相等），构造与表替换双双省掉。
     // 注意：**不是"跳过 diff"**——reactor 没有 `can_skip_update` / "未变化子树
     // 跳过 reconcile" 的机制，组件收到消息仍会全量重跑 `view()`。
-    up_video_handlers: Arc<Mutex<std::collections::HashMap<String, crate::ui::card::CardHandlers>>>,
+    up_video_handlers: Arc<Mutex<HashMap<String, CardHandlers>>>,
     // —— 关注 / 取关 ——
     follow_loading: bool,
     followed_override: Option<bool>,
@@ -199,7 +234,7 @@ pub struct UpWindow {
     coll_end: Arc<AtomicBool>,
     // 合集 hover 同样改稳定键（coll-{collection_id}），并缓存卡片回调。
     coll_hover: Option<String>,
-    up_coll_handlers: Arc<Mutex<std::collections::HashMap<String, crate::ui::card::CardHandlers>>>,
+    up_coll_handlers: Arc<Mutex<HashMap<String, CardHandlers>>>,
     // —— 动态 Tab ——
     dyn_items: Arc<Mutex<Vec<UpDynamic>>>,
     dyn_offset: Arc<Mutex<Option<String>>>,
@@ -216,7 +251,7 @@ pub struct UpWindow {
     /// 每帧的闭包构造与 `SetRoutedCallback` 表替换；此前动态卡每次渲染都新建
     /// 闭包，长列表滚动明显更卡。（同样地，这不是"跳过 diff"的机制——reactor
     /// 里没有未变化子树跳过 reconcile 这回事。）
-    dyn_card_handlers: Arc<Mutex<std::collections::HashMap<String, Callback<()>>>>,
+    dyn_card_handlers: Arc<Mutex<HashMap<String, Callback<()>>>>,
     // —— 自己空间专属 Tab：历史 / 收藏 / 稍后（仅 is_self 时出现）——
     // 数据由本组件自己拉（`spawn_me_load`），不依赖 app.rs 的共享槽。
     /// 云历史列表（`api::fav::history_list`）
@@ -226,7 +261,7 @@ pub struct UpWindow {
     /// 类型是 [`crate::api::fav::HistoryCursor`]（三元组）而不是 `Option<u64>`：
     /// 旧实现只存 `cursor.max`，而这个接口的游标**必须三个字段一起带回去**，
     /// 少一个服务端就每页都返回第一页。故障记录见该类型的文档。
-    me_history_cursor: Arc<Mutex<Option<crate::api::fav::HistoryCursor>>>,
+    me_history_cursor: Arc<Mutex<Option<HistoryCursor>>>,
     /// 收藏夹列表（`api::fav::fav_folders`）
     me_folders: Arc<Mutex<Vec<FavFolderModel>>>,
     /// 稍后再看列表（`api::fav::toview_list`）
@@ -271,7 +306,7 @@ pub struct UpWindow {
     ///
     /// 存位模式而不是 `AtomicU64` 直接存整数：`f64` 的位模式往返无损，
     /// 而"宽度 × 1000 取整"会引入 0.001 DIP 的台阶，列宽会出现抖动。
-    host_width_slot: Option<Arc<std::sync::atomic::AtomicU64>>,
+    host_width_slot: Option<Arc<AtomicU64>>,
     /// 内容区 `ScrollViewer` 的引用（跨渲染稳定，`ElementRef` 由 reactor 在控件
     /// 挂载时发布绑定）：`up_space_view` 的 `use_effect` 用它注册
     /// `observe_scroll_offsets`，滚动触底（提前 450px）时按当前 Tab 发
@@ -315,9 +350,9 @@ pub enum UpMsg {
     /// 空间信息加载完成
     SpaceLoaded(Result<UpSpaceModel, String>),
     /// 投稿第一页加载完成（携带该次排序，防过期结果覆盖新排序）
-    UpFirstLoaded(u8, Result<crate::api::up::UpVideoPage, String>),
+    UpFirstLoaded(u8, Result<UpVideoPage, String>),
     /// 投稿加载更多完成（携带该次排序 + 请求序号；序号用于丢弃过期响应）
-    UpMoreLoaded(u8, u32, Result<crate::api::up::UpVideoPage, String>),
+    UpMoreLoaded(u8, u32, Result<UpVideoPage, String>),
     /// 切换投稿排序（0=最新发布 1=最多播放）
     SetSort(u8),
     /// 投稿卡 hover
@@ -336,9 +371,9 @@ pub enum UpMsg {
     /// 返回合集列表
     CloseCollection,
     /// 合集内视频第一页完成（携带集合 id，防过期结果）
-    CollFirstLoaded(u64, Result<crate::api::up::UpVideoPage, String>),
+    CollFirstLoaded(u64, Result<UpVideoPage, String>),
     /// 合集内视频加载更多完成（携带集合 id + 请求序号；序号用于丢弃过期响应）
-    CollMoreLoaded(u64, u32, Result<crate::api::up::UpVideoPage, String>),
+    CollMoreLoaded(u64, u32, Result<UpVideoPage, String>),
     /// 合集卡 hover
     SetCollHover(Option<String>),
     /// 投稿「加载更多」（滚动触底自动触发，或点底部兜底按钮）
@@ -355,7 +390,7 @@ pub enum UpMsg {
     /// 历史 / 收藏夹 / 稍后再看三套数据首次加载完成（回填到对应 `Arc<Mutex<..>>`）
     MeLoaded(MeBatch),
     /// 历史「加载更多」完成（游标分页；携带新的下一页游标**三元组**）
-    MeHistoryMoreLoaded(Result<(Vec<HistoryItemModel>, Option<crate::api::fav::HistoryCursor>), String>),
+    MeHistoryMoreLoaded(Result<(Vec<HistoryItemModel>, Option<HistoryCursor>), String>),
     /// 历史「加载更多」（滚动触底自动触发，或点底部兜底按钮）
     LoadMoreMeHistory,
     /// 点收藏夹卡：展开该夹（同夹再点 = 收起，见 `fav_open_id`）
@@ -373,7 +408,7 @@ pub enum UpMsg {
 #[derive(Clone)]
 pub struct MeBatch {
     /// 历史（条目 + 下一页游标三元组，见 `api::fav::HistoryCursor`）。
-    history: Result<(Vec<HistoryItemModel>, Option<crate::api::fav::HistoryCursor>), String>,
+    history: Result<(Vec<HistoryItemModel>, Option<HistoryCursor>), String>,
     folders: Result<Vec<FavFolderModel>, String>,
     toview: Result<Vec<ToViewItemModel>, String>,
 }
@@ -382,7 +417,7 @@ impl UpWindow {
     /// 空间信息（后台线程）
     fn spawn_space(&self, cx: &ComponentContext<Self>) {
         let mid = self.mid;
-        cx.spawn_background(move |_cancel| UpMsg::SpaceLoaded(crate::api::up::up_space(mid)));
+        cx.spawn_background(move |_cancel| UpMsg::SpaceLoaded(up_space(mid)));
     }
 
     /// 投稿第一页（排序切换 / 初始 / 重试；后台线程）
@@ -390,7 +425,7 @@ impl UpWindow {
         let mid = self.mid;
         let order = self.up_sort;
         cx.spawn_background(move |_cancel| {
-            UpMsg::UpFirstLoaded(order, crate::api::up::up_videos_ordered(mid, 1, order))
+            UpMsg::UpFirstLoaded(order, up_videos_ordered(mid, 1, order))
         });
     }
 
@@ -402,20 +437,14 @@ impl UpWindow {
         // 序号随请求一起带走：响应回来时与 `up_more_req` 比对，只认最后一次请求。
         let req = self.up_more_req;
         cx.spawn_background(move |_cancel| {
-            UpMsg::UpMoreLoaded(
-                order,
-                req,
-                crate::api::up::up_videos_ordered(mid, page + 1, order),
-            )
+            UpMsg::UpMoreLoaded(order, req, up_videos_ordered(mid, page + 1, order))
         });
     }
 
     /// 合集列表（首次切到合集 Tab；后台线程）
     fn spawn_collections(&self, cx: &ComponentContext<Self>) {
         let mid = self.mid;
-        cx.spawn_background(move |_cancel| {
-            UpMsg::CollectionsLoaded(crate::api::up::up_collections(mid))
-        });
+        cx.spawn_background(move |_cancel| UpMsg::CollectionsLoaded(up_collections(mid)));
     }
 
     /// 合集内视频第一页（打开某合集；后台线程）
@@ -423,7 +452,7 @@ impl UpWindow {
         let mid = self.mid;
         let id = coll.id;
         cx.spawn_background(move |_cancel| {
-            UpMsg::CollFirstLoaded(id, crate::api::up::up_collection_videos(mid, &coll, 1))
+            UpMsg::CollFirstLoaded(id, up_collection_videos(mid, &coll, 1))
         });
     }
 
@@ -437,29 +466,21 @@ impl UpWindow {
         let page = *self.coll_page.lock().unwrap();
         let req = self.coll_more_req;
         cx.spawn_background(move |_cancel| {
-            UpMsg::CollMoreLoaded(
-                id,
-                req,
-                crate::api::up::up_collection_videos(mid, &coll, page + 1),
-            )
+            UpMsg::CollMoreLoaded(id, req, up_collection_videos(mid, &coll, page + 1))
         });
     }
 
     /// 动态第一页（切到动态 Tab；后台线程）
     fn spawn_dyn_first(&self, cx: &ComponentContext<Self>) {
         let mid = self.mid;
-        cx.spawn_background(move |_cancel| {
-            UpMsg::DynFirstLoaded(crate::api::up::up_dynamics(mid, None))
-        });
+        cx.spawn_background(move |_cancel| UpMsg::DynFirstLoaded(up_dynamics(mid, None)));
     }
 
     /// 动态加载更多（游标 offset；后台线程）
     fn spawn_dyn_more(&self, cx: &ComponentContext<Self>) {
         let mid = self.mid;
         let offset = self.dyn_offset.lock().unwrap().clone();
-        cx.spawn_background(move |_cancel| {
-            UpMsg::DynMoreLoaded(crate::api::up::up_dynamics(mid, offset))
-        });
+        cx.spawn_background(move |_cancel| UpMsg::DynMoreLoaded(up_dynamics(mid, offset)));
     }
 
     /// 历史 / 收藏夹 / 稍后再看三套数据（自己空间专属 Tab；后台线程）。
@@ -471,17 +492,17 @@ impl UpWindow {
     fn spawn_me_load(&self, cx: &ComponentContext<Self>) {
         let space_mid = self.mid;
         cx.spawn_background(move |_cancel| {
-            let history = crate::api::fav::history_list(None);
+            let history = history_list(None);
             // 收藏夹：mid 取登录用户（nav 缓存未命中时退回本空间 mid —— 只有
             // `is_self` 才会走到这里，两者等价），不使用 app.rs 的 me_* 槽。
             let folders = (|| -> Result<Vec<FavFolderModel>, String> {
-                let mid = crate::api::auth::my_mid_cached().unwrap_or(space_mid);
+                let mid = my_mid_cached().unwrap_or(space_mid);
                 if mid == 0 {
                     return Err("未获取到登录用户信息".to_string());
                 }
-                crate::api::fav::fav_folders(mid)
+                fav_folders(mid)
             })();
-            let toview = crate::api::fav::toview_list();
+            let toview = toview_list();
             UpMsg::MeLoaded(MeBatch {
                 history,
                 folders,
@@ -495,15 +516,13 @@ impl UpWindow {
         // `HistoryCursor` 含 `String` → 不是 `Copy`，锁外要先克隆一份再进闭包
         // （后台闭包要 `'static`，不能借用锁里的值）。
         let cursor = self.me_history_cursor.lock().unwrap().clone();
-        cx.spawn_background(move |_cancel| {
-            UpMsg::MeHistoryMoreLoaded(crate::api::fav::history_list(cursor))
-        });
+        cx.spawn_background(move |_cancel| UpMsg::MeHistoryMoreLoaded(history_list(cursor)));
     }
 
     /// 收藏夹内视频（展开某夹；后台线程）
     fn spawn_fav_videos(&self, cx: &ComponentContext<Self>, media_id: u64) {
         cx.spawn_background(move |_cancel| {
-            UpMsg::FavVideosLoaded(media_id, crate::api::fav::fav_folder_videos(media_id))
+            UpMsg::FavVideosLoaded(media_id, fav_folder_videos(media_id))
         });
     }
 }
@@ -526,7 +545,7 @@ pub struct UpInput {
     /// 再订阅一次（reactor 对同一窗口只允许一个观察者，再注册直接终止进程）。
     /// 为什么不放在 `UpInput` 里直接给数值：input 是**一次性**的，而宽度每帧
     /// 都变 —— 必须是一条逐帧的通路。详见 [`UpWindow::host_width_slot`]。
-    pub host_width_slot: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub host_width_slot: Option<Arc<AtomicU64>>,
 }
 
 impl PartialEq for UpInput {
@@ -558,7 +577,7 @@ impl Component for UpWindow {
         // 判死会让它此后再也不响应外观变更。详见
         // `prefs::appearance::subscribe_checked` 的注释。
         let appearance_tx = cx.sender();
-        crate::prefs::appearance::subscribe_checked(move || {
+        subscribe_checked(move || {
             if !appearance_tx.is_alive() {
                 return false;
             }
@@ -567,7 +586,7 @@ impl Component for UpWindow {
         });
         // 自己看自己（"我的"页内嵌复用 / 打开自己的空间）→ 追加 历史/收藏/稍后
         // 三个 Tab，并由本组件自己拉这三套数据。
-        let is_self = crate::api::auth::my_mid_cached() == Some(input.mid);
+        let is_self = my_mid_cached() == Some(input.mid);
         let win = Self {
             mid: input.mid,
             embedded: input.embedded,
@@ -584,7 +603,7 @@ impl Component for UpWindow {
             up_more_error: None,
             up_sort: 0,
             hover: None,
-            up_video_handlers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            up_video_handlers: Arc::new(Mutex::new(HashMap::new())),
             follow_loading: false,
             followed_override: None,
             collections: Arc::new(Mutex::new(None)),
@@ -599,7 +618,7 @@ impl Component for UpWindow {
             coll_total: Arc::new(Mutex::new(0)),
             coll_end: Arc::new(AtomicBool::new(false)),
             coll_hover: None,
-            up_coll_handlers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            up_coll_handlers: Arc::new(Mutex::new(HashMap::new())),
             dyn_items: Arc::new(Mutex::new(Vec::new())),
             dyn_offset: Arc::new(Mutex::new(None)),
             dyn_has_more: Arc::new(AtomicBool::new(false)),
@@ -607,7 +626,7 @@ impl Component for UpWindow {
             dyn_loading: false,
             dyn_error: None,
             dyn_more_error: None,
-            dyn_card_handlers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            dyn_card_handlers: Arc::new(Mutex::new(HashMap::new())),
             me_history: Arc::new(Mutex::new(Vec::new())),
             me_history_cursor: Arc::new(Mutex::new(None)),
             me_folders: Arc::new(Mutex::new(Vec::new())),
@@ -691,8 +710,7 @@ impl Component for UpWindow {
                 // 按页偏移分页，UP 主在浏览期间发新投稿会让下一页与已加载页重叠；而卡片
                 // keyed key 用 bvid，运行期重复 key 会让 reactor 直接 `exit_ui_thread()`
                 // 退出整个应用（不是只关这个窗口）。
-                let known: std::collections::HashSet<String> =
-                    list.iter().map(|v| v.bvid.clone()).collect();
+                let known: HashSet<String> = list.iter().map(|v| v.bvid.clone()).collect();
                 list.extend(p.items.into_iter().filter(|v| !known.contains(&v.bvid)));
                 // 到上限就截尾（**不动已加载的前缀**，见 UP_VIDEO_CAP）
                 cap_truncate(&mut list, UP_VIDEO_CAP);
@@ -756,9 +774,9 @@ impl Component for UpWindow {
                 *self.fav_videos.lock().unwrap() = Vec::new();
                 self.fav_loading = false;
                 // 投稿 / 合集 / 动态是公开数据，不随账号变化，保留。
-                match crate::api::auth::logout() {
-                    Ok(()) => crate::core::diag::diag("[up] 已退出登录"),
-                    Err(e) => crate::core::diag::diag(format!("[up] 退出登录失败: {e}")),
+                match logout() {
+                    Ok(()) => diag("[up] 已退出登录"),
+                    Err(e) => diag(format!("[up] 退出登录失败: {e}")),
                 }
             }
             // 关注 / 取关（原 follow_req + follow_mutation 两个 effect 合并）
@@ -772,7 +790,7 @@ impl Component for UpWindow {
                 self.follow_loading = true;
                 let mid = self.mid;
                 cx.spawn_background(move |_cancel| {
-                    UpMsg::Followed(crate::api::video::follow_up(mid, target), followed_now)
+                    UpMsg::Followed(follow_up(mid, target), followed_now)
                 });
             }
             UpMsg::Followed(res, followed_now) => {
@@ -839,7 +857,7 @@ impl Component for UpWindow {
                 // 所以把每一道退出的原因都记下来，否则只能靠读代码猜。
                 let cur_len = self.me_history.lock().unwrap().len();
                 let cursor = self.me_history_cursor.lock().unwrap().clone();
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[me-history] 请求加载更多：已有 {cur_len} 条 游标={cursor:?} \
                      上限={ME_HISTORY_CAP} loading={}",
                     self.me_loading
@@ -848,20 +866,20 @@ impl Component for UpWindow {
                 // 游标置 None = "已到底"，底部提示随之变"已加载上限"。
                 if cur_len >= ME_HISTORY_CAP {
                     *self.me_history_cursor.lock().unwrap() = None;
-                    crate::core::diag::diag("[me-history] 早退：已达内存上限");
+                    diag("[me-history] 早退：已达内存上限");
                     return;
                 }
                 let has_more = cursor.is_some();
                 if !has_more {
-                    crate::core::diag::diag("[me-history] 早退：游标为空（已到底）");
+                    diag("[me-history] 早退：游标为空（已到底）");
                     return;
                 }
                 if self.me_loading {
-                    crate::core::diag::diag("[me-history] 早退：上一次请求还没回来");
+                    diag("[me-history] 早退：上一次请求还没回来");
                     return;
                 }
                 self.me_loading = true;
-                crate::core::diag::diag(format!("[me-history] 已发出请求，游标={cursor:?}"));
+                diag(format!("[me-history] 已发出请求，游标={cursor:?}"));
                 self.spawn_me_history_more(cx);
             }
             UpMsg::MeHistoryMoreLoaded(Ok((list, next))) => {
@@ -872,8 +890,7 @@ impl Component for UpWindow {
                     // 追加前按 bvid 去重（照抄 `DynMoreLoaded`）：游标分页在"浏览期间
                     // 又看了视频"时会与已加载页重叠，而卡片 keyed key 用业务 id ——
                     // 运行期重复 key 会让 reactor 直接 `exit_ui_thread()` 退出整个应用。
-                    let known: std::collections::HashSet<String> =
-                        hist.iter().map(|h| h.bvid.clone()).collect();
+                    let known: HashSet<String> = hist.iter().map(|h| h.bvid.clone()).collect();
                     let before = hist.len();
                     hist.extend(list.into_iter().filter(|h| !known.contains(&h.bvid)));
                     cap_truncate(&mut hist, ME_HISTORY_CAP);
@@ -888,7 +905,7 @@ impl Component for UpWindow {
                 // **added == 0 必须显式打点**：它是"游标没推进、服务端把同一页又发
                 // 一遍"的唯一信号，而这在界面上完全看不出来（请求成功、无报错、
                 // 按钮照常可点）。修好游标之前，每次点按钮都会看到 added=0。
-                crate::core::diag::diag(format!(
+                diag(format!(
                     "[me-history] 追加完成：本页 {list_len} 条，实际新增 {added} 条，\
                      加载后共 {} 条，新游标={:?} 撞上限={capped}",
                     self.me_history.lock().unwrap().len(),
@@ -897,7 +914,7 @@ impl Component for UpWindow {
             }
             UpMsg::MeHistoryMoreLoaded(Err(e)) => {
                 self.me_loading = false;
-                crate::core::diag::diag(format!("[me-history] 加载失败：{e}"));
+                diag(format!("[me-history] 加载失败：{e}"));
                 *self.me_error.lock().unwrap() = Some(format!("历史: {e}"));
             }
             // 收藏夹展开 / 收起（同 app.rs：同夹再点 = 收起，异夹 = 切换并拉取）
@@ -992,8 +1009,7 @@ impl Component for UpWindow {
                 let got = p.items.len();
                 let mut list = self.coll_videos.lock().unwrap();
                 // 同投稿 Tab：按 bvid 去重，避免重复 bvid 触发运行期重复 key 崩溃。
-                let known: std::collections::HashSet<String> =
-                    list.iter().map(|v| v.bvid.clone()).collect();
+                let known: HashSet<String> = list.iter().map(|v| v.bvid.clone()).collect();
                 list.extend(p.items.into_iter().filter(|v| !known.contains(&v.bvid)));
                 cap_truncate(&mut list, UP_VIDEO_CAP);
                 let mut page = self.coll_page.lock().unwrap();
@@ -1024,7 +1040,8 @@ impl Component for UpWindow {
                 *self.dyn_items.lock().unwrap() = list;
                 *self.dyn_offset.lock().unwrap() = next;
                 // 到上限视同"没有更多"（底部状态行据此停发请求）
-                self.dyn_has_more.store(has_more && !capped, Ordering::Relaxed);
+                self.dyn_has_more
+                    .store(has_more && !capped, Ordering::Relaxed);
                 self.dyn_loaded.store(true, Ordering::Relaxed);
                 self.dyn_error = None;
                 self.dyn_more_error = None;
@@ -1037,8 +1054,7 @@ impl Component for UpWindow {
             UpMsg::DynMoreLoaded(Ok((items, next, has_more))) => {
                 let capped = {
                     let mut list = self.dyn_items.lock().unwrap();
-                    let known: std::collections::HashSet<String> =
-                        list.iter().map(|d| d.id.clone()).collect();
+                    let known: HashSet<String> = list.iter().map(|d| d.id.clone()).collect();
                     list.extend(items.into_iter().filter(|d| !known.contains(&d.id)));
                     cap_truncate(&mut list, UP_DYNAMIC_CAP);
                     list.len() >= UP_DYNAMIC_CAP
@@ -1216,8 +1232,8 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
     // 窗口装饰：标题 / 尺寸 / 背景（每个组件 view 每次发布只声明一次）。
     // 内嵌模式（"我的"页面复用本视图）跳过——那些属于宿主窗口，内嵌时改会把
     // 主窗口标题/尺寸改掉。
-    let is_self = crate::api::auth::my_mid_cached() == Some(win.mid);
-    let logged_in = crate::api::auth::is_logged_in();
+    let is_self = my_mid_cached() == Some(win.mid);
+    let logged_in = is_logged_in();
     if !win.embedded {
         // `self_space`（实例创建时就是自己）也参与标题判定：退出登录后 `is_self`
         // 变 false，但整页显示的仍是"我的空间"的登录引导。
@@ -1226,9 +1242,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
         } else {
             "UP 主空间"
         });
-        cx.window_visuals(
-            crate::prefs::appearance::get().apply(WindowVisuals::new().client_size(1120.0, 720.0)),
-        );
+        cx.window_visuals(get().apply(WindowVisuals::new().client_size(1120.0, 720.0)));
     }
     // 自己空间（含内嵌在"我的"页、以及独立窗口但**曾经**是自己）且**未登录** →
     // 整页退掉，只留登录引导 + "登录"按钮（点击弹登录窗）。这正是用户要的语义：
@@ -1264,7 +1278,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                         .horizontal_alignment(HorizontalAlignment::Center)
                         .on_click(|| {
                             // 登录弹窗归主窗口 Root 所有 → 经开窗总线投递意图
-                            crate::core::window_bus::request(crate::core::window_bus::WindowRequest::OpenLogin);
+                            request(WindowRequest::OpenLogin);
                         })
                         .content("登录"),
                 ))
@@ -1343,7 +1357,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
     let err = win.error.lock().unwrap();
     let up_more_err = win.up_more_error.as_deref();
     let loading = win.up_loading;
-    let logged_in = crate::api::auth::is_logged_in();
+    let logged_in = is_logged_in();
     let followed_now = win
         .followed_override
         .unwrap_or_else(|| space_data.map(|s| s.is_followed).unwrap_or(false));
@@ -1447,7 +1461,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     .spacing(2.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .children((
-                        kit::text_block(crate::model::fmt_count(num))
+                        kit::text_block(fmt_count(num))
                             .font_size(16.0)
                             .font_weight(FontWeight::BOLD)
                             .foreground(kit::text_primary())
@@ -1471,25 +1485,21 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     .spacing(6.0)
                     .horizontal_alignment(HorizontalAlignment::Right)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .children((
-                        Button::new()
-                            .style(ButtonStyle::Subtle)
-                            .foreground(kit::text_secondary())
-                            .on_click({
-                                let s = sender.clone();
-                                move || {
-                                    if logged {
-                                        let _ = s.send(UpMsg::Logout);
-                                    } else {
-                                        // 登录弹窗归主窗口所有 → 走开窗总线投递意图
-                                        crate::core::window_bus::request(
-                                            crate::core::window_bus::WindowRequest::OpenLogin,
-                                        );
-                                    }
+                    .children((Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .foreground(kit::text_secondary())
+                        .on_click({
+                            let s = sender.clone();
+                            move || {
+                                if logged {
+                                    let _ = s.send(UpMsg::Logout);
+                                } else {
+                                    // 登录弹窗归主窗口所有 → 走开窗总线投递意图
+                                    request(WindowRequest::OpenLogin);
                                 }
-                            })
-                            .content(label),
-                    ))
+                            }
+                        })
+                        .content(label),))
             } else {
                 let label = if win.follow_loading {
                     "…".to_string()
@@ -1507,7 +1517,8 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .vertical_alignment(VerticalAlignment::Bottom);
                 btn = if followed_now {
-                    btn.style(ButtonStyle::Subtle).foreground(kit::text_primary())
+                    btn.style(ButtonStyle::Subtle)
+                        .foreground(kit::text_primary())
                 } else {
                     btn.background(kit::accent()).foreground(Color {
                         a: 255,
@@ -1524,20 +1535,18 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 })
                 .content(label)
             };
-            let right_col: View = StackPanel::new()
-                .spacing(10.0)
-                .children((
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(28.0)
-                        .horizontal_alignment(HorizontalAlignment::Center)
-                        .children((stat(s.follower, "粉丝"), stat(s.following, "关注"))),
-                    // 自己的空间：右上角放**登录 / 退出登录**闭环按钮（未登录显示
-                    // "登录"，已登录显示"退出登录"，同一个位置互斥）。
-                    // 旧代码这里是 `if is_self { View::empty() } else { right }` ——
-                    // 自己空间直接不渲染这一格，于是内嵌进"我的"页时按钮根本不出现。
-                    right,
-                ));
+            let right_col: View = StackPanel::new().spacing(10.0).children((
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(28.0)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .children((stat(s.follower, "粉丝"), stat(s.following, "关注"))),
+                // 自己的空间：右上角放**登录 / 退出登录**闭环按钮（未登录显示
+                // "登录"，已登录显示"退出登录"，同一个位置互斥）。
+                // 旧代码这里是 `if is_self { View::empty() } else { right }` ——
+                // 自己空间直接不渲染这一格，于是内嵌进"我的"页时按钮根本不出现。
+                right,
+            ));
             Grid::new()
                 .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
                 .column_spacing(14.0)
@@ -1591,7 +1600,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
         })
         .collect();
     let tab_bar: View = Grid::new()
-        .columns(std::iter::repeat_n(GridLength::STAR, placed_tabs.len()))
+        .columns(repeat_n(GridLength::STAR, placed_tabs.len()))
         .keyed_children(placed_tabs);
 
     // ===== Tab 内容 =====
@@ -1613,48 +1622,51 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             }
         })
     } else if videos_data.is_empty() {
-        center_hint(kit::caption("TA 还没有投稿视频").foreground(kit::text_secondary()).into())
+        center_hint(
+            kit::caption("TA 还没有投稿视频")
+                .foreground(kit::text_secondary())
+                .into(),
+        )
     } else {
-        let sort_chip = |label: &str, idx: u8| -> View {
-            let s = sender.clone();
-            Border::new()
-                .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
-                .corner_radius(6.0)
-                .background(if win.up_sort == idx {
-                    Color {
-                        a: 40,
-                        r: 0xFB,
-                        g: 0x72,
-                        b: 0x99,
-                    }
-                } else {
-                    Color {
-                        a: 0,
-                        r: 0,
-                        g: 0,
-                        b: 0,
-                    }
-                })
-                // `on_tapped`（Tapped 路由事件）：按下与抬起都在本元素内才算点击，
-                // 拖动后抬起不触发（旧版同款语义）。
-                .on_tapped(move || {
-                    let _ = s.send(UpMsg::SetSort(idx));
-                })
-                .content(
-                    kit::text_block(label)
-                        .font_size(12.5)
-                        .foreground(if win.up_sort == idx {
+        let sort_chip =
+            |label: &str, idx: u8| -> View {
+                let s = sender.clone();
+                Border::new()
+                    .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
+                    .corner_radius(6.0)
+                    .background(if win.up_sort == idx {
+                        Color {
+                            a: 40,
+                            r: 0xFB,
+                            g: 0x72,
+                            b: 0x99,
+                        }
+                    } else {
+                        Color {
+                            a: 0,
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                        }
+                    })
+                    // `on_tapped`（Tapped 路由事件）：按下与抬起都在本元素内才算点击，
+                    // 拖动后抬起不触发（旧版同款语义）。
+                    .on_tapped(move || {
+                        let _ = s.send(UpMsg::SetSort(idx));
+                    })
+                    .content(kit::text_block(label).font_size(12.5).foreground(
+                        if win.up_sort == idx {
                             kit::accent()
                         } else {
                             kit::text_secondary()
-                        }),
-                )
-        };
+                        },
+                    ))
+            };
         let section: View = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .children((
                 kit::text_block(if total_val > 0 {
-                    format!("共{}视频", crate::model::fmt_count(total_val))
+                    format!("共{}视频", fmt_count(total_val))
                 } else {
                     "投稿".to_string()
                 })
@@ -1735,7 +1747,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 kit::text_block(format!(
                     "{} · {} 个视频",
                     opened.name,
-                    crate::model::fmt_count(coll_total_val.max(opened.total))
+                    fmt_count(coll_total_val.max(opened.total))
                 ))
                 .font_size(16.0)
                 .font_weight(FontWeight::BOLD)
@@ -1761,7 +1773,11 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 }
             })
         } else if coll_videos_data.is_empty() {
-            center_hint(kit::caption("合集中暂无视频").foreground(kit::text_secondary()).into())
+            center_hint(
+                kit::caption("合集中暂无视频")
+                    .foreground(kit::text_secondary())
+                    .into(),
+            )
         } else {
             let cards: Vec<(String, View)> = coll_videos_data
                 .iter()
@@ -1811,7 +1827,11 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             .children((title, body))
     } else if let Some(list) = coll_data.as_ref() {
         if list.is_empty() {
-            center_hint(kit::caption("TA 还没有创建合集").foreground(kit::text_secondary()).into())
+            center_hint(
+                kit::caption("TA 还没有创建合集")
+                    .foreground(kit::text_secondary())
+                    .into(),
+            )
         } else {
             let cards: Vec<(String, View)> = list
                 .iter()
@@ -1858,7 +1878,11 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             }
         })
     } else {
-        center_hint(kit::caption("上滑加载合集…").foreground(kit::text_secondary()).into())
+        center_hint(
+            kit::caption("上滑加载合集…")
+                .foreground(kit::text_secondary())
+                .into(),
+        )
     };
 
     // —— 动态（PiliPlus 同款多列网格）——
@@ -1971,7 +1995,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 let _ = s.send(UpMsg::ToggleFavFolder(id));
             }
         };
-        let tabs = crate::ui::private_tabs::private_tabs(
+        let tabs = private_tabs(
             &me_history_data,
             me_history_more,
             &me_folders_data,
@@ -1992,7 +2016,11 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
         tabs.into_iter()
             .nth((win.tab - TAB_HISTORY) as usize)
             .map(|(_, v)| v)
-            .unwrap_or_else(|| kit::caption("暂无内容").foreground(kit::text_secondary()).into())
+            .unwrap_or_else(|| {
+                kit::caption("暂无内容")
+                    .foreground(kit::text_secondary())
+                    .into()
+            })
     } else {
         View::empty()
     };
@@ -2145,10 +2173,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
         .columns([GridLength::STAR])
         .children((
             Border::new().grid_row(0).grid_column(0).content(header),
-            Border::new()
-                .grid_row(1)
-                .grid_column(0)
-                .content(scroller),
+            Border::new().grid_row(1).grid_column(0).content(scroller),
         ))
 }
 
@@ -2197,8 +2222,8 @@ fn card_grid(cards: Vec<(String, View)>, cols: usize) -> View {
         )
     });
     Grid::new()
-        .columns(std::iter::repeat_n(GridLength::STAR, cols))
-        .rows(std::iter::repeat_n(GridLength::Auto, rows.max(1)))
+        .columns(repeat_n(GridLength::STAR, cols))
+        .rows(repeat_n(GridLength::Auto, rows.max(1)))
         .column_spacing(16.0)
         .row_spacing(16.0)
         .keyed_children(placed)
@@ -2249,7 +2274,9 @@ fn load_footer(loading: bool, is_end: bool, capped: bool) -> View {
             .foreground(kit::text_secondary())
             .into()
     } else if is_end {
-        kit::caption("· 已到底 ·").foreground(kit::text_secondary()).into()
+        kit::caption("· 已到底 ·")
+            .foreground(kit::text_secondary())
+            .into()
     } else {
         // 还有下一页、但当前空闲 —— 触底会自动补，这里**留一行空高**而不是写
         // "上滑加载"之类的提示：那行字必须在列表**不足一屏**时也占位（否则用户
@@ -2271,7 +2298,11 @@ fn tab_chip(label: String, idx: u8, selected: bool, sender: &LocalSender<UpMsg>)
         .children((
             kit::text_block(label)
                 .font_size(14.0)
-                .foreground(if selected { kit::accent() } else { kit::text_secondary() })
+                .foreground(if selected {
+                    kit::accent()
+                } else {
+                    kit::text_secondary()
+                })
                 .horizontal_alignment(HorizontalAlignment::Center),
             Border::new()
                 .height(2.0)
@@ -2309,10 +2340,10 @@ fn tab_chip(label: String, idx: u8, selected: bool, sender: &LocalSender<UpMsg>)
 /// `cache` 是 `Arc<Mutex<HashMap>>`；hover 变更改由
 /// `sender.send(UpMsg::SetHover(..))` 排队（原 SetState setter）。
 fn up_video_handlers(
-    cache: &Arc<Mutex<std::collections::HashMap<String, crate::ui::card::CardHandlers>>>,
+    cache: &Arc<Mutex<HashMap<String, CardHandlers>>>,
     sender: &LocalSender<UpMsg>,
     bvid: &str,
-) -> crate::ui::card::CardHandlers {
+) -> CardHandlers {
     let mut m = cache.lock().unwrap();
     // 死键清理：投稿列表随分页/排序切换不断累积 bvid，只增不减即泄漏。超阈值
     // 整体清空（最多重建一屏回调），代价远低于维护 LRU，也避免在渲染路径上反复
@@ -2330,7 +2361,7 @@ fn up_video_handlers(
     let hset = sender.clone();
     let id_enter = id.clone();
     // 回调元组的字段顺序由 `crate::ui::card::handlers` 统一（点击 / 进入 / 退出）
-    let h = crate::ui::card::handlers(
+    let h = handlers(
         move || request_player(id_tap.clone()),
         move || {
             let _ = hset.send(UpMsg::SetHover(Some(id_enter.clone())));
@@ -2352,10 +2383,10 @@ fn up_video_handlers(
 /// `coll_hover` 稳定键），之后复用同一 Rc（Callback 的 PartialEq = Rc::ptr_eq 或
 /// identity 相等）→ 省掉每帧的闭包构造与 `SetRoutedCallback` 表替换。
 fn coll_card_handlers(
-    cache: &Arc<Mutex<std::collections::HashMap<String, crate::ui::card::CardHandlers>>>,
+    cache: &Arc<Mutex<HashMap<String, CardHandlers>>>,
     sender: &LocalSender<UpMsg>,
     c: &UpCollection,
-) -> crate::ui::card::CardHandlers {
+) -> CardHandlers {
     let mut m = cache.lock().unwrap();
     if m.len() > 300 {
         m.clear();
@@ -2371,7 +2402,7 @@ fn coll_card_handlers(
     let key2 = key.clone();
     let s3 = sender.clone();
     // 回调元组的字段顺序由 `crate::ui::card::handlers` 统一（点击 / 进入 / 退出）
-    let h = crate::ui::card::handlers(
+    let h = handlers(
         move || {
             let _ = s1.send(UpMsg::OpenCollection(cobj.clone()));
         },
@@ -2391,13 +2422,8 @@ fn coll_card_handlers(
 /// 事件回调由调用方按 `coll-{id}` 缓存为稳定 `Callback`；hover 高亮靠 `hovered`
 /// 参数（调用方用稳定键比较得出，不依赖列表位置）；稳定 key 由 `card_grid` 的
 /// `keyed_children` 提供（新版无 `.with_key`）。
-fn collection_card(
-    c: &UpCollection,
-    cover_h: f64,
-    hovered: bool,
-    handlers: crate::ui::card::CardHandlers,
-) -> View {
-    let cover_uri = crate::core::image_cache::display_uri(&c.cover);
+fn collection_card(c: &UpCollection, cover_h: f64, hovered: bool, handlers: CardHandlers) -> View {
+    let cover_uri = display_uri(&c.cover);
     let cover: View = Grid::new()
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .children((
@@ -2433,21 +2459,23 @@ fn collection_card(
                 .horizontal_alignment(HorizontalAlignment::Right)
                 .vertical_alignment(VerticalAlignment::Bottom)
                 .content(
-                    kit::caption(format!("{} 个", crate::model::fmt_count(c.total))).foreground(
-                        Color {
-                            a: 255,
-                            r: 0xFF,
-                            g: 0xFF,
-                            b: 0xFF,
-                        },
-                    ),
+                    kit::caption(format!("{} 个", fmt_count(c.total))).foreground(Color {
+                        a: 255,
+                        r: 0xFF,
+                        g: 0xFF,
+                        b: 0xFF,
+                    }),
                 ),
         ));
     let (tapped, entered, exited) = handlers;
     Border::new()
         .corner_radius(10.0)
         .background(kit::card_bg())
-        .border_brush(if hovered { kit::accent() } else { kit::card_border() })
+        .border_brush(if hovered {
+            kit::accent()
+        } else {
+            kit::card_border()
+        })
         .border_thickness(Thickness::uniform(1.0))
         // hover「激活动画」：与投稿卡、首页/直播/我的卡同一套（同源见
         // [`CardHover::hover_lift`]：上浮量、缩放倍率、补间时长都出自 ui/card.rs）。
@@ -2477,11 +2505,15 @@ fn collection_card(
                     .text_wrapping(TextWrapping::Wrap)
                     .max_lines(2)
                     .text_trimming(TextTrimming::CharacterEllipsis)
-                    .foreground(if hovered { kit::accent() } else { kit::text_primary() }),
+                    .foreground(if hovered {
+                        kit::accent()
+                    } else {
+                        kit::text_primary()
+                    }),
                 kit::caption(format!(
                     "{} · {}个视频",
                     if c.is_season { "合集" } else { "系列" },
-                    crate::model::fmt_count(c.total)
+                    fmt_count(c.total)
                 ))
                 .foreground(kit::text_secondary()),
             )),
@@ -2494,19 +2526,14 @@ fn collection_card(
 /// 构造与 `SetRoutedCallback` 表替换（**不是**"跳过 diff"——reactor 没有
 /// `can_skip_update` 这类机制，组件收到消息仍全量 reconcile）。稳定 key（bvid）由 `card_grid` 的
 /// `keyed_children` 提供（新版无 `.with_key`）。
-fn up_video_card(
-    v: &UpVideoItem,
-    cover_h: f64,
-    hovered: bool,
-    handlers: crate::ui::card::CardHandlers,
-) -> View {
+fn up_video_card(v: &UpVideoItem, cover_h: f64, hovered: bool, handlers: CardHandlers) -> View {
     let white = Color {
         a: 255,
         r: 0xFF,
         g: 0xFF,
         b: 0xFF,
     };
-    let cover_uri = crate::core::image_cache::display_uri(&v.cover);
+    let cover_uri = display_uri(&v.cover);
     let cover: View = Grid::new()
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .children((
@@ -2546,17 +2573,21 @@ fn up_video_card(
     let meta = if v.created > 0 {
         format!(
             "{}播放 · {}",
-            crate::model::fmt_count(v.play),
+            fmt_count(v.play),
             fmt_pub_relative(v.created)
         )
     } else {
-        format!("{}播放", crate::model::fmt_count(v.play))
+        format!("{}播放", fmt_count(v.play))
     };
     let (tapped, entered, exited) = handlers;
     Border::new()
         .corner_radius(10.0)
         .background(kit::card_bg())
-        .border_brush(if hovered { kit::accent() } else { kit::card_border() })
+        .border_brush(if hovered {
+            kit::accent()
+        } else {
+            kit::card_border()
+        })
         .border_thickness(Thickness::uniform(1.0))
         // hover「激活动画」：同上（`CardHover::hover_lift`，同源）。
         .hover_lift(hovered)
@@ -2586,7 +2617,11 @@ fn up_video_card(
                             .text_wrapping(TextWrapping::Wrap)
                             .max_lines(2)
                             .text_trimming(TextTrimming::CharacterEllipsis)
-                            .foreground(if hovered { kit::accent() } else { kit::text_primary() }),
+                            .foreground(if hovered {
+                                kit::accent()
+                            } else {
+                                kit::text_primary()
+                            }),
                         kit::text_block(meta)
                             .font_size(12.0)
                             .foreground(kit::text_secondary())
@@ -2611,7 +2646,7 @@ fn up_video_card(
 /// 返回 `None` = 这条动态没有可打开的目标（图文/文字动态没解析出 `opus_id`），
 /// 调用方据此**不给整卡点击区**——宁可不可点，也不要点了没反应。
 fn dyn_open_handler(
-    cache: &Arc<Mutex<std::collections::HashMap<String, Callback<()>>>>,
+    cache: &Arc<Mutex<HashMap<String, Callback<()>>>>,
     d: &UpDynamic,
 ) -> Option<Callback<()>> {
     let key = format!("open-{}", d.id);
@@ -2630,7 +2665,7 @@ fn dyn_open_handler(
         }
         (None, Some(cvid)) => {
             // 图文/文字动态的正文就是一篇专栏（`opus_id` 即 cvid），打开阅读窗。
-            Callback::<()>::new(move |()| crate::window::article::open_article_window(cvid))
+            Callback::<()>::new(move |()| open_article_window(cvid))
         }
         // 既没视频也没专栏 → 这条动态点不开，不给点击区。
         (None, None) => return None,
@@ -2646,7 +2681,7 @@ fn dyn_open_handler(
 /// 闭包构造与 `SetRoutedCallback` 表替换。此前动态卡每次渲染都新建闭包，动态
 /// Tab 长列表滚动明显更卡。（同样：这不是"跳过 diff"，reactor 无此机制。）
 fn dyn_card_handlers(
-    cache: &Arc<Mutex<std::collections::HashMap<String, Callback<()>>>>,
+    cache: &Arc<Mutex<HashMap<String, Callback<()>>>>,
     d: &UpDynamic,
 ) -> Callback<()> {
     let mut m = cache.lock().unwrap();
@@ -2711,7 +2746,7 @@ fn dynamic_card(
             .children((
                 Border::new().corner_radius(18.0).content(
                     Image::new()
-                        .source(crate::core::image_cache::display_uri(&d.avatar))
+                        .source(display_uri(&d.avatar))
                         .unwrap_or_else(|_| Image::new())
                         // 头像显示 36px：只解码 72px（2x 余量），避免整图解码
                         .decode_width(72)
@@ -2724,7 +2759,8 @@ fn dynamic_card(
                         .font_size(13.0)
                         .font_weight(FontWeight::BOLD)
                         .foreground(kit::text_primary()),
-                    kit::caption(format!("{} {action}", d.pub_time)).foreground(kit::text_secondary()),
+                    kit::caption(format!("{} {action}", d.pub_time))
+                        .foreground(kit::text_secondary()),
                 )),
             ))
             .into(),
@@ -2743,7 +2779,7 @@ fn dynamic_card(
     }
     // 视频动态：大封面 + 信息条 + 标题（点击播放）
     if let Some(v) = &d.video {
-        let cover_uri = crate::core::image_cache::display_uri(&v.cover);
+        let cover_uri = display_uri(&v.cover);
         let cover: View = Grid::new()
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .children((
@@ -2779,8 +2815,8 @@ fn dynamic_card(
                         kit::text_block(format!(
                             "{}  {}播放  {}弹幕",
                             v.length,
-                            crate::model::fmt_count(v.play),
-                            crate::model::fmt_count(v.danmaku)
+                            fmt_count(v.play),
+                            fmt_count(v.danmaku)
                         ))
                         .font_size(11.0)
                         .foreground(white),
@@ -2829,7 +2865,7 @@ fn dynamic_card(
                                 .horizontal_alignment(HorizontalAlignment::Stretch)
                                 .content(
                                     Image::new()
-                                        .source(crate::core::image_cache::display_uri(u))
+                                        .source(display_uri(u))
                                         .unwrap_or_else(|_| Image::new())
                                         // 配图等高 150px、列宽约 86px：只解码 360px
                                         .decode_width(360)
@@ -2843,7 +2879,7 @@ fn dynamic_card(
             .collect();
         let n = d.images.len().max(1);
         let img_grid: View = Grid::new()
-            .columns(std::iter::repeat_n(GridLength::STAR, n))
+            .columns(repeat_n(GridLength::STAR, n))
             .column_spacing(6.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .keyed_children(imgs);
@@ -2882,7 +2918,9 @@ fn dynamic_card(
             .spacing(4.0)
             .horizontal_alignment(HorizontalAlignment::Center)
             .children((
-                kit::text_block(icon).font_size(13.0).foreground(kit::text_secondary()),
+                kit::text_block(icon)
+                    .font_size(13.0)
+                    .foreground(kit::text_secondary()),
                 kit::caption(label).foreground(kit::text_secondary()),
             ))
     };
@@ -2895,7 +2933,7 @@ fn dynamic_card(
         .on_tapped(move || {
             comment_tap.call(());
         })
-        .content(action_item("💬", &crate::model::fmt_count(d.comment)));
+        .content(action_item("💬", &fmt_count(d.comment)));
     let actions: Vec<(String, View)> = vec![
         (
             "share".to_string(),
@@ -2908,7 +2946,7 @@ fn dynamic_card(
             "like".to_string(),
             Border::new()
                 .grid_column(2)
-                .content(action_item("👍", &crate::model::fmt_count(d.like))),
+                .content(action_item("👍", &fmt_count(d.like))),
         ),
     ];
     rows.push((
@@ -2956,8 +2994,8 @@ fn dynamic_card(
 
 /// 发布时间相对化：刚刚 / N分钟前 / N小时前 / N天前 / YYYY-MM-DD（完整年月日）
 fn fmt_pub_relative(secs: u64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let diff = now.saturating_sub(secs);
@@ -2973,9 +3011,9 @@ fn fmt_pub_relative(secs: u64) -> String {
     if diff < 7 * 86_400 {
         return format!("{}天前", diff / 86_400);
     }
-    let ts = jiff::Timestamp::from_second(secs as i64)
-        .unwrap_or_else(|_| jiff::Timestamp::from_second(0).expect("epoch"));
-    let z = ts.to_zoned(jiff::tz::TimeZone::system());
+    let ts = Timestamp::from_second(secs as i64)
+        .unwrap_or_else(|_| Timestamp::from_second(0).expect("epoch"));
+    let z = ts.to_zoned(TimeZone::system());
     format!(
         "{}-{:02}-{:02}",
         z.date().year(),
@@ -3072,7 +3110,7 @@ impl DynamicCommentsWindow {
 
 /// 拉取一页评论并整理为 [`CommentBatch`]。
 fn fetch_comments(ctype: i64, oid: i64, offset: Option<String>) -> Result<CommentBatch, String> {
-    match crate::api::comment::list_typed(ctype, oid, true, offset) {
+    match list_typed(ctype, oid, true, offset) {
         Ok(p) => {
             let is_end = p.is_end || p.items.is_empty();
             Ok(CommentBatch {
@@ -3097,7 +3135,7 @@ impl Component for DynamicCommentsWindow {
         // 也返回 `false`，那时窗口还活着）。详见
         // `prefs::appearance::subscribe_checked` 的注释。
         let appearance_tx = cx.sender();
-        crate::prefs::appearance::subscribe_checked(move || {
+        subscribe_checked(move || {
             if !appearance_tx.is_alive() {
                 return false;
             }
@@ -3165,7 +3203,8 @@ impl Component for DynamicCommentsWindow {
                 self.loading = false;
             }
             DynCmtMsg::LoadMore => {
-                if self.loading || self.is_end.load(Ordering::Relaxed) || self.more_error.is_some() {
+                if self.loading || self.is_end.load(Ordering::Relaxed) || self.more_error.is_some()
+                {
                     return; // 上次翻页失败：等用户点「重试」，避免滚动观察反复自动重放
                 }
                 // 已达内存上限：视同到底并停发请求（见 UP_COMMENT_CAP）
@@ -3221,9 +3260,7 @@ fn dynamic_comments_view(
         "动态评论 · {}…",
         win.input.excerpt.chars().take(12).collect::<String>()
     ));
-    cx.window_visuals(
-        crate::prefs::appearance::get().apply(WindowVisuals::new().client_size(560.0, 720.0)),
-    );
+    cx.window_visuals(get().apply(WindowVisuals::new().client_size(560.0, 720.0)));
 
     let sender = cx.sender();
 
@@ -3237,7 +3274,7 @@ fn dynamic_comments_view(
         .spacing(4.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .children((
-            kit::text_block(format!("评论 · {}", crate::model::fmt_count(total_val)))
+            kit::text_block(format!("评论 · {}", fmt_count(total_val)))
                 .font_size(15.0)
                 .font_weight(FontWeight::BOLD)
                 .foreground(kit::text_primary()),
@@ -3307,11 +3344,7 @@ fn dynamic_comments_view(
     let scroller = ScrollViewer::new()
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
         .element_ref(&win.viewer)
-        .content(
-            StackPanel::new()
-                .spacing(12.0)
-                .children((header, body)),
-        );
+        .content(StackPanel::new().spacing(12.0).children((header, body)));
     {
         let viewer = win.viewer.clone();
         let sender = sender.clone();
@@ -3380,41 +3413,34 @@ fn comment_row(c: &CommentItem) -> View {
                 .column_spacing(8.0)
                 .children((
                     Image::new()
-                        .source(crate::core::image_cache::display_uri(&c.avatar))
+                        .source(display_uri(&c.avatar))
                         .unwrap_or_else(|_| Image::new())
                         // 头像显示 32px：只解码 72px（2x 余量），避免整图解码
                         .decode_width(72)
                         .stretch(Stretch::UniformToFill)
                         .width(32.0)
                         .height(32.0),
-                    StackPanel::new()
-                        .spacing(3.0)
-                        .grid_column(1)
-                        .children((
-                            StackPanel::new()
-                                .orientation(Orientation::Horizontal)
-                                .spacing(8.0)
-                                .children((
-                                    kit::text_block(&c.uname)
-                                        .font_size(12.0)
-                                        .font_weight(FontWeight::BOLD)
-                                        .foreground(kit::text_primary()),
-                                    kit::caption(fmt_pub_relative(c.ctime.max(0) as u64))
-                                        .foreground(kit::text_secondary()),
-                                )),
-                            // 旧 `.selectable()` → 新版 `is_text_selection_enabled(true)`。
-                            kit::text_block(&c.message)
-                                .font_size(13.0)
-                                .text_wrapping(TextWrapping::Wrap)
-                                .is_text_selection_enabled(true)
-                                .foreground(kit::text_primary()),
-                            kit::caption(format!(
-                                "👍 {}",
-                                crate::model::fmt_count(c.like.max(0) as u64)
-                            ))
+                    StackPanel::new().spacing(3.0).grid_column(1).children((
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(8.0)
+                            .children((
+                                kit::text_block(&c.uname)
+                                    .font_size(12.0)
+                                    .font_weight(FontWeight::BOLD)
+                                    .foreground(kit::text_primary()),
+                                kit::caption(fmt_pub_relative(c.ctime.max(0) as u64))
+                                    .foreground(kit::text_secondary()),
+                            )),
+                        // 旧 `.selectable()` → 新版 `is_text_selection_enabled(true)`。
+                        kit::text_block(&c.message)
+                            .font_size(13.0)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .is_text_selection_enabled(true)
+                            .foreground(kit::text_primary()),
+                        kit::caption(format!("👍 {}", fmt_count(c.like.max(0) as u64)))
                             .foreground(kit::text_secondary()),
-                        )),
+                    )),
                 )),
         )
 }
-

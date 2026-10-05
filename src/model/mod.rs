@@ -2,6 +2,8 @@
 
 use bpi_rs::video::recommend::RcmdItem;
 use jiff::{Span, SpanRound, Unit};
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 /// 首页推荐流卡片（UI 层模型）
 #[derive(Debug, Clone, PartialEq)]
@@ -715,8 +717,8 @@ pub struct ToViewItemModel {
 
 /// 时间戳 → 相对时间（"今天" / "x天前" / "x个月前" / "x年前"）
 pub fn fmt_relative(secs: u64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let days = now.saturating_sub(secs) / 86_400;

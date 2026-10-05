@@ -16,6 +16,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
+use bpi_rs::sponsorblock::SegmentItem;
+use crate::api::Service;
+use crate::core::storage::data_dir;
+use std::collections::HashMap;
+use std::fs::read_to_string;
+use std::fs::write;
+use std::thread::spawn;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 /// 片段动作
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +92,7 @@ pub struct Settings {
     /// 用户 ID（首次随机生成）
     pub user_id: String,
     /// 各类别动作（缺省用默认表）
-    pub actions: std::collections::HashMap<String, SegmentAction>,
+    pub actions: HashMap<String, SegmentAction>,
 }
 
 impl Default for Settings {
@@ -105,13 +114,13 @@ impl Default for Settings {
             // 不是本地统计。本地统计在这个模块里并不存在。
             track_stats: false,
             user_id: String::new(),
-            actions: std::collections::HashMap::new(),
+            actions: HashMap::new(),
         }
     }
 }
 
 fn settings_path() -> PathBuf {
-    crate::core::storage::data_dir().join("sponsorblock.json")
+    data_dir().join("sponsorblock.json")
 }
 
 static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
@@ -128,7 +137,7 @@ fn cell() -> &'static Mutex<Settings> {
 
 /// 启动时加载（main 调用）
 pub fn load() {
-    let mut s: Settings = std::fs::read_to_string(settings_path())
+    let mut s: Settings = read_to_string(settings_path())
         .ok()
         .and_then(|j| serde_json::from_str(&j).ok())
         .unwrap_or_default();
@@ -138,8 +147,8 @@ pub fn load() {
     let generated_id = s.user_id.is_empty();
     if generated_id {
         // 随机生成 32 位十六进制用户 ID（官方格式；时间+地址熵混合）
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9E3779B97F4A7C15)
             ^ (&s as *const _ as u64);
@@ -187,7 +196,7 @@ pub fn with_settings<R>(f: impl FnOnce(&Settings) -> R) -> R {
 pub fn save(s: Settings) {
     ENABLED.store(s.enabled, Ordering::Relaxed);
     if let Ok(json) = serde_json::to_string_pretty(&s) {
-        let _ = std::fs::write(settings_path(), json);
+        let _ = write(settings_path(), json);
     }
     *cell().lock().unwrap() = s;
 }
@@ -201,8 +210,8 @@ pub fn enabled() -> bool {
 pub fn fetch_segments(
     bvid: &str,
     cid: Option<u64>,
-) -> Result<Vec<bpi_rs::sponsorblock::SegmentItem>, String> {
-    let service = crate::api::Service::get();
+) -> Result<Vec<SegmentItem>, String> {
+    let service = Service::get();
     service.block_on(async {
         let client = service
             .client()
@@ -219,8 +228,8 @@ pub fn fetch_segments(
 /// 上报片段已跳过（统计跟踪：viewedVideoSponsorTime 记录一次跳过）
 pub fn report_viewed(uuid: &str) {
     let uuid = uuid.to_string();
-    let service = crate::api::Service::get();
-    std::thread::spawn(move || {
+    let service = Service::get();
+    spawn(move || {
         let _ = service.block_on(async {
             service
                 .client()

@@ -17,6 +17,10 @@
 //! - **阈值全部在「秒 + 倍率」空间**：缓冲秒 = demux 缓冲窗字节 / 画质
 //!   需求字节速率，与画质档位解耦；倍率 = 供给 / 需求。
 
+use crate::prefs::net_adaptive::host_matches;
+use std::collections::hash_map::DefaultHasher;
+use std::sync::Mutex;
+
 /// 音频流码率需求（bps）。B 站音频 128~320Kbps（杜比 ~768Kbps），取 256K
 /// 保守中值：供给倍率的分母含音频需求，避免「视频够、音频饿」被漏判。
 pub const AUDIO_DEMAND_BPS: f64 = 256_000.0;
@@ -436,7 +440,7 @@ pub struct SupplyDecision {
     pub adaptive_gated: bool,
 }
 
-static LAST_SUPPLY: std::sync::Mutex<Option<SupplyDecision>> = std::sync::Mutex::new(None);
+static LAST_SUPPLY: Mutex<Option<SupplyDecision>> = Mutex::new(None);
 
 /// 最近一次 [`effective_supply_bps`] 的三源分解（`None` = 还没算过）。
 pub fn last_supply_decision() -> Option<SupplyDecision> {
@@ -509,7 +513,7 @@ pub fn supply_sources(s: &Snapshot) -> SupplySources {
 /// （`adaptive_estimate_*` 三条用例）。
 fn same_host_estimate(s: &Snapshot) -> Option<f64> {
     let v = usable_estimate(s.adaptive_supply_bps)?;
-    crate::prefs::net_adaptive::host_matches(&s.active_host, &s.adaptive_host).then_some(v)
+    host_matches(&s.active_host, &s.adaptive_host).then_some(v)
 }
 
 /// **供给判定的唯一口径**（升档 [`upshift_target`] / [`qn_fits`] / 缓冲与健康
@@ -586,7 +590,7 @@ pub fn supply_breakdown(s: &Snapshot) -> SupplyDecision {
 /// 只看 URL 会让"新 host"沿用旧 host 的吞吐估计。
 pub fn source_identity(url: Option<&str>, active_host: &str, host_epoch: u64) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = DefaultHasher::new();
     url.unwrap_or("").hash(&mut hasher);
     active_host.hash(&mut hasher);
     host_epoch.hash(&mut hasher);

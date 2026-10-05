@@ -20,6 +20,10 @@ use windows_reactor::{
 };
 
 use crate::prefs::theme::set_accent;
+use crate::core::window_bus::WindowRequest;
+use crate::core::window_bus::request;
+use crate::prefs::appearance::get;
+use crate::prefs::appearance::subscribe_checked;
 
 /// 选色盘窗口（独立小窗；拖动即时生效——`on_color_changed` 直接写强调色）。
 pub struct ColorPickerWindow {
@@ -45,7 +49,7 @@ impl Component for ColorPickerWindow {
         // 此把订阅判死会让它**此后再也不响应外观变更**。`is_alive()` 决定"要
         // 不要回收订阅"，`send` 的结果只表示"这一条消息被丢了"。详见
         // `prefs::appearance::subscribe_checked`。
-        crate::prefs::appearance::subscribe_checked(move || {
+        subscribe_checked(move || {
             if !appearance_tx.is_alive() {
                 return false;
             }
@@ -76,7 +80,7 @@ impl Component for ColorPickerWindow {
         use crate::ui::kit;
         cx.window_title("自定义主题色");
         cx.window_visuals(
-            crate::prefs::appearance::get().apply(WindowVisuals::new().client_size(440.0, 560.0)),
+            get().apply(WindowVisuals::new().client_size(440.0, 560.0)),
         );
         // 文字色走真源：写死近白在浅色主题下就是浅字压浅底（这个窗口是独立弹窗，
         // 不受页面那批改动影响，属于"浅色主题不可读"漏网的一处）。
@@ -107,7 +111,7 @@ impl Component for ColorPickerWindow {
 
 /// 请求打开选色盘窗口（可从任意回调调用）。
 pub fn open_color_picker_window(initial_argb: u32) {
-    crate::core::window_bus::request(crate::core::window_bus::WindowRequest::ColorPicker {
+    request(WindowRequest::ColorPicker {
         argb: initial_argb,
     });
 }
