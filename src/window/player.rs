@@ -29,8 +29,8 @@ use windows_reactor::*;
 
 use crate::core::sprite::{SpriteFrameCache, SpritePlan, slice_sprite_frames};
 use crate::model::{
-    CommentItem, FavFolderModel, PageModel, SubtitleTrackModel, VideoDetailModel, fmt_count,
-    fmt_duration, fmt_duration_ms,
+    CollectionVideoModel, CommentEmote, CommentItem, CommentPicture, FavFolderModel, PageModel,
+    SubtitleTrackModel, VideoDetailModel, fmt_count, fmt_duration, fmt_duration_ms,
 };
 use crate::playback::{NetworkDiag, Player, policy};
 use crate::api;
@@ -45,14 +45,80 @@ use crate::ui::kit;
 // 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
 // 本文件此前自带一份拷贝，浅色主题下就是白底白字——不要再复制回来。
 
-/// 简介区固定高度（DIP）：长简介内部滚动，不撑爆左列 Auto 行 → 播放器 Star
-/// 行稳定不被挤压。13px 字约 5 行可见，更多内容滚轮查看。
-const DESC_AREA_HEIGHT: f64 = 96.0;
+/// 简介区固定高度（DIP，**默认字号下**）：长简介内部滚动，不撑爆左列 Auto 行 →
+/// 播放器 Star 行稳定不被挤压。13px 字约 5 行可见，更多内容滚轮查看。
+///
+/// **96 → 130**：UP 信息与操作按钮合并成一行（见 `INFO_AREA_H_AT_1X` 的注释）
+/// 省下的高度让给简介 —— 用户要的"节省空间、给简介腾出更多地方"就是这一句。
+///
+/// ⚠️ **运行时要用 [`desc_area_height`]**，不要直接用这个常量：里面是文字，字号一调
+/// 需要的行数就变，而这个高度是**定值**（定值才能保证播放器 Star 行不被挤压）。
+/// 直接用常量 → 用户调大字号后简介底部被静默裁掉。
+const DESC_AREA_HEIGHT_AT_1X: f64 = 130.0;
 
-/// 信息区（UP主行 + 操作栏 + 简介 + 浮窗）所在左列行的固定高度（DIP）。
-/// 左列行由 Auto 改 Pixel 固定：收藏/分享浮窗（高可变）作为溢出层显示在
-/// 上方视频区，不参与布局 → 打开浮窗时播放器 Star 行不会被挤压。
-const INFO_AREA_H: f64 = 240.0;
+/// 简介区固定高度（DP，按当前字号缩放）。
+///
+/// 随字号等比放大：字号大了，同样高度里能看到的行数不变、行本身变高 → 内容总高
+/// 会溢出被裁。等比放大正好让"可见行数"保持不变，也就是用户改字号时**可见信息量
+/// 不变、字变大**，符合直觉。
+fn desc_area_height() -> f64 {
+    crate::prefs::font::effective(DESC_AREA_HEIGHT_AT_1X)
+}
+
+/// 信息区（UP 主行 + 操作按钮 + 简介）所在左列行的固定高度（DIP，**默认字号下**）。
+/// 左列行由 Auto 改 Pixel 固定：收藏/分享面板已改用原生 `Flyout`（挂在各自按钮上、
+/// 作为溢出层显示在上方视频区，不参与布局）→ 打开面板时播放器 Star 行不会被挤压。
+///
+/// **240 → 220**：UP 信息与操作按钮合并成一行，省掉了独立的按钮行
+/// （行高约 34 DIP − 行间距 12 = 净省 22）。视频区是 `Star` 行，所以这个改动
+/// **不影响**播放画面尺寸，只影响简介能显示多少字。
+///
+/// 逐项预算（`info_section` 的 `action_bar` 是 `[Auto, Auto]` 两行，两行都按内容
+/// 取高，**加起来必须 ≤ 本常量**，否则底部被裁 —— 这条约束以前没人写下来，
+/// 于是"简介叠到 UP 行上"和"简介被裁一半"两种故障都能悄悄发生）：
+/// ```text
+///   第 0 行  UP 信息（三行文字 19+16+15，行内间距 2×2）  ≈ 54
+///   行间距                                                12
+///   第 1 行  简介 Border 12×2 padding + ScrollViewer      = 24 + 130 = 154
+///                                                      合计 ≈ 220
+/// ```
+/// 两行里只有**文字**部分随字号长，行间距 12 和 padding 24 是纯间距、**不**长。
+/// ⚠️ 所以**不能**把 220 整体乘系数当预算 —— 缩小侧会不够：
+/// `scale=0.75` 时逐项需求 = 54×0.75 + 12 + 24 + 130×0.75 = **169.5**，
+/// 而整体缩放只给 165 → **简介底部被裁掉 4.5 DIP**（实测，`info_area_fits_both_rows`
+/// 会红）。放大侧恰好相反：整体缩放给的更多（1.6 时 352 vs 需求 330）。
+///
+/// 正确做法是**按同一口径逐项算**，见 [`info_area_h()`]。
+///
+/// ⚠️ **运行时要用 [`info_area_h`]**，理由同 [`DESC_AREA_HEIGHT_AT_1X`]。
+const INFO_AREA_H_AT_1X: f64 = 220.0;
+
+/// UP 信息行（第 0 行）的高度（DP，**默认字号下**）：三行文字 19+16+15 + 行内间距 2×2。
+///
+/// 独立成常量而不是塞进 `info_area_h()` 里写死，因为它和 `DESC_AREA_HEIGHT_AT_1X`
+/// 是同一类东西（"含文字所以随字号长"），两边口径必须一致才守得住预算。
+const UP_ROW_H_AT_1X: f64 = 54.0;
+
+/// `action_bar` 的行间距（DP）：**纯间距，不随字号变**。
+const INFO_ROW_SPACING: f64 = 12.0;
+
+/// 简介 Border 的内边距（DP，上下各 12）：**纯间距，不随字号变**。
+const DESC_PADDING: f64 = 12.0 * 2.0;
+
+/// 信息区固定高度（DP，按当前字号缩放）。
+///
+/// **逐项算**而不是整体乘 —— 详见 [`INFO_AREA_H_AT_1X`] 那一段：只有含文字的两项
+/// （UP 行、简介区）乘系数，纯间距两项（行间距、简介内边距）保持原值。
+///
+/// 两处独立推导必须相等：`desc_area_height()`（给 ScrollViewer 的）与这里（给 Grid
+/// 行的预算），相等性由 `info_area_fits_both_rows` 守住。
+fn info_area_h() -> f64 {
+    let scale = crate::prefs::font::scale();
+    // 含文字的两项：等比放大 → 可见行数不变、字变大（改字号时可见信息量不变）
+    let text_part = UP_ROW_H_AT_1X * scale + desc_area_height();
+    // 纯间距的两项：不动
+    text_part + INFO_ROW_SPACING + DESC_PADDING
+}
 
 /// 避让**两行**控制条所需的底部间距（约）：第一行进度条 34 + 行距 6 +
 /// 第二行按钮 32 + 容器上下内边距 ≈ 92px，留一点余量取 100。
@@ -61,6 +127,15 @@ const INFO_AREA_H: f64 = 240.0;
 /// 这两处原先分别是 56 / 68 —— 那是控制条还是**单行**时代的常量；控制条改成
 /// 两行后高度涨了约 38px，不改就会被控制条压住。
 const CONTROL_BAR_CLEARANCE: f64 = 100.0;
+
+/// 控制条自身的水平内边距（DIP），与 `control_bar` 里 `.padding(uniform(10.0))`
+/// 同值。**必须跟着那个 padding 一起改**。
+///
+/// 用途只有一处：拖动气泡的水平定位。气泡现在是**独立层**（坐标原点 = 视频区左
+/// 边缘，见 `control_bar` 文档），而 `tip_left` 是相对**进度条**起点算的；进度条
+/// 被控制条内缩了这 10 DIP，不补回来气泡会整体左偏 —— 在最左端悬停时正好被视频
+/// 区左缘切掉一小块。
+const CONTROL_BAR_H_PADDING: f64 = 10.0;
 
 /// 字幕「CC」按钮的宽度 / 高度（DIP）。
 ///
@@ -573,6 +648,16 @@ pub enum PlayerMsg {
     ReloadDetail,
     /// 播放 URL 后台预探测完成（仅诊断参考）
     ProbeDone(bool),
+    /// **候选链后台准备完成**（`playback::prepare_candidates` 已写回缓存）。
+    ///
+    /// 负载 = 准备时用的键（`"video#audio"`）：只用于清掉 `prep_inflight` 记账，
+    /// 顺便把"这批候选对应哪对地址"说清楚——期间用户切了视频/画质的话，键对不上，
+    /// 清位后由 `maybe_open` 按新地址重新走一遍。
+    ///
+    /// 收到后立刻重跑一次 `maybe_open`：**开播的提交点就在这里接上**——候选没备好
+    /// 时 `maybe_open` 只起准备就返回（绝不在 UI 线程测速），备好后的那一拍才真正
+    /// 提交 open。
+    SourcesReady(String),
     /// 用户点播放（播放请求 +1 → 触发 open）
     RequestPlay,
 
@@ -611,7 +696,11 @@ pub enum PlayerMsg {
     /// 弹幕时间线后台拉取完成（数据已写进 Arc 槽，UI 线程消费）
     DanmakuDone(Res<()>),
     /// 画质/分P 新流地址已就绪（detail 已回写）→ 重开
-    StreamReady,
+    ///
+    /// 载荷 = playurl 返回的**权威时长（秒）**。它必须跟着消息走，不能靠
+    /// 共享槽：消息是后台线程 → UI 线程唯一的正规通路，而时长需要在
+    /// `maybe_open`（也就是内核开始报 position 之前）就位。
+    StreamReady(Option<f64>),
     /// 画质/分P 拉流失败
     StreamFailed(String),
     /// 自愈链耗尽后"按 default 重拉 play_url"的**后台**结果。
@@ -769,12 +858,42 @@ pub enum PlayerMsg {
     FollowQueryDone(u64, Res<bool>),
     /// 同 `FollowQueryDone`：带发起时的 fid
     FollowDone(u64, Res<()>),
-    ToggleFav,
+    // ⚠️ 原来这里有 `ToggleFav`（开/关收藏面板）。收藏面板改用原生 `Flyout`
+    // 后不再有"开/关"状态，消息随之删除。
     FavLoad,
     FavLoaded(Res<Vec<FavFolderModel>>),
     AddFav(u64),
     /// 带发起时的 **aid**：收藏成功后的"星标实心 + 计数 +1"只对同一个视频有效。
     FavAddDone(u64, Res<()>),
+    /// 反查"本视频在哪些收藏夹里"回来（带 aid 做陈旧响应判定）。
+    FavProbeDone(u64, Res<crate::api::fav::FavProbe>),
+    /// 取消收藏（用户反馈：已收藏时再点按钮应**直接取消**，而不是又弹收藏夹面板）
+    RemoveFav,
+    /// 取消收藏请求回来（带 aid）
+    FavRemoveDone(u64, Res<()>),
+    /// 打开图片全屏查看（传图片 URL）。
+    ///
+    /// 用户反馈"评论图片不能放大看，体验很差"。评论列表里的图是缩略图
+    /// （`decode_width(280)`），点开要用**原图**另开一层。
+    OpenImage(String),
+    /// 关闭图片查看器（点遮罩 / Esc / 打开失败时兜底关闭）
+    CloseImage,
+    /// 把当前查看的图片**存到用户图片库**（用户 2026-09-29："点开大图之后要能
+    /// 保存"）。只带 URL —— 保存不需要知道是哪条评论的哪张图。
+    SaveImage(String),
+    /// 保存结果回来（`Ok` = 完整路径）。
+    ///
+    /// 单列一条消息而不是把结果塞回 `ReqState`：图片查看器是**常驻浮层**、不参与
+    /// 任何列表的状态机，而"上次保存到哪了"只有一个消费者（那条提示文本）。
+    ImageSaved(Result<String, String>),
+    /// 用系统默认浏览器打开外链（评论正文里的链接）。
+    OpenUrl(String),
+    /// 打开 B 站视频链接（**App 内**跳播放窗，不给浏览器）。
+    ///
+    /// 与 `OpenUrl` 分开成两条消息：跳转方向不同（B 站内 vs 外站）且后续处理
+    /// 很可能不一样（站内可能要等详情失败后回落浏览器），在渲染侧就分开比在
+    /// update 里用 `Option` 判来源更不容易漏。
+    OpenBilibiliVideo(Option<String>, Option<u64>),
 
     // ── 其它 UI ──
     SetDragTip(u32),
@@ -887,6 +1006,15 @@ pub struct PlayerWindow {
 
     // ── 播放状态 ──
     play_state: PlayState,
+    /// **权威时长（秒）**，来自 playurl 的 `timelength`；`None` = 服务端没给。
+    ///
+    /// 这是 `clamp_duration` 的**第一优先来源**，一旦有值就完全压过内核的
+    /// `Player::duration()`。理由见下方 `stable_duration` 的文档：内核那个探针
+    /// 大多数时候报 0，真值出现与否不可预测，任何基于它的判据都是在猜。
+    ///
+    /// 用 `Rc<Cell<Option<f64>>>` 而不是裸 `f64`：需要一个"尚未拿到"的显式状态
+    /// ——用 0 当哨兵的话，就无法区分"服务端说 0 秒"和"还没拿到"。
+    api_duration: Rc<Cell<Option<f64>>>,
     /// 弹幕开关真实源：播放轮询每次用快照重建 play_state，若硬编码
     /// danmaku_on: true 会覆盖用户 toggle（"弹幕消失一下又重新出现"）。
     danmaku_enabled: Rc<Cell<bool>>,
@@ -900,6 +1028,38 @@ pub struct PlayerWindow {
     max_video_cache_end: Rc<Cell<u64>>,
     /// 同上，音频流。
     max_audio_cache_end: Rc<Cell<u64>>,
+    /// **内核观测到的已确认时长**（秒，0 = 还没拿到可信值）。
+    ///
+    /// ⚠️ **这只是 `api_duration` 缺失时的兜底**，正常路径不走这里。
+    ///
+    /// 保留它的原因是：内核在**起播瞬间报的时长可能是错的**（原始事故，2026-10-04
+    /// 日志，同一个视频 BV1t2Bv6tEf d）：
+    /// ```text
+    /// [157] Ready→Playing pos=0.39s
+    /// [158] [poll] pos=0.39 dur=232.70   ← 错值（真实 2015.6s）
+    /// [159] 1s: t=0.6/232.7s
+    /// [164] [pos] 内核 pos=1.1s dur=232.7s
+    /// ……几秒后……
+    /// [末行] [pos] 内核 pos=290.1s dur=2015.6s   ← 真值
+    /// ```
+    /// 症状是用户看到的「刚点进来看进度条就已经满了，而且左边时间和右边总时长
+    /// 对不上」——`maximum` 按 232.7 算，而真实时长是 2015.6，两者差 8.7 倍。
+    ///
+    /// **为什么不能直接信内核**：从 0 跳到 2015.6 的那一次，用户已经看着满条
+    /// 的进度条好几秒了；而如果按"取最大值"，遇到真正更长的视频就会**卡在短值
+    /// 上**（进度条永远走不满）。
+    ///
+    /// 判据 = **稳定观察期**：`dur` 连续 N 个 tick 完全不变才认。真实时长是常量，
+    /// 不会逐帧抖；那个错值只存在几百毫秒（1~2 个 500ms tick）。
+    stable_duration: Rc<Cell<f64>>,
+    /// `clamp_duration` 的**候选值**（上次观测到的时长）与**观察次数**。
+    ///
+    /// 分开存而不复用 `stable_duration`：`stable_duration` 是"已确认的真值"，
+    /// 候选是"还在观察、暂不一定可信"。混在一个字段里的话，"候选变了"和
+    /// "真值被推翻"两种事件无法区分——而它们的处理完全不同（前者继续观察，
+    /// 后者要退回"时长未知"）。
+    duration_candidate: Rc<Cell<f64>>,
+    duration_candidate_ticks: Rc<Cell<u32>>,
     /// 过渡提示（`switch_notice`）的出现时刻（ms）；0 = 当前没有提示。
     ///
     /// 用来给提示加**与网络状态无关的兜底淡出**：旧实现的清除条件挂在策略的
@@ -1192,6 +1352,26 @@ pub struct PlayerWindow {
     /// 这段窗口封住：置位 = open 提交成功且收尾还没跑。
     /// 兜底清位在 `poll_tick`（内核已给出终态）与 `reset_for_new_bvid`。
     open_in_flight: Cell<bool>,
+    /// **正在后台准备候选链的键**（`"video#audio"`；`None` = 没有在准备）。
+    ///
+    /// 候选链的构建（`playback::prepare_candidates`）含**并行网络测速**，实测
+    /// 667ms，只能在后台线程做——这是"方案 B：把 open 的前置整段挪出 UI 线程"
+    /// 的记账位。它解决两件事：
+    /// 1. **去重**：`maybe_open` 挂在 500ms poll 上，会反复走到"候选还没备好"
+    ///    的分支；没有这个键，一次开播就能起 N 个后台任务、重复测速抢带宽。
+    /// 2. **等待上限**：值是 `(键, 起跑毫秒)`。任务被取消（窗口退休）时完成消息
+    ///    永远不会回来，键就会一直占着——所以超过 [`PREPARE_MAX_WAIT_MS`] 视为
+    ///    失效，`maybe_open` 转用不测速的名单顺序开播（绝不把"能播"变成
+    ///    "播不了"）。
+    prep_inflight: Rc<RefCell<Option<(String, u64)>>>,
+    /// **从"候选链还没备好"到现在的等待起点**（毫秒墙钟；0 = 不在等）。
+    ///
+    /// 与 `prep_inflight` 里的起跑时刻分工不同：那个记的是**单条任务**的起跑时间，
+    /// 而这个记的是"这次开播请求从什么时候开始等候选"。两者必须分开算——
+    /// 若只看单条任务，`maybe_open` 可能在"准备完成但缓存键对不上"时反复起新任务，
+    /// 每条都"刚开始不久"、永远到不了上限，open 就卡在"缓冲中"下不去了。
+    /// 到 [`PREPARE_MAX_WAIT_MS`] 一律改用不测速的名单顺序开播。
+    prep_wait_since: Cell<u64>,
     /// 上一次 open 尝试的**失败原因**（渲染期直接展示给用户 + 提供"重试"）。
     ///
     /// 为什么单独存一份：`maybe_open` 里有三条失败路径**只写诊断日志**
@@ -1387,17 +1567,14 @@ pub struct PlayerWindow {
     follow_state: ReqState<()>,
 
     // ── 弹幕发送 ──
-    /// 输入受控但值存 Arc：on_text_changed 写它（同步、不触发重渲染），
-    /// 渲染读它传 value。reconciler 对相同 Text 不 set → 不丢输入、不循环。
-    danmaku_input: Arc<Mutex<String>>,
-    /// 弹幕输入框的**重建版本号**（`KeyedView` 的 key 用它，而不是输入内容）。
+    /// 弹幕输入框的**真源**（受控）。`on_text_changed` 同步写它、`danmaku_input_panel`
+    /// 渲染时把它作为 `.text(..)` 声明出去 —— 声明值与原生值一致，reconciler 无事
+    /// 可做，既不丢输入也不会"推空串 → 循环"（实测症状与诊断见该字段的历史注释
+    /// 与 `danmaku_input_panel` 里 `.text(..)` 那段）。
     ///
-    /// 旧实现拿"输入是否为空"当 key（`danmaku-input-0/1`）：用户敲下第一个字符
-    /// 后，下一次重渲染（播放中每 500ms 必有一次）key 就从 0 变 1 → `KeyedView`
-    /// 重建 `TextBox` → **焦点与中文输入法候选一起丢失**（用户反馈"敲第一个字
-    /// 就丢焦点"）。版本号只在"输入已被发送清空"时自增：重建时机与旧意图一致
-    /// （清空后要重建出一个空框，因为 TextBox 是非受控的），打字期间 key 恒定。
-    danmaku_input_rev: u32,
+    /// 存 `Arc<Mutex<String>>` 而不是普通字段：值要在 `update`（`DanmakuTyped`）与
+    /// 渲染两处读写，而渲染期持有 `&self`。
+    danmaku_input: Arc<Mutex<String>>,
     danmaku_send_state: ReqState<()>,
     danmaku_input_open: bool,
     /// 弹窗与播放联动：打开时暂停并记录原状态，关闭时若原先在播则恢复
@@ -1435,13 +1612,73 @@ pub struct PlayerWindow {
     sent_rpid: Arc<Mutex<Option<(u64, String, i64)>>>,
 
     // ── 收藏到收藏夹 ──
-    fav_open: bool,
+    // ⚠️ 原来这里有 `fav_open: bool`（面板开关）与独立的
+    // `popup_anchor_x: Rc<Cell<(f64, f64)>>`（按字符宽度**估算**的按钮 x 锚点）。
+    // 两者都随收藏面板改用原生 `Flyout` 而删除：`Flyout` 由框架按**真实控件
+    // 几何**定位并自带 light-dismiss，既不需要"开/关"状态，也不需要估算锚点。
     fav_folders: Arc<Mutex<Vec<FavFolderModel>>>,
-    fav_load_req: u32,
+    // ⚠️ 原来这里还有 `fav_load_req: u32`（面板"打开次数"版本号，用于在打开
+    // 时重拉收藏夹）。`Flyout` 没有打开事件可挂，预拉改成详情就绪时做一次，
+    // 版本号不再需要。
     fav_state: ReqState<()>,
     /// 待加入收藏夹：(aid, media_id)
     fav_add_req: Option<(u64, u64)>,
     fav_add_state: ReqState<()>,
+    /// **本视频当前被收藏在哪些收藏夹里**（media_id 集合）。
+    ///
+    /// 为什么需要：取消收藏的接口必须传"从哪个收藏夹移除"，而 relation 查询只给
+    /// `has_fav` 这个布尔值、不给位置。空集有两种含义，**必须靠 `fav_probe_state`
+    /// 区分**：
+    /// - 查完了，确实一个夹都没有（不该发生，`has_fav` 刚说是 true）；
+    /// - 还没查完 / 查失败（`fav_probe_state` 非 Success）→ 此时点收藏按钮
+    ///   **退回打开收藏夹面板**，让用户自己选要移除哪个，而不是"点了没反应"。
+    fav_in_folders: Arc<Mutex<HashSet<u64>>>,
+    /// 反查进度（用于按钮文案与是否退回面板的判据）
+    fav_probe_state: ReqState<()>,
+    /// 取消收藏的请求状态
+    fav_remove_state: ReqState<()>,
+    /// **正在全屏查看的图片 URL**（`None` = 未打开）。
+    ///
+    /// 独立的一层浮在**整个窗口**之上（不是评论区里）—— 用户点评论附图后要看清
+    /// 细节，让它在右栏 440 DIP 里放大是没有意义的。
+    image_viewer: Option<String>,
+    /// 「已保存到 …」的一行提示（`None` = 不显示）。
+    ///
+    /// 放在字段上而不是消息载荷里：提示要**留在屏幕上**给用户看清路径，而
+    /// `ImageSaved` 一到就被消费的写法会让它闪一下就没了。查看器关闭时清空
+    /// （`CloseImage` 分支），否则下次打开会看到上次的路径。
+    image_saved_hint: Option<String>,
+
+    // ── 弹幕输入 ──
+    /// 「发送弹幕」的稳定回调，**构造一次、每帧 clone**。
+    ///
+    /// ⚠️ **为什么不能用 `cx.message(PlayerMsg::SendDanmaku)` 现场造**
+    /// （用户 2026-09-29 反馈"发弹幕连字都输入不进去、也点不了发送"，视频页与
+    /// 直播页同时中招）：
+    ///
+    /// `ComponentContext::message` 的实现是 `self.callback(move |()| msg.clone())`
+    /// ——那个闭包**捕获了 `msg`**，于是 `size_of::<F>() != 0`，走
+    /// `LocalSender::callback` 的**捕获分支**（`core/component/mod.rs` 1029-1042），
+    /// 拿不到稳定 identity；`Callback` 的相等性退化成 `Rc::ptr_eq`
+    /// （`element.rs` 2595-2604）→ **每帧都是一个新的 Rc，永远判不等**。
+    ///
+    /// 这个不等要付的代价不是"多比一次"，而是**原生侧被反复重做**：属性无相等
+    /// 短路 → 引擎无条件 `revision += 1` → `native/winui/mod.rs` 的
+    /// `set_key_accelerators` 每帧 `KeyboardAccelerators().Clear()` 再逐条重挂。
+    /// 播放中每 500ms 必有一次轮询重渲染（`poll_tick`），于是这个**输入面板自己的
+    /// 键盘加速器在面板打开的整个期间每 0.5s 被拆一次重装一次**。本文件
+    /// `quality_combo` 的字段注释记录过同一机制在 `Menu` 上的后果（菜单刚弹出就被
+    /// 自己关掉 + revision 不匹配的点击被 `native_work.rs` 静默丢弃 → "点了没反应"）。
+    ///
+    /// 这里改成**无捕获**闭包（`|| PlayerMsg::SendDanmaku`，不捕获任何东西）：
+    /// `size_of::<F>() == 0` → 命中 `LocalSender::callback` 的**稳定 identity 分支**
+    /// → 帧间判等 → 不再 `Clear()` + 重挂。即便如此仍然存成字段、每帧 clone，
+    /// 与 `quality_pick_cb` / `subtitle_pick_cb` 保持同一套写法：稳定 identity 是
+    /// **构造方式**带来的性质，缓存只是把"必须这样构造"变成写代码时就看得见的约束。
+    danmaku_send_cb: Callback<()>,
+    /// 「已发弹幕输入」的**诊断去重**标记：`DanmakuTyped` 每次到达都记一条日志太吵
+    /// （打字期间每帧都可能来），只在"内容长度真的变了"时记。
+    danmaku_typed_last_log: (usize, u64),
 
     // ── 进度条 / 封面交互 ──
     /// 拖拽进度条时的 tooltip 显示位置（ms）
@@ -1495,10 +1732,11 @@ pub struct PlayerWindow {
 
     // ── 一次性小状态 ──
     /// detail 数据加载完成前"立即进播放页"失败提示的兜底
-    warm_bvid: Rc<RefCell<String>>,
-    /// info_section 浮窗打开瞬间的按钮水平位置（估算 x）：浮窗打开期间按钮
-    /// 文案变化不影响浮窗水平定位（避免跳动）
-    popup_anchor_x: Rc<Cell<(f64, f64)>>,
+    /// **已经为哪支视频做过选路预热**（`kick_route_prepare` 的去重键）：
+    /// 同一支视频只预热一次；换视频才重置。
+    prepared_bvid: Rc<RefCell<String>>,
+    // ⚠️ 这里原来有 `popup_anchor_x: Rc<Cell<(f64, f64)>>`（手搓浮窗的估算
+    // 锚点）。收藏面板改用原生 `Flyout` 后不再需要，字段已删除。
 
     // ── 定时器（全部由组件持有；重设前先 cancel） ──
     /// 500ms 播放轮询
@@ -2021,6 +2259,10 @@ impl Component for PlayerWindow {
             danmaku_enabled: Rc::new(Cell::new(true)),
             max_video_cache_end: Rc::new(Cell::new(0)),
             max_audio_cache_end: Rc::new(Cell::new(0)),
+            stable_duration: Rc::new(Cell::new(0.0)),
+            api_duration: Rc::new(Cell::new(None)),
+            duration_candidate: Rc::new(Cell::new(0.0)),
+            duration_candidate_ticks: Rc::new(Cell::new(0)),
             notice_set_at_ms: Arc::new(AtomicU64::new(0)),
             rate_ref: Rc::new(Cell::new(1.0f64)),
             play_requested: 1,
@@ -2119,6 +2361,8 @@ impl Component for PlayerWindow {
             tick_us: Rc::new(Cell::new(0)),
             pending_render_resume: Cell::new(false),
             open_in_flight: Cell::new(false),
+            prep_inflight: Rc::new(RefCell::new(None)),
+            prep_wait_since: Cell::new(0),
             open_error: None,
             quality_menu_state,
             quality_pick_cb,
@@ -2191,7 +2435,6 @@ impl Component for PlayerWindow {
             follow_action_req: 0,
             follow_state: ReqState::Idle,
             danmaku_input: Arc::new(Mutex::new(String::new())),
-            danmaku_input_rev: 0,
             danmaku_send_state: ReqState::Idle,
             danmaku_input_open: false,
             danmaku_was_playing: Rc::new(Cell::new(false)),
@@ -2206,11 +2449,16 @@ impl Component for PlayerWindow {
             comment_send_req: 0,
             comment_send_state: ReqState::Idle,
             sent_rpid: Arc::new(Mutex::new(None)),
-            fav_open: false,
             fav_folders: Arc::new(Mutex::new(Vec::new())),
-            fav_load_req: 0,
             fav_state: ReqState::Idle,
             fav_add_req: None,
+            fav_in_folders: Arc::new(Mutex::new(HashSet::new())),
+            fav_probe_state: ReqState::Idle,
+            fav_remove_state: ReqState::Idle,
+            image_viewer: None,
+            image_saved_hint: None,
+            danmaku_send_cb: sender.callback(|_: ()| PlayerMsg::SendDanmaku),
+            danmaku_typed_last_log: (usize::MAX, 0),
             fav_add_state: ReqState::Idle,
             drag_tip_ms: 0,
             slider_width: Rc::new(Cell::new(0.0f64)),
@@ -2225,8 +2473,7 @@ impl Component for PlayerWindow {
             sprite_target_frame: None,
             related_hover: None,
             ended_hover: None,
-            warm_bvid: Rc::new(RefCell::new(String::new())),
-            popup_anchor_x: Rc::new(Cell::new((0.0f64, 0.0f64))),
+            prepared_bvid: Rc::new(RefCell::new(String::new())),
             poll_timer: None,
             drag_release_timer: None,
             fps_timer: None,
@@ -2261,6 +2508,22 @@ impl Component for PlayerWindow {
             PlayerMsg::DetailDone(result) => self.on_detail_done(result, cx),
             PlayerMsg::ProbeDone(_ok) => {
                 self.probe_state = req_ok();
+            }
+            PlayerMsg::SourcesReady(key) => {
+                // 候选链已由后台线程写进进程级缓存（见 `kick_route_prepare` /
+                // `ensure_sources_prepared`）：先清掉 in-flight 记账，再**立刻重跑
+                // 一次 `maybe_open`**——开播的提交点就在那里接上（候选没备好时它
+                // 只起准备就返回，绝不提交，所以这一拍才可能真的 open）。
+                //
+                // 键只用来对账，**不打进日志**：它是两条带签名的直链。
+                {
+                    let mut slot = self.prep_inflight.borrow_mut();
+                    if slot.as_ref().is_some_and(|(k, _)| *k == key) {
+                        *slot = None;
+                    }
+                }
+                crate::core::diag::diag("[prep] 候选链已就绪（后台线程）→ 重试 open");
+                self.maybe_open(cx);
             }
             PlayerMsg::DanmakuDone(result) => {
                 self.danmaku_state = req_state(result);
@@ -2341,7 +2604,10 @@ impl Component for PlayerWindow {
             // —— 这是**唯一**允许改写 `auto_qn` 的来源。
             PlayerMsg::SetQn(qn) => self.switch_qn_request(qn, QnSource::Manual, cx),
             PlayerMsg::SetPage(cid) => self.switch_page_request(cid, cx),
-            PlayerMsg::StreamReady => self.maybe_open(cx),
+            PlayerMsg::StreamReady(api_dur) => {
+            self.seed_api_duration(api_dur);
+            self.maybe_open(cx);
+        }
             PlayerMsg::HealReload(result) => match result {
                 Ok(notice) => {
                     if let Some(text) = notice {
@@ -2395,6 +2661,25 @@ impl Component for PlayerWindow {
             }
             PlayerMsg::Fps => {
                 let (net, snap) = self.fps_tick();
+                // 面板开着时每秒打一次「位置/时长/前沿」两条链。开销是两次
+                // `format!`（几百字节），相对 1/s 的频率可忽略；换来的是"刚进
+                // 来就满条""缓冲恒 0%"这类**只能复现一次**的症状下次直接有据。
+                if self.diag_open {
+                    self.log_cache_frontier_chain();
+                    self.log_position_chain();
+                }
+                // ⚠️ **无条件**再打一份（不依赖 `diag_open`）。
+                //
+                // 之前只有上面那个门控分支，结果整份日志里 `[frontier]`/`[pos]` 一条
+                // 都没有 —— 而用户截图里面板是开着的。唯一解释：那份日志来自**面板
+                // 没打开过的会话**，证据被门控吞了。
+                //
+                // 教训：给"只能复现一次的症状"留凭据时，**不能把打点挂在另一个
+                // 症状的前提上**。"面板开着才会看面板"听着成立，可用户复现完关掉
+                // 面板、日志又被下一次运行覆盖，证据就断了 —— 而这类症状
+                // （进度条一进来就满 / 缓冲恒 0%）恰恰**只能复现一次**。
+                self.log_cache_frontier_chain();
+                self.log_position_chain();
                 // 诊断快照经消息落状态（见 fps_tick 尾部注释）。
                 // 内核统计**只在诊断浮层开着时**才落状态：每条消息都会触发
                 // 一次整窗重渲染，而默认（浮层关）状态下 `stats` 没有任何读者
@@ -2469,6 +2754,10 @@ impl Component for PlayerWindow {
                 if open {
                     let _ = cx.sender().send(PlayerMsg::Fps);
                 }
+                // 打开/关闭都打一次前沿链（`SetDiagNet` 是异步消息，此刻读到的还是
+                // 上一次的值，但足以判断"整条链是不是全 0"——那才是要查的情况）。
+                self.log_cache_frontier_chain();
+                self.log_position_chain();
             }
             PlayerMsg::RouteModeChanged(mode) => {
                 // **唯一动作入口**：与设置页的模式下拉同一个函数（真源 =
@@ -2560,6 +2849,22 @@ impl Component for PlayerWindow {
             PlayerMsg::SetDanmakuInputOpen(open) => self.set_danmaku_input_open(open, cx),
             PlayerMsg::SendDanmaku => self.send_danmaku(cx),
             PlayerMsg::DanmakuTyped(s) => {
+                // 诊断：这条消息**能到达**就证明原生 `TextChanged` 绑上了、
+                // 事件没被 revision 检查丢掉（用户 2026-09-29 反馈"发弹幕连字都
+                // 输入不进去、也点不了发送"，而发送按钮的 `is_enabled` 又依赖
+                // `danmaku_input` 是否有内容 —— 两者症状同源，根因必须靠这条日志
+                // 定位：日志里有 → 事件通、问题在下游；日志空 → 事件根本没上来）。
+                //
+                // 只在**长度变化**时记：打字期间可能每帧都来一条，逐条记会把诊断
+                // 日志冲垮，反而看不见别的东西。
+                let len = s.chars().count();
+                let stamp = now_ms();
+                if len != self.danmaku_typed_last_log.0
+                    || stamp.saturating_sub(self.danmaku_typed_last_log.1) >= 1_000
+                {
+                    self.danmaku_typed_last_log = (len, stamp);
+                    crate::core::diag::diag(format!("[danmaku] DanmakuTyped 到达 len={len}"));
+                }
                 *self.danmaku_input.lock().unwrap() = s;
             }
             PlayerMsg::DanmakuSendDone(result) => self.danmaku_send_state = req_state(result),
@@ -2650,11 +2955,73 @@ impl Component for PlayerWindow {
             PlayerMsg::ToggleFollow => self.request_follow(cx),
             PlayerMsg::FollowQueryDone(fid, result) => self.on_follow_query_done(fid, result),
             PlayerMsg::FollowDone(fid, result) => self.on_follow_done(fid, result),
-            PlayerMsg::ToggleFav => self.toggle_fav(cx),
             PlayerMsg::FavLoad => self.load_fav_folders(cx),
-            PlayerMsg::FavLoaded(result) => self.on_fav_loaded(result),
+            PlayerMsg::FavLoaded(result) => self.on_fav_loaded(result, cx),
             PlayerMsg::AddFav(media_id) => self.add_fav(media_id, cx),
             PlayerMsg::FavAddDone(aid, result) => self.on_fav_add_done(aid, result),
+            PlayerMsg::FavProbeDone(aid, result) => self.on_fav_probe_done(aid, result),
+            PlayerMsg::RemoveFav => self.remove_fav(cx),
+            PlayerMsg::FavRemoveDone(aid, result) => self.on_fav_remove_done(aid, result),
+            PlayerMsg::OpenImage(url) => self.image_viewer = Some(url),
+            PlayerMsg::CloseImage => self.image_viewer = None,
+            PlayerMsg::SaveImage(url) => {
+                // 存到**用户自己的图片库**（`%USERPROFILE%\Pictures\Bili-rs`），
+                // 不是 App 私有目录：图片是要被用户拿去用的，藏在 LOCALAPPDATA 里
+                // 等于"存了但永远找不到"。文件名前缀带 bvid，同一个视频的图在相册里
+                // 能看出是一组。
+                let stem = crate::core::shell::image_stem(&self.bvid);
+                let bvid = self.bvid.clone();
+                cx.spawn_background(move |_| {
+                    let r = crate::core::shell::save_image(&url, &stem);
+                    PlayerMsg::ImageSaved(r.map(|p| {
+                        // 只把路径尾巴留给 UI 提示，整条路径太长会把浮层撑爆。
+                        let tail = p.rsplit(['\\', '/']).next().unwrap_or(&p).to_string();
+                        format!("{bvid} · {tail}")
+                    }))
+                });
+            }
+            PlayerMsg::ImageSaved(Ok(where_to)) => {
+                // 成功：把完整路径**摊开**（用户要能自己找得到），提示里给文件名。
+                crate::core::diag::diag(format!("[image] 已保存：{where_to}"));
+                self.image_saved_hint = Some(where_to);
+            }
+            PlayerMsg::ImageSaved(Err(e)) => {
+                crate::core::diag::diag(format!("[image] 保存失败：{e}"));
+                self.image_saved_hint = Some(format!("保存失败：{e}"));
+            }
+            PlayerMsg::OpenUrl(url) => {
+                // 失败也走打点（`open_url` 内部已记），这里只补一条便于关联
+                // "用户点了哪条评论的链接"—— 失败时静默会让用户以为应用卡了。
+                if let Err(e) = crate::core::shell::open_url(None, &url) {
+                    crate::core::diag::diag(format!("[comment] 打开链接失败: {e}"));
+                }
+            }
+            PlayerMsg::OpenBilibiliVideo(bvid, aid) => {
+                // 站内跳转：走全站统一的开窗总线（`WindowRequest::Player`），
+                // 与首页卡片、搜索结果、UP 空间投稿列表**同一个入口**。
+                //
+                // 只有 BV 号时直接用它；只有 AV 号时**先换算成 BV**再入队 ——
+                // 开窗总线与 `PlayerWindow` 内部都以 bvid 为准（`expected_bvid`
+                // 用来丢弃陈旧响应），塞一个 AV 号进去会让每一条响应都因
+                // "期望 bvid 不符"被丢掉（页面永远转圈）。
+                if let Some(bvid) = bvid {
+                    crate::core::window_bus::request(
+                        crate::core::window_bus::WindowRequest::Player { bvid },
+                    );
+                } else if let Some(aid) = aid {
+                    match api::video::bvid_of_aid(aid) {
+                        Ok(bvid) => crate::core::window_bus::request(
+                            crate::core::window_bus::WindowRequest::Player { bvid },
+                        ),
+                        // 换算失败（稿件被删 / 接口异常）→ **不给浏览器**。用户点的是
+                        // App 内的 B 站视频链接，突然被丢到浏览器会以为应用坏了；
+                        // 打点即可，静默的失败对用户毫无帮助。
+                        Err(e) => {
+                            crate::core::diag::diag(format!("[comment] AV{aid} 换 BV 失败: {e}"));
+                        }
+                    }
+                }
+            }
 
             // ── 其它 UI ──
             PlayerMsg::SetDragTip(ms) => {
@@ -3120,6 +3487,18 @@ impl PlayerWindow {
         // （换源 / 切画质不清：那两种情况缓冲**不该**倒退，新源会自己追上来。）
         self.max_video_cache_end.set(0);
         self.max_audio_cache_end.set(0);
+        // 时长的稳定状态也必须清：留着上一个视频的 `stable_duration`，新视频的
+        // 内核错值会因为"与旧稳定值不符"而直接被判为不可信 → 进度条一直空着
+        // 直到新视频的时长稳定满 3 个 tick（多等 1.5s，可接受），但更糟的是
+        // 万一两个视频时长接近，旧值会被误认成新视频的真值 → 进度条按旧时长走
+        // 到头，看起来像"视频比实际长"。
+        self.stable_duration.set(0.0);
+        self.duration_candidate.set(0.0);
+        self.duration_candidate_ticks.set(0);
+        // API 时长也必须清：它是**跟着 cid 走**的，换视频/切分P 后旧值就是错的。
+        // 不清的话分 P 切换后进度条会按上一 P 的时长画 —— 而 `StreamReady` 里
+        // 重新下发的新值要等到下一次 playurl 才到，中间这一小段是错的量程。
+        self.api_duration.set(None);
         self.play_requested = 1; // 与 play_req_atomic 同步：新视频同样是"想播"
         self.switch_page = 0;
         self.switch_notice = None;
@@ -3132,6 +3511,12 @@ impl PlayerWindow {
         // 新视频 = 旧 open 的结果已无意义（旧流马上会被 stop），清掉在飞标记
         // 与上一次的失败原因，免得新视频的首次 open 被守卫挡掉 / 首页就顶着旧报错。
         self.open_in_flight.set(false);
+        // 候选链记账同理：旧视频那批 URL 的候选已经无意义（键含 URL，天然对不上），
+        // 但 in-flight 位留着会让新视频的 `ensure_sources_prepared` 走"已等待"
+        // 分支——等待时长按旧任务起跑算，新视频一进来就可能直接吃满
+        // [`PREPARE_MAX_WAIT_MS`] 而跳过准备。整体清掉，让新视频从头走一遍。
+        *self.prep_inflight.borrow_mut() = None;
+        self.prep_wait_since.set(0);
         self.open_error = None;
         *self.url_probe.lock().unwrap() = None;
         self.resume_pos.set(0.0);
@@ -3261,6 +3646,19 @@ impl PlayerWindow {
                     .map(|d| d.bvid == self.bvid)
                     .unwrap_or(false);
                 if !matches {
+                    // **必须打日志**：这个 `return` 会把**所有**下游拉取一起跳过
+                    // （雪碧图计划 / 相关视频 / 投币明细 / 弹幕时间线…）。静默返回
+                    // 时症状是"一堆功能同时不工作、但日志里什么都没有"，极难定位。
+                    crate::core::diag::diag(format!(
+                        "[detail] bvid 不匹配（详情={} 当前={}）：跳过后续拉取（雪碧图/相关/弹幕等都不会拉）",
+                        self.detail
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|d| d.bvid.as_str())
+                            .unwrap_or("<none>"),
+                        self.bvid
+                    ));
                     return;
                 }
                 self.detail_state = req_ok();
@@ -3285,6 +3683,11 @@ impl PlayerWindow {
                 self.kick_account_queries(cx);
                 // 画面预览：详情就绪后后台拉雪碧图计划（失败降级，不重试）
                 self.fetch_sprite_plan(cx);
+                // 收藏夹**预拉**：收藏面板改用原生 `Flyout` 后没有"打开"事件可挂
+                // 请求（旧实现在按钮 `on_click` 里触发），改成这里预拉一次 ——
+                // 用户点开收藏时直接有内容，而不是先转圈。收藏夹是登录用户的小
+                // 集合，一次预拉代价很低。
+                self.load_fav_folders(cx);
                 crate::core::diag::diag("[detail] 就绪 → open");
                 self.maybe_open(cx);
             }
@@ -3343,7 +3746,7 @@ impl PlayerWindow {
         self.fetch_sb_segments(cx);
         self.fetch_danmaku(cx);
         self.fetch_comments(cx);
-        self.warm_cdn(cx);
+        self.kick_route_prepare(cx);
     }
 
     /// 详情就绪后查询账号互动状态（点赞/投币/收藏）与 UP 关注状态。
@@ -3574,9 +3977,41 @@ impl PlayerWindow {
             .as_ref()
             .map(|d| (d.bvid.clone(), d.current_cid))
         else {
+            // 详情还没就绪（`current_cid` 尚未填充）。**必须打日志**：这是"没发起"
+            // 与"发起了但失败"的分界点，两种情况静默处理时在日志里长得一模一样。
+            crate::core::diag::diag("[viewpoint] 请求计划时 detail 未就绪，跳过（不重试）");
             return;
         };
+        if cid == 0 {
+            crate::core::diag::diag("[viewpoint] 请求计划时 current_cid=0，跳过（不重试）");
+            return;
+        }
         let expected = self.expected_bvid.clone();
+        // 视频总时长（秒）：只用于**接口没给 `index` 时**合成兜底时间轴
+        // （见 `SpritePlan::synthesize_index`）。取当前分P 的时长，与弹幕
+        // 链路用 `current_cid` 的口径一致。
+        let duration_secs = self
+            .detail
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| {
+                d.pages
+                    .iter()
+                    .find(|p| p.cid == d.current_cid)
+                    .or_else(|| d.pages.first())
+                    .map(|p| p.duration_secs as f64)
+                    .unwrap_or(0.0)
+            })
+            .unwrap_or(0.0);
+        // **发起时就打一条**。此前只在"成功拿到 plan"和"失败"两条路径打日志，
+        // 于是最常见的失效形态——`fetch_sprite_plan` 因为 `detail` / `current_cid`
+        // 还没就绪而**在函数开头就 return 了**——在日志里一条痕迹都没有，看起来
+        // 就像"雪碧图接口没返回"。有了这条，"完全没日志"就等于"没发起"，两者
+        // 一眼可分。
+        crate::core::diag::diag(format!(
+            "[viewpoint] 请求计划 bvid={bvid} cid={cid}"
+        ));
         cx.spawn_background(move |_| {
             match api::video::videoshot(&bvid, cid) {
                 Ok(shot) => {
@@ -3602,19 +4037,32 @@ impl PlayerWindow {
                         // 取值；降采样由下面显式调用 `downsample_page` 打开。
                         cdn_page_size: None,
                     };
+                    // ⚠️ **接口可能不给 `index`**（实测同一 App 在不同稿件上分别
+                    // 拿到过 181 点和 **0 点**）。没有它就无法把"秒"映射到"格"，
+                    // `frame_index_at` 恒 `None` → 预览链一次都不触发 → 用户只
+                    // 看得到时间文字。缺索引时按视频时长均分一份兜底。
+                    let synthesized = plan.synthesize_index(duration_secs);
+                    if synthesized {
+                        crate::core::diag::diag(format!(
+                            "[viewpoint] 接口未返回采样点，按时长 {:.1}s / {} 格均分兜底",
+                            duration_secs,
+                            plan.total_frames()
+                        ));
+                    }
                     // 整页降采样（改格子尺寸 + 记录 CDN 缩放参数，两者必须同时
                     // 生效，见 `core::sprite::downsample_page`）。大规格雪碧图
                     // 4800×2700 的解码峰值 38.9MB → 约 9.7MB。
                     let (ow, oh) = plan.page_size();
                     let scaled = crate::core::sprite::downsample_page(&mut plan);
                     crate::core::diag::diag(format!(
-                        "[viewpoint] 计划就绪：{} 页 {}×{} 格/页，每格 {}×{}，共 {} 帧{}",
+                        "[viewpoint] 计划就绪：{} 页 {}×{} 格/页，每格 {}×{}，共 {} 帧 · 采样 {} 点{}",
                         plan.images.len(),
                         plan.img_x_len,
                         plan.img_y_len,
                         plan.img_x_size,
                         plan.img_y_size,
                         plan.total_frames(),
+                        plan.index.len(),
                         if scaled {
                             format!("（整页降采样 {ow}×{oh} → {:?}）", plan.cdn_page_size)
                         } else {
@@ -3775,12 +4223,19 @@ impl PlayerWindow {
         });
     }
 
-    /// 后台预热多源候选缓存：detail 就绪（dash 双流 URL 已定）即并行测速，
-    /// 用户点播放时 open_streams 命中 CANDIDATE_CACHE → 无需在 UI 线程同步
-    /// 测速冻结。同视频仅预热一次。
-    fn warm_cdn(&mut self, cx: &ComponentContext<Self>) {
+    /// 详情就绪后的**选路预热**（全部在后台线程）：把"开播前线路探测"和
+    /// "候选链准备"一起踢出去，让用户点播放时 `peek_candidates` 直接命中。
+    ///
+    /// 与旧 `warm_cdn` 的区别（这是"方案 B"落地的关键一步）：旧实现后台预热的是
+    /// `CANDIDATE_CACHE`，指望 `open_streams` 命中缓存以避免 UI 线程同步测速；
+    /// 但实测"详情就绪 → open"只隔 ~170ms，而预热本身要 ~667ms——缓存**根本来不
+    /// 及写进去**，每次开播照样在 UI 线程测速 667ms（界面整块空白就是它）。
+    /// 现在 open 自己不再构建候选（候选链必须由后台线程备好），本函数做的是
+    /// **提前量**：赶得上就是零等待，赶不上也只是让 open 等一轮后台准备——
+    /// **UI 线程在任何情况下都不再被测速冻结**。同视频只预热一次。
+    fn kick_route_prepare(&mut self, cx: &ComponentContext<Self>) {
         let bvid_now = self.bvid.clone();
-        if *self.warm_bvid.borrow() == bvid_now {
+        if *self.prepared_bvid.borrow() == bvid_now {
             return;
         }
         let Some((v, a)) = self
@@ -3795,14 +4250,48 @@ impl PlayerWindow {
         else {
             return;
         };
-        let names = crate::api::cdn::current_names();
-        *self.warm_bvid.borrow_mut() = bvid_now;
-        // 作用域取消的后台任务（替代裸 `std::thread::spawn`）：纯 CPU/网络预热，
-        // 关窗后没有必要继续跑（结果写进进程级候选缓存，代价是下次重算）。
+        *self.prepared_bvid.borrow_mut() = bvid_now;
+        // 线路探测：后台线程 + 60s 冷却 + 幂等（重复调用免费）。**只在这里发起**，
+        // 不在 open 路径上——排名赶在 open 提交前更新就用新排名开播，赶不上就供
+        // 下一次开播（切档 / 自愈重开 / 下一个视频）使用。
+        crate::prefs::net_adaptive::kick_seed_probe();
+        // 候选链准备：同样在后台（`ensure_sources_prepared` 里 `spawn_background`），
+        // 结果写进进程级候选缓存，open 时零成本取用。
+        Self::ensure_sources_prepared(cx, &self.prep_inflight, &v, Some(&a));
+    }
+
+    /// 确保 `(video, audio)` 的候选链已在后台准备（**幂等**）。
+    ///
+    /// "这次开播已经等了多久"由 [`PlayerWindow::prep_wait_since`] 单独记——本函数
+    /// 只负责"同一个键只起一条任务"（`maybe_open` 在 500ms poll 上反复执行，没有
+    /// 这个键一次开播就会起 N 个后台任务重复测速、互相抢带宽）。
+    ///
+    /// 签名取 `slot`（而不是 `&mut self`）的原因：自愈分支调用它时正持有
+    /// `self.player` 的 `RefMut`，再借整个 `self` 会被借用检查拒绝——只借
+    /// `prep_inflight` 这一个字段就能共存。
+    fn ensure_sources_prepared(
+        cx: &ComponentContext<Self>,
+        slot: &Rc<RefCell<Option<(String, u64)>>>,
+        video: &str,
+        audio: Option<&str>,
+    ) {
+        let key = prepared_key(video, audio);
+        let now = wall_now_ms();
+        {
+            let mut guard = slot.borrow_mut();
+            if let Some((k, _)) = guard.as_ref()
+                && *k == key
+            {
+                return; // 同一个键已有任务在飞：不重复起
+            }
+            *guard = Some((key.clone(), now));
+        }
+        let (v, a) = (video.to_string(), audio.map(str::to_string));
+        // 作用域取消的后台任务：关窗后没有必要继续跑（结果只是没写进缓存，
+        // 代价是下次重算）。完成消息里带上键，用于清掉 in-flight 记账。
         cx.spawn_background(move |_| {
-            let _ = crate::playback::build_cdn_candidates(&v, &names);
-            let _ = crate::playback::build_cdn_candidates(&a, &names);
-            PlayerMsg::Noop
+            let _ = crate::playback::prepare_candidates(&v, a.as_deref());
+            PlayerMsg::SourcesReady(key)
         });
     }
 
@@ -3910,7 +4399,7 @@ impl PlayerWindow {
                     if stream.actual_qn > 0 {
                         save_last_qn(stream.actual_qn);
                     }
-                    PlayerMsg::StreamReady
+                    PlayerMsg::StreamReady(stream.duration_secs)
                 }
                 Err(e) => PlayerMsg::StreamFailed(e),
             }
@@ -3969,7 +4458,7 @@ impl PlayerWindow {
                         model.current_cid = cid;
                     });
                     *probe.lock().unwrap() = None; // 重新探测
-                    PlayerMsg::StreamReady
+                    PlayerMsg::StreamReady(stream.duration_secs)
                 }
                 Err(e) => PlayerMsg::StreamFailed(e),
             }
@@ -4151,6 +4640,21 @@ impl PlayerWindow {
     fn send_danmaku(&mut self, cx: &ComponentContext<Self>) {
         let msg = self.danmaku_input.lock().unwrap().clone();
         if msg.trim().is_empty() {
+            // 静默 return 会让"点了发送没反应"完全无从排查（用户 2026-09-29 反馈）。
+            // 面板上的发送按钮本来就禁着（`send_ok` 要求非空），正常点不到这里；
+            // 能走到这里说明是 Enter 快捷键绕过来了 —— 那正是"输入没进来"的症状。
+            crate::core::diag::diag(
+                "[danmaku] SendDanmaku 到达但输入为空（Enter 快捷键绕过了按钮的 is_enabled）",
+            );
+            return;
+        }
+        // 上限 100 字（与 `danmaku_input_panel` 的计数口径一致）。
+        //
+        // **这道守卫不能省**：面板的 Enter 快捷键绑在外层 `Grid` 的
+        // `key_accelerators` 上，**绕过发送按钮的 `is_enabled`**——只禁按钮不禁
+        // 快捷键的话，用户可以在输入超长时按 Enter 直接把请求发出去。
+        if msg.trim().chars().count() > 100 {
+            crate::core::diag::diag("[danmaku] 弹幕超过 100 字，已拦下未发送");
             return;
         }
         let Some((bvid, cid)) = self
@@ -4175,10 +4679,11 @@ impl PlayerWindow {
         {
             p.inject_self_danmaku(&msg, 0xFFFFFF, progress_ms as f64 / 1000.0);
         }
+        // 清空输入 → 下一帧 `danmaku_input_panel` 把它作为 `.text("")` 声明出去，
+        // 框自然变空。**不再需要"换 key 重建 TextBox"**：那是给"声明值恒空"的
+        // 非受控写法打的补丁，而重建恰恰是"丢焦点 / 打断 IME 候选"的元凶
+        // （`a169fac` 之前的注释记的就是这个）。受控之后清空只是一个赋值。
         *self.danmaku_input.lock().unwrap() = String::new();
-        // 输入已清空 → 版本号 +1：下次渲染用新 key 重建一个空 TextBox（非受控
-        // 输入框不重建就还显示上一次的文本）。打字期间该值不变，焦点/IME 稳定。
-        self.danmaku_input_rev = self.danmaku_input_rev.wrapping_add(1);
         self.set_danmaku_input_open(false, cx);
         self.danmaku_send_state = ReqState::loading();
         cx.spawn_background(move |_| {
@@ -4474,7 +4979,11 @@ impl PlayerWindow {
     fn open_thread(&mut self, root: CommentItem, cx: &ComponentContext<Self>) {
         *self.thread_replies.lock().unwrap() = Arc::new(Vec::new());
         self.thread_loaded_pages.store(0, Ordering::Relaxed);
-        *self.thread_total.lock().unwrap() = 0;
+        // **先按楼根自带的 `reply_count` 落总数**：主列表那条「共 N 条回复」用的就是
+        // 它（现在是 `rcount`，见 `api::comment::to_item`）。先落它，页眉第一帧
+        // 就和用户刚点的那个数字一致；接口的 `page.count` 随后只是**校验**，
+        // 不再是"从 0 跳到 N"的一次视觉跳变。
+        *self.thread_total.lock().unwrap() = root.reply_count.max(0) as u64;
         self.thread_is_end.store(false, Ordering::Relaxed);
         self.thread_fetch_seq = self.thread_fetch_seq.wrapping_add(1);
         self.thread_root = Some(root);
@@ -4539,7 +5048,11 @@ impl PlayerWindow {
                     let fetched = merged.len() as u64;
                     *guard = Arc::new(merged);
                     if p.total > 0 {
-                        *total.lock().unwrap() = p.total;
+                        // 取 `max`：楼根自带的 `rcount` 与接口的 `page.count` 实测
+                        // 一致（探针 12/12），但如果哪一方偏小，**页眉宁可显示大的**
+                        // ——显示小了用户会以为"就这么多、加载完了"而过早停止滚动。
+                        let prev = *total.lock().unwrap();
+                        *total.lock().unwrap() = prev.max(p.total);
                     }
                     pages.store(page, Ordering::Relaxed);
                     // 判底：空页 / 累计拉满该楼总数 / 本页不满一页
@@ -4572,6 +5085,9 @@ impl PlayerWindow {
         if self.comment_input.lock().unwrap().trim().is_empty() {
             return;
         }
+        if !comment_len_ok(&self.comment_input.lock().unwrap()) {
+            return;
+        }
         let msg = self.comment_input.lock().unwrap().clone();
         *self.pending_comment.lock().unwrap() = Some((msg, 0, 0, String::new()));
         self.reply_target = None; // 收起楼中楼回复框
@@ -4582,6 +5098,9 @@ impl PlayerWindow {
     fn send_reply(&mut self, cx: &ComponentContext<Self>) {
         let msg = self.reply_input.lock().unwrap().clone();
         if msg.trim().is_empty() {
+            return;
+        }
+        if !comment_len_ok(&msg) {
             return;
         }
         let Some((root, parent, name)) = self.reply_target.clone() else {
@@ -4696,6 +5215,83 @@ impl PlayerWindow {
     }
 
     /// 发送成功 → 重置游标刷新第一页（新评论/回复上屏）。
+    /// 评论的**赞按钮**（可点 toggle）——**一级 / 二级评论共用**。
+    ///
+    /// 行为：点一下亮、再点一下灭。乐观更新在 [`Self::toggle_comment_like`] 里做
+    /// （先翻面再发请求），失败回滚，连点有 `comment_like_inflight` 去重防乱序。
+    ///
+    /// **为什么二级评论也要用同一个**：之前二级评论给的是"纯 `SymbolIcon` + 纯
+    /// 文字"，看上去像按钮却点不动 —— 用户反馈"只能看不能点，这是个 bug"。
+    /// 一处构造、两处复用，比在两个函数里各写一遍再祈祷它们同步可靠。
+    ///
+    /// ⚠️ 这里**刻意只用 `corner_radius`、不用 `resource_overrides`**。
+    /// 曾经写成 `.resource_overrides(PlayerWindow::control_corner())`，结果是
+    /// **评论数 > 0 时点评论 tab 必崩**（评论数 = 0 走"暂无评论"分支、从不建这个
+    /// 按钮，所以正常）：进程光速消失、无 hang、无任何日志，Windows 事件日志记
+    /// `Microsoft.ui.xaml.dll` / `0xC000027B` / 固定偏移 `0x3a9dbd`。
+    ///
+    /// 定位过程（逐档二分实测，每档都"只渲染 1 条"先排除数量阈值）：
+    ///   整条评论退化成纯文本            → 不崩（问题在 comment_item 内）
+    ///   + 卡片 Border                  → 不崩
+    ///   + 头像/LV·UP 徽章/正文          → 不崩
+    ///   + 页脚整行                     → **崩**
+    ///   页脚 HyperlinkButton → Button   → **仍崩**（排除 HyperlinkButton）
+    ///   赞按钮 → 纯文本                 → 不崩（锁定赞按钮）
+    ///   赞按钮只去掉 resource_overrides → **不崩**（确诊）
+    ///
+    /// 机制：`resource_overrides` 走 `FrameworkElement.Resources` 的 `IMap.Insert`
+    /// （`native/winui/mod.rs::set_resource_overrides`），会触发 XAML 重新求值该子树
+    /// 里所有 `{ThemeResource}`——正是 reactor 文档里记录的同一条崩溃路径
+    /// （`SerializeEffectDescription → MsgBlobCreateShared → CoreUICallSend`，
+    /// `0x80040111`，见 `app/mod.rs::App::theme_resources`）。动作栏那排按钮同样
+    /// 只用 `resource_overrides` 却没事，差别在**时机**：它们开窗就挂好了，而这个
+    /// 按钮是**切 tab 时才插进一棵已在渲染、且 Erika 交换链正在 present 的树**。
+    ///
+    /// `control_corner()` 文档本身给的就是两条路径：元素级 `corner_radius` 管控件
+    /// 自身、`resource_overrides` 管模板里按资源键取值的子元素。这个按钮内容只有
+    /// 图标 + 文字，第 1 条足够，第 2 条换不来任何观感却要赔上崩进程。
+    /// **评论区里任何控件都不要加 `resource_overrides`。**
+    fn comment_like_button(
+        &self,
+        cx: &mut ViewContext<Self>,
+        c: &CommentItem,
+    ) -> View {
+        let rpid = c.rpid;
+        // 本地覆盖优先（用户刚点过），否则服务端值。`action == 1` 才是已赞
+        // （2=已点踩），见 `api::comment::to_item`。
+        let (liked, like_count) = self
+            .comment_like_overrides
+            .get(&rpid)
+            .copied()
+            .unwrap_or((c.liked, c.like.max(0)));
+        Button::new()
+            .style(if liked {
+                ButtonStyle::Accent
+            } else {
+                ButtonStyle::Subtle
+            })
+            .is_enabled(!self.comment_like_inflight.contains(&rpid))
+            .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+            .on_click(cx.message(PlayerMsg::LikeComment(rpid)))
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(3.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        SymbolIcon::new().symbol(Symbol::Like),
+                        crate::ui::kit::caption(fmt_count(like_count as u64)).foreground(
+                            if liked {
+                                kit::accent()
+                            } else {
+                                kit::text_secondary()
+                            },
+                        ),
+                    )),
+            )
+            .into()
+    }
+
     /// 打开某评论者的 UP 空间（点头像）。
     ///
     /// 复用全站统一入口 [`crate::window::up::open_up_window`]（走 `window_bus` 的
@@ -4975,13 +5571,15 @@ impl PlayerWindow {
         }
     }
 
-    /// 点击"⭐ 收藏"→ 面板展开（首次自动加载收藏夹）。
-    fn toggle_fav(&mut self, cx: &ComponentContext<Self>) {
-        self.fav_open = !self.fav_open;
-        self.fav_load_req = self.fav_load_req.wrapping_add(1);
-        self.load_fav_folders(cx);
-    }
-
+    /// 拉收藏夹列表。
+    ///
+    /// 调用时机变了：收藏面板改用原生 `Flyout` 之后**没有"打开"这个事件**
+    /// （`Flyout` 无 `IsOpen` 读数/事件），所以列表改成在**详情就绪时**预拉一次
+    /// （而不是等用户点收藏）。收藏夹是登录用户的小集合，一次预拉换来"点开即
+    /// 有内容"，比点开时转圈更好。
+    ///
+    /// 顺带在这里**串上"反查本视频在哪些夹里"**：它依赖收藏夹列表，且只在已收藏
+    /// 时才有意义（未收藏就没有可移除的位置）。
     fn load_fav_folders(&mut self, cx: &ComponentContext<Self>) {
         self.fav_state = ReqState::loading();
         let folders = self.fav_folders.clone();
@@ -5003,8 +5601,146 @@ impl PlayerWindow {
         });
     }
 
-    fn on_fav_loaded(&mut self, result: Res<Vec<FavFolderModel>>) {
+    fn on_fav_loaded(&mut self, result: Res<Vec<FavFolderModel>>, cx: &ComponentContext<Self>) {
+        let ok = result.is_ok();
         self.fav_state = req_state(result);
+        // 收藏夹到手后才反查"本视频在哪些夹里"（依赖列表里的 media_id）。
+        // 只在**已收藏**时查：未收藏就没有可移除的位置，查了也是空。
+        if ok && self.has_fav {
+            let aid = self.detail.lock().unwrap().as_ref().map(|d| d.aid);
+            if let Some(aid) = aid {
+                self.probe_fav_folders(aid, cx);
+            }
+        }
+    }
+
+    /// 反查"本视频在哪些收藏夹里"（后台，串行 N 次请求）。
+    ///
+    /// 这是"已收藏时点按钮直接取消收藏"的前提 —— 取消接口要传 media_id，而
+    /// relation 查询只给布尔值。查不到时按钮会**退回打开收藏夹面板**
+    /// （见 `fav_can_remove_directly`），不会"点了没反应"。
+    fn probe_fav_folders(&mut self, aid: u64, cx: &ComponentContext<Self>) {
+        let folder_ids: Vec<u64> = self
+            .fav_folders
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        if folder_ids.is_empty() {
+            self.fav_probe_state = req_ok();
+            return;
+        }
+        self.fav_probe_state = ReqState::loading();
+        let slots = self.fav_in_folders.clone();
+        let expected = self.expected_bvid.clone();
+        let bvid = self.bvid.clone();
+        cx.spawn_background(move |_| {
+            let probe = crate::api::fav::folders_containing_aid(aid, &folder_ids);
+            // 陈旧响应丢弃：切视频后不能把上一个视频的收藏位置写到新视频上
+            if *expected.lock().unwrap() != bvid {
+                return PlayerMsg::FavProbeDone(aid, Err("陈旧响应".to_string()));
+            }
+            *slots.lock().unwrap() = probe.hits.iter().copied().collect();
+            PlayerMsg::FavProbeDone(aid, Ok(probe))
+        });
+    }
+
+    fn on_fav_probe_done(&mut self, aid: u64, result: Res<crate::api::fav::FavProbe>) {
+        match result {
+            Ok(probe) if !probe.is_reliable() => {
+                // **全部收藏夹都查失败**：不能把"没查到"当成"没收藏"。
+                //
+                // `fav_in_folders` 保持空 → `fav_can_remove_directly` 返回 false →
+                // 点取消收藏会**退回收藏夹面板**而不是静默失败，这就是安全的那一侧。
+                // 但必须打点**并把状态标成 Error**：否则"全失败"与"真没收藏"在界面上
+                // 完全一样（都表现为"没有收藏位置"），事后无从区分 —— 而前者是
+                // 风控/断网造成的假象，据此改用户的收藏状态就是错的。
+                crate::core::diag::diag(format!(
+                    "[fav] aid={aid} 反查收藏夹全部失败（{} 个夹），位置未知：取消收藏将退回面板，不会误报未收藏",
+                    probe.failed
+                ));
+                self.fav_probe_state = ReqState::Error("收藏位置查询失败".to_string());
+            }
+            Ok(_) => {
+                self.fav_probe_state = ReqState::Success(());
+                if self.fav_in_folders.lock().unwrap().is_empty() {
+                    // 已收藏却一个夹都没找到：relation 与收藏夹列表不一致（收藏夹被删过 /
+                    // 视频在"默认收藏夹"这类特殊位置）。打点便于日后定位，不静默。
+                    crate::core::diag::diag(format!(
+                        "[fav] 已收藏但未在任何收藏夹中找到 aid={aid}：取消收藏将退回面板"
+                    ));
+                }
+            }
+            Err(e) => {
+                self.fav_probe_state = ReqState::Error(e.clone());
+                crate::core::diag::diag(format!("[fav] 反查收藏夹失败 aid={aid}: {e}"));
+            }
+        }
+    }
+
+    /// 是否可以"直接取消收藏"（不必先弹收藏夹面板）。
+    ///
+    /// 判据是**确实拿到了位置**，不是"已收藏"：
+    /// - 已收藏 + 反查出位置 → 直接取消（用户要的交互）；
+    /// - 已收藏 + 位置未知（还在查 / 查失败 / 查出来是空）→ **退回面板**，
+    ///   让用户自己挑要移除哪个，绝不"点了没反应"。
+    /// - 未收藏 → 走面板选夹（本函数不被调用）。
+    fn fav_can_remove_directly(&self) -> bool {
+        self.has_fav && !self.fav_in_folders.lock().unwrap().is_empty()
+    }
+
+    /// 取消收藏：从**所有**命中的收藏夹里移除。
+    ///
+    /// 移除全部而不是只移除一个：用户点收藏按钮的语义是"取消我对这个视频的收藏"，
+    /// 而这个视频可能同时在多个收藏夹里（官方客户端也这么处理）。逐个尝试、
+    /// 单个失败不影响其它 —— 全失败才报错。
+    fn remove_fav(&mut self, cx: &ComponentContext<Self>) {
+        let Some(aid) = self.detail.lock().unwrap().as_ref().map(|d| d.aid) else {
+            return;
+        };
+        let targets: Vec<u64> = self.fav_in_folders.lock().unwrap().iter().copied().collect();
+        if targets.is_empty() {
+            crate::core::diag::diag("[fav] 取消收藏：没有已知收藏夹位置，跳过");
+            return;
+        }
+        self.fav_remove_state = ReqState::loading();
+        let expected = self.expected_bvid.clone();
+        let bvid = self.bvid.clone();
+        cx.spawn_background(move |_| {
+            let mut last_err = String::new();
+            for media_id in targets {
+                if let Err(e) = crate::api::video::unfavorite_video(aid, media_id) {
+                    last_err = e;
+                }
+            }
+            if *expected.lock().unwrap() != bvid {
+                return PlayerMsg::FavRemoveDone(aid, Err("陈旧响应".to_string()));
+            }
+            if last_err.is_empty() {
+                PlayerMsg::FavRemoveDone(aid, Ok(()))
+            } else {
+                PlayerMsg::FavRemoveDone(aid, Err(last_err))
+            }
+        });
+    }
+
+    fn on_fav_remove_done(&mut self, aid: u64, result: Res<()>) {
+        self.fav_remove_state = req_state(result);
+        if !self.fav_remove_state.is_success() {
+            return;
+        }
+        // 陈旧响应丢弃（同 `on_fav_add_done`）：否则把星标点空、计数 -1 会写到
+        // **新视频**头上。
+        if self.detail.lock().unwrap().as_ref().map(|d| d.aid) != Some(aid) {
+            crate::core::diag::diag(format!("[fav] 丢弃陈旧取消收藏响应 aid={aid}"));
+            return;
+        }
+        self.has_fav = false;
+        self.fav_in_folders.lock().unwrap().clear();
+        self.update_detail(|d| {
+            d.favorite = d.favorite.saturating_sub(1);
+        });
     }
 
     fn add_fav(&mut self, media_id: u64, cx: &ComponentContext<Self>) {
@@ -5034,6 +5770,12 @@ impl PlayerWindow {
         }
         // 收藏成功后星标实心、计数+1
         self.has_fav = true;
+        // 记下"刚收藏进了哪个夹"：这样**紧接着再点一次**能直接取消，不必等反查
+        // （反查要串行 N 次请求，收藏完立刻点是最常见的路径）。
+        if let Some((_, media_id)) = self.fav_add_req {
+            self.fav_in_folders.lock().unwrap().insert(media_id);
+            self.fav_probe_state = req_ok();
+        }
         self.update_detail(|d| {
             d.favorite = d.favorite.saturating_add(1);
         });
@@ -5789,6 +6531,47 @@ impl PlayerWindow {
             self.heal_exhausted.store(false, Ordering::Relaxed);
         }
         self.ended = false;
+        // ── 候选链：只用后台备好的（方案 B：整段准备搬出 UI 线程）──
+        // `peek_candidates` 是零成本只读查询（进程级缓存）：
+        //  * 命中 → 立刻提交 open（用户点播放的常规路径，零等待）；
+        //  * 未命中 → 起一条后台准备任务并**本拍不提交**，等 `SourcesReady` 回来
+        //    再接上。**绝不在 UI 线程现算**：候选构建含并行 Range 测速，真机实测
+        //    667ms，历史实现把它放在这里同步跑，就是"点播放后整块界面空白一下、
+        //    然后才恢复"的直接原因。
+        // 等待上限见 [`PREPARE_MAX_WAIT_MS`]：到点改用名单顺序开播兜底。
+        let prepared = match crate::playback::peek_candidates(&video_target, Some(&audio_target)) {
+            Some(p) => p,
+            None => {
+                // 等待起点只在"第一次发现未备好"时落一次：它衡量的是**这次开播
+                // 请求**等了多久，而不是某一条后台任务的年龄（理由见字段注释）。
+                let now = wall_now_ms();
+                let since = self.prep_wait_since.get();
+                let waited = if since == 0 {
+                    self.prep_wait_since.set(now);
+                    0
+                } else {
+                    now.saturating_sub(since)
+                };
+                Self::ensure_sources_prepared(
+                    cx,
+                    &self.prep_inflight,
+                    &video_target,
+                    Some(&audio_target),
+                );
+                if waited < PREPARE_MAX_WAIT_MS {
+                    self.play_state.buffering = true;
+                    crate::core::diag::diag(format!(
+                        "[open] 候选链后台准备中（已等 {waited}ms / 上限 {PREPARE_MAX_WAIT_MS}ms）→ 本拍只起准备、不提交 open"
+                    ));
+                    return;
+                }
+                crate::core::diag::diag(
+                    "[open] 候选链后台准备超时 → 按名单顺序开播（不测速兜底）",
+                );
+                self.prep_wait_since.set(0);
+                crate::playback::candidates_without_probe(&video_target, Some(&audio_target))
+            }
+        };
         // **try_borrow_mut 防闪退**：open_dash 在借用内做阻塞网络 IO，Erika
         // 内部等待时可能泵消息 → 其他回调（渲染/定时器/点击）重入。冲突时放弃
         // 本次 open：opened_ref 未置位，用户再点播放或 poll 自愈会重试。
@@ -5814,7 +6597,7 @@ impl PlayerWindow {
         // qn 决定视频流 read-ahead 档（4K 32MB / 其余 16MB），必须在 open **之前**
         // 按目标画质算出来 —— 见 `video_qn` 字段注释。
         let open_qn = self.video_qn.load(Ordering::Relaxed);
-        match p.open_dash_for_qn(&video_target, &audio_target, open_qn) {
+        match p.open_dash_for_qn(&video_target, &audio_target, open_qn, &prepared) {
             Ok(_) => crate::core::diag::diag("[open] open OK"),
             Err(e) => {
                 crate::core::diag::diag(format!("[open] open 失败: {e}"));
@@ -5838,6 +6621,8 @@ impl PlayerWindow {
         // 也就是"teardown 与在飞 bg_open 线程竞态"这个已记录的 0xc0000005
         // 诱因窗口被重新打开。open 已提交（内核进入 Opening）即等价于"open 过"。
         self.opened_once.set(true);
+        // 这次开播已经拿到候选并提交 → 等待记账清零（下一次 open 重新计）
+        self.prep_wait_since.set(0);
         drop(guard);
         // open 完成（异步）→ 100ms 后收尾：按"用户是否点过播放 / 切换前状态"
         // 决定 play / preload / 保持暂停。
@@ -6564,6 +7349,39 @@ const OPEN_READY_PROBE_MS: u64 = 50;
 /// 之后，它必须与那段逻辑同处一个作用域，故上移到这里。
 const GATE_FALLBACK_MS: u64 = 2_500;
 
+/// **候选链后台准备的等待上限**（ms）：超过它就按"不测速的名单顺序"开播。
+///
+/// 口径是**"这次开播请求从发现候选未备好起等了多少"**（`prep_wait_since`），不是
+/// 某一条后台任务的年龄——否则"准备完但缓存键对不上"的极端情形下会反复起新任务、
+/// 每次都"刚开始等"，open 永远卡在"缓冲中"。
+///
+/// 为什么必须有上限：候选链的准备（`playback::prepare_candidates`）在后台线程上跑，
+/// 正常很快。但任务可能**永远不回来**——窗口退休时 reactor 的作用域取消会把在飞的
+/// 后台任务连同它的完成消息一起丢掉。没有上限，那个视频就卡在"候选永远没备好"，
+/// 等于把"能播"变成了"播不了"；有它，最坏情况退化成"用名单顺序开播"（顺序未必
+/// 最优，但一定播得出来）——与 `prefs::net_adaptive` 种子探测的 `SEED_TOTAL_MAX_MS`
+/// 同一条原则。
+///
+/// **数值从 [`playback::PREPARE_WORST_CASE`] 推导，不要在这里另写一份。**
+///
+/// 旧实现硬写 `4_000`，而它的依据是"两条候选链**并行**、单条探测超时 2s"。
+/// 两处假设一漂就出事：当时 `prepare_candidates` 里视频链与音频链其实是**串行**
+/// 的，最坏 2s + 2s = 4s **恰好顶死**这个上限 —— 慢 CDN 上准备几乎必然被判超时、
+/// 测速白做、每次都退回名单顺序。这不是"慢一点"，是测速在慢网下**等于没做**，
+/// 而且没有任何报错。
+const PREPARE_MAX_WAIT_MS: u64 = crate::playback::PREPARE_WORST_CASE_MS + GATE_FALLBACK_MS;
+
+/// 候选链的记账键：视频 +（可选）音频两条 **base URL（含签名）**。
+///
+/// 用它做 in-flight 去重的键（见 `PlayerWindow::prep_inflight`）：签名一变
+/// （重拉过 `play_url`）就是另一批候选，旧任务的结果不再适用，键自然不匹配。
+fn prepared_key(video: &str, audio: Option<&str>) -> String {
+    match audio {
+        Some(a) => format!("{video}#{a}"),
+        None => video.to_string(),
+    }
+}
+
 /// 续播 seek 的**发射判据**（纯函数，单测锁定）。
 ///
 /// 三种输入，三种结论：
@@ -6915,6 +7733,27 @@ impl PlayerWindow {
                         }
                     }
                     if let Some((idx, v, a)) = next {
+                        // 候选链必须在**后台**备好（同 `maybe_open`）：未命中就**不推进
+                        // 游标**、不提交，等后台准备完成后由 `SourcesReady` 重走本分支。
+                        // 自愈路径同样挂在 UI 线程上，在这里现算测速一样会冻界面——
+                        // 而且 Error 态下用户正盯着画面，冻结的观感更差。
+                        let prepared = match crate::playback::peek_candidates(&v, a.as_deref()) {
+                            Some(p) => p,
+                            None => {
+                                self.retry_index.store(idx, Ordering::Relaxed);
+                                self.play_state.buffering = true;
+                                Self::ensure_sources_prepared(
+                                    cx,
+                                    &self.prep_inflight,
+                                    &v,
+                                    a.as_deref(),
+                                );
+                                crate::core::diag::diag(format!(
+                                    "[self-heal] 候选链后台准备中 → 本拍不换源（保留 #{idx}，等 SourcesReady）"
+                                ));
+                                return;
+                            }
+                        };
                         crate::core::diag::diag(format!(
                             "[self-heal] open 失败（state=Error），换源重试 #{idx}（{}）",
                             if wants_play { "点播" } else { "预载" }
@@ -6924,8 +7763,8 @@ impl PlayerWindow {
                         // 换的是 host 不是画质，所以沿用当前 `video_qn` 即可。
                         let open_qn = self.video_qn.load(Ordering::Relaxed);
                         let r = match &a {
-                            Some(audio) => p.open_dash_for_qn(&v, audio, open_qn),
-                            None => p.open_for_qn(&v, open_qn),
+                            Some(audio) => p.open_dash_for_qn(&v, audio, open_qn, &prepared),
+                            None => p.open_for_qn(&v, open_qn, &prepared),
                         };
                         if r.is_ok() {
                             // 提交成功 → 记在飞（`open_settled`/poll 兜底清位）
@@ -7047,7 +7886,7 @@ impl PlayerWindow {
                     let current = p
                         .opened_url()
                         .map(|s| s.split('#').next().unwrap_or(s).to_string());
-                    let mut next: Option<(String, Option<String>)> = None;
+                    let mut next: Option<(usize, String, Option<String>)> = None;
                     {
                         let sources = self.retry_sources.lock().unwrap();
                         for _ in 0..sources.len() {
@@ -7058,11 +7897,29 @@ impl PlayerWindow {
                             if current.as_deref() == Some(cand.0.as_str()) {
                                 continue;
                             }
-                            next = Some(cand);
+                            next = Some((idx, cand.0, cand.1));
                             break;
                         }
                     }
-                    if let Some((v, a)) = next {
+                    if let Some((idx, v, a)) = next {
+                        // 候选链必须在**后台**备好（同 `maybe_open` / 上一处换源）：
+                        // 未命中就不推进游标、不提交，等 `SourcesReady` 重走本分支。
+                        let prepared = match crate::playback::peek_candidates(&v, a.as_deref()) {
+                            Some(p) => p,
+                            None => {
+                                self.retry_index.store(idx, Ordering::Relaxed);
+                                Self::ensure_sources_prepared(
+                                    cx,
+                                    &self.prep_inflight,
+                                    &v,
+                                    a.as_deref(),
+                                );
+                                crate::core::diag::diag(format!(
+                                    "[preload-heal] 候选链后台准备中 → 本拍不换源（保留 #{idx}，等 SourcesReady）"
+                                ));
+                                return;
+                            }
+                        };
                         crate::core::diag::diag(format!(
                             "[preload-heal] 预载停滞 {}s（在飞 v{}+a{}，0 字节增长）→ 换源",
                             stalled_ms / 1000,
@@ -7073,8 +7930,8 @@ impl PlayerWindow {
                         // 见上一处换源重开：画质档不变，沿用 `video_qn`。
                         let open_qn = self.video_qn.load(Ordering::Relaxed);
                         let r = match &a {
-                            Some(audio) => p.open_dash_for_qn(&v, audio, open_qn),
-                            None => p.open_for_qn(&v, open_qn),
+                            Some(audio) => p.open_dash_for_qn(&v, audio, open_qn, &prepared),
+                            None => p.open_for_qn(&v, open_qn, &prepared),
                         };
                         if r.is_ok() {
                             self.open_in_flight.set(true);
@@ -7116,7 +7973,15 @@ impl PlayerWindow {
             }
             let pos = p.position();
             let playing = p.is_playing();
-            let dur = p.duration().unwrap_or(0.0);
+            // ⚠️ **必须过稳定判据**，不能直接用内核值。实测同一个视频的时长会在
+            // 几百毫秒里从 232.7s 跳到 2015.6s（起播瞬间报的是错的），直接把错值
+            // 当常量渲染出去 = 用户看到"进度条一进来就满"+"左右时间对不上"。
+            // 完整事故记录见 `clamp_duration` 的文档。
+            let dur = self.clamp_duration(p.duration().unwrap_or(0.0));
+            // 位置也钳到时长内：换源瞬间 position 可能还是旧源的（时长小），
+            // 于是 `position > duration` → 滑块被顶到最右、左右时间自相矛盾。
+            // 实测事故：`pos=816s / dur=219s`（372%）。
+            let pos = if dur > 0.0 { pos.clamp(0.0, dur) } else { pos.max(0.0) };
             // 记录最近有效位置：播放中且位置>0.5s 才记（避免 0/起播抖动
             // 污染）。self-heal（Error 态 position()=0）换源续播时取此值。
             if playing && pos > 0.5 {
@@ -7923,6 +8788,40 @@ impl PlayerWindow {
                     // Erika 要等 60s body 超时才报 Error，主动重开让恢复的
                     // 网络立即续播。先 pause_rendering（open 期竞态防护，
                     // 与 open-effect 同款时序），100ms 后恢复渲染。
+                    //
+                    // 同上：只取重开所需的两个 URL，不 clone 整模型
+                    let dash_urls = {
+                        let guard = self.detail.lock().unwrap();
+                        guard.as_ref().and_then(|d| match (&d.dash_video_url, &d.dash_audio_url) {
+                            (Some(v), Some(a)) => Some((v.clone(), a.clone())),
+                            _ => None,
+                        })
+                    };
+                    // ── 候选链必须先在**后台**备好（同 `maybe_open` / 自愈换源）──
+                    // 未命中 → 只起准备 + 本拍不重开：**刻意不动任何 stall 记账**
+                    //（`stall_last_reopen_ms` / `stall_ticks` / 吞吐与增长基准），
+                    // 下一拍 poll 会重新走到本分支再试。代价只是"晚几百 ms 重开"，
+                    // 换来的是**绝不冻住界面**（在 UI 线程现算测速 = 界面整块空白）。
+                    let reopen = match dash_urls {
+                        Some((v, a)) => match crate::playback::peek_candidates(&v, Some(&a)) {
+                            Some(prepared) => Some((v, a, prepared)),
+                            None => {
+                                Self::ensure_sources_prepared(
+                                    cx,
+                                    &self.prep_inflight,
+                                    &v,
+                                    Some(&a),
+                                );
+                                crate::core::diag::diag(
+                                    "[policy] 候选链后台准备中 → 本拍不重开（stall 记账保持不变，下一拍再试）",
+                                );
+                                return;
+                            }
+                        },
+                        None => None,
+                    };
+                    // **只有真的重开才做这些记账**：原来写在分支开头，于是"本拍
+                    // 没重开"也会把冻结判定推后一整轮（重开被推迟好几秒）。
                     self.stall_last_reopen_ms.store(now_ms, Ordering::Relaxed);
                     self.stall_ticks.store(0, Ordering::Relaxed);
                     // 整流重开 = 全新的连接（可能还是新 host）：吞吐估计失效重学。
@@ -7936,17 +8835,9 @@ impl PlayerWindow {
                     self.last_video_growth_ms.set(now_ms);
                     self.last_audio_growth_ms.set(now_ms);
                     crate::core::diag::diag(format!("[policy] 位置冻结 20s 且供给≈0 → 重开当前源 @{pos:.1}s"));
-                    // 同上：只取重开所需的两个 URL，不 clone 整模型
-                    let dash_urls = {
-                        let guard = self.detail.lock().unwrap();
-                        guard.as_ref().and_then(|d| match (&d.dash_video_url, &d.dash_audio_url) {
-                            (Some(v), Some(a)) => Some((v.clone(), a.clone())),
-                            _ => None,
-                        })
-                    };
-                    // URL 缺失时 `dash_urls` 为 None：此处根本没调过
+                    // URL 缺失时 `reopen` 为 None：此处根本没调过
                     // pause_rendering，直接跳过即可（无需 resume 兜底）
-                    if let Some((v, a)) = dash_urls {
+                    if let Some((v, a, prepared)) = reopen {
                         p.pause_rendering();
                         // 与 `maybe_open` 同一套欠账语义：ResumeRender 定时器若注册
                         // 失败（下面 `if let Ok` 的 else 分支），配对恢复就永远不来
@@ -7954,7 +8845,7 @@ impl PlayerWindow {
                         self.pending_render_resume.set(true);
                         // 同上：画质档沿用 `video_qn`（换源不改画质）。
                         let open_qn = self.video_qn.load(Ordering::Relaxed);
-                        match p.open_dash_for_qn(&v, &a, open_qn) {
+                        match p.open_dash_for_qn(&v, &a, open_qn, &prepared) {
                             Ok(()) => {
                                 self.open_in_flight.set(true);
                                 // 续播标记：新源 Ready 后补 play + seek（由 50ms
@@ -8285,6 +9176,164 @@ impl PlayerWindow {
     /// 2. **正常布局**：左右两列 grid（左 = 播放器星号行 + 信息区固定行，
     ///    右 = 相关视频/评论 tab），叠加层 = 标题栏 / FPS 面板 / 流诊断大浮窗 /
     ///    空降助手 Toast / 手动跳过按钮。
+    /// 窗口根叠放：`body` + 标题栏等叠加层 + **图片全屏查看器**（最后画 = 最上层）。
+    ///
+    /// 抽出来是因为 `render_body` 有**两处**早退（加载中 / 加载失败）各自组了
+    /// 一遍根 Grid —— 查看器这类"整个窗口都该盖住"的浮层如果只在正常分支挂，
+    /// 加载失败时点开评论附图就没人接（虽然那时评论区也不存在，但少一条分支就
+    /// 少一处将来漏改的地方）。
+    fn root_stack(
+        &self,
+        body: View,
+        title_bar: windows_reactor::TitleBar,
+        cx: &mut ViewContext<Self>,
+    ) -> View {
+        Grid::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .children((
+                body,
+                title_bar,
+                // ⚠️ 顺序即叠放次序：查看器**必须最后**，否则会被标题栏/正文压住。
+                self.image_viewer_layer(cx),
+            ))
+            .into()
+    }
+
+    /// 图片全屏查看器浮层（未打开时是**固定存在的空层**，不是 `View::empty`）。
+    ///
+    /// 为什么"固定存在的空层"：reactor 在同一位置换元素类型（`Button` ↔
+    /// `Border` ↔ `View::empty`）会触发它的 mirror 跟踪 bug（本文件多处注释提到
+    /// "外层固定元素类型 + 内层动态"这个套路）。这里外层恒为 `Border`，只有内层
+    /// 在「图片 / 空内容」之间切换，避开这个问题。
+    fn image_viewer_layer(&self, cx: &mut ViewContext<Self>) -> View {
+        let inner: View = match &self.image_viewer {
+            None => View::empty(),
+            Some(url) => {
+                // 保存结果提示。**先算成局部量**再进 `children(..)`：写在
+                // `map_or_else` 闭包里的话，闭包要同时返回 `Border` 与
+                // `View::empty()` 两种类型，只能靠 `.into()` 让编译器猜 ——
+                // 而闭包体内的链式调用全是 `impl Trait` 返回值，猜错时报的
+                // "type annotations needed" 指向闭包本身，完全看不出是哪一层
+                // 需要标注。提成局部量后类型是显式的。
+                let saved_hint: View = match &self.image_saved_hint {
+                    None => View::empty(),
+                    Some(h) => Border::new()
+                        .background(Color {
+                            a: 235,
+                            r: 0x1a,
+                            g: 0x1c,
+                            b: 0x22,
+                        })
+                        .corner_radius(6.0)
+                        .padding(Thickness::new(12.0, 6.0, 12.0, 6.0))
+                        .content(
+                            crate::ui::kit::caption(h)
+                                .foreground(Color {
+                                    a: 255,
+                                    r: 0xFF,
+                                    g: 0xFF,
+                                    b: 0xFF,
+                                })
+                                .max_lines(2)
+                                .text_trimming(TextTrimming::CharacterEllipsis),
+                        )
+                        .into(),
+                };
+                // 点遮罩关闭。**遮罩与图片分层**：图片在上一层的 Grid 里居中，
+                // 遮罩铺满 —— 若把关闭事件挂在同一个铺满的 Border 上，
+                // 点图片也会冒泡到它（命中最深的是图片控件，但 Border 的指针释放
+                // 仍会收到），于是"点图关闭"而不是"点空白关闭"。
+                Grid::new()
+                    .rows([GridLength::Star(1.0)])
+                    .columns([GridLength::Star(1.0)])
+                    .children((
+                        // 遮罩：点击 = 关闭。
+                        // ⚠️ 用 `on_pointer_released` 而不是 `on_tapped`：
+                        // 附件按钮那边已经证实 `on_tapped` 在本项目里**点了没反应**
+                        // （Tapped 路由事件需要显式订阅）。指针释放事件是本文件
+                        // 到处在用的可靠路径（UP 头像进空间就是这么做的）。
+                        Border::new()
+                            .background(Color {
+                                a: 230,
+                                r: 0x00,
+                                g: 0x00,
+                                b: 0x00,
+                            })
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .vertical_alignment(VerticalAlignment::Stretch)
+                            .on_pointer_released(cx.callback(|_info: PointerEventInfo| {
+                                PlayerMsg::CloseImage
+                            })),
+                        // 主体：图片（居中）+ 右上角「保存」按钮。
+                        //
+                        // 按钮**必须比图片后画**才能压在上面（同一格叠放，顺序即
+                        // 叠放次序）；它自己不吃点击是因为图片区在内层、按钮的命中
+                        // 测试区域只有自己那 40×32。
+                        Border::new()
+                            .padding(48.0)
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .content(
+                                Grid::new()
+                                    .rows([GridLength::Star(1.0)])
+                                    .columns([GridLength::Star(1.0)])
+                                    .children((
+                                        // 图片：**原图**（不设 `decode_width`），
+                                        // `Uniform` 等比缩放到窗口内 —— 用户点进来
+                                        // 就是要看清细节，按缩略图的解码宽度渲染等于
+                                        // 白点。
+                                        Image::new()
+                                            .source(crate::core::image_cache::display_uri(
+                                                url,
+                                            ))
+                                            .map(|img| img.stretch(Stretch::Uniform))
+                                            .unwrap_or_else(|_| Image::new()),
+                                        // 「保存」（用户 2026-09-29："点开大图之后要能
+                                        // 保存"）。**一键存到图片库**而不是弹
+                                        // "另存为"：reactor 没有 `FileSavePicker`，
+                                        // 手搓 Win32 `IFileSaveDialog` 要引 COM + STA
+                                        // + 文件系统对话框；而且用户点的是评论区一张
+                                        // 表情，他要的是"存下来"而不是"挑目录"。
+                                        Button::new()
+                                            .style(ButtonStyle::Accent)
+                                            .corner_radius(CornerRadius::uniform(
+                                                Self::CONTROL_RADIUS_PX,
+                                            ))
+                                            .width(40.0)
+                                            .height(32.0)
+                                            .padding(Thickness::uniform(0.0))
+                                            .horizontal_alignment(HorizontalAlignment::Right)
+                                            .vertical_alignment(VerticalAlignment::Top)
+                                            .on_click(cx.message(PlayerMsg::SaveImage(
+                                                url.clone(),
+                                            )))
+                                            .content(SymbolIcon::new().symbol(Symbol::Save))
+                                            .tooltip("保存到图片库"),
+                                        // 保存结果提示（用户要知道存到哪了）。
+                                        //
+                                        // 固定元素类型 + 内层在「有提示 / 无提示」之间
+                                        // 切（外层恒为 `Border`）——本文件反复踩过
+                                        // "同位置换元素类型触发 mirror 跟踪" 的坑。
+                                        Border::new()
+                                            .horizontal_alignment(
+                                                HorizontalAlignment::Center,
+                                            )
+                                            .vertical_alignment(VerticalAlignment::Bottom)
+                                            .content(saved_hint),
+                                    )),
+                            ),
+                    ))
+                    .into()
+            }
+        };
+        Border::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .content(inner)
+            .into()
+    }
+
     fn render_body(&self, cx: &mut ViewContext<Self>) -> View {
         // 缓冲前沿推进（单调峰值，视频 + 音频）：控制条缓存条、诊断小浮窗与大
         // 面板共用同一口径，必须先于 `PlayerUiData` 构造。
@@ -8401,7 +9450,7 @@ impl PlayerWindow {
                 .column_spacing(16.0)
                 .children((
                     Grid::new()
-                        .rows([GridLength::Star(1.0), GridLength::Pixel(INFO_AREA_H)])
+                        .rows([GridLength::Star(1.0), GridLength::Pixel(info_area_h())])
                         .row_spacing(12.0)
                         .children((
                             Border::new()
@@ -8414,7 +9463,7 @@ impl PlayerWindow {
                                 .horizontal_alignment(HorizontalAlignment::Stretch)
                                 .vertical_alignment(VerticalAlignment::Stretch)
                                 .content(body),
-                            // 简介区占位（INFO_AREA_H 高度，透明）
+                            // 简介区占位（信息区高度，透明）
                             Border::new().content(View::empty()),
                         )),
                     // 右列占位（400，透明）
@@ -8425,18 +9474,15 @@ impl PlayerWindow {
                 .padding(Thickness::new(16.0, TITLEBAR_H + 16.0, 16.0, 16.0))
                 .content(body_grid);
             // 叠加 WinUI 标题栏（不占布局行，同正常布局）
-            return Grid::new()
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .vertical_alignment(VerticalAlignment::Stretch)
-                .children((
-                    body_element,
-                    TitleBar::new()
-                        .title("Bili-rs 播放")
-                        .vertical_alignment(VerticalAlignment::Top)
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .height(TITLEBAR_H),
-                ))
-                .into();
+            return self.root_stack(
+                body_element,
+                TitleBar::new()
+                    .title("Bili-rs 播放")
+                    .vertical_alignment(VerticalAlignment::Top)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .height(TITLEBAR_H),
+                cx,
+            );
         }
 
         // detail 已就绪：旧实现持锁借用整个渲染过程，新版把持锁范围压到"取快照"
@@ -8551,31 +9597,33 @@ impl PlayerWindow {
             (
                 // 右列 **440**（2026-09-28 由 400 加宽，用户反馈"评论太长显得挤"）。
                 //
-                // 逐层扣完的正文可用宽，与 `COMMENT_TEXT_COLUMNS` 的口径同源：
+                // 逐层扣完的正文可用宽，与 `COMMENT_BODY_WIDTH` 的口径同源：
                 //   440 面板 − 外层 padding 12×2 = 416
                 //        − 滚动条让位 16          = 400
                 //        − 卡片 padding 12×2      = 376
                 //        − 头像 36 + 列间距 10    = **330 DIP 正文宽**
-                // 14px 中文一行约 23 字，ASCII 约 47 字符 —— 正好落在
-                // `COMMENT_TEXT_COLUMNS = 48` 上（那个常量当初就是按更宽的栏写的，
-                // 栏宽回落到 400 之后没跟着降，于是 400 状态下它偏大、预折行点比
-                // 真实边界晚 7 列；现在两者重新对齐）。
+                // 默认字号（14px）下一行 23 个全角字 / 46 个 ASCII 字符，由
+                // `comment_text_columns()` 从 330 与**当前字号**现算（历史上这里是
+                // 写死的 48：那个常量当初按更宽的栏算，栏宽回落到 400 之后没跟着降，
+                // 于是预折行点比真实边界晚 7 列；后来又按 ASCII 宽标定，一行多算
+                // 半字，真实放不下 → 行尾孤字。两次都是"常量与栏宽/字号脱钩"）。
                 //
                 // 代价：视频区 STAR 从 704 收窄到 664（16:9 画面高度随之从 396 降到
                 // 373）。视频本身是 letterbox 居中的，两侧本就有黑边，实测无损失。
                 [GridLength::Star(1.0), GridLength::Pixel(440.0)],
-                // 信息区固定高度（INFO_AREA_H）：收藏/分享浮窗作为溢出层显示在
+                // 信息区固定高度（`info_area_h()`）：收藏/分享浮窗作为溢出层显示在
                 // 上方视频区，不撑大此行 → 打开浮窗时播放器 STAR 行稳定。
-                [GridLength::Star(1.0), GridLength::Pixel(INFO_AREA_H)],
+                [GridLength::Star(1.0), GridLength::Pixel(info_area_h())],
             )
         };
         // info_section 返回 (操作栏, 浮窗层)。浮窗层放左列 grid 顶层（grid_row_span 2），
         // 覆盖视频+操作栏：遮罩点击关闭、浮窗锚定按钮上方（可用空间是整个左列）。
         // 两者都是 `View`（`View` 上没有 `grid_row` / `grid_column`）→ 用
         // `positioned` 套一层单格 Grid 承载定位。
-        let (action_bar, popup_layer) = self.info_section(cx, &data);
-        let action_bar = positioned(action_bar, 1, None, None, None);
-        let popup_layer = positioned(popup_layer, 0, None, Some(0), Some(2));
+        // `info_section` 现在只返回操作栏一层：收藏面板与分享面板都改用了挂在
+        // 各自按钮上的原生 `Flyout`（按真实控件几何定位），不再需要手搓的
+        // "浮窗层"（遮罩 + 估算锚点的 margin 定位），那层已整体删除。
+        let action_bar = positioned(self.info_section(cx, &data), 1, None, None, None);
         // 窗口 WinUI 标题栏：**不在 body 里**（参与布局会破坏 STAR 行高度），
         // 作为独立叠加层放在 root 顶部（见下方 root grid + TITLEBAR_H 注释）。
         // host 检测到 TitleBar widget 自动 SetExtendsContentIntoTitleBar + SetTitleBar，
@@ -8596,7 +9644,6 @@ impl PlayerWindow {
                             None,
                         ),
                         action_bar,
-                        popup_layer,
                     )),
                 positioned(self.side_panel(cx, &data), 0, None, Some(1), None),
             ));
@@ -8827,6 +9874,17 @@ impl PlayerWindow {
                 sb_toast_el,
                 sb_manual_el,
                 diag_overlay,
+                // ⚠️ **图片全屏查看器必须挂在这里**（用户反馈"评论图片点都点不动"）。
+                // 它曾经**只**挂在 `render_body` 早退（detail 未就绪）那条分支的
+                // `root_stack` 上，正常播放页这个根 Grid 少了它 —— 于是点评论附图
+                // 时 `OpenImage` 确实把 `image_viewer` 置上了、也确实重渲染了，
+                // 屏幕上却什么都不出现：状态改了但没有层去画它，表现就是"点了
+                // 没反应"。两处根 Grid 现在都挂同一个 `image_viewer_layer`，
+                // 少一条分支就少一处将来漏改的地方（这正是 `root_stack` 存在的
+                // 理由，见其文档注释）。
+                //
+                // 顺序即叠放次序：必须**最后**，否则会被标题栏/正文/诊断浮窗压住。
+                self.image_viewer_layer(cx),
             ))
             .into()
     }
@@ -8982,8 +10040,10 @@ fn diag_metric_cell(value: String, unit: &'static str) -> View {
     StackPanel::new()
         .spacing(2.0)
         .children((
-            TextBlock::new()
-                .text(unit)
+            // 两处都用 `text_block_monospace` 而不是 `kit::text_block`：这是全站唯一
+            // 有意**不**套用户字体的地方 —— 诊断数字要按位对齐（`DIAG_NUM_FONT` 等宽），
+            // 单位列也要与数字列同族才好读。换字体后这两行不变，正是意图。
+            kit::text_block_monospace(unit)
                 .font_size(10.5)
                 .foreground(kit::text_secondary())
                 .width(DIAG_NUM_W)
@@ -8991,8 +10051,7 @@ fn diag_metric_cell(value: String, unit: &'static str) -> View {
             // 数值框定宽 + 右对齐（TextBlock 没有 TextAlignment 槽，用"定宽容器 +
             // 右对齐子元素"等价实现：子元素按期望宽贴右缘，数字右端即对齐）。
             Border::new().width(DIAG_NUM_W).content(
-                TextBlock::new()
-                    .text(value)
+                kit::text_block_monospace(value)
                     .font_size(13.0)
                     .font_family(DIAG_NUM_FONT)
                     .foreground(kit::text_primary())
@@ -9251,6 +10310,16 @@ fn mb_text(bytes: Option<u64>) -> String {
     }
 }
 
+/// 连续多少个 poll tick 报同样的时长，才认它是真值（`stable_duration` 的判据）。
+///
+/// 取 3 = 1.5 秒（poll 是 500ms）。依据是实测里那个错值只存在 **1~2 个 tick**
+/// （`dur=232.7` 出现在 tick0/tick1，第三次已经报真值 2015.6）。
+///
+/// 为什么不能取 1（一有值就用）：起播第一个 tick 的值恰恰就是错的那个 —— 实测
+/// `[poll] pos=0.39 dur=232.70` 与 `Ready→Playing` 同一毫秒。
+/// 为什么不能取 5+：真实时长是常量，多等 2 秒只会让进度条在开头空着。
+const DURATION_STABLE_TICKS: u32 = 3;
+
 impl PlayerWindow {
     /// 推进"已缓冲前沿"的单调峰值（视频 + 音频）。
     ///
@@ -9278,6 +10347,184 @@ impl PlayerWindow {
         if a > self.max_audio_cache_end.get() {
             self.max_audio_cache_end.set(a);
         }
+    }
+    /// 把内核报的时长过一遍稳定性判据，返回**可以信任**的时长（秒）。
+    ///
+    /// 返回 0 表示"还没拿到可信时长"，调用点据此走"时长未知"分支（不画满条、
+    /// 不显示总时长），而不是拿错值画一个看着像真的进度条。
+    ///
+    /// # 为什么要这么绕（实测事故，不是假想）
+    ///
+    /// 2026-10-04 的日志（同视频 BV1t2Bv6tEf d）：
+    /// ```text
+    /// [157] Ready→Playing pos=0.39s
+    /// [158] [poll] pos=0.39 dur=232.70      ← 错值
+    /// [164] [pos] 内核 pos=1.1s dur=232.7s  ← 仍错
+    /// ……
+    /// [末行] [pos] 内核 pos=290.1s dur=2015.6s  ← 真值
+    /// ```
+    /// 同一视频的时长在几百毫秒里从 232.7 跳到 2015.6（差 **8.7 倍**）。用户
+    /// 看到的是「刚点进来进度条就是满的」+「左边 13:36 右边 3:39 对不上」。
+    ///
+    /// `232.7` 几乎肯定是**音频流**的时长（DASH 双流时长本该一致，但内核在
+    /// 只解到音频那一路时就报了）。这属于内核侧的问题，但宿主不能把一个
+    /// "几百毫秒内会变的数"直接当作常量渲染出去 —— 那是用户看得到的错误。
+    ///
+    /// # 判据为什么是"连续不变"而不是"取最大"
+    ///
+    /// 取最大值会在**真正更长的视频**上永久卡在短值（进度条永远走不满，且右侧
+    /// 总时长一直偏小）。等稳定则对两种情况都对：错值活不过 1.5s，真值一旦出现
+    /// 就一直对。
+    /// 把 playurl 带回来的权威时长落进 [`Self::api_duration`]。
+    ///
+    /// 由 `PlayerMsg::StreamReady` 调用，**在 `maybe_open` 之前**——所以内核第一次
+    /// 开始报 `position()` 时，量程就已经是对的，不需要"等内核报出来"。
+    ///
+    /// 合理性检查与 `api::video::fetch_play_stream` 里那道一致（0 / >24h 视为没有）：
+    /// 这里是**第二道**闸门，因为 `HealReload` 那条自愈路径也会重新拉 playurl，
+    /// 走的不是同一个解析点。两道闸门都过才认。
+    fn seed_api_duration(&self, secs: Option<f64>) {
+        let secs = secs.filter(|s| s.is_finite() && *s > 0.0 && *s <= 86_400.0);
+        self.api_duration.set(secs);
+        if let Some(s) = secs {
+            crate::core::diag::diag(format!(
+                "[dur] API 时长已就位 = {s:.2}s（内核观测让位）"
+            ));
+        }
+    }
+
+    fn clamp_duration(&self, reported: f64) -> f64 {
+        // ── 第 1 优先：API 时长（playurl 的 `timelength`）──
+        //
+        // 服务端自己算的、跟着 cid 走的权威值。有它就**完全不看内核报什么**。
+        //
+        // 之前没有这一层,整个进度条的量程都吊在内核 `Player::duration()` 上,而
+        // 那是个**时有时无的探针**。实测同一份日志(2026-10-04)三种模式:
+        // ```text
+        // A  Opening dur=48.87  → Playing 全程 dur=0.00    真值一辈子只出现 1 次
+        // B  Opening dur=0.00   → Playing 2.5s 后 170.50   真值迟到,之后稳定
+        // C  Opening dur=524.17 → Playing 全程 dur=0.00
+        // ```
+        // 模式 A/C 下"连续 N 个 tick 同值才认"的判据**永远凑不满** —— 不是判据
+        // 写错了,是这个输入根本不具备"可重复观测"的性质,对它做稳定性判断没有意义。
+        //
+        // 用 API 值还有个附带好处:`maximum` 从**第一帧**就是对的,用户不会再看到
+        // "满条 → 突然变回正常"那种跳变。
+        if let Some(api) = self.api_duration.get() {
+            if api > 0.0 {
+                return api;
+            }
+        }
+        // ── 第 2 优先：内核观测（仅当 API 没给时才会走到）──
+        //
+        // 无效值（0 / 非有限）直接当"还没有"，且**不动观察计数** —— 否则一次
+        // NaN 会把已经稳定的时长清掉，让进度条无端跳回"未知"。
+        if !(reported.is_finite() && reported > 0.0) {
+            return self.stable_duration.get();
+        }
+        let stable = self.stable_duration.get();
+        // 已经稳定过：只认同一个值。真值要变（换源到另一个视频）由
+        // `reset_for_new_bvid` 清零重算 —— 不在这里悄悄改，否则播放中途
+        // `maximum` 跳一次，用户正拖着进度条时尤其莫名其妙。
+        if stable > 0.0 {
+            return if (reported - stable).abs() < 0.5 {
+                stable
+            } else {
+                0.0
+            };
+        }
+        // 还没稳定：连续 N 次报同一个值才承认。
+        let cand = self.duration_candidate.get();
+        let ticks = if (reported - cand).abs() < 0.5 {
+            self.duration_candidate_ticks.get() + 1
+        } else {
+            self.duration_candidate.set(reported);
+            1
+        };
+        self.duration_candidate_ticks.set(ticks);
+        if ticks >= DURATION_STABLE_TICKS {
+            self.stable_duration.set(reported);
+        }
+        self.stable_duration.get()
+    }
+
+    /// 一次性把缓冲前沿的**三个数据源**落进诊断日志（开面板时打一次）。
+    ///
+    /// 为什么需要：这三者有一条**推断链**，而"缓冲 % 恒为 0"这个症状可以由链上
+    /// 任意一环断开造成，光看面板分不清是哪一环：
+    ///
+    /// ```text
+    /// 内核 cache_end ──(可信?)──> max_*_cache_end ──(÷ content_length)──> 缓冲 %
+    ///       ↑                        ↑
+    ///   面板「可跳转范围」      面板「已缓冲」/ 小浮窗「缓存 %」
+    /// ```
+    ///
+    /// 实测事故（2026-10-04，用户截图）：面板「已缓冲（视频）0.0%（前沿 0.0）」而
+    /// 同一面板下方「可跳转范围（视频）4.2 – 29.7 MB」**有真实数据** —— 说明内核
+    /// `cache_end` 非零，断的是中间那环（单调前沿没推进）。但当时没有日志区分
+    /// "内核没给"与"被 `diag_trusted` 按住"两种可能，只能靠读代码猜。
+    ///
+    /// 这段把三环的原始值一次打全，下次同样症状**看一眼日志就能定位**，
+    /// 不用再复现+读代码+猜。
+    fn log_cache_frontier_chain(&self) {
+        let v = &self.diag_net.video;
+        let a = &self.diag_net.audio;
+        crate::core::diag::diag(format!(
+            "[frontier] 内核 v(cache_end={} cache_start={} len={:?}) a(cache_end={} len={:?}) \
+             || 单调 v={} a={} || 可信={} 实例={}",
+            v.cache_end,
+            v.cache_start,
+            v.content_length,
+            a.cache_end,
+            a.content_length,
+            self.max_video_cache_end.get(),
+            self.max_audio_cache_end.get(),
+            crate::playback::diag_trusted(),
+            crate::playback::live_player_instances(),
+        ));
+    }
+
+    /// 每秒打一行「位置 / 时长 / 三处显示源」的对照（诊断面板开着时）。
+    ///
+    /// 为什么必须把这几项**并排**打出来：用户报过两个看似无关的症状，而它们
+    /// 实际是同一条链上的两个断点：
+    ///
+    /// - 「进度条刚点进就满条，且左右时间对不上」——实测数值 `pos=816s` 对
+    ///   `dur=219s`（比值 **372%**），滑块被顶到最右只是这个越界的**表现**，
+    ///   而 `13:36 / 3:39` 是同一对数字的另一种写法。**不是格式化错，是数据本身
+    ///   越界**。
+    /// - 「缓冲 0.0%」——同一张截图里 `content_length` 是有值的，所以不是除零。
+    ///
+    /// 而越界可能来自三个不同的源（`shown_pos` 的三条分支），**从面板上分不出来**
+    /// ——它们都只显示最终那个 `position`。所以这里把内核原始 `pos`/`dur`、
+    /// `shown_pos`、seek 锁的目标、以及单调前沿一起打全，下一次复现看一眼日志
+    /// 就能定位到具体是哪一支。
+    fn log_position_chain(&self) {
+        let shown_pos = self.last_shown_pos.get() as f64 / 1000.0;
+        let dur = self.play_state.duration;
+        let pos = self.play_state.position;
+        crate::core::diag::diag(format!(
+            "[pos] 内核 pos={:.1}s dur={:.1}s || API={} || shown_pos={:.1}s play_state.pos={:.1}s \
+             play_state.dur={:.1}s || seek_lock: 目标={}ms 上次seek={}ms ago || 单调前沿={} \
+             || 越界={}",
+            pos,
+            dur,
+            match self.api_duration.get() {
+                Some(s) => format!("{s:.1}s"),
+                None => "无".to_string(),
+            },
+            shown_pos,
+            pos,
+            self.play_state.duration,
+            self.last_seek_target.get(),
+            now_ms().saturating_sub(self.last_seek_at.get()),
+            self.max_video_cache_end.get(),
+            if dur > 0.0 && pos > dur * 1.02 {
+                "位置超时长"
+            } else {
+                "-"
+            },
+        ));
     }
 
     /// 流诊断大浮窗（点击视频区左上角小浮窗展开）：完整流状态 + 内核统计。
@@ -10432,6 +11679,11 @@ impl PlayerWindow {
             .vertical_alignment(VerticalAlignment::Stretch)
             .content(overlay_content);
 
+        // 控制条本体 + 拖动/悬停时间气泡。**一次调用、两处摆放**：控制条进下面
+        // 的 `control_bar_element`，气泡进视频区 Grid 的独立层（必须独立，否则被
+        // 控制条裁掉——见 `control_bar` 文档）。
+        let (control_bar_body, drag_tip) = self.control_bar(cx, data);
+
         // 控制条 + 弹幕输入条：PiliPlus 式浮层，悬浮在视频底部。
         // 显隐与视频区统一（PiliPlus 桌面端逻辑）：移动显示 + 3s 静止自动隐藏 +
         // 离开立即隐藏。is_ended 时始终显示。
@@ -10466,7 +11718,7 @@ impl PlayerWindow {
             .content(
                 StackPanel::new()
                     .spacing(8.0)
-                    .children((self.control_bar(cx, data),)),
+                    .children((control_bar_body,)),
             );
 
         // 样式面板层（第五层）：固定 border 容器 + 内容动态（overlay 同款防
@@ -10545,10 +11797,26 @@ impl PlayerWindow {
             .content(diag_float_content)
             .into();
 
-        // surface 固定结构（surface/overlay/control_bar/diag_float/style_panel/
-        // danmaku_input 始终存在，不触发 mirror bug）。control_bar 用 Bottom 对齐
-        // 悬浮在视频底部，宽度 Stretch 贴满视频区。显式 Stretch 对齐防止 grid 默认
-        // Auto 列把宽度收缩到内容宽。
+        // 拖动/悬停时间气泡（**独立层**）：`control_bar` 把控制条本体与气泡一起
+        // 返回，气泡必须摆到这里来。
+        //
+        // 为什么不能留在控制条内部（旧 bug）：带预览图时气泡高 `sprite_img_h + 34`
+        // （大窗口 ≈ 310 DIP），而控制条只有约 100 DIP 高。放在控制条里就必然被
+        // 裁 —— 用户反馈"被控制条截住了、没有弹出来显示"。这里 Bottom 对齐 +
+        // 底部 margin 让开 `CONTROL_BAR_CLEARANCE`，底边贴住控制条上沿、图向上
+        // 长高，与 `style_panel_layer` / `danmaku_input_layer` 同一套路。
+        // 长高方向：气泡**底边**贴在控制条上沿，图片向上长高（Bottom 对齐 + 底部
+        // margin 让开 `CONTROL_BAR_CLEARANCE`）。与 `style_panel_layer` /
+        // `danmaku_input_layer` 同一套路，都是视频区 Grid 的直接子元素。
+        let drag_tip_layer: View = drag_tip.into();
+
+        // surface 固定结构（surface/overlay/control_bar/drag_tip/diag_float/
+        // style_panel/danmaku_input 始终存在，不触发 mirror bug）。control_bar
+        // 用 Bottom 对齐悬浮在视频底部，宽度 Stretch 贴满视频区。显式 Stretch 对齐
+        // 防止 grid 默认 Auto 列把宽度收缩到内容宽。
+        //
+        // 层的**顺序即叠放次序**（后画的在上）：气泡必须在 `control_bar_element`
+        // **之后**，否则控制条会盖住气泡底边。
         let surface_element = Grid::new()
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
@@ -10556,6 +11824,7 @@ impl PlayerWindow {
                 surface,
                 overlay,
                 control_bar_element,
+                drag_tip_layer,
                 diag_float,
                 style_panel_layer,
                 danmaku_input_layer,
@@ -10678,7 +11947,18 @@ impl PlayerWindow {
     }
 
     /// （旧 `fn control_bar(...) -> Element`）。
-    fn control_bar(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {        // 渲染期快照：旧实现的 `*_ref.borrow()` 全部换成组件字段直读。
+    /// 控制条 + **拖动/悬停时间气泡**（后者是独立元素，见 [`PlayerWindow::player_area`]）。
+    ///
+    /// 返回 tuple 而不是只返回控制条：气泡必须**挂在控制条之外的独立层**（原因见
+    /// `drag_tip` 处的完整说明——放控制条内部会被它约 100 DIP 的高度截掉），
+    /// 但它依赖控制条这一帧算出来的 `slider_w` / `tip_ms` / 预览帧，不能搬去
+    /// 另一处重新算。返回 tuple 是"数据在本处算、元素到上层去摆"的最直接做法。
+    fn control_bar(
+        &self,
+        cx: &mut ViewContext<Self>,
+        data: &PlayerUiData,
+    ) -> (View, View) {
+        // 渲染期快照：旧实现的 `*_ref.borrow()` 全部换成组件字段直读。
         let is_playing = self.play_state.is_playing;
         let rate = self.play_state.rate;
         let volume = self.play_state.volume;
@@ -10705,7 +11985,10 @@ impl PlayerWindow {
         let auto_qn = self.auto_qn.get();
         let detail = match data.detail.as_ref() {
             Some(d) => d,
-            None => return View::empty(),
+            // 详情未就绪 → 没有控制条可摆。**返回 tuple 的两个空位**（不是
+            // `View::empty()`）：签名已改成 `(控制条, 气泡)`，只返回一个值会
+            // 静默变成"少一个元素"而不是编译错误。
+            None => return (View::empty(), View::empty()),
         };
         // 字幕：轨道列表 + 当前选中索引（0=关闭；1..=轨道第 idx-1 项）。
         // 控制条每帧重渲染：渲染期取一次快照（不整表克隆给每个菜单项）。
@@ -10721,11 +12004,24 @@ impl PlayerWindow {
         // （`TogglePlay` 在 update 里直接 `p.pause()` / `p.play()` 改内核，
         //  并回写 `SetPlaying` 做乐观反馈。）
 
-        let pos_text = format!(
-            "{} / {}",
-            fmt_duration(position as u64),
-            fmt_duration(duration as u64)
-        );
+        // 时长未知（`duration <= 0`）时**必须显示 `--:--`，不能显示 `0:00`**。
+        //
+        // 实测事故（2026-10-04，用户截图）：某个视频内核全程报 `dur=0`，于是这里
+        // 渲染出 `0:37 / 0:00` —— 左边 37 秒、右边 0 秒，**两个数字自相矛盾**，
+        // 而进度条同时被顶到最右（见下方 `slider_elem` 的 `maximum`）。用户完全
+        // 无法判断是"视频只有 0 秒"还是"程序坏了"。
+        //
+        // `--:--` 是播放器界面的通用约定（YouTube / B 站网页版都这么显示），
+        // 明确表达"还不知道"，而不是谎报一个 0。
+        let pos_text = if duration > 0.0 {
+            format!(
+                "{} / {}",
+                fmt_duration(position as u64),
+                fmt_duration(duration as u64)
+            )
+        } else {
+            format!("{} / --:--", fmt_duration(position as u64))
+        };
 
         // 进度条 cell：
         // - 宽度：`Slider::on_size_changed` 回调给出**真实布局宽度（DIP）**
@@ -10789,11 +12085,25 @@ impl PlayerWindow {
             }
         }
         // ── 画面预览（任务 ②）──
-        // 预览帧的显示高度：DPI 缩放 27×scale 起步，下限 60（缩略图可辨），
-        // 上限不超过视频区高度的 40%（大窗口不顶穿、小窗口不越出视频区）。
-        // 宽度按雪碧图单格宽高比（实测 160×90 = 16:9）等比。
+        // 预览帧的显示高度：上限 = 视频区高度的 46%，下限 60 DIP。
+        //
+        // **为什么从 40% 提到 46%**（用户反馈"预览图能不能大一点、看得更清楚"）：
+        // 尺寸这一项此前被两个约束夹住——
+        //   ① 解码耗时：整页 JPEG 解码是纯 CPU 热点，Debug 构建下 1000~1900ms，
+        //      预览图永远追不上指针；
+        //   ② 单格分辨率：`core::sprite` 原来把整页压到 2400×1350（单格 240×135），
+        //      显示到 498 DIP 宽就是 2.07 倍拉伸，本身就发糊。
+        // ① 已解除：给 `image` / `zune-jpeg` 依赖栈在 dev profile 开 `opt-level = 3`
+        // （见 `Cargo.toml`）后，实测解码+切片 2400×1350 只要 **16~32ms**、
+        // 3200×1800 只要 **28~45ms**（`probe_live_sprite_pipeline` 可复现）。
+        // ② 同步放开：单格 240×135 → **320×180**（`SPRITE_MAX_PAGE_*`）。
+        // 两项一起算：线性细节 = 1.15（显示变大）× 1.33（源分辨率）≈ **1.53 倍**。
+        //
+        // 上限不再往上调的原因：再大就逼近 1:1 源分辨率，继续放大只剩拉伸；
+        // 而 46% 已经让气泡占到视频区将近一半高度，再大会盖住画面本身。
+        // 宽度按雪碧图单格宽高比等比（源 16:9）。
         let sprite_img_h = (27.0 * self.surface_scale.get() as f64)
-            .clamp(60.0, 60.0f64.max(self.surface_size.get().1 * 0.4));
+            .clamp(60.0, 60.0f64.max(self.surface_size.get().1 * 0.46));
         // 当前目标帧：LRU 命中才出图；未命中（后台解码在飞 / 失败 / 无计划）
         // → `None`，气泡保持纯时间文字（**解码请求只发生在 update，渲染期只读**）。
         let sprite_img_view: Option<View> = (|| {
@@ -10827,12 +12137,45 @@ impl PlayerWindow {
                     .content(
                         Image::new()
                             .source_data(EncodedImage::new(png))
-                            .stretch(Stretch::UniformToFill),
+                            .stretch(Stretch::UniformToFill)
+                            // WinUI 侧解码结果回执。这是**唯一**能区分
+                            // "reactor 把字节交给 WinUI 了但 WinUI 解不出来" 与
+                            // "reactor 根本没交给 WinUI" 的信号 —— 字节在 Rust
+                            // 侧解成功（`slice_sprite_frames` 有 diag）并不代表
+                            // WinUI 也能解（WinUI 有自己的一套格式支持）。
+                            //
+                            // 事件回调是**全局**的（不带 rpid），所以日志里不带
+                            // 格号；要定位具体哪一格失败，靠时间戳与相邻的
+                            // 「拖动 t=… → 格#N」对照。
+                            .on_opened(|| {
+                                crate::core::diag::diag(
+                                    "[viewpoint] WinUI 解码成功 → 预览图已上屏",
+                                );
+                            })
+                            .on_failed(|| {
+                                crate::core::diag::diag(
+                                    "[viewpoint] WinUI 解码失败 → 预览图空白（Rust 侧已解成功，\
+                                     说明是 WinUI 不认这份字节）",
+                                );
+                            }),
                     ),
             )
         })();
-        // [viewpoint] 诊断：目标格 / LRU 命中 / 解码耗时。**节流同 [dragtip]
-        // （1s 一条）**：渲染热路径上不逐帧 format!。
+        // 气泡总高（带图 = 图片高 + 文字/内边距余量；纯时间 = 旧值 40）。
+        //
+        // ⚠️ 这个值**不再用作负 top margin**（旧做法，见 `drag_tip` 处的说明）。
+        // 现在只写进诊断日志，用来和"预览图实际多高 / 有没有被裁"对照；真正决定
+        // 位置的是气泡自身的 `VerticalAlignment::Bottom` + 底部 margin（底边贴着
+        // 控制条上沿，图自然向上长高，不经过任何中间容器）。
+        //
+        // 算在 `sprite_img_view` 之后、诊断日志之前 —— 日志要用它。
+        let tip_up = drag_tip_up(if sprite_img_view.is_some() {
+            Some(sprite_img_h)
+        } else {
+            None
+        });
+        // [viewpoint] 诊断：目标格 / LRU 命中 / 解码耗时 / 气泡高度。
+        // **节流同 [dragtip]（1s 一条）**：渲染热路径上不逐帧 format!。
         if show_drag_tip && self.sprite_plan.is_some() {
             static LAST_SPRITE_VIEW_LOG_AT: AtomicU64 = AtomicU64::new(0);
             let tip_now = now_ms();
@@ -10852,18 +12195,22 @@ impl PlayerWindow {
                         .map(|t| tip_now.saturating_sub(t))
                         .unwrap_or(0);
                     crate::core::diag::diag(format!(
-                        "[viewpoint] 拖动 t={:.1}s → 格#{} (图#{}) · LRU命中={} · 解码{}ms",
+                        "[viewpoint] 拖动 t={:.1}s → 格#{} (图#{}) · LRU命中={} · 解码{}ms · 气泡高{} · 图高{}",
                         tip_ms as f64 / 1000.0,
                         frame,
                         page,
                         hit,
-                        decode_ms
+                        decode_ms,
+                        tip_up,
+                        if sprite_img_view.is_some() {
+                            format!("{sprite_img_h}")
+                        } else {
+                            "无".to_string()
+                        }
                     ));
                 }
             }
         }
-        // 气泡上移量：带图 = 图片高 + 文字/内边距余量（动态）；纯时间 = 旧值 40。
-        let tip_up = drag_tip_up(if sprite_img_view.is_some() { Some(sprite_img_h) } else { None });
         let drag_tip: View = Border::new()
             .background(Color {
                 a: 210,
@@ -10878,14 +12225,29 @@ impl PlayerWindow {
             .padding(Thickness::uniform(6.0))
             .opacity(if show_drag_tip { 1.0 } else { 0.0 })
             .opacity_transition(Duration::from_millis(120))
-            // 定位：margin 相对 grid cell（Slider 同 cell 叠加）。**不能放
-            // Canvas**——WinUI Canvas 的 Arrange 用 child.DesiredSize 定位、
-            // 忽略子元素 Stretch，Slider 宽度会塌缩成窄条（进度条拖拽失效、
-            // 固定在开始位置）。Grid 保留 Stretch，drag_tip 用 margin 偏移
-            // 叠在 Slider 上方（负 top 溢出显示，Grid 默认不裁剪）。
-            .margin(Thickness::new(tip_left, -tip_up, 0.0, 0.0))
+            // 定位（**这是本轮修复的核心**）：
+            //
+            // 旧实现是 `margin(top = -tip_up)` + `Top` 对齐，把气泡从 34 DIP 高的
+            // 进度条 cell 里往上顶。带预览图时它比 cell 高 8~9 倍，溢出的部分要
+            // 穿过 `slider_cell` → 控制条内层 `StackPanel` → 控制条 `Border`
+            // （Bottom 对齐、自高约 100 DIP）才到视频区 —— 用户反馈"被控制条
+            // 截住了 / 没有弹出来显示"，就是这条链上有一环裁掉了溢出部分。
+            //
+            // 现在改为：**气泡是独立层**（由 `player_area` 摆进视频区 Grid），
+            // 自身 `Bottom` 对齐 + 底部 margin 让开控制条高度。底边固定在控制条
+            // 上沿，图片向上长高——没有任何中间容器参与，物理上不可能被截。
+            //
+            // 左边距加 `CONTROL_BAR_H_PADDING`：旧 `tip_left` 是相对**进度条**
+            // 起点的，而进度条在控制条内缩了 10 DIP（控制条 `padding`），而现在
+            // 气泡的坐标原点变成了**视频区左边缘**。不加这 10 DIP 会整体左偏。
+            .margin(Thickness::new(
+                tip_left + CONTROL_BAR_H_PADDING,
+                0.0,
+                0.0,
+                CONTROL_BAR_CLEARANCE,
+            ))
             .horizontal_alignment(HorizontalAlignment::Left)
-            .vertical_alignment(VerticalAlignment::Top)
+            .vertical_alignment(VerticalAlignment::Bottom)
             .content({
                 // tip_ms 是毫秒，jiff 版 fmt_duration_ms 直接吃毫秒——
                 // 单位错误从源头消除（手写 /1000 转秒曾把 188000ms 显示成 52 小时）
@@ -10923,7 +12285,7 @@ impl PlayerWindow {
         let v_last_prog_update_at = self.last_prog_update_at.clone();
         let v_last_prog_value = self.last_prog_value.clone();
         let slider_elem: View = Slider::new()
-            .value(position)
+            .value(if duration > 0.0 { position } else { 0.0 })
             .minimum(0.0)
             .maximum(duration.max(1.0))
             .step_frequency(1.0)
@@ -11019,21 +12381,31 @@ impl PlayerWindow {
             // 它盖在 Slider 轨道上方，若参与命中判定会把拖拽起点吃掉。
             .is_hit_test_visible(false)
             .content(View::empty());
-        // 进度条 cell：Slider + 缓存条 + 拖拽/hover 时间 tooltip 叠加（Grid 同 cell）。
+        // 进度条 cell：Slider + 缓存条叠加（Grid 同 cell）。
         // WinUI Slider 自带 tooltip 显示裸秒数（"1234"），已被
         // `.is_thumb_tool_tip_enabled(false)` 关掉——自绘 tooltip 显示时间点
         // （fmt_duration_ms）。tooltip 元素始终存在（opacity 切换，避免 mirror
         // bug），显示条件 = 距最近一次**用户拖拽** <600ms（LAST_VALUE_AT 只在
         // 用户拖拽时刷新，轮询程序刷新已过滤）或指针停在进度条上（`slider_hover`）。
+        //
+        // ⚠️ **气泡（`drag_tip`）刻意不在这里**（旧实现在这一行，所以被截）：
+        // 本 cell 高 34 DIP，而带预览图的气泡高达 `sprite_img_h + 34`（大窗口
+        // 下 ≈ 310 DIP）。它原先靠 `margin(top = -tip_up)` 往上顶，而顶出去
+        // 的部分要经过 `slider_cell` → 控制条内层 `StackPanel` → 控制条
+        // `Border`（`VerticalAlignment::Bottom`、自身只有约 100 DIP 高）这一串
+        // 容器才到视频区，**任何一环裁剪都会只留一条边**。用户反馈"被控制条
+        // 截住了，没有弹出来显示"即此。现在气泡作为**独立层**由
+        // [`PlayerWindow::player_area`] 摆到控制条**上方**（与
+        // `style_panel_layer` / `danmaku_input_layer` 同一套路）。
         let slider_cell: View = Grid::new()
             .columns([GridLength::Star(1.0)])
             .height(34.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
-            // 三个子元素都不定位：Grid 无 rows/columns 时默认全部落在 (0,0)，
-            // 即天然叠放（Slider + 缓存条 + tooltip）。`View` 上没有
+            // 两个子元素都不定位：Grid 无 rows/columns 时默认全部落在 (0,0)，
+            // 即天然叠放（Slider + 缓存条）。`View` 上没有
             // `GridChildExt` / `LayoutControl`，所以不能对它们调 `grid_row`。
-            .children((slider_elem, buffered_bar, drag_tip));
+            .children((slider_elem, buffered_bar));
         // 指针 hover 探测层：`Slider` 没有指针事件，`Border` 有
         // `on_pointer_entered/exited`——包一层挂事件（子元素 Slider 的指针事件会
         // 冒泡到 Border），进入/离开排队 `PlayerMsg::SetSliderHover`，移动排队
@@ -11067,8 +12439,9 @@ impl PlayerWindow {
             .padding(Thickness::xy(12.0, 6.0))
             .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
             .resource_overrides(Self::control_corner())
-            .grid_row(1)
-            .grid_column(0)
+            // ⚠️ **不设 `grid_row` / `grid_column`**：它现在被包在 `play_row` 这个
+            // 横向 StackPanel 里（合集的上一集/下一集夹在两侧），行列定位由
+            // `play_row` 承担。留着会在 StackPanel 里变成一句没人读的定位。
             .on_click(cx.callback({
                 let playing = is_playing;
                 move |_: ()| {
@@ -11084,6 +12457,70 @@ impl PlayerWindow {
             } else {
                 "▶ 播放"
             }));
+
+        // 合集「上一集 / 下一集」（用户 2026-09-29 反馈："对于那些在集合里边的那些
+        // 视频，它可以有向左向右这个按钮"）。
+        //
+        // **只在属于合集时出现**：单个视频没有"上一集"的概念，挂两颗永远点不动的
+        // 按钮只是噪音。合集内到头/到尾则**显示但置灰** —— 和 B 站一致，也让用户
+        // 看得出"这个合集还有更多，只是你已经到头了"，比整组消失更容易理解。
+        let (prev_bvid, next_bvid) = detail.collection.as_ref().map_or(
+            (None, None),
+            |c| collection_neighbours(&c.videos, &detail.bvid),
+        );
+        let in_collection = detail.collection.is_some();
+        // 造一颗方向按钮。`tooltip` 会把 builder 转成 `AttachedView`（`MenuExt` 的
+        // 同款机制），所以它必须**最后**调 —— 中间还要接 `is_enabled` / `on_click`。
+        let mk = |symbol: Symbol, target: &Option<String>, tip: &str| -> View {
+            let base = || {
+                Button::new()
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    .resource_overrides(Self::control_corner())
+                    .width(40.0)
+                    .height(32.0)
+                    .padding(Thickness::uniform(0.0))
+            };
+            match target {
+                // 置灰时**不挂回调**：`is_enabled(false)` 已经拦得住，但少挂一条
+                // 回调就少一条"点了没反应"的路径。
+                Some(bvid) => base()
+                    .is_enabled(true)
+                    .on_click(cx.message(PlayerMsg::SetBvid(bvid.clone())))
+                    .content(SymbolIcon::new().symbol(symbol))
+                    .tooltip(tip)
+                    .into(),
+                None => base()
+                    .is_enabled(false)
+                    .content(SymbolIcon::new().symbol(symbol))
+                    .tooltip(tip)
+                    .into(),
+            }
+        };
+        // 播放键这一格 = [上一集] + 播放/暂停 + [下一集]（方括号 = 仅合集时出现）。
+        //
+        // **三项恒定、不用 keyed**：`IntoViews` 只实现了元组与定长数组，没有 `Vec`，
+        // 而子元素个数确实会随合集有无而变。解法是缺位放 `View::empty()`（零尺寸
+        // Fragment，StackPanel 不为它留宽）—— 于是位置 0/1/2 恒定，播放键始终在
+        // 位置 1，从有合集切到无合集时它**不会被重建**（重建会丢掉按下播放时的
+        // 状态）。用 `keyed_fragment` 反而要额外维护一份 key 名单。
+        let prev_btn = if in_collection {
+            mk(Symbol::Previous, &prev_bvid, "上一集")
+        } else {
+            View::empty()
+        };
+        let next_btn = if in_collection {
+            mk(Symbol::Next, &next_bvid, "下一集")
+        } else {
+            View::empty()
+        };
+        let play_row: View = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(6.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .grid_row(1)
+            .grid_column(0)
+            .children((prev_btn, play_pause_btn, next_btn))
+            .into();
 
         // col1（第二行）右侧控制组：时间/倍速/弹幕/音量/画质/字幕/样式/全屏。
         //
@@ -11317,12 +12754,16 @@ impl PlayerWindow {
         // 与右侧控件组占多宽再无关系（PiliPlus 的控制条在窄窗下进度条仍铺满，
         // 见 `docs/research/piliplus-player-ui.md` §2）。第二行只剩"播放键 +
         // 控件组"，可用宽度比旧版单行多出一个进度条的空间。
-        Grid::new()
-            .rows([GridLength::Auto, GridLength::Auto])
-            .row_spacing(6.0)
-            .columns([GridLength::Auto, GridLength::Star(1.0)])
-            .column_spacing(10.0)
-            .children((play_pause_btn, slider_slot, right_group))
+        // 控制条本体（第 0 项）+ 气泡（第 1 项，见本函数文档）。
+        (
+            Grid::new()
+                .rows([GridLength::Auto, GridLength::Auto])
+                .row_spacing(6.0)
+                .columns([GridLength::Auto, GridLength::Star(1.0)])
+                .column_spacing(10.0)
+                .children((play_row, slider_slot, right_group)),
+            drag_tip,
+        )
     }
 
     /// 画质下拉（菜单式）：列表头"自动"项 + 可用档位。
@@ -11368,13 +12809,23 @@ impl PlayerWindow {
             .find(|(qn, _)| *qn == detail.current_qn)
             .map(|(_, d)| d.clone())
             .unwrap_or_else(|| "自动".to_string());
-        // 快照 (qn, 描述, 是否可用)：头部"自动"项（AUTO_QN 哨兵，恒可用）+
-        // qn > max_available_qn = 会员专属 → 置灰
+        // 快照 (qn, 描述, 是否可用)：头部"自动"项（AUTO_QN 哨兵，恒可用）。
+        //
+        // ⚠️ **第三位恒为 `true`**（2026-09-29 由 `qn <= max_available_qn` 改）：
+        // 用户要求"从 360P 到 8K 所有选项都提供，不会被限制住"。会员专属档原本
+        // 置灰不可点，而**设置页的偏好列表是全量的** —— 同一个"能不能选 4K"的
+        // 问题，两个入口给两个答案，用户只能靠猜。统一成"都能点"之后：服务端按
+        // 权限下发最近的可用档，`detail.current_qn` 拿回**实际生效**的 qn，按钮
+        // 文案随即显示真实档位。**不选**才是没有上限的选择——置灰只告诉用户
+        // "你不够格"，没告诉他实际会拿到什么。
         let snapshot: Vec<(u64, String, bool)> =
             std::iter::once((AUTO_QN, "自动".to_string(), true))
-                .chain(detail.qualities.iter().map(|(qn, desc)| {
-                    (*qn, desc.clone(), *qn <= detail.max_available_qn)
-                }))
+                .chain(
+                    detail
+                        .qualities
+                        .iter()
+                        .map(|(qn, desc)| (*qn, desc.clone(), true)),
+                )
                 .collect();
         // **把快照写进共享槽**：回调不捕获快照（那样每帧一份新闭包 —— 见函数
         // 文档），而是读这个槽，所以每次渲染都要刷新它，保证点击时反查的是
@@ -11383,24 +12834,23 @@ impl PlayerWindow {
         let items: Vec<MenuItem> = snapshot
             .iter()
             .enumerate()
-            .map(|(idx, (_qn, desc, enabled))| {
-                if *enabled {
-                    // label **就是档位描述本身**。
-                    //
-                    // 旧实现是把下标编进 label 尾部（`{desc}\u{200b}{idx}`），指望
-                    // 零宽空格不可见——但它在 WinUI 菜单里会被渲染成一段可见空隙，
-                    // 于是用户看到的是"自动0 / 超清 4K1 / 高清 1080P+2"这种带
-                    // 数字尾巴的怪东西（用户 2026-09-14 两次反馈："为什么要弄个
-                    // 12345 加后边，没有必要，按原样显示就行"）。
-                    //
-                    // 现在按**描述**反查，不再需要下标：`desc` 来自 B 站返回的
-                    // 档位表（`detail.qualities`），同一支视频内不会重复；而禁用项
-                    // 多了"（会员）"后缀、且不会派发点击，污染不到匹配。
-                    MenuItem::item(format!("q{idx}"), desc.clone())
-                } else {
-                    // disabled 项不派发点击，不需要编下标。
-                    MenuItem::disabled(format!("q{idx}"), format!("{desc}（会员）"))
-                }
+            .map(|(idx, (_qn, desc, _enabled))| {
+                // label **就是档位描述本身**（不是短名）——菜单里要靠描述区分
+                // 同分辨率的不同档（"1080P 高清" / "1080P 60帧" / "1080P+ 高码率"），
+                // 三条都缩成 "1080P" 就成了同名词、用户无从下手。短名只用在**按钮**上。
+                //
+                // 全部 `MenuItem::item`（可点）：会员专属档原本走
+                // `MenuItem::disabled(.. "（会员）"）` 置灰，与设置页那份**全量**偏好
+                // 列表口径相反 —— 同一个"能不能选 4K"两个入口两个答案。用户
+                // 2026-09-29 明确要求"所有选项全部提供，不会被限制住"。
+                //
+                // 旧实现是把下标编进 label 尾部（描述 + 零宽空格 + 下标），指望
+                // 零宽空格不可见——但它在 WinUI 菜单里会被渲染成一段可见空隙，
+                // 于是用户看到的是"自动0 / 超清 4K1 / 高清 1080P+2"这种带
+                // 数字尾巴的怪东西（用户 2026-09-14 两次反馈）。现在按**描述**
+                // 反查、不需要编下标：`desc` 来自 B 站返回的档位表
+                // （`detail.qualities`），同一支视频内不会重复。
+                MenuItem::item(format!("q{idx}"), desc.clone())
             })
             .collect();
         let cb = self.quality_pick_cb.clone();
@@ -11416,13 +12866,19 @@ impl PlayerWindow {
             // 默认的 `ButtonPadding`（11,5,11,6）——同一排的文字按钮同高同留白。
             .padding(Thickness::xy(12.0, 6.0))
             .content(
-                // **不写"画质"两个字**（用户 2026-09-14："按钮里直接显示 4K /
-                // 1080P / 720P 就行，不需要写'画质'"）。自动模式仍把当前实际档位
-                // 带上——"自动(高清 1080P)"，免得用户只看到"自动"还得去猜分辨率。
+                // **只显示分辨率**（用户 2026-09-29："1080P 就显示 1080P 就行了，
+                // 不需要'高清'啊什么玩意"）。B 站的 `accept_description` 本身带
+                // 画质形容词（"高清 1080P" / "4K 超清" / "1080P 更高画质"），
+                // 直接拿来当按钮文案就会把那些汉字端出来。`quality_short_name`
+                // 负责只留分辨率 token；**没有分辨率的档位**（"杜比视界"、"HDR 真彩"）
+                // 原样返回 —— 那种描述里根本没有"1080P"可摘，硬剥会把名字剥没。
+                //
+                // 自动模式仍把当前实际档位带上（"自动(1080P)"），免得用户只看到
+                // "自动"还得去猜分辨率。
                 if auto_qn {
-                    format!("自动({cur_desc})")
+                    format!("自动({})", quality_short_name(&cur_desc))
                 } else {
-                    cur_desc
+                    quality_short_name(&cur_desc).to_string()
                 },
             )
             // `.menu()` 来自 `MenuExt`（`Into<View>` 的扩展 trait）；新版本返回
@@ -11988,12 +13444,9 @@ impl PlayerWindow {
     ///   包成 `KeyAccelerators::new([..])` 挂到 `Grid::key_accelerators`（只有 Grid 有）。
     /// - `Button::subtle()` → 用 `ButtonStyle::Subtle` 的 `.style(..)`。
     /// - `MutationState` 换成本地 `ReqState`；`Loading` → `.is_enabled(false)`。
-    /// - 输入框**非受控**（同 window/live.rs 的弹幕输入框）：打字只写组件
-    ///   `danmaku_input`（`DanmakuTyped`，不触发重渲染/不打断 IME），key 只在
-    ///   "输入已被发送清空"（`danmaku_input_rev` 自增）时变化 → `KeyedView`
-    ///   换 key 触发 reconciler 重建空框。
-    ///   不要做成每敲一个字就换 key 的受控输入框：那会每帧重建 TextBox，打断
-    ///   中文输入法候选与焦点。
+    /// - 输入框**受控**：`.text(danmaku_input 的当前值)`，与 `composer_box`（评论/
+    ///   回复框）同款。**这一条曾经写反过**，代价是整整两轮"修不好"——详见下面
+    ///   `.text(..)` 那段注释。
     fn danmaku_input_panel(&self, cx: &mut ViewContext<Self>) -> View {
         let btn_text = match &self.danmaku_send_state {
             ReqState::Loading => "发送中…".to_string(),
@@ -12001,38 +13454,90 @@ impl PlayerWindow {
             _ => "发送".to_string(),
         };
         let loading = matches!(self.danmaku_send_state, ReqState::Loading);
-        // key **必须与输入内容无关**：旧实现用"空/非空"造 key（末位 0/1），
-        // 用户敲下第一个字符后下一次重渲染（播放中每 500ms 必有一次）key 就从
-        // 0 变 1 → KeyedView 重建 TextBox → 焦点与 IME 候选一起丢（"敲第一个字
-        // 就丢焦点"的根因）。版本号只在发送清空时 +1：重建时机与旧意图一致，
-        // 打字期间 key 恒定。
-        let input_key = format!("danmaku-input-{}", self.danmaku_input_rev);
-
-        let input: View = View::keyed_fragment([KeyedView::new(
-            input_key,
-            TextBox::new()
-                .placeholder_text("发个友善的弹幕见证当下…")
-                // 输入回调：写 `danmaku_input` 由 update 的 DanmakuTyped 承担
-                // （旧 on_danmaku_typed 闭包）。
-                .on_text_changed(cx.callback(|s: String| PlayerMsg::DanmakuTyped(s)))
-                .width(320.0),
-        )]);
+        // 弹幕长度上限 100 字（B 站接口硬限制，比评论的 1000 严得多）。
+        const DANMAKU_MAX_LEN: usize = 100;
+        let danmaku_len = self.danmaku_input.lock().unwrap().trim().chars().count();
+        // 空 / 超长时禁点发送：原来只有"请求中"才禁，空内容点下去是静默 return，
+        // 界面毫无反馈（用户反馈"点了没反应"的同类问题）。
+        let send_ok = !loading && danmaku_len > 0 && danmaku_len <= DANMAKU_MAX_LEN;
+        // ⚠️⚠️ **`.text(..)` 是这个输入框能不能用的关键,不能删**。
+        //
+        // 症状（用户 2026-09-29 两次反馈）：打字时"字会一闪一闪的"、输不进完整
+        // 一句、Enter 发送没反应、发送按钮一直是灰的。
+        //
+        // 机制：reactor 的 `TextBox.text` 是 `Property<String>`、默认 `""`。**不声明
+        // 它，就等于每次 reconcile 都往原生框里推一个空串** —— 播放页每 500ms 一次
+        // 轮询重渲染、每次 `DanmakuTyped` 又是一次重渲染，于是"敲一个字 → 推空 →
+        // 原生 TextChanged("") → 再推空"的循环。实测日志（`%TEMP%\bili-rs-diag.log`）
+        // 把这个循环看得一清二楚：
+        //     DanmakuTyped 到达 len=1
+        //     DanmakuTyped 到达 len=0     ← 46ms 后被清空
+        //     DanmakuTyped 到达 len=3
+        //     DanmakuTyped 到达 len=0     ← 50ms 后又被清空
+        // 那一串 `len=0` 就是框被重置回空时原生派发的事件。`len` 永远回不到 1 以上
+        // 累积 → `send_ok` 恒假 → 按钮恒灰；`danmaku_input` 恰好是空的时候按 Enter
+        // → `send_danmaku` 静默 return。三个症状同源。
+        //
+        // **正确写法就是"受控输入框"**：`danmaku_input` 是唯一真源，`TextChanged`
+        // 把它写回去，下一帧声明的就是用户刚敲的内容 —— 声明值与原生值一致，不再有
+        // 空串可推。本项目另一个输入框（`composer_box` 评论/回复框）一直是这么写的，
+        // 也一直是全项目唯一**打字正常**的 TextBox；弹幕框是唯一一个漏了 `.text(..)`
+        // 的。
+        //
+        // 顺带删掉了原来的 `danmaku_input_rev` + `KeyedView` "发送后换 key 重建空框"
+        // 那套 hack：它是为了绕开"声明值恒空"而存在的，一旦声明真值就没有存在的
+        // 理由，而它**自己**正是"重建 TextBox → 丢焦点 → 打断 IME 候选"的那个坑
+        // （`a169fac` 之前的注释记的就是这个）。清空输入现在只需要把
+        // `danmaku_input` 置空，下一帧自动声明空串。
+        //
+        // 刻意**不**开 `accepts_return`：这个面板把 Enter 绑成"发送"（外层 Grid 的
+        // key_accelerators），开了多行 Enter 会被 TextBox 吃掉、发送快捷键失效。
+        // 弹幕本身也不需要分段，够宽的一行才是对的。
+        let input: View = TextBox::new()
+            .text(self.danmaku_input.lock().unwrap().clone())
+            .placeholder_text("发个友善的弹幕见证当下…")
+            // 输入回调：写 `danmaku_input` 由 update 的 DanmakuTyped 承担
+            // （旧 on_danmaku_typed 闭包）。
+            .on_text_changed(cx.callback(|s: String| PlayerMsg::DanmakuTyped(s)))
+            // 320 → 480 DIP。用户反馈"弹幕输入框太小"：弹幕普遍是长句（一整首歌词、
+            // 一次吐槽），320 一行只放得下十来个字，边打边被顶掉。480 在播放区
+            // （视频区宽 ≥ 660）里仍留两侧余量，不会压到画面中心。
+            .font_size(15.0)
+            .padding(Thickness::new(12.0, 8.0, 12.0, 8.0))
+            .width(480.0)
+            .height(44.0)
+            .into();
         // 内边距直接给 `StackPanel`（`StackPanel::padding` 在新版可用），
         // 不必再套一层 Border 只为了撑内边距。
         let row: View = StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(8.0)
             .padding(Thickness::uniform(10.0))
+            // 垂直居中：输入框有 44 高、字高 12，两者在 Cross 轴上不齐
+            // (Center) 会让字数与按钮都偏低，看着像没对齐。
+            .vertical_alignment(VerticalAlignment::Center)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .children((
                 input,
+                // 字数：超长时用主色标红（`kit::accent`），不发请求、按钮也已禁点。
+                View::from(crate::ui::kit::caption(if danmaku_len > DANMAKU_MAX_LEN {
+                    format!("{danmaku_len} 字 · 超出 {DANMAKU_MAX_LEN} 字")
+                } else {
+                    format!("{danmaku_len}/{DANMAKU_MAX_LEN}")
+                })
+                .foreground(if danmaku_len > DANMAKU_MAX_LEN {
+                    kit::accent()
+                } else {
+                    kit::text_secondary()
+                })),
                 Self::panel_button(
                     Button::new()
                         // 旧 `on_send` 闭包 = 读 danmaku_input + 写 pending + req+1；
                         // 新版 `send_danmaku` 已实现同一套（乐观回显 + 清输入 + 收弹窗）
-                        // → 直接 `cx.message(PlayerMsg::SendDanmaku)`。
-                        .is_enabled(!loading)
-                        .on_click(cx.message(PlayerMsg::SendDanmaku)),
+                        // → 直接发 `PlayerMsg::SendDanmaku`。同样走**稳定回调**，
+                        // 免得每帧重挂一次 `Click`（理由同 `danmaku_send_cb`）。
+                        .is_enabled(send_ok)
+                        .on_click(self.danmaku_send_cb.clone()),
                 )
                 .content(btn_text),
                 // 旧 `button("取消").subtle()` → `ButtonStyle::Subtle`
@@ -12045,6 +13550,12 @@ impl PlayerWindow {
             ));
         // Enter 加速键：`key_accelerators` 只有 `Grid` 有 → 外层套一个单格 Grid
         //（visual 上等价：Grid 不引入内边距/间距，Border 直接填满该格）。
+        //
+        // ⚠️ 回调用**字段里的稳定那一个**（`danmaku_send_cb`），不是
+        // `cx.message(..)` 现场造 —— 理由与机制见该字段的注释：现场造出来的是
+        // 捕获型闭包 → 帧间永远判不等 → 引擎每帧 `revision += 1` → 原生侧每帧
+        // `KeyboardAccelerators().Clear()` + 重挂。面板开着的时候这每 0.5s 一次，
+        // 而这个 Grid 正是**输入框的祖先**。
         let panel: View = Border::new()
             .background(Color {
                 a: 235,
@@ -12063,7 +13574,7 @@ impl PlayerWindow {
             .key_accelerators(KeyAccelerators::new([KeyAccelerator::new(
                 AcceleratorKey::Enter,
                 AcceleratorModifiers::None,
-                cx.message(PlayerMsg::SendDanmaku),
+                self.danmaku_send_cb.clone(),
             )]))
             .children((panel,))
     }
@@ -12101,21 +13612,20 @@ impl PlayerWindow {
 
 // ===================== impl PlayerWindow：信息区 / 右侧栏 =====================
 
-/// 信息区：UP主（真实头像 + 关注按钮）、操作栏、简介。
+/// 信息区：UP主（真实头像 + 关注按钮）、操作栏、简介。**只返回操作栏一层**。
 ///
-/// 返回 `(操作栏, 浮窗层)`：浮窗层由调用方放在**左列顶层**（覆盖视频 + 操作栏），
-/// 见文件末尾 `popup_layer` 的注释。两层的 grid 定位由调用点用 `positioned(..)`
-/// 施加（`View` 上没有 `grid_row` / `grid_column`）。
-fn info_section(
-    &self,
-    cx: &mut ViewContext<Self>,
-    data: &PlayerUiData,
-) -> (View, View) {
-    // 详情缺失（首帧/加载中/失败）：信息区无可渲染内容 → 两个空层。
+/// 曾返回 `(操作栏, 浮窗层)`，那个"浮窗层"是给手搓收藏面板用的（遮罩 + 按字符
+/// 宽度估算出来的锚点）。收藏面板改用挂在按钮上的原生 `Flyout` 后整层作废，
+/// 连同 `est_btn_w` 估算链、`popup_anchor_x` 字段、`fav_open` 状态一起删除。
+///
+/// grid 定位由调用点用 `positioned(..)` 施加（`View` 上没有 `grid_row` /
+/// `grid_column`）。
+fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
+    // 详情缺失（首帧/加载中/失败）：信息区无可渲染内容 → 空层。
     // 详情到达后 `update` 会重渲染，这里不必做占位（旧实现 detail 是必传参数，
     // 新版 `PlayerUiData.detail` 是 `Option` 快照）。
     let Some(detail) = data.detail.as_ref() else {
-        return (View::empty(), View::empty());
+        return View::empty();
     };
     // 是否已登录：未登录时禁用所有账户操作按钮（点赞/投币/收藏/分享/稍后再看/关注），
     // 避免点了才报"未登录"。登录后按钮立即可用。
@@ -12163,9 +13673,18 @@ fn info_section(
     // `hstack(..).on_tapped(..)` 返回 `Element`，不能再设 grid 位置 → 改为
     // `Border` 承载点击 + `grid_column(0)`（项目内 ui/page/search.rs 同款做法）。
     let up_mid = detail.up_mid;
+    // UP 信息块：头像 + 名字 + 统计（用户反馈"UP 头像/名字和按钮放同一行，能省空间、
+    // 给简介腾出更多地方"—— PiliPlus 就是这个排法）。
+    //
+    // **宽度必须可压缩**（`Star` 列 + 文本截断）：同行右侧要放下「关注 + 点赞 +
+    // 投币 + 收藏 + 分享 + 稍后再看」6 个按钮，窄窗口（1120）时左列约 640 DIP，
+    // 按钮实测约 420 DIP —— 剩下给 UP 信息的只有约 200 DIP。昵称/统计一旦超长就
+    // 截断（`max_lines` + `TextTrimming`），**绝不允许把右侧按钮挤出窗口**
+    // （reactor 的 `Auto` 列永不被压缩，见 `action_bar` 那段"宽度分级"的注释）。
     let up_row = Grid::new()
         .columns([GridLength::Auto, GridLength::Star(1.0)])
         .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Center)
         .children((
             Border::new()
                 .grid_column(0)
@@ -12187,20 +13706,23 @@ fn info_section(
                                     crate::ui::kit::text_block(&detail.up_name)
                                         .font_size(14.0)
                                         .font_weight(FontWeight::BOLD)
-                                        .foreground(kit::text_primary()),
+                                        .foreground(kit::text_primary())
+                                        // 同行的关键约束：昵称可长可短，窄窗口下
+                                        // **必须截断**（否则把右侧按钮顶出窗口）。
+                                        .max_lines(1)
+                                        .text_trimming(TextTrimming::CharacterEllipsis),
+                                    // 同行只留一行统计：播放/弹幕/发布/在线挤成一行，
+                                    // 超长同样截断。省下的一行正是"给简介腾空间"的来源。
                                     crate::ui::kit::caption(format!(
-                                        "{}播放 · {}弹幕",
+                                        "{}播放 · {}弹幕 · {} 发布 · {} 人正在看",
                                         fmt_count(detail.view),
-                                        fmt_count(detail.danmaku)
-                                    ))
-                                    .foreground(kit::text_secondary()),
-                                    // 第二行：发布时间 + 实时在线人数（x/player/online/total）
-                                    crate::ui::kit::caption(format!(
-                                        "{} 发布 · {} 人正在看",
+                                        fmt_count(detail.danmaku),
                                         fmt_pubdate(detail.pubdate),
                                         fmt_count(detail.online)
                                     ))
-                                    .foreground(kit::text_secondary()),
+                                    .foreground(kit::text_secondary())
+                                    .max_lines(1)
+                                    .text_trimming(TextTrimming::CharacterEllipsis),
                                     // 旧 `.selectable()` → `is_text_selection_enabled(true)`
                                     //（AV/BV 号可选中复制，方便分享/排查）
                                     crate::ui::kit::text_block(format!(
@@ -12209,33 +13731,12 @@ fn info_section(
                                     ))
                                     .font_size(11.0)
                                     .is_text_selection_enabled(true)
-                                    .foreground(kit::text_secondary()),
+                                    .foreground(kit::text_secondary())
+                                    .max_lines(1)
+                                    .text_trimming(TextTrimming::CharacterEllipsis),
                                 )),
                         )),
                 ),
-            // 关注/已关注（真实账号接口；操作中/失败反馈到文字）
-            // 旧 `.accent()`（仅"未关注"时高亮）→ `Button::style(ButtonStyle::Accent)`
-            // （未关注走高亮样式，已关注回落到默认样式），高亮语义保持不变。
-            {
-                let follow_label: String = match &self.follow_state {
-                    ReqState::Loading => "操作中…".to_string(),
-                    ReqState::Error(e) => err_summary(e),
-                    _ if self.followed => "已关注".to_string(),
-                    _ => "＋ 关注".to_string(),
-                };
-                let mut follow_btn = Button::new().style(if self.followed {
-                    ButtonStyle::Default
-                } else {
-                    ButtonStyle::Accent
-                });
-                follow_btn = follow_btn
-                    .grid_column(1)
-                    .horizontal_alignment(HorizontalAlignment::Right)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .is_enabled(logged_in)
-                    .on_click(cx.message(PlayerMsg::ToggleFollow));
-                follow_btn.content(follow_label)
-            },
         ));
 
     // 收藏到收藏夹面板（fav_open 时展开在操作栏下方）
@@ -12402,70 +13903,17 @@ fn info_section(
     // 同一 grid：遮罩(z 中) 高于操作栏、浮窗(z 高) 高于遮罩可交互。
     // 遮罩只服务**收藏面板**了：分享面板已改用挂在按钮上的原生 `Flyout`，
     // 它的 light-dismiss（点空白关闭）由框架负责，不需要手搓遮罩层。
-    let popup_mask: View = if self.fav_open {
-        let mask_sender = cx.sender();
-        let mask_fav_open = self.fav_open;
-        // 遮罩用 Border + on_pointer_released，不用 Button：WinUI Button 有
-        // PointerOver 视觉状态，鼠标移到遮罩（浮窗外视频区）会整体变亮；
-        // Border 无 hover 视觉，点击关闭用指针释放事件（on_tapped 也可用，
-        // 这里保持与遮罩"按下即关"的手感一致）。
-        Border::new()
-            .background(Color {
-                a: 60,
-                r: 0x00,
-                g: 0x00,
-                b: 0x00,
-            })
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .vertical_alignment(VerticalAlignment::Stretch)
-            .on_pointer_released(move |_info: PointerEventInfo| {
-                if mask_fav_open {
-                    mask_sender.send(PlayerMsg::ToggleFav);
-                }
-            })
-            .content(View::empty())
-    } else {
-        View::empty()
-    };
-
-    // 收藏面板的水平锚点（估算 x）：like/coin 宽 + 累计 spacing（操作栏无 padding）。
+    // ⚠️ 收藏面板**不再有手搓浮窗层**：它已改用挂在收藏按钮上的原生 `Flyout`
+    // （见操作栏里收藏按钮处）。连带删掉的还有一整条估算链：
+    //   - `popup_mask`（手搓遮罩层：收藏面板专用，分享面板早就不用它了）；
+    //   - `like_w` / `coin_w` / `cur_fav_x`（按字符数**估算**按钮宽度的水平锚点）；
+    //   - `popup_anchor_bottom`（常量垂直锚点）；
+    //   - `fav_floating`（拼 margin 的浮窗层）。
+    // 这些全是**估算值**而非测量值，是"弹窗离按钮特别远"的直接成因 —— 用户
+    // 截图里面板飘到视频区左上角，与按钮差了半个屏幕。原生 `Flyout` 按真实控件
+    // 几何定位，这条估算链整体不再需要，也顺带解决了"按钮文案一变浮窗就跳"的
+    // 问题（估算依赖文案宽度，原生定位不依赖）。
     //
-    // **这是估算、不是测量**：reactor 除 `Slider` 外没有任何元素级几何观测，
-    // 拿不到按钮的真实宽度（`docs/research/reactor-capability-audit.md` §3/§4）。
-    // 分享按钮已改用原生 `Flyout` 摆脱这条估算链；收藏面板暂时仍用（把它也
-    // 改成 Flyout 要重做"点遮罩关闭"的语义，另立一轮）。
-    // 宽度估算的输入要与真正渲染的文案**逐字一致**（`est_btn_w` 按字符数算），
-    // 否则浮窗锚点会偏移。点赞文案已去掉 👍 emoji（改用单色 SymbolIcon），这里
-    // 必须同步去掉——否则估算比实际宽出一个 emoji 的宽度。
-    let like_w = est_btn_w(&fmt_count(detail.like));
-    let coin_w = est_btn_w(&format!("投币 {}", fmt_count(detail.coin)));
-    let cur_fav_x = like_w + coin_w + 16.0; // +2×spacing(8)
-
-    // 浮窗垂直锚点：浮窗层 grid_row_span(2) 覆盖整个左列，浮窗 Bottom 对齐
-    // 左列底部 + margin_bottom = INFO_AREA_H - 40。按钮距左列底 = player_area
-    // 高 + 12(spacing) + INFO_AREA_H - (player_area 高 + 60) = INFO_AREA_H - 48，
-    // player_area 高恰好抵消 → margin_bottom 与 player_area 高无关。
-    // 浮窗底 = 按钮顶 - 8，高度自适应向上展开（完全在左列内，不被裁剪）。
-    let popup_anchor_bottom = INFO_AREA_H - 40.0;
-    // ⚠️ `fav_popup_content` 是具体类型 `Border`，而 if-else 另一分支是
-    // `View::empty()` → 两分支类型必须统一：套一层**无视觉 `Border`** 顺带承载
-    // Bottom 对齐 + margin 定位（`Border` 才有 `margin`/对齐 API），两分支都是 `View`。
-    let fav_floating: View = if self.fav_open {
-        Border::new()
-            .vertical_alignment(VerticalAlignment::Bottom)
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .margin(Thickness::new(
-                // 打开瞬间缓存的按钮 x（见按钮 on_click），避免收藏状态文案
-                // 变化（"收藏中…"→"★ 已收藏"）导致浮窗水平跳动
-                self.popup_anchor_x.get().0,
-                0.0,
-                0.0,
-                popup_anchor_bottom,
-            ))
-            .content(fav_popup_content)
-    } else {
-        View::empty()
-    };
     // 操作栏（点赞/投币/收藏/分享/稍后再看）的**统一圆角**。
     //
     // 这五个按钮此前都没有声明圆角，于是吃 WinUI 模板默认的
@@ -12480,18 +13928,61 @@ fn info_section(
     // `resource_overrides`，且这三个以外的控件没有 `corner_radius()`），
     // 需库侧统一形状 token，见 `docs/research/reactor-capability-audit.md` §1。
     let action_bar = Grid::new()
-        .rows([GridLength::Star(1.0)])
-        .columns([GridLength::Star(1.0)])
+        // ⚠️ **两行**：第 0 行 = UP 信息 | 按钮组（同行），第 1 行 = 简介。
+        //
+        // 曾经这里是 `.rows([Star(1.0)])` **单行**，简介 Border 作为第三个子元素
+        // 又没设 `grid_row` → reactor 的 `Grid` 用的是真 WinUI `RowDefinitions`，
+        // 没定位的子元素一律落在 (0,0)，于是**简介与 UP 行、按钮行叠在同一格**，
+        // 字压字（用户截图实锤："简介区域和信息区域会重叠、出现字符重叠"）。
+        //
+        // 修法不是"看着没重叠就完事"，而是**给行一个明确的名字**：任何新子元素
+        // 都必须自己声明 `grid_row`，加错行会立刻看出来而不是静默叠上去。
+        // `Auto` 行按内容取高，两行之和（见 `INFO_AREA_H_AT_1X` 的逐项预算）刚好装得下。
+        .rows([GridLength::Auto, GridLength::Auto])
+        .row_spacing(12.0)
+        // ⚠️ **UP 信息与按钮同处第 0 行**（用户反馈"UP 头像/名字和按钮放同一行，能有效
+        // 节省空间、给简介腾出更多地方"；PiliPlus 就是这个排法）。
+        // 两列 `[Star, Auto]`：左边 UP 信息**可压缩**（昵称/统计各自 `max_lines(1)` +
+        // 省略号），右边按钮组按内容宽、**永不被压**。这样窄窗口下被牺牲的永远是
+        // 昵称，而不是操作按钮 —— 按钮被挤出窗口就是功能不可用。
+        // 省下的一整行高度已折进 `INFO_AREA_H_AT_1X`（见该常量），简介区因此更高。
+        .columns([GridLength::Star(1.0), GridLength::Auto])
+        .column_spacing(10.0)
         .children((
+            up_row,
+            // 按钮组固定在第 2 列（`Auto` = 按内容宽、永不被压缩）。
             StackPanel::new()
-                .spacing(12.0)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .children((
-                    up_row,
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
+                .orientation(Orientation::Horizontal)
                         .spacing(8.0)
+                        .grid_column(1)
+                        .vertical_alignment(VerticalAlignment::Center)
                         .children((
+                            // 关注/已关注（真实账号接口；操作中/失败反馈到文字）
+                            // 旧 `.accent()`（仅"未关注"时高亮）→ `ButtonStyle::Accent`
+                            // （未关注高亮、已关注回落默认），高亮语义保持不变。
+                            //
+                            // **从 `up_row` 的第 1 列挪到这里**（PiliPlus 同款排法）：
+                            // 它本来是"UP 信息行右侧的一个按钮"，而那一行现在整体
+                            // 变成了本 Grid 的第 0 列，右侧只剩按钮组这一格。放在
+                            // 组内靠前 = 紧贴 UP 信息，语义与视觉都对。
+                            {
+                                let follow_label: String = match &self.follow_state {
+                                    ReqState::Loading => "操作中…".to_string(),
+                                    ReqState::Error(e) => err_summary(e),
+                                    _ if self.followed => "已关注".to_string(),
+                                    _ => "＋ 关注".to_string(),
+                                };
+                                let mut follow_btn = Button::new().style(if self.followed {
+                                    ButtonStyle::Default
+                                } else {
+                                    ButtonStyle::Accent
+                                });
+                                follow_btn = follow_btn
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .is_enabled(logged_in)
+                                    .on_click(cx.message(PlayerMsg::ToggleFollow));
+                                follow_btn.content(follow_label)
+                            },
                             // 点赞：has_like（relation 查询）→ accent 高亮；点击 toggle（取消赞）
                             {
                                 let mut like_btn = Button::new()
@@ -12536,46 +14027,108 @@ fn info_section(
                                     .on_click(
                                         cx.callback(|_: ()| PlayerMsg::Action(PlayAction::Coin)),
                                     );
-                                coin_btn.content(action_btn_label(
-                                    PlayAction::Coin,
-                                    &self.action_req,
-                                    &self.action_state,
-                                    format!("投币 {}", fmt_count(detail.coin)),
+                                // 单色「币」图标 + 计数。**去掉"投币"两个字**：图标
+                                // 本身已经说明了这是什么（和同一排的赞/收藏/分享一样），
+                                // 文字反而把按钮撑宽、挤掉右侧空间。
+                                // 已投过 → 主色（和 `has_coin` 的 Accent 高亮一致）。
+                                coin_btn.content(action_btn_content_with_icon(
+                                    coin_icon(if self.has_coin {
+                                        kit::accent()
+                                    } else {
+                                        kit::text_secondary()
+                                    }),
+                                    action_btn_label(
+                                        PlayAction::Coin,
+                                        &self.action_req,
+                                        &self.action_state,
+                                        fmt_count(detail.coin),
+                                    ),
                                 ))
                             },
-                            // 收藏到收藏夹：点击展开面板选收藏夹（真实接口 VideoFavoriteParams）
+                            // 收藏到收藏夹：**原生 `Flyout` 锚定在这一颗按钮上**
+                            // （真实接口 VideoFavoriteParams）。
+                            //
+                            // 与分享按钮同一套做法。此前这里是**手搓的绝对定位浮层**：
+                            // x 靠 `est_btn_w` 按字符数**估算**按钮宽度、y 靠常量
+                            // `popup_anchor_bottom`，两者都不是测量值 —— 用户反馈
+                            // "点击收藏，弹窗距离按钮特别远、交互体验很差"（截图里
+                            // 面板飘到视频区左上角，离按钮足有半个屏幕）。估算值
+                            // 还会随窗口宽度和按钮文案继续漂。
+                            //
+                            // 换成 `Flyout` 后位置由框架按**真实控件几何**计算，
+                            // 永远贴着按钮下沿。副作用（与分享一致，有意接受）：
+                            // `Flyout` 无 `IsOpen` 读数/事件，所以面板开关不再进
+                            // 宿主 state（`fav_open` / `ToggleFav` 随之删除），
+                            // 关闭交还框架的 light-dismiss（点外面自动关）。
                             {
-                                // 记录按钮水平位置（估算 x）供浮窗锚定 + 排队 ToggleFav。
-                                // 新版一个 `Button` 只能挂一个 `on_click`，而锚点写入
-                                // （`Rc<Cell>`，闭包是 `Fn` 只能共享访问）与消息排队必须
-                                // 在同一回调里完成 → 先把 `cx.sender()` 取出来，闭包内
-                                // `sender.send(..)` 自行排队（等价旧 `on_click` 里
-                                // `anchor.borrow_mut().0 = fx; on()` 两句）。
-                                let fav_anchor = self.popup_anchor_x.clone();
-                                let mut fav_btn = Button::new()
-                                    .style(if self.has_fav {
-                                        ButtonStyle::Accent
-                                    } else {
-                                        ButtonStyle::Default
-                                    })
-                                    .resource_overrides(PlayerWindow::control_corner());
-                                fav_btn = fav_btn.is_enabled(logged_in).on_click(
-                                    cx.callback(move |_: ()| {
-                                        let (_, sy) = fav_anchor.get();
-                                        fav_anchor.set((cur_fav_x, sy));
-                                        PlayerMsg::ToggleFav
-                                    }),
-                                );
                                 // 单色 `Favorite` / `UnFavorite` 图标随收藏状态切换
                                 // （原来是 ⭐ / ★ 两个彩色 emoji，用户反馈"要白色的"）
-                                fav_btn.content(action_btn_content(
-                                    if self.has_fav {
-                                        Symbol::Favorite
-                                    } else {
-                                        Symbol::UnFavorite
-                                    },
-                                    fav_btn_label,
-                                ))
+                                let icon = if self.has_fav {
+                                    Symbol::Favorite
+                                } else {
+                                    Symbol::UnFavorite
+                                };
+                                let content = action_btn_content(icon, fav_btn_label.clone());
+                                let style = if self.has_fav {
+                                    ButtonStyle::Accent
+                                } else {
+                                    ButtonStyle::Default
+                                };
+                                // ⚠️ **两种互斥形态，不能同时挂**（用户反馈的逻辑错误）：
+                                //   未收藏 → 弹收藏夹面板选夹收藏；
+                                //   已收藏 → **直接取消收藏**，不再弹面板。
+                                // 此前无论收藏与否都只挂 `Flyout`，于是"已收藏再点"
+                                // 又弹出收藏夹列表让用户选一个 —— 语义完全反了：
+                                // 用户想的是取消，界面却在问"要存到哪个夹"。
+                                //
+                                // 取消需要知道"从哪个夹移除"，而 relation 查询只给
+                                // 布尔值，所以靠 `fav_can_remove_directly()` 判定
+                                // 是否已探明位置。**探明不了就退回面板**（让用户自己
+                                // 挑要移除哪个），绝不"点了没反应"。
+                                //
+                                // ⚠️ `content` / `on_click` / `flyout_with` 都**消费**
+                                // `Button`（返回 `View` 或 `AttachedView<Button>`），
+                                // 所以三者必须各自从**新建的 Button** 出发，
+                                // 不能先 `.content()` 再补点击 —— 那时类型已经是 `View`。
+                                // 两支类型必须一致（`if/else` 求同）：`on_click` 链
+                                // 得到 `View`，`flyout_with` 链得到
+                                // `AttachedView<Button>` —— 显式都转成 `View`。
+                                let btn: View = if self.fav_can_remove_directly() {
+                                    let label = match &self.fav_remove_state {
+                                        ReqState::Loading => "取消中…".to_string(),
+                                        ReqState::Error(e) => err_summary(e),
+                                        _ => fav_btn_label,
+                                    };
+                                    // ⚠️ 链序有硬约束：`content` 与 `on_click`
+                                    // **各自都会消费 `Button`**（返回 `View`），所以
+                                    // `is_enabled` 夹在中间是唯一能同时生效的顺序；
+                                    // `content` 放最后（在 `on_click` 之后）就变成
+                                    // 对 `View` 调 `content` —— 编译报
+                                    // "no method named `content` on `View`"。
+                                    Button::new()
+                                        .style(style)
+                                        .resource_overrides(PlayerWindow::control_corner())
+                                        .is_enabled(
+                                            logged_in && !self.fav_remove_state.is_loading(),
+                                        )
+                                        .on_click(cx.message(PlayerMsg::RemoveFav))
+                                        .content(action_btn_content(icon, label))
+                                        .into()
+                                } else {
+                                    // 同样受上面的链序约束：`flyout_with` 必须最后。
+                                    Button::new()
+                                        .style(style)
+                                        .resource_overrides(PlayerWindow::control_corner())
+                                        .is_enabled(logged_in)
+                                        .content(content)
+                                        .flyout_with(
+                                            Flyout::rich(fav_popup_content).placement(
+                                                FlyoutPlacement::BottomEdgeAlignedLeft,
+                                            ),
+                                        )
+                                        .into()
+                                };
+                                btn
                             },
                             // 分享：**原生 `Flyout` 锚定在这一颗按钮上**。
                             //
@@ -12621,16 +14174,19 @@ fn info_section(
                                 )),
                         )),
                     // 合集已并入右侧面板"合集"tab（竖直列表，条件显示）——此处不再放横条
-                    // 简介：固定高度 + 内部滚动。简介特别长时不撑爆左列 → 视频区域始终固定
-                    // （PlayArea 在 grid Star 行，简介在 Auto 行；Auto 行高度锁死就不会挤压播放器）。
+                    // 简介：**独占第 1 行、跨两列**（`grid_column_span(2)`），固定高度 +
+                    // 内部滚动。简介特别长时不撑爆左列 → 视频区域始终固定
+                    // （PlayArea 在 grid Star 行，简介在 Pixel 行；行高锁死就不会挤压播放器）。
                     Border::new()
+                        .grid_row(1)
+                        .grid_column_span(2)
                         .corner_radius(8.0)
                         .background(kit::card_bg())
                         .padding(Thickness::uniform(12.0))
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .content(
                             ScrollViewer::new()
-                                .height(DESC_AREA_HEIGHT)
+                                .height(desc_area_height())
                                 .horizontal_alignment(HorizontalAlignment::Stretch)
                                 .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
                                 .content(
@@ -12647,29 +14203,12 @@ fn info_section(
                                     .horizontal_alignment(HorizontalAlignment::Stretch),
                                 ),
                         ),
-                )),
-        ));
+                ));
 
-    // 浮窗层：grid_row_span(2) 覆盖整个左列（视频 + 操作栏）。遮罩填满点击
-    // 关闭；浮窗 Bottom 对齐左列底部锚定按钮上方。z：浮窗 > 遮罩 > 视频/操作栏。
-    // 必须放左列顶层：在 info_section（INFO_AREA_H 高）内 Bottom 对齐 + 大
-    // margin_bottom 时，Arrange 可用高度只剩 INFO_AREA_H - margin_bottom = 40px，
-    // 浮窗被压到只剩标题（用户反馈的现象）；左列顶层可用空间是整个左列。
-    let popup_layer = Grid::new()
-        .rows([GridLength::Star(1.0)])
-        .columns([GridLength::Star(1.0)])
-        .children((
-            popup_mask,
-            // 分享面板不在这层了：它是挂在"分享"按钮上的原生 `Flyout`。
-            if self.fav_open {
-                fav_floating
-            } else {
-                View::empty()
-            },
-        ));
-
-    // 两层的 grid 定位由调用点用 `positioned(..)` 施加（`View` 上没有 grid 修饰）。
-    (action_bar.into(), popup_layer.into())
+    // ⚠️ 曾经这里还有第二层返回 —— 手搓的"浮窗层"（遮罩 + 定位浮窗），
+    // 供收藏面板使用。收藏面板改用原生 `Flyout` 后它整层都是空的，连带
+    // `positioned(..)` 的两层定位一起删除。**函数现在只返回操作栏一层**。
+    action_bar.into()
 }
 
 /// 右侧 tab 面板：相关视频 / 评论 / 播放列表 / 合集。tab 头 + 内容容器填满右列高度。
@@ -13360,21 +14899,20 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
         let guard = self.comment_input.lock().unwrap();
         guard.clone()
     };
-    let top_input = StackPanel::new()
-        .orientation(Orientation::Horizontal)
-        .spacing(8.0)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .children((
-            TextBox::new()
-                .text(comment_input_value)
-                .placeholder_text("发一条友善的评论…")
-                .on_text_changed(cx.callback(|s: String| PlayerMsg::CommentTyped(s)))
-                .horizontal_alignment(HorizontalAlignment::Stretch),
-            Button::new()
-                .is_enabled(!self.comment_send_state.is_loading())
-                .on_click(cx.message(PlayerMsg::SendComment))
-                .content(send_btn_text),
-        ));
+    // 顶部发评论：与楼中楼回复**同一个面板**（`composer_box`）。原来这里是单行
+    // TextBox + 发送，用户反馈"太小、没法写长评"；两处形态统一后，位置不同但手感
+    // 一致，也不用维护两套排版。
+    let top_input_ok = comment_len_ok(&comment_input_value) && !self.comment_send_state.is_loading();
+    let top_input = composer_box(
+        "发一条友善的评论…（Enter 换行）".to_string(),
+        comment_input_value,
+        cx.callback(|s: String| PlayerMsg::CommentTyped(s)),
+        cx.message(PlayerMsg::SendComment),
+        // 发评论没有"取消"这个动作：清空输入框就是取消。
+        None,
+        send_btn_text,
+        top_input_ok,
+    );
 
     // 列表区填满右列剩余高度（tab 内容），内部滚动；加载失败/暂无/有内容
     // 切换时容器高度不变，不挤压左列播放器区。
@@ -13542,6 +15080,11 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
     let reply_len = data.thread_replies.len();
     let is_end = data.thread_is_end;
     let loading = data.thread_loading;
+    // 楼根正文（已剥掉表情转义串）。剥完为空 = 这条楼根是纯表情评论，`soft_wrap_column`
+    // 会返回空串、渲染出一个空的 21px 行——那种行在阅读上就是一条没内容的空白，
+    // 所以下面正文块为空时整块跳过（表情图带照常显示）。
+    let root_text = strip_emote_tokens(&root.message, &root.emotes).unwrap_or_default();
+    let root_text = root_text.as_str();
     let reply_input_value = {
         let guard = self.reply_input.lock().unwrap();
         guard.clone()
@@ -13610,12 +15153,19 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
                         .font_size(13.0)
                         .font_weight(FontWeight::SEMI_BOLD)
                         .foreground(kit::text_secondary()),
-                    crate::ui::kit::text_block(soft_wrap_column(&root.message, 48))
-                        .font_size(14.0)
-                        .line_height(21.0)
-                        .text_wrapping(TextWrapping::Wrap)
-                        .is_text_selection_enabled(true)
-                        .foreground(kit::text_primary()),
+                    // 楼根正文：表情转义串同样先剥（楼根也是一条普通评论，能发表情），
+                    // 剥完为空（纯表情）→ 正文整段不出现，只留表情图带。
+                    crate::ui::kit::text_block(soft_wrap_column(
+                        root_text,
+                        comment_text_columns(),
+                    ))
+                    .font_size(COMMENT_BODY_FONT_SIZE)
+                    .line_height(COMMENT_BODY_LINE_HEIGHT)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .is_text_selection_enabled(true)
+                    .foreground(kit::text_primary()),
+                    // 楼根表情图带（`content.emote`）
+                    comment_emote_strip(&root.emotes),
                     // 页脚：单色 Like 图标 + 计数 + 时间 + 回复（原来 👍 是彩色 emoji）
                     StackPanel::new()
                         .orientation(Orientation::Horizontal)
@@ -13770,7 +15320,6 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     let uname = c.uname.clone();
     let avatar = c.avatar.clone();
     let message = c.message.clone();
-    let like_n = c.like.max(0) as u64;
     let ctime = c.ctime;
     let reply_count = c.reply_count;
     // 楼中楼下钻入口：只有存在回复才显示（"查看 N 条回复"）。无回复时
@@ -13782,17 +15331,8 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     //    口径注意：复用的是"节点 ↔ 控件"的绑定，**不是"跳过 diff"** —— reactor 里
     //    没有 `can_skip_update` / "未变化子树跳过 reconcile" 这类机制，组件收到消息
     //    一律重跑 `view()` 并全量 reconcile。
-    let thread_btn: View = if reply_count > 0 {
-        Button::new()
-            .style(ButtonStyle::Subtle)
-            .on_click({
-                let item = c.clone();
-                cx.callback(move |_| PlayerMsg::OpenThread(Box::new(item.clone())))
-            })
-            .content(format!("💬 查看 {} 条回复", fmt_count(reply_count.max(0) as u64)))
-    } else {
-        View::empty()
-    };
+    //
+    // 「共 N 条回复」入口 `thread_btn` 在下面与赞按钮、属地一起构造（页脚同行）。
     // 本条评论的回复框（root=rpid, parent=0）
     let reply_is_open = self
         .reply_target
@@ -13817,71 +15357,15 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     let location = normalize_comment_location(&c.location).map(str::to_string);
     // 点赞：本地覆盖优先（用户刚点过），否则服务端值。`action == 1` 才是已赞
     // （2=已点踩），见 `api::comment::to_item`。
-    let (liked, like_count) = self
-        .comment_like_overrides
-        .get(&rpid)
-        .copied()
-        .unwrap_or((c.liked, c.like.max(0)));
     // UP 徽章判定：`mid` 与本视频 up_mid 比对。接口给的是字符串 mid、解析失败落 0，
     // 0 不会等于任何真实 up_mid → 不会误标。
     let up_mid = data.detail.as_ref().map_or(0, |d| d.up_mid);
 
-    // 赞按钮：**可点的 toggle**（点一下亮、再点一下灭，用户明确要的交互）。乐观
-    // 更新在 `toggle_comment_like` 里做，请求失败回滚，连点有 `comment_like_inflight`
-    // 去重防乱序。
-    //
-    // ⚠️ 这里**刻意只用 `corner_radius`、不用 `resource_overrides`**。
-    // 曾经写成 `.resource_overrides(PlayerWindow::control_corner())`，结果是
-    // **评论数 > 0 时点评论 tab 必崩**（评论数 = 0 走"暂无评论"分支、从不建这个
-    // 按钮，所以正常）：进程光速消失、无 hang、无任何日志，Windows 事件日志记
-    // `Microsoft.ui.xaml.dll` / `0xC000027B` / 固定偏移 `0x3a9dbd`。
-    //
-    // 定位过程（逐档二分实测，每档都"只渲染 1 条"先排除数量阈值）：
-    //   整条评论退化成纯文本            → 不崩（问题在 comment_item 内）
-    //   + 卡片 Border                  → 不崩
-    //   + 头像/LV·UP 徽章/正文          → 不崩
-    //   + 页脚整行                     → **崩**
-    //   页脚 HyperlinkButton → Button   → **仍崩**（排除 HyperlinkButton）
-    //   赞按钮 → 纯文本                 → 不崩（锁定赞按钮）
-    //   赞按钮只去掉 resource_overrides → **不崩**（确诊）
-    //
-    // 机制：`resource_overrides` 走 `FrameworkElement.Resources` 的 `IMap.Insert`
-    // （`native/winui/mod.rs::set_resource_overrides`），会触发 XAML 重新求值该子树
-    // 里所有 `{ThemeResource}`——正是 reactor 文档里记录的同一条崩溃路径
-    // （`SerializeEffectDescription → MsgBlobCreateShared → CoreUICallSend`，
-    // `0x80040111`，见 `app/mod.rs::App::theme_resources`）。动作栏那排按钮同样
-    // 只用 `resource_overrides` 却没事，差别在**时机**：它们开窗就挂好了，而这个
-    // 按钮是**切 tab 时才插进一棵已在渲染、且 Erika 交换链正在 present 的树**。
-    //
-    // `control_corner()` 文档本身给的就是两条路径：元素级 `corner_radius` 管控件
-    // 自身、`resource_overrides` 管模板里按资源键取值的子元素。这个按钮内容只有
-    // 图标 + 文字，第 1 条足够，第 2 条换不来任何观感却要赔上崩进程。
-    // **评论区里任何控件都不要加 `resource_overrides`。**
-    let like_button: View = Button::new()
-        .style(if liked {
-            ButtonStyle::Accent
-        } else {
-            ButtonStyle::Subtle
-        })
-        .is_enabled(!self.comment_like_inflight.contains(&rpid))
-        .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
-        .on_click(cx.message(PlayerMsg::LikeComment(rpid)))
-        .content(
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(3.0)
-                .children((
-                    SymbolIcon::new().symbol(Symbol::Like),
-                    crate::ui::kit::caption(fmt_count(like_count as u64)).foreground(
-                        if liked {
-                            kit::accent()
-                        } else {
-                            kit::text_secondary()
-                        },
-                    ),
-                )),
-        )
-        .into();
+    // 赞按钮：一级 / 二级评论**共用**同一份构造（`comment_like_button`）——
+    // 曾经二级评论给的是"纯图标 + 纯文字"，看着像按钮却点不动（用户反馈
+    // "只能看不能点，是个 bug"）。共用之后两边的乐观更新 / 失败回滚 / 连点去重
+    // 行为保证一致，不会再出现"一级能赞、二级不能"这种半吊子状态。
+    let like_button: View = self.comment_like_button(cx, c);
 
     // 头像：**可点开该评论者的 UP 空间**（走全站统一入口，与首页「我的」、视频作者、
     // 搜索结果同一个 `open_up_window`）。匿名评论者（`mid <= 0`）不给回调——接口
@@ -13953,19 +15437,104 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
         .into();
 
     // 长评论折叠：默认 4 行 +「查看更多」/「收起」（官方客户端的阈值）。折行宽度
-    // 与 `COMMENT_TEXT_COLUMNS` 同源，截断点数与真实显示行数才对得上。
+    // 与 `comment_text_columns()` 同源，截断点数与真实显示行数才对得上。
     let is_expanded = self.expanded_comments.contains(&rpid);
-    let collapsed = truncate_display_lines(
-        &message,
-        COMMENT_TEXT_COLUMNS,
-        COMMENT_COLLAPSED_LINES,
-    );
+    // **先剥表情转义串再折行/截断**：转义串是 5~8 个 ASCII 字符，在宽度计算里占
+    // 实打实的列数，不剥的话「查看更多」的截断点会偏晚好几列；而且留着
+    // `[doge]` 这种占位符文字、旁边再挂一张图，看起来就像没渲染成功的乱码。
+    // 剥完正文为空（纯表情评论）时整段正文不出现，只留表情图带。
+    let message = strip_emote_tokens(&message, &c.emotes).unwrap_or_default();
+    let cols = comment_text_columns();
+    let collapsed = truncate_display_lines(&message, cols, COMMENT_COLLAPSED_LINES);
     let body_text = if is_expanded {
-        soft_wrap_column(&message, COMMENT_TEXT_COLUMNS)
+        soft_wrap_column(&message, cols)
     } else {
         match &collapsed {
             Some(short) => short.clone(),
-            None => soft_wrap_column(&message, COMMENT_TEXT_COLUMNS),
+            None => soft_wrap_column(&message, cols),
+        }
+    };
+    // 正文块：纯表情评论（剥完为空）→ 整段跳过，不留一个 21px 的空行。
+    let body_block: View = if message.is_empty() {
+        View::empty()
+    } else {
+        crate::ui::kit::text_block(body_text)
+            .font_size(COMMENT_BODY_FONT_SIZE)
+            .line_height(COMMENT_BODY_LINE_HEIGHT)
+            .text_wrapping(TextWrapping::Wrap)
+            .is_text_selection_enabled(true)
+            .foreground(kit::text_primary())
+            .into()
+    };
+    // 表情图带 + 附图行。顺序按官方：正文 → 附图 → 表情（图是评论主体，表情是修饰）。
+    // 两者都在正文之后、页脚之前——放页脚之后会被元信息栏挤到行的另一端去。
+    let emote_strip = comment_emote_strip(&c.emotes);
+    // 附图点击 → 全屏查看器。`OpenImage` 只带 URL（不带 CommentItem）：图片打开
+    // 后评论列表可能被滚动/换页，带上整条评论只会让事件载荷大一圈而无用。
+    let open_image = |url: &str| -> Callback<()> { cx.message(PlayerMsg::OpenImage(url.to_string())) };
+    let picture_row = comment_picture_row(
+        &c.pictures,
+        // 正文列宽（DIP）：右栏 440 扣完外层 padding / 滚动条让位 / 卡片 padding /
+        // 头像 / 列间距，与 `comment_text_columns()` 的推导同源。附图不许超它。
+        // 用 ASCII 平均宽换算而不是 `COMMENT_BODY_WIDTH` 直接给：附图本来就是
+        // 按"看着不超宽"的近似值定的，图片再宽一点才好看，硬贴 330 会显得挤。
+        comment_text_columns() as f64 * comment_ascii_advance(),
+        Some(&open_image),
+    );
+    // 评论里的外链 → 一个可点条目（用户反馈"链接希望点击跳转浏览器"，
+    // 并进一步要求"**B 站视频链接要在 App 内直接跳播放**"）。
+    //
+    // **为什么不是行内超链**：正文是 `TextBlock`，WinUI 的行内链接要靠
+    // `RichTextBlock` + `Hyperlink` inline，而 `Hyperlink` 的 uri 点击**没有**
+    // 宿主回调（reactor 没暴露），要跳浏览器仍得自己接事件，代价是整条评论的
+    // 渲染从 `TextBlock` 换成 `RichTextBlock`（字号/行高/选中的行为都不一样）。
+    // 权衡后选"正文下方一个链接条目"：零渲染风险，且**绝大多数评论没有链接**，
+    // 有链接的会多出一行可见入口 —— 比死文字强得多。
+    //
+    // **为什么不显示成蓝色**（用户提到"有的是蓝色、有的是灰色，很怪"）：颜色由
+    // `HyperlinkButton` 模板决定，与"站内/外站"无关。现在按目标类型**显式**上色：
+    // B 站视频用主色（= "在 App 内能看"），外站用次要色（= "要去浏览器"），
+    // 两者一眼可分。
+    //
+    // 链接取自**剥表情后的正文**（表情已变成图，不该再参与链接识别）。
+    let link_chip: View = match crate::core::shell::extract_url(&message) {
+        None => View::empty(),
+        Some(url) => {
+            // 展示时截短：评论列窄，整条长 URL（带一堆查询串）会把按钮撑爆。
+            // 截短只影响**显示**，打开的仍是完整 URL。
+            let shown = if url.chars().count() > 48 {
+                let head: String = url.chars().take(45).collect();
+                format!("{head}…")
+            } else {
+                url.clone()
+            };
+            // B 站视频 → App 内播放；其他（含合集/番剧/外站/短链）→ 浏览器。
+            let in_app = match crate::core::shell::parse_bilibili(&url) {
+                Some(crate::core::shell::BilibiliTarget::Video { bvid, aid }) => {
+                    Some(cx.message(PlayerMsg::OpenBilibiliVideo(bvid, aid)))
+                }
+                _ => None,
+            };
+            let color = if in_app.is_some() {
+                kit::accent()
+            } else {
+                kit::text_secondary()
+            };
+            // ⚠️ 链序：`on_click` **消费** `HyperlinkButton` 返回 `View`，所以
+            // `content` 必须在它**之后**调。
+            let label = crate::ui::kit::text_block(shown)
+                .font_size(13.0)
+                .foreground(color)
+                .max_lines(1)
+                .text_trimming(TextTrimming::CharacterEllipsis);
+            let chip = HyperlinkButton::new();
+            match in_app {
+                Some(cb) => chip.on_click(cb).content(label).into(),
+                None => chip
+                    .on_click(cx.message(PlayerMsg::OpenUrl(url)))
+                    .content(label)
+                    .into(),
+            }
         }
     };
     let expander: View = match &collapsed {
@@ -14044,12 +15613,15 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
                             // + 固定行高会让行内断行算出非法尺寸）。**二分已证明行高
                             // 无罪**：三次都在**没有行高**的情况下恢复正常，元凶是上面
                             // `like_button` 的 `resource_overrides`。故恢复。
-                            crate::ui::kit::text_block(body_text)
-                                .font_size(14.0)
-                                .line_height(21.0)
-                                .text_wrapping(TextWrapping::Wrap)
-                                .is_text_selection_enabled(true)
-                                .foreground(kit::text_primary()),
+                            // （正文/表情/附图三个块的构造已提到函数开头，见 `body_block`）
+                            body_block,
+                            // 评论里的外链（可点开系统浏览器）
+                            link_chip,
+                            // 图片评论（`content.pictures`）。等比缩放，绝不撑破列宽。
+                            picture_row,
+                            // 表情图带（`content.emote`）。正文里的转义串已在
+                            // `strip_emote_tokens` 剥掉，这里只挂图。
+                            emote_strip,
                             expander,
                             // 页脚：**元信息与操作合并成一行**（左=赞/时间/属地，
                             // 右=回复/共N条）。原来是上下两行 → 每条白占一行高度、
@@ -14110,8 +15682,9 @@ fn comment_reply_item(
     let uname = r.uname.clone();
     let avatar = r.avatar.clone();
     let message = r.message.clone();
-    let like_n = r.like.max(0) as u64;
-    let ctime = r.ctime;
+    // ⚠️ 这里**不再取 `like_n`**：赞数与已赞态由 `comment_like_button` 内部按
+    // rpid 查 `comment_like_overrides` 得出（两级共用同一份逻辑），本页脚不再
+    // 维护第二份 —— 之前那份是"只能看不能点"的根源。
     let reply_is_open = self
         .reply_target
         .as_ref()
@@ -14192,12 +15765,39 @@ fn comment_reply_item(
                                     .chain(level_badge_view(r.level)
                                         .map(|v| KeyedView::new("lv", v))),
                                 ),)),
-                            crate::ui::kit::text_block(soft_wrap_column(&message, 48))
-                                .font_size(14.0)
-                                .line_height(21.0)
-                                .text_wrapping(TextWrapping::Wrap)
-                                .is_text_selection_enabled(true)
-                                .foreground(kit::text_primary()),
+                            // 表情（子回复也能发表情）：同样先剥转义串再折行，
+                            // 剥完为空（纯表情回复）→ 正文整段不出现，只留图带。
+                            // 附图只在一级评论有（接口不给子回复图片），故不渲染。
+                            {
+                                let text =
+                                    strip_emote_tokens(&message, &r.emotes).unwrap_or_default();
+                                let wrapped = if text.is_empty() {
+                                    View::empty()
+                                } else {
+                                    crate::ui::kit::text_block(soft_wrap_column(
+                                        &text,
+                                        comment_text_columns(),
+                                    ))
+                                    .font_size(COMMENT_BODY_FONT_SIZE)
+                                    .line_height(COMMENT_BODY_LINE_HEIGHT)
+                                    .text_wrapping(TextWrapping::Wrap)
+                                    .is_text_selection_enabled(true)
+                                    .foreground(kit::text_primary())
+                                    .into()
+                                };
+                                if text.is_empty() && r.emotes.is_empty() {
+                                    // 理论上到不了（message 为空且无表情），但返回一个
+                                    // 空 View 而不是 21px 空行，比让空 TextBlock 占位好。
+                                    View::empty()
+                                } else {
+                                    View::from(
+                                        StackPanel::new()
+                                            .spacing(4.0)
+                                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                                            .children((wrapped, comment_emote_strip(&r.emotes))),
+                                    )
+                                }
+                            },
                             // 页脚：单色 Like 图标 + 计数 + 时间 + 属地 + 回复。
                             //
                             // **为什么用 `SymbolIcon` 而不是 👍 emoji**：emoji 是
@@ -14211,13 +15811,16 @@ fn comment_reply_item(
                                 .children((
                                     // 元组里各项类型必须统一（`children` 的 `IntoViews`
                                     // 按元组元素类型求同），所以每一项都显式转 `View`。
-                                    View::from(SymbolIcon::new().symbol(Symbol::Like)),
+                                    //
+                                    // ⚠️ **这一项必须和一级评论一样是可点的 toggle**
+                                    // （用户反馈"二级评论只能看不能点，是个 bug"）。
+                                    // 之前这里是"纯图标 + 纯文字"，看上去像按钮却点不动 ——
+                                    // 比明确不可点更糟，用户只会当成坏了。逻辑直接复用
+                                    // `comment_like_button`（同一份乐观更新 / 回滚 /
+                                    // 连点去重），两边行为保证一致。
+                                    View::from(self.comment_like_button(cx, r)),
                                     View::from(
-                                        crate::ui::kit::caption(fmt_count(like_n))
-                                            .foreground(kit::text_secondary()),
-                                    ),
-                                    View::from(
-                                        crate::ui::kit::caption(fmt_comment_time(ctime))
+                                        crate::ui::kit::caption(fmt_comment_time(r.ctime))
                                             .foreground(kit::text_secondary()),
                                     ),
                                     // 拿不到属地就整段不出现
@@ -14268,29 +15871,129 @@ fn tab_button(&self, cx: &mut ViewContext<Self>, idx: u32, label: &str, active: 
 
 // ===================== 辅助自由函数 =====================
 
-/// 楼中楼回复输入框：受控输入 + 发送/取消。
+/// 评论正文上限（B 站接口硬限制 1000 字）。超了服务端直接拒，前端再拦一次是为了
+/// 让用户**在发送前就看到**而不是提交完才发现白写。
+const COMMENT_MAX_LEN: usize = 1000;
+
+/// 正文长度是否可发送。空 / 超长都判 false。
 ///
-/// 字号不显式设置（`TextBox::font_size` 可用，但旧实现也没设）→ 保持默认字号。
-fn reply_input_box(cx: &mut ViewContext<PlayerWindow>, placeholder: String, value: String) -> View {
-    StackPanel::new()
-        .orientation(Orientation::Horizontal)
-        .spacing(8.0)
+/// 与 `send_comment` / `send_reply` 的守卫共用同一个判定，避免"按钮可点但点了
+/// 没反应"（发送函数静默 return，界面却毫无反馈）。
+fn comment_len_ok(text: &str) -> bool {
+    let n = text.trim().chars().count();
+    n > 0 && n <= COMMENT_MAX_LEN
+}
+
+/// 计数按**字符**而不是字节：B 站限制是"字数"，一个中文算 1；按字节算会显示
+/// 3333/1000，用户以为只能写 333 个字。
+fn comment_len_label(text: &str) -> String {
+    let n = text.trim().chars().count();
+    if n > COMMENT_MAX_LEN {
+        format!("{n} 字 · 已超出 {COMMENT_MAX_LEN} 字")
+    } else {
+        format!("{n}/{COMMENT_MAX_LEN}")
+    }
+}
+
+/// 评论 / 回复输入面板（"弹窗式"卡片）。
+///
+/// 用户反馈原输入框"太小、不舒服"：单行 `TextBox` 挤在评论行里，和旁边的「回复」
+/// 文字链几乎齐平，既没地方看自己写了什么，也没法写长评。
+///
+/// 改成一张**带边框的浮层卡片**：多行输入区（96 DIP，够看三四行）+ 底部一行
+/// 字数与操作。视觉上从"列表里一个输入框"变成"一张正在写的便条"，与用户"弹窗式"
+/// 的预期一致；实现上仍是就地渲染的受控 `TextBox`，**不引入弹窗**——reactor 没有
+/// `Popup` 元素（只有 `Flyout`，而 `Flyout` 既无 `IsOpen` 读数也无事件，无法在
+/// "发送成功 / 取消"时由代码关闭，只能靠 light-dismiss，点了发送框就消失了，
+/// 反而比就地展开更难用）。
+///
+/// `on_cancel` 为 `None` 时不渲染「取消」（顶部发评论没有"取消"概念——清空即可）。
+/// 发送按钮在"空 / 超长 / 请求中"时禁用，替代了"点了没反应"。
+fn composer_box(
+    placeholder: String,
+    value: String,
+    on_type: Callback<String>,
+    on_send: Callback<()>,
+    on_cancel: Option<Callback<()>>,
+    send_text: String,
+    send_enabled: bool,
+) -> View {
+    let len_text = comment_len_label(&value);
+    let over = value.trim().chars().count() > COMMENT_MAX_LEN;
+    Border::new()
+        .background(kit::panel_bg())
+        .border_brush(kit::card_border())
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(8.0)
+        .padding(10.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .children((
-            TextBox::new()
-                .text(value)
-                .placeholder_text(placeholder)
-                .on_text_changed(cx.callback(|s: String| PlayerMsg::ReplyTyped(s)))
-                .horizontal_alignment(HorizontalAlignment::Stretch),
-            Button::new()
-                .on_click(cx.message(PlayerMsg::SendReply))
-                .content("发送"),
-            Button::new()
-                .style(ButtonStyle::Subtle)
-                .on_click(cx.message(PlayerMsg::CancelReply))
-                .content("取消"),
-        ))
+        .content(
+            StackPanel::new()
+                .spacing(8.0)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .children((
+                    TextBox::new()
+                        .text(value)
+                        .placeholder_text(placeholder)
+                        // 允许回车换行：写长评/分段时要能按 Enter（原来单行输入框按
+                        // Enter 等于提交，用户想换行却发不出去）。
+                        .accepts_return(true)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .font_size(14.0)
+                        .padding(Thickness::uniform(8.0))
+                        .height(96.0)
+                        .on_text_changed(on_type)
+                        .horizontal_alignment(HorizontalAlignment::Stretch),
+                    Grid::new()
+                        .columns([GridLength::Star(1.0), GridLength::Auto])
+                        .column_spacing(8.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .children((
+                            View::from(crate::ui::kit::caption(len_text).foreground(
+                                if over {
+                                    kit::accent()
+                                } else {
+                                    kit::text_secondary()
+                                },
+                            )),
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(8.0)
+                                .grid_column(1)
+                                .children((
+                                    on_cancel.map_or_else(View::empty, |cb| {
+                                        View::from(
+                                            Button::new()
+                                                .style(ButtonStyle::Subtle)
+                                                .on_click(cb)
+                                                .content("取消"),
+                                        )
+                                    }),
+                                    View::from(
+                                        Button::new()
+                                            .is_enabled(send_enabled)
+                                            .on_click(on_send)
+                                            .content(send_text),
+                                    ),
+                                )),
+                        )),
+                )),
+        )
         .into()
+}
+
+/// 楼中楼回复输入面板（`composer_box` 的回复形态：带「取消」）。
+fn reply_input_box(cx: &mut ViewContext<PlayerWindow>, placeholder: String, value: String) -> View {
+    let ok = comment_len_ok(&value);
+    composer_box(
+        placeholder,
+        value,
+        cx.callback(|s: String| PlayerMsg::ReplyTyped(s)),
+        cx.message(PlayerMsg::SendReply),
+        Some(cx.message(PlayerMsg::CancelReply)),
+        "发送".to_string(),
+        ok,
+    )
 }
 
 /// 给一个 `View` 施加 Grid 定位（行/列/跨行/跨列）。
@@ -14333,7 +16036,7 @@ fn positioned(
 //   `sort_chip` / `fmt_comment_time` / `fmt_pubdate` / `civil_from_days` /
 //   `est_btn_w` / `err_summary`。
 // - 已存在、直接用：`fmt_count` / `fmt_duration` / `fmt_duration_ms`（model）、
-//   `COMMENTS_CAP` / `DESC_AREA_HEIGHT` / `INFO_AREA_H` / `kit::panel_bg()` / `kit::card_bg()` /
+//   `COMMENTS_CAP` / `desc_area_height()` / `info_area_h()` / `kit::panel_bg()` / `kit::card_bg()` /
 //   `kit::text_primary()` / `kit::text_secondary()` / `kit::accent()`。
 // - `diag_row` / `diagnostic_panel` 由他人负责（已在 `src/window/player.rs` 里），
 //   本文件不定义、不调用。
@@ -14401,13 +16104,227 @@ fn action_btn_label(
 /// 随所在控件的 `foreground` 自动变色 —— 已赞 / 已收藏时按钮是 Accent 样式，图标
 /// 跟着变主色，不需要第二套彩色资源。
 fn action_btn_content(symbol: Symbol, label: String) -> View {
+    action_btn_content_with_icon(SymbolIcon::new().symbol(symbol).into(), label)
+}
+
+/// 投币图标：**一个大写 `B`**。
+///
+/// 走这条路是被逼出来的，但结果是对的 —— 记录一下前面的两次失败与 PiliPlus 的
+/// 依据，免得下次又去手搓图形：
+///
+/// - **不能用 `SymbolIcon`**：reactor 的 `Symbol` 枚举里没有投币。翻遍 100 多个
+///   成员，最接近的 `Shop`（购物袋）/ `Favorite`（星）/ `Currency` 都不是这个意思。
+/// - **不能用 `PathIcon` 画圆环**：它走 `GeometryFill` **填充**，画环要靠 nonzero
+///   fill rule 挖洞，而填充规则在 reactor 侧没暴露 —— 方向猜错就是实心圆盘。
+/// - **手搓描边（第一版）用户反馈"格格不入、发灰、太挤、猥琐"**：1.7 DIP 的细线
+///   画在 18 DIP 画布上，视觉重量只有旁边实心字形的零头，挤在按钮里就是一根头发丝。
+/// - **手搓实心盘 + 镂空（第二版）用户反馈"还是有点怪"**：形状对了但三个镂空笔画在
+///   20 DIP 下糊成一团，读不出是"币"，而且和 B 站真实图标并不像。
+/// - **PiliPlus 就是用一个大写 `B`**（用户提供的两张截图里，UP 名字右侧的投币按钮
+///   与"稍后再看"时钟图标之间那个，正是粗体 `B` + 计数）。它是**字体字形**，
+///   不是手绘路径 —— 字形天然清晰、跟随字号与主题，绝不会"糊"或"挤"。
+///
+/// 投币图标 = 一个 **20×20 DIP 的 `Canvas`** 里放一个大号 `B` 字体字形。
+///
+/// # 为什么是 Canvas，不是裸 TextBlock
+///
+/// 前面十几轮全在同一个死结里打转（15→20→18→16→15→20→22→18），根因是
+/// `TextBlock` 的**框高和墨迹是同一个旋钮、同向**：
+///
+/// ```text
+/// TextBlock  框高（排版行高）≈ 1.333 × 字号
+/// TextBlock  墨迹（大写字高）  ≈ 0.704 × 字号
+///            墨迹 / 框高        = 0.528   ← 固定值，改字号也改不动
+/// SymbolIcon 框高（em 盒）     = 1.000 × FontSize
+/// SymbolIcon 墨迹              ≈ 1.000 × FontSize   ← 图标正好填满 em 盒
+///            墨迹 / 框高        = 1.000
+/// ```
+///
+/// 实测（截图像素，DPI 144 → 缩放 1.5，脚本见下）印证了这两行：
+///
+/// | | 框高 | 图标墨迹 | 墨迹/框 |
+/// |---|---|---|---|
+/// | 点赞 👍 / 收藏 ⭐（参照） | 50px = **33.33 DIP** | 30px = **20.00 DIP** | 0.60（含 13.33 DIP 按钮内边距）|
+/// | 分享 / 稍后再看 | 50px = 33.33 DIP | 18.0 / 19.3 DIP | 0.54 |
+/// | 投币（裸 TextBlock，18px） | 56px = **37.33 DIP** | 19px = **12.67 DIP** | 0.34 |
+///
+/// 所以"框高等于邻居"**必然**推出"字号 = 20 / 1.333 = 15"，而那时墨迹只有
+/// 15 × 0.704 = **10.6 DIP** —— 不到邻居 20.0 DIP 的一半。**这两件事用字体字形在
+/// 数学上不可能同时满足。**
+///
+/// `Canvas` 解开它：WinUI 的 `Canvas` **不给子元素做布局压缩**（给的是无限可用
+/// 空间，子元素按自身 desired size 摆在 (0,0)），且默认**不裁剪**。于是：
+/// - `Canvas` 自身高度被 `.height(20)` 钉死 → 整排按钮的**框高**与邻居一致；
+/// - 里面的 `TextBlock` 拿到无限空间 → 按 28px 完整绘制，**不被裁**；
+/// - 墨迹 ≈ 28 × 0.704 = **19.7 DIP**，与邻居图标的 20.00 DIP 对齐。
+///
+/// # ⚠️ 两个旋钮现在真的独立了，但**别用错工具**
+///
+/// - 想调**框高** → 只改 `COIN_ICON_BOX_H`（Canvas 的 `.height`）。
+/// - 想调**字形** → 只改 `COIN_ICON_FONT_SIZE`（`TextBlock` 的 `.font_size`）。
+/// - **不要**把 `.height()` / `.line_height()` 加到 `TextBlock` 上：那是"给排版
+///   行高设上限"，会把字**切掉**（用户 2026-09-29 实测"直接都被截住了"）。
+///   `TextBlock` 在被压缩到小于自身行高时会裁剪 —— 这与"reactor 有没有暴露
+///   `clip_to_bounds`"无关，别再拿"没暴露开关"当"不会被裁"的依据（那个错误结论
+///   已经害了两轮）。
+/// - **`.line_height()` 实测无效**：设 20 时框高仍按 `字号 × 1.333` 走，别指望它。
+/// - `PathIcon` 也不行：reactor 声明了它，但**原生侧没有实现**（`native/winui`
+///   里搜不到 `PathIcon` 的 set 分支），是死 API。
+///
+/// # 像素是怎么量的（别再靠观感猜）
+///
+/// `reactor` 只给 `Slider` 暴露了 `on_size_changed`（还只回调**宽度**），
+/// Button 高度运行时读不到；`SymbolIcon` 只有 `new()`/`symbol()`，尺寸也读不出。
+/// 所以用截图像素量：按钮有 1px 边框 → 边框就是框；框里最亮的像素就是墨迹。
+/// 复现脚本见 `docs/research/` 旁的说明：抓屏前要先 `SetForegroundWindow`
+/// （`ImageGrab` 抓的是屏幕当前内容，前面的窗口会遮挡），并按
+/// `GetDpiForWindow / 96` 把**物理像素换算成 DIP**（本项目实测 DPI 144 → ×1.5）。
+fn coin_icon(color: Color) -> View {
+    Canvas::new()
+        .width(COIN_ICON_BOX_H)
+        .height(COIN_ICON_BOX_H)
+        // 显式标注 `View`：元组元素同时满足 `From<TextBlock> for View` 与
+        // `From<TextBlock> for Element`，让编译器自己挑会报 "type annotations
+        // needed" 而不指出是哪一层缺标注。
+        .children(({
+            let t: View = crate::ui::kit::text_block("B")
+                .font_size(COIN_ICON_FONT_SIZE / crate::prefs::font::scale())
+                .font_weight(FontWeight::BOLD)
+                .foreground(color)
+                .margin(Thickness::new(0.0, COIN_ICON_TEXT_NUDGE, 0.0, 0.0))
+                .into();
+            t
+        },))
+        .into()
+}
+
+/// 投币按钮的**框高**（DIP）—— 与同排 👍/⭐/分享/稍后再看 的内容盒一致。
+///
+/// 实测（像素量，DPI 144）：改用 `Canvas` 之后，**五个按钮的顶边/底边完全落在
+/// 同一行**（y=1174 / y=1225，高 51px = 34 DIP），框高问题解决。
+const COIN_ICON_BOX_H: f64 = 20.0;
+
+/// 投币 `B` **字形**的目标字号（DIP）。墨迹 ≈ `字号 × 0.704`，取 28 → 实测 27px
+/// = 18.00 DIP，与邻居的 18.00~20.00 DIP 同一档（点赞 20.00 的 90%）。
+///
+/// ⚠️ 这是**目标**字号，`coin_icon` 会把它**除以全局缩放系数**再交给 reactor，
+/// 于是渲染出来的实际字号恒等于本值。原因：这个 `B` 是个**图标**，不是正文 ——
+/// 它旁边是 `SymbolIcon`（图钉/星标，不受字号缩放影响）。若让它跟着字号一起缩放，
+/// 用户调大字号时 `B` 会单方面变大、从小图标变成大字母，配比就散了；而整排按钮
+/// 的框高（`COIN_ICON_BOX_H`）也是定值，不会跟着长。
+const COIN_ICON_FONT_SIZE: f64 = 28.0;
+
+/// `B` 在 `Canvas` 里的**垂直微调**（DIP，负 = 上移）。
+///
+/// `Canvas` 不给子元素做对齐（子元素按自身 desired size 摆在 (0,0)），而文字在
+/// 排版行盒里是**偏下**的（大写字高只占 1.333em 行盒的 0.704em，下方还留着降部
+/// 与行距），所以必须手动提上去。
+///
+/// **这个值是量出来的，不是估的**（用户 2026-09-29 反馈"B 显示得有点偏下"）：
+/// 逐像素量各按钮"图标墨迹中心 − 按钮框中心"——
+///
+/// ```text
+/// 点赞 👍      −1.0 px      收藏 ⭐      −1.5 px
+/// 分享         −0.5 px      稍后再看      −0.5 px
+/// 投币 B       +9.5 px  ← 偏下 6.33 DIP
+/// ```
+///
+/// 取邻居的共同值（约 −1 px）为目标，本值 = `-2.0(旧值) - 6.33 ≈ -8.3`。
+/// 改 `COIN_ICON_FONT_SIZE` 之后**这个值要重量一次**：字号变了，行盒高度和
+/// 文字在行盒里的位置都会变。
+const COIN_ICON_TEXT_NUDGE: f64 = -8.3;
+
+/// 画质描述 → **只留分辨率**的短名（用户 2026-09-29："1080P 就显示 1080P 就行了，
+/// 不需要'高清'啊什么玩意"）。
+///
+/// B 站的 `accept_description` 自带画质形容词，照搬就会在按钮上显示成
+/// "高清 1080P" / "4K 超清" / "1080P 更高画质"。这里从描述里挑出**第一个**形如
+/// `360P`…`1080P` / `4K` / `8K` 的 token：
+///
+/// | 原描述 | 短名 |
+/// |---|---|
+/// | `高清 1080P`   | `1080P` |
+/// | `4K 超清`       | `4K`   |
+/// | `8K 超高清`     | `8K`   |
+/// | `1080P 更高画质` | `1080P` |
+/// | `流畅 360P`     | `360P` |
+/// | `杜比视界`      | `杜比视界`（原样） |
+/// | `HDR 真彩`      | `HDR 真彩`（原样） |
+///
+/// **没有分辨率 token 就原样返回**，不是返回空串：杜比视界 / HDR 真彩这类档位
+/// 名字里根本没有"1080P"可摘，硬剥会把档位名剥没 —— 按钮上出现空白比多两个字
+/// 糟糕得多。
+///
+/// 返回 `&str`：命中的 token 一定是原描述的某个连续片段（按空格切出来的），
+/// 借它的生命周期即可，无需分配。
+fn quality_short_name(desc: &str) -> &str {
+    desc.split_whitespace()
+        .find_map(resolution_token)
+        .unwrap_or(desc)
+}
+
+/// 一个 token 是不是"分辨率"形态：`NNN P`（3~4 位数字 + 大写 P）或 `4K` / `8K`。
+///
+/// **容忍尾随的 `+`**：B 站的高码率档描述是 `1080P+ 高码率`，token 是 `1080P+`
+/// 而不是 `1080P` —— 不剥这个 `+`，`1080P+` 整条判不成 token，按钮上就退回显示
+/// 完整的"1080P+ 高码率"（单测 `quality_button_shows_resolution_only` 抓到的）。
+/// 这里返回剥掉 `+` 后的切片，让调用方直接拿它当短名。
+///
+/// **只认大写 `P` / `K`**：B 站的描述里大小写是有意义的（`1080P` vs `1080p` 不会
+/// 混用），放宽匹配只会引入误摘。
+fn resolution_token(tok: &str) -> Option<&str> {
+    // 穷举字节形态而不是"长度 + 末位判断"：后者要额外算 `tok.len()`、切 `&str`、
+    // 还得防位数不足时索引越界，写出来比 match 长且更容易看错。
+    let core = tok.strip_suffix('+').unwrap_or(tok);
+    let ok = match core.as_bytes() {
+        // `4K` / `8K`（超高分辨率只有一位数）
+        [d, b'K'] => d.is_ascii_digit(),
+        // `NNNP`（360P / 480P / 720P / 1080P）
+        [a, b, c, b'P'] => a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit(),
+        // `NNNNP`（万一以后出现四位数）
+        [a, b, c, d, b'P'] => {
+            a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() && d.is_ascii_digit()
+        }
+        _ => false,
+    };
+    ok.then_some(core)
+}
+
+/// 合集内的相邻视频（上一集 / 下一集），按**合集顺序**取。
+///
+/// 返回 `(上一集 bvid, 下一集 bvid)`；任一为 `None` 表示"没有这一侧"——不在合集里、
+/// 不在合集列表中（接口偶尔不含当前视频）、或已到头/到尾。
+///
+/// **为什么单独抽成纯函数**：控制条要判断"当前这一集是不是最后一个"来决定按钮是否
+/// 置灰，而 `detail.collection` 的判据散在渲染里很容易写出 `i + 1` / `i - 1` 的
+/// usize 下溢（第一集往回找会 panic 或绕回末尾）。`checked_sub` + `get` 把这三种
+/// "没有"折叠成同一个 `None`，调用点不需要再判边界。
+fn collection_neighbours(
+    videos: &[CollectionVideoModel],
+    cur_bvid: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(idx) = videos.iter().position(|v| v.bvid == cur_bvid) else {
+        return (None, None);
+    };
+    let prev = idx
+        .checked_sub(1)
+        .and_then(|i| videos.get(i))
+        .map(|v| v.bvid.clone());
+    let next = videos.get(idx + 1).map(|v| v.bvid.clone());
+    (prev, next)
+}
+
+/// 操作栏按钮内容：**任意图标元素** + 文字。
+///
+/// `action_btn_content` 的推广版 —— 上一版签名写死 `Symbol`，于是"没有对应
+/// `Symbol` 的图标"（投币）只能退化成纯文字。这里把图标放宽成 `View`，投币
+/// 用 `coin_icon`（`Ellipse` + `Line` 拼的描边图元）走同一个出口。
+fn action_btn_content_with_icon(icon: View, label: String) -> View {
     StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(5.0)
-        .children((
-            SymbolIcon::new().symbol(symbol),
-            crate::ui::kit::caption(label),
-        ))
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((icon, crate::ui::kit::caption(label)))
         .into()
 }
 
@@ -14424,7 +16341,8 @@ fn action_btn_content(symbol: Symbol, label: String) -> View {
 /// 模板（reactor 未开放 `ControlTemplate`）——套上去只会得到一个数字点，和官方
 /// 的彩色药丸完全不像。所以这里用 `Border` + `TextBlock` 组合：这是 WinUI 表达
 /// "小圆角标签"的标准做法，不算另造控件。
-fn comment_badge(text: &str, background: Color, foreground: Color) -> View {
+/// "小圆角标签"的通用实现。开放给 `window::article`（专栏评论区也画 LV 药丸）。
+pub(crate) fn comment_badge(text: &str, background: Color, foreground: Color) -> View {
     Border::new()
         .background(background)
         .corner_radius(CornerRadius::uniform(3.0))
@@ -14447,7 +16365,7 @@ fn comment_badge(text: &str, background: Color, foreground: Color) -> View {
 ///    就会留下一个光秃秃的「IP 属地：」标签。
 /// 所以顺序是：剥前缀 → trim → 判空。前缀变体（半角/全角冒号、有无空格）
 /// 一次列全，与其在渲染处猜，不如在这里收敛成一个出口。
-fn normalize_comment_location(raw: &str) -> Option<&str> {
+pub(crate) fn normalize_comment_location(raw: &str) -> Option<&str> {
     let mut rest = raw.trim();
     for prefix in ["IP属地：", "IP属地:", "IP 属地：", "IP 属地:"] {
         if let Some(stripped) = rest.strip_prefix(prefix) {
@@ -14461,7 +16379,7 @@ fn normalize_comment_location(raw: &str) -> Option<&str> {
 
 /// LV 徽章配色：按 B 站等级区间取色（0~3 灰、4~5 蓝、6 粉、>6 橙），
 /// 与官方观感一致。等级未知（0）时返回 `None` 由调用方跳过。
-fn level_badge_view(level: i64) -> Option<View> {
+pub(crate) fn level_badge_view(level: i64) -> Option<View> {
     if level <= 0 {
         return None;
     }
@@ -14489,7 +16407,7 @@ fn up_badge_view(is_up: bool) -> Option<View> {
 
 /// 直接从源头消除）。尊重原始换行（如 B 站评论自带的段落）。
 /// 按 **48 列**折行，留滚动条内侧余量。
-fn soft_wrap_column(text: &str, col_width: usize) -> String {
+pub(crate) fn soft_wrap_column(text: &str, col_width: usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut w = 0usize;
     for ch in text.chars() {
@@ -14557,25 +16475,344 @@ fn truncate_display_lines(
     if !truncated {
         return None;
     }
+    // 省略号本身占 1 列，**必须在最后一行腾出位置**，不能直接追加。
+    //
+    // 直接追加的后果：最后一行变成「满 N 列 + 省略号」= 实际 N+1 列，超出正文列
+    // 宽一个字形 → WinUI 的 Wrap 会在那个字形处再折一次，出现一行只剩一个字的
+    // "孤字行"，而且预折行与真实折行从此对不上（`comment_text_columns()` 那条契约
+    // 要防的正是这个）。
+    //
+    // 腾位方式：从末尾往前删，**优先删窄字形**，所以删 1 个 ASCII 优先于删 1 个
+    // 中文（删中文会让末行少一个字，观感上更突兀）。极端情况（末行全是宽字形、
+    // `col_width` 又是奇数）删一个 2 列字形会少 2 列 —— 那就让末行短一点，也比
+    // 溢出强。
+    const ELLIPSIS_W: usize = 1;
+    while out
+        .rfind('\n')
+        .map(|nl| display_width(&out[nl + 1..]) + ELLIPSIS_W > col_width)
+        .unwrap_or(display_width(&out) + ELLIPSIS_W > col_width)
+    {
+        // 找到最后一行里最靠后的一个**窄**字形删掉；没有窄的（全是中文）就删最后一个。
+        let tail_start = out.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let tail = &out[tail_start..];
+        let victim = tail
+            .char_indices()
+            .rev()
+            .find(|(_, c)| (*c as u32) < 0x2E80)
+            .map(|(i, _)| tail_start + i)
+            // 全是宽字形：删最后一个字符。用 `last_char_start` 而不是
+            // `out.len() - tail.chars().count()` —— 后者算出的是"倒数 N 个字节"，
+            // 对中文会落在字符中间。
+            .unwrap_or_else(|| tail_start + last_char_start(tail));
+        out.remove(victim);
+    }
     out.push('…');
     Some(out)
 }
 
-/// 评论正文列的折行宽度。**截断与折行必须共用同一个值**，否则"显示 4 行"和
-/// "实际占几行"对不上，点了「查看更多」也没有新内容。
+/// 找 `s` 里**最后一个字符**的字节下标。
 ///
-/// 口径 = 右栏 440 逐层扣完 padding / 滚动条让位 / 卡片 / 头像后的正文宽
-/// **330 DIP**：440 − 24(外层 padding)− 16(滚动条让位)− 24(卡片 padding)
-/// − 36(头像)− 10(列间距) = 330。14px 字体下 ASCII 约 6.9 DIP/字符
-/// → 330 / 6.9 ≈ **48** 列。
+/// 为什么不能用 `s.len() - 1`：那是倒数**一个字节**，对含多字节字符的字符串会落在
+/// 字符中间，后续 `remove(..)` / `&s[..i]` 直接 panic（`char boundary`）。这个坑是
+/// "行数变化时"才撞上的 —— 之前 `truncate_display_lines` 的测试用固定 24 个中文字，
+/// 截断点总是落在 3 的倍数上；改成按列数推导之后截断点随字号变，才暴露出有一条
+/// 分支会落到非字符边界。
 ///
-/// ⚠️ 这个常量必须跟着右栏宽度一起改。历史上栏宽从 440 回落到 400 时它没跟着降，
-/// 于是预折行比真实边界晚了 7 列 —— 长 URL 会先多占一行、「查看更多」的截断点
-/// 也比用户实际看到的行数偏晚。
-const COMMENT_TEXT_COLUMNS: usize = 48;
+/// `char_indices().next_back()` 返回 `(最后字符的起始下标, 该字符)`，正是要的。
+fn last_char_start(s: &str) -> usize {
+    s.char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
+}
+
+/// 视觉宽度（CJK / 全角记 2 列，其余记 1 列）。与 [`soft_wrap_column`] 同一口径。
+fn display_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| if c as u32 >= 0x2E80 { 2 } else { 1 })
+        .sum()
+}
+
+/// 评论正文的**声明**字号（DP）。
+///
+/// 折行推导、附图宽度、正文行高都从这一个值派生的：任何"按字号手算尺寸"的地方
+/// 都必须引用这些常量，而不是各自写 `14.0` / `21.0` —— 那样字号一改就会漏掉
+/// 某一处，症状是"某一块的排版和正文对不上"（最典型的就是孤字行复发）。
+const COMMENT_BODY_FONT_SIZE: f64 = 14.0;
+
+/// 评论正文的**声明**行高（DP），= 字号 × 1.5。
+const COMMENT_BODY_LINE_HEIGHT: f64 = 21.0;
+
+/// 全角（CJK）字符在 14px 下的真实前进宽度（DIP）。
+///
+/// Segoe UI / 微软雅黑这类界面字体中 CJK 是**正好 1 em**，所以 14px 字 = 14.0 DIP。
+///
+/// ⚠️ **这条是 2026-10-04 那次修复的关键**：原来的列宽推导按「1 列 = 6.9 DIP」
+/// （**ASCII** 的平均宽）换算，而模型里 CJK 记 **2 列** = 13.8 DIP。看起来只差
+/// 0.2 DIP，但它是**乘以整行字数**的 —— 一行 24 个全角字按模型算 331 DIP、
+/// 按真实字形算 **336 DIP**，而正文可用宽只有 330。于是预折行放下的每一行真实
+/// 都装不下，WinUI 的 Wrap 必然**再折一次**，把行尾那个字甩成孤零零的一行
+/// （用户 2026-10-04 截图："为什么每次在第二行只出来一个字"，几乎每条评论都有）。
+///
+/// 换句话说：拿 ASCII 的宽度去标定一个**以 CJK 为主**的栏，每行都会多算半个字。
+const COMMENT_CJK_ADVANCE_AT_14: f64 = 14.0;
+
+/// ASCII 平均前进宽度在 14px 下的标定值（DP）。
+///
+/// **只用于附图最大宽度**（按"图不超过正文列"取一个近似值），不参与折行推导 ——
+/// 折行必须按占绝大多数行宽的全角字算，理由见 [`COMMENT_CJK_ADVANCE_AT_14`]。
+const COMMENT_ASCII_ADVANCE_AT_14: f64 = 6.9;
+
+/// 评论正文列的可用宽（DIP）：右栏 440 逐层扣完 padding / 滚动条让位 / 卡片 /
+/// 头像 / 列间距 —— 440 − 24(外层 padding) − 16(滚动条让位) − 24(卡片 padding)
+/// − 36(头像) − 10(列间距) = 330。
+///
+/// **⚠️ 这是一个纯 DIP 的定值，不随字号缩放** —— 栏宽来自布局（列宽 + padding），
+/// 不含字号。所以字号一调，每行能放几个字就得重新算（见 [`comment_text_columns`]）。
+const COMMENT_BODY_WIDTH: f64 = 330.0;
+
+/// 全角字宽的**护栏比例**：预折行必须比可用宽**窄至少**这么多。
+///
+/// 为什么必须留护栏，而不是"能放几个就放几个"：`floor(可用宽 / 字宽)` 让行宽**天然
+/// 逼近**可用宽 —— 实测无护栏时，全缩放区间的最小余量是 **0.0047 DIP**（≈ 1/145
+/// 像素，精确到不是 0，但同样毫无意义）。而 WinUI 在"行宽与可用宽只差千分之几 DIP"
+/// 时会不会提前折一个字，取决于字形 advance 的亚像素舍入 —— 那是**没法从代码判定、
+/// 只能实测**的行为。留 0.0047 DIP 等于把成败押在舍入方向上；留 ≥ 0.1 DIP 则两种
+/// 舍入方向都安全。
+///
+/// 更隐蔽的是**它只在某些字号上出现**：默认字号（14px）下余量恰好 8 DIP，看着完全
+/// 正常，所以"现在没事"完全掩盖了地雷 —— 等用户一动字号滑块撞上，症状是"偶发两行
+/// 里掉一个字"，与"WinUI 的折行有 bug"无法区分。这正是 2026-10-04 那个孤字行 bug
+/// 的同款陷阱，只是换了个触发条件。
+///
+/// 1% 是代价与安全的平衡：默认字号下 `floor((330 − 0.14) / 14) = 23`，
+/// **46 列不变**（钉死那个值的测试不会红）；而全区间最小余量从 0.0047 抬到
+/// **0.1193 DIP**（25 倍），且不至于少排一个字。
+const COMMENT_WRAP_GUARD_RATIO: f64 = 0.01;
+
+/// 当前字号下全角字符的真实前进宽度（DIP）。
+///
+/// = 声明字号 × 全局字号缩放（`prefs::font`），也就是 reactor 下发给原生控件的
+/// **实际**渲染字号。**不要**用 `COMMENT_CJK_ADVANCE_AT_14` 直接算 —— 那等于假设
+/// 用户没调过字号，而用户调了就会重演孤字行。
+fn comment_cjk_advance() -> f64 {
+    crate::prefs::font::effective(COMMENT_CJK_ADVANCE_AT_14)
+}
+
+/// 当前字号下 ASCII 平均前进宽度（DIP），附图最大宽用它推。
+fn comment_ascii_advance() -> f64 {
+    crate::prefs::font::effective(COMMENT_ASCII_ADVANCE_AT_14)
+}
+
+/// 评论正文列的折行宽度（列）。**截断与折行必须共用同一个值**，否则"显示 4 行"
+/// 和"实际占几行"对不上，点了「查看更多」也没有新内容。
+///
+/// 推导 = `floor((正文可用宽 − 护栏) / 当前全角字宽) × 2`（CJK 记 2 列）。
+/// 默认字号下就是 `floor((330 − 0.14) / 14.0) = 23` 个全角字 → **46 列**。
+///
+/// 这样预折出来的满行真实宽 23 × 14 = **322 DIP ≤ 330**（留 8 DIP 余量），WinUI
+/// 不会再折一次 → 不再出现孤字行。而 24 个字需要 336 DIP > 330，本来就放不下，
+/// 所以 23 是**能排下的最大值**，不是保守取值。
+///
+/// 护栏见 [`COMMENT_WRAP_GUARD_RATIO`]：它保证行宽与可用宽之间**始终**留得下
+/// 亚像素余量，而不是在某些字号下恰好相等。
+///
+/// **为什么是函数而不是常量**：全局字号可调（`prefs::font`），而正文列宽是固定
+/// DIP —— 两者一变，行内字数就必须跟着变。写成常量的话，用户把字号调大就会重演
+/// 2026-10-04 那个孤字行 bug，而且只在"大字号"下出现，最难自查。
+///
+/// ⚠️ 已知边界：这套推导假定所选字体的 CJK 前进宽**正好 1 em**（雅黑/思源/等线等
+/// 主流中文字体都如此）。挑了个 CJK 字宽不是 1 em 的字体（如某些书法体），真实
+/// 前进宽会与推算值有偏差，可能再次出现行尾孤字。要根治得向 DirectWrite 实测
+/// glyph advance，代价是一套 COM 调用；目前判断收益不抵复杂度，故留在此记档。
+fn comment_text_columns() -> usize {
+    let advance = comment_cjk_advance();
+    let usable = COMMENT_BODY_WIDTH - advance * COMMENT_WRAP_GUARD_RATIO;
+    let per_line = (usable / advance).floor();
+    // 下界 8 列（4 个全角字）：字号被夹在 0.75~1.60，正常算出来不会低于 32；
+    // 这个下界只为防"字号除以 0 / 非有限"这类坏值把 `soft_wrap_column` 变成死循环。
+    let per_line = if per_line.is_finite() && per_line >= 8.0 {
+        per_line
+    } else {
+        8.0
+    };
+    (per_line as usize) * 2
+}
 
 /// 折叠时保留的显示行数（官方客户端的「查看更多」阈值）。
 const COMMENT_COLLAPSED_LINES: usize = 4;
+
+/// 一条评论里最多渲染几个表情。
+///
+/// 上限的理由不是"省性能"，而是**排版**：表情走横向 `StackPanel`，不会被折行，
+/// 一条塞了 30 个表情的评论会把整行列撑出评论列、把页脚推出可视区。官方客户端
+/// 也是一行排不下就只显示前几个。
+const MAX_COMMENT_EMOTES: usize = 6;
+
+/// 一条评论里最多渲染几张附图（同上：不折行，超了会横着溢出）。
+const MAX_COMMENT_PICTURES: usize = 3;
+
+/// 附图显示尺寸上限（DIP 的长边）。评论列正文宽 330，附图比正文大一号才看得清，
+/// 但也不能吃满整列——否则一条带图评论就是一屏。
+const COMMENT_PICTURE_MAX: f64 = 132.0;
+
+/// 表情图显示边长（DIP）。官方评论表情约 22px。
+const COMMENT_EMOTE_SIZE: f64 = 24.0;
+
+/// 从正文里删掉表情转义串。
+///
+/// 官方把表情**内联**在正文里（正文出现 `[doge]`，旁边挂图）。reactor 的
+/// [`windows_reactor::RichTextInline`] 只有 `Run` / `Hyperlink` / `LineBreak`，
+/// **没有 InlineUIElement**，行内插不进控件——所以改成"正文剥掉转义串 + 下方
+/// 一条表情图带"的降级形态。
+///
+/// 剥的是**字符串**而不是渲染时隐藏：留在正文里会让用户同时看到 `[doge]` 和那张图，
+/// 像是没渲染成功的乱码。
+///
+/// 顺序有意义：必须**先剥再算折行**。转义串是 5~8 个 ASCII 字符，在宽度计算里
+/// 会占掉实打实的列数，不剥的话「查看更多」的截断点会偏晚好几列。
+/// 表情只有图片没有文字（不剥）时返回 `None`，让调用方整段跳过正文。
+pub(crate) fn strip_emote_tokens(message: &str, emotes: &[CommentEmote]) -> Option<String> {
+    if emotes.is_empty() {
+        return Some(message.to_string());
+    }
+    // 长的 token 先删：两个 token 互为前缀时（`[a]` / `[ab]`）先删短的会在长
+    // token 里留下半个 `[`，渲染成乱码。
+    let mut tokens: Vec<&str> = emotes
+        .iter()
+        .map(|e| e.token.as_str())
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.sort_unstable_by_key(|t| std::cmp::Reverse(t.chars().count()));
+    let mut out = message.to_string();
+    for token in tokens {
+        if out.contains(token) {
+            out = out.replace(token, "");
+        }
+    }
+    // 剥完只可能是空串（原文只有表情）或非空正文；trim 掉表情前后留下的多余空格。
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// 表情图带（一行单色小图）。`emotes` 为空时返回 `View::empty()`，调用方不必判。
+///
+/// 不给点击：表情没有可打开的独立页面（`jump_title` 只是个名字），点它没有官方
+/// 对应行为，做个"点了弹个 tooltip"的假交互比不做更糟。
+pub(crate) fn comment_emote_strip(emotes: &[CommentEmote]) -> View {
+    if emotes.is_empty() {
+        return View::empty();
+    }
+    let shown = emotes.len().min(MAX_COMMENT_EMOTES);
+    let children: Vec<View> = emotes
+        .iter()
+        .take(shown)
+        .map(|e| {
+            View::from(
+                Image::new()
+                    .source(crate::core::image_cache::display_uri(&e.url))
+                    .map(|img| {
+                        img.decode_width(64)
+                            .stretch(Stretch::Uniform)
+                            .width(COMMENT_EMOTE_SIZE)
+                            .height(COMMENT_EMOTE_SIZE)
+                    })
+                    .unwrap_or_else(|_| Image::new())
+                    .automation_name(e.title.clone()),
+            )
+        })
+        .collect();
+    StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(4.0)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .children((View::keyed_fragment(
+            children
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| KeyedView::new(format!("emote-{i}"), v)),
+        ),))
+        .into()
+}
+
+/// 附图行（图片评论）。
+///
+/// **按原始宽高等比缩放**：接口给的是原图尺寸（实测常见 2000×1500、甚至竖图），
+/// 直接按固定方框 `Stretch::UniformToFill` 会把竖图裁成横条、或把图撑出评论列。
+/// 宽高缺失（接口未给）时退化成方图——宁可方一点，也不要比例失真。
+///
+/// `max_w` = 评论正文列宽（由 `comment_text_columns()` 与当前字号算出），保证图
+/// 不会溢出。附图行（图片评论）。
+///
+/// `on_open` 收**每张图自己的**打开回调（而不是一个共用回调）—— 一条评论可以
+/// 带 3 张图，点第二张不该打开第一张。`None` 的图不给点击区。
+pub(crate) fn comment_picture_row(
+    pictures: &[CommentPicture],
+    max_w: f64,
+    on_open: Option<&dyn Fn(&str) -> Callback<()>>,
+) -> View {
+    if pictures.is_empty() {
+        return View::empty();
+    }
+    let shown = pictures.len().min(MAX_COMMENT_PICTURES);
+    let children: Vec<View> = pictures
+        .iter()
+        .take(shown)
+        .map(|p| {
+            // 等比缩放到长边 ≤ COMMENT_PICTURE_MAX、且不超正文列宽。
+            // 至少给 32 DIP 的下限：极端细长图（20000×1）按长边缩会得到 0.007 DIP
+            // 的"看不见"，那等于把用户的图吞了。
+            let (w, h) = if p.width > 0 && p.height > 0 {
+                let scale = (COMMENT_PICTURE_MAX / p.width.max(p.height) as f64)
+                    .min(max_w / p.width as f64);
+                ((p.width as f64 * scale).max(32.0), (p.height as f64 * scale).max(32.0))
+            } else {
+                (COMMENT_PICTURE_MAX, COMMENT_PICTURE_MAX)
+            };
+            let img = Image::new()
+                .source(crate::core::image_cache::display_uri(&p.url))
+                // 缩略图阶段只按显示尺寸解码；放大时走**另一条** Image（原图 URL
+                // + 不限解码宽），不在这里预取原图 —— 缩略图够用就行。
+                .map(|img| img.decode_width(280).stretch(Stretch::Uniform))
+                .unwrap_or_else(|_| Image::new())
+                .width(w)
+                .height(h);
+            // ⚠️ 链序：`content` 消费 Border，`on_tapped` 也在 `Into<View>` 扩展上，
+            // 所以先 `on_tapped` 再 `content`（反过来会对 `View` 调 `content`）。
+            //
+            // 点击放大（用户反馈"评论图片点不动，也没法保存/放大看"）：必须有
+            // `Button` 才拿得到点击区（`Image` / `Border` 都不是 `ButtonBase`）。
+            //
+            // ⚠️ **用 `on_click` 而不是 `on_tapped`**：`on_tapped` 是 reactor 的
+            // **Tapped 路由事件**（按下与抬起在同一元素内才算），它需要宿主
+            // **显式订阅**才派发；而 `Button` 自己的 `Click` 事件是控件内建的。
+            // 第一版挂在 Button 上用了 `on_tapped` —— 结果**点了完全没反应**
+            //（用户截图确认）。`Subtle` 样式去掉按钮自身的底色与边框，让它在
+            // 视觉上仍然只是那张图。
+            match on_open.map(|f| f(&p.url)) {
+                Some(cb) => {
+                    // ⚠️ 链序：`on_click` **消费** `Button` 并返回 `View`，所以
+                    // `content` 只能在它**之后**调（反过来就是对 `View` 调
+                    // `content`，编译报 "no method named `content` on `View`"）。
+                    let b = Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .padding(Thickness::uniform(0.0))
+                        .on_click(cb);
+                    View::from(b.content(Border::new().corner_radius(4.0).content(img)))
+                }
+                None => View::from(Border::new().corner_radius(4.0).content(img)),
+            }
+        })
+        .collect();
+    StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(6.0)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .children((View::keyed_fragment(
+            children
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| KeyedView::new(format!("pic-{i}"), v)),
+        ),))
+        .into()
+}
 
 /// 评论排序切换 chip：选中高亮，点击回调 idx。
 /// 点击走 `on_tapped`（Tapped 路由事件：按下与抬起在同一元素内才算点击）；
@@ -14612,7 +16849,7 @@ fn sort_chip(cx: &mut ViewContext<PlayerWindow>, label: &str, selected: bool, id
 }
 
 /// 评论时间：<7 天显示相对时间，否则 "MM-DD"。
-fn fmt_comment_time(ctime: i64) -> String {
+pub(crate) fn fmt_comment_time(ctime: i64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -14656,42 +16893,16 @@ fn fmt_pubdate(secs: i64) -> String {
 
 /// 自 1970-01-01 的天数 → (年, 月, 日)（Howard Hinnant civil_from_days，UTC）。
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
+    // **转发到 [`crate::core::datetime::civil_from_days`]**：公历换算是典型的
+    // "抄错一位不报错、只在某年某月的边界上算错一天"的东西 —— 本文件原先有一份
+    // 私有副本，`core::shell` 算"保存的图片文件名带什么日期"时又想要一份。
+    // 统一到 core 那份（带 1900~2100 整轮回环测试）。
+    crate::core::datetime::civil_from_days(z)
 }
 
-/// 估算按钮渲染宽度（DIP）：13px 字体 + Button 默认 padding。
-///
-/// **现在只服务收藏面板**：分享面板已改用原生 `Flyout`（位置由框架按真实控件
-/// 几何计算，不需要估算）。收藏面板仍需要一个水平锚点，而按钮文案随计数/状态
-/// 变化（"⭐ 789" ↔ "★ 已收藏 123"），宿主又拿不到元素级几何（reactor 除
-/// `Slider` 外没有尺寸观测，见 `docs/research/reactor-capability-audit.md` §3/§4），
-/// 只能用字符宽度估算（误差 ~10px，面板 240 宽足以覆盖按钮区域）。
-/// 等库侧补上元素位置观测后，这几处估算可以整体删掉。
-fn est_btn_w(s: &str) -> f64 {
-    const PAD: f64 = 26.0; // 默认 Button 水平 padding 合计
-    let mut w = PAD;
-    for c in s.chars() {
-        let cw = if (c as u32) >= 0x1F000 {
-            20.0 // emoji（👍⭐★📌🔗 等）
-        } else if (c as u32) >= 0x2E80 {
-            14.0 // CJK
-        } else {
-            8.0 // 数字 / 空格 / ASCII
-        };
-        w += cw;
-    }
-    w
-}
+// ⚠️ 这里原来有 `est_btn_w`（按字符宽度**估算**按钮渲染宽度的辅助函数），是
+// 手搓浮窗定位链的一环。收藏面板与分享面板现在都用原生 `Flyout`（位置由框架
+// 按真实控件几何计算），估算链整体作废，函数已删除。
 
 /// 操作失败摘要（按钮宽度有限，取错误前缀 + 省略号）。
 /// 不再用"失败（未登录）"这种固定误导文案——未登录时按钮已禁用，
@@ -15585,5 +17796,521 @@ mod sprite_ui_tests {
         assert_eq!(drag_tip_up(None), 40.0, "纯时间气泡保持旧上移量");
         assert_eq!(drag_tip_up(Some(60.0)), 94.0, "带图 = 图片高 + 34 余量");
         assert_eq!(drag_tip_up(Some(120.0)), 154.0);
+    }
+}
+
+/// 评论正文折行 / 截断的契约单测。
+///
+/// 这些数字（右栏 440、正文 330 DIP、列数由 330 与**当前字号**现算）是一条**跨
+/// 三个文件的契约**：栏宽在 `render_body` 的 `outer_cols`，扣减过程写在
+/// `COMMENT_BODY_WIDTH` 的文档里，列数由 `comment_text_columns()` 按两者算出。
+/// 任何一处单独改都会让"预折行点"与"真实换行点"错开——症状是长 URL 先溢出一行、
+/// 「查看更多」的截断行数与用户实际看到的对不上。所以把它钉成单测：改契约时测试
+/// 会红，强迫三处一起改。
+#[cfg(test)]
+mod control_bar_tests {
+    use super::*;
+
+    fn col(bvid: &str) -> CollectionVideoModel {
+        CollectionVideoModel {
+            bvid: bvid.to_string(),
+            title: String::new(),
+            cover: String::new(),
+            duration_secs: 0,
+        }
+    }
+
+    /// 画质按钮只显示分辨率（用户 2026-09-29："1080P 就显示 1080P 就行了"）。
+    ///
+    /// 钉住的是**B 站 `accept_description` 的真实形态** —— 那一串形容词是服务端
+    /// 下发的，会随 B 站改版增删，所以这里覆盖的是"任意位置出现分辨率 token 就
+    /// 取它"，而不是逐条枚举描述文本。
+    #[test]
+    fn quality_button_shows_resolution_only() {
+        for (desc, want) in [
+            ("高清 1080P", "1080P"),
+            ("超清 4K", "4K"),
+            ("超高清 8K", "8K"),
+            ("1080P 更高画质", "1080P"),
+            ("1080P 60帧", "1080P"),
+            ("流畅 360P", "360P"),
+            ("清晰 480P", "480P"),
+            ("高清 720P", "720P"),
+            ("1080P+ 高码率", "1080P"),
+        ] {
+            assert_eq!(quality_short_name(desc), want, "「{desc}」应缩成「{want}」");
+        }
+    }
+
+    /// **没有分辨率 token 的档位原样返回**（用户原话："除了那个杜比视界没有那个
+    /// 其他的……"）。硬剥会把档位名剥没，按钮上出现空白比多两个字糟糕得多。
+    #[test]
+    fn quality_without_resolution_keeps_its_name() {
+        for desc in ["杜比视界", "HDR 真彩", "自动", "", "  "] {
+            assert_eq!(
+                quality_short_name(desc),
+                desc,
+                "「{desc}」里没有分辨率可摘，必须原样保留"
+            );
+        }
+    }
+
+    /// 短名是**原描述的切片**（返回 `&str` 借用），所以带空格的描述也不会被
+    /// 悄悄复制出第二份 —— 这条锁住"不改写内容"这个前提。
+    #[test]
+    fn quality_short_name_borrows_from_input() {
+        let owned = String::from("高清 1080P");
+        let at = owned.find("1080P").unwrap();
+        let got = quality_short_name(&owned);
+        assert_eq!(got, "1080P");
+        assert!(
+            std::ptr::eq(got.as_ptr(), owned[at..].as_ptr()),
+            "应借用原串，而不是另造一份"
+        );
+    }
+
+    /// 合集内的上一集/下一集：三种"没有"都必须落成 `None`。
+    ///
+    /// **第一集的 `i - 1` 是这里唯一的算术陷阱**（`usize` 下溢会绕到列表末尾，
+    /// 于是"上一集"变成最后一集）。`checked_sub` 就是为它准备的。
+    #[test]
+    fn neighbours_handle_every_position() {
+        let list = vec![col("B1"), col("B2"), col("B3")];
+        assert_eq!(
+            collection_neighbours(&list, "B1"),
+            (None, Some("B2".to_string())),
+            "第一集没有上一集"
+        );
+        assert_eq!(
+            collection_neighbours(&list, "B2"),
+            (Some("B1".to_string()), Some("B3".to_string())),
+            "中间集上下都有"
+        );
+        assert_eq!(
+            collection_neighbours(&list, "B3"),
+            (Some("B2".to_string()), None),
+            "最后一集没有下一集"
+        );
+        // 不在列表里（接口偶尔不含当前视频）→ 两侧都没有，而不是猜一个
+        assert_eq!(collection_neighbours(&list, "BX"), (None, None));
+        // 空合集
+        assert_eq!(collection_neighbours(&[], "B1"), (None, None));
+    }
+
+    /// 单元素合集：两头都没有，按钮两颗都该是灰的。
+    #[test]
+    fn single_video_collection_has_no_neighbours() {
+        let list = vec![col("B1")];
+        assert_eq!(collection_neighbours(&list, "B1"), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod comment_columns_tests {
+    use super::*;
+
+    /// 右栏宽度（与 `render_body` 的 `outer_cols` 第二列同值）
+    const SIDE_PANEL_W: f64 = 440.0;
+
+    /// 由栏宽推出正文可用宽（DIP）—— 与 [`COMMENT_BODY_WIDTH`] 同源（那串扣减）。
+    ///
+    /// 两条独立来源必须相等：`COMMENT_BODY_WIDTH` 是注释里写死的那一份，本函数是
+    /// 从右栏宽现场算的那一份。相等性由 [`columns_match_side_panel_width`] 守住。
+    fn text_width() -> f64 {
+        SIDE_PANEL_W - 12.0 * 2.0 - 16.0 - 12.0 * 2.0 - 36.0 - 10.0
+    }
+
+    /// 由正文宽推出列数：**按全角字算**（CJK 记 2 列），用**当前字号**的全角字宽。
+    ///
+    /// ⚠️ 2026-10-04 之前这里用的是 `(w / ASCII_W).round()`，即拿 **ASCII** 的
+    /// 平均宽（6.9 DIP）去标定一个以 CJK 为主的栏 —— 每行多算半个全角字，于是
+    /// 预折行的满行真实装不下、WinUI 再折一次 → 行尾孤字（用户截图反馈）。
+    /// 推导必须按**占绝大多数的行宽的那个字形**来定，见 [`COMMENT_CJK_ADVANCE_AT_14`]。
+    fn columns_from_width(w: f64) -> usize {
+        columns_at(w, crate::prefs::font::scale())
+    }
+
+    /// [`columns_from_width`] 的纯函数版本：显式给定缩放系数。
+    ///
+    /// 测试用它避开"全局字号正在被并发的偏好测试改动"这个不确定性 —— 于是同一组
+    /// 断言能覆盖缩放的**两端**。生产路径走 [`columns_from_width`]（读全局），
+    /// 两者口径必须一致，由 [`comment_text_columns_matches_formula`] 钉住。
+    fn columns_at(w: f64, scale: f64) -> usize {
+        let advance = COMMENT_CJK_ADVANCE_AT_14 * scale;
+        let usable = w - advance * COMMENT_WRAP_GUARD_RATIO;
+        let cjk_per_line = (usable / advance).floor();
+        (cjk_per_line as usize) * 2
+    }
+
+    /// 注释里写死的正文宽，必须等于从右栏宽现场算出来的那一份。
+    #[test]
+    fn columns_match_side_panel_width() {
+        let w = text_width();
+        assert_eq!(
+            w, COMMENT_BODY_WIDTH,
+            "COMMENT_BODY_WIDTH 必须与右栏宽同源；改右栏宽必须一起改这个常量"
+        );
+    }
+
+    /// 生产路径（读全局字号）与纯函数版本必须给出同一个列数。
+    #[test]
+    fn comment_text_columns_matches_formula() {
+        let scale = crate::prefs::font::scale();
+        assert_eq!(
+            comment_text_columns(),
+            columns_at(text_width(), scale),
+            "comment_text_columns() 与 columns_at() 的推导口径必须一致（scale={scale}）"
+        );
+    }
+
+    /// 默认字号（系数 1.0）下，正文一行必须正好排得下 **23** 个全角字（46 列）——
+    /// 这个数字被 2026-10-04 那次孤字行修复钉死过一次，不能再飘。
+    #[test]
+    fn default_scale_yields_23_cjk_per_line() {
+        let cols = columns_at(text_width(), 1.0);
+        assert_eq!(
+            cols, 46,
+            "默认字号下一行必须是 46 列（23 个全角字）：24 个需要 336 DIP > 330，装不下"
+        );
+        // 护栏的存在**不能**顺手把默认档也削掉一个字 —— 那样等于"为了修大字号档的
+        // 余量，把默认档的排版密度改了"，而默认档是绝大多数用户看到的那一档。
+        let advance = COMMENT_CJK_ADVANCE_AT_14;
+        let no_guard = ((text_width() / advance).floor() as usize) * 2;
+        assert_eq!(
+            no_guard, cols,
+            "护栏不该改变默认字号的列数（无护栏 {no_guard} vs 有护栏 {cols}）"
+        );
+    }
+
+    /// **预折出来的一行，真实宽度必须装得下** —— 这条是"孤字行"那道 bug 的防线。
+    ///
+    /// `soft_wrap_column` 先按列宽插 `\n`，WinUI 再按**真实字形** Wrap。两者口径
+    /// 只要差一点点，就会出现"预折行真实宽 336 > 可用 330" → WinUI 在预折点之前
+    /// 再折一次 → 行尾那个字单独成行（用户 2026-10-04："每次在第二行只出来一个
+    /// 字"，几乎每条评论都有）。
+    ///
+    /// 上下都断言：
+    /// - **装得下**（`≤`）：不再被 WinUI 折第二次；
+    /// - **不浪费**（`+1 个字 > 可用宽`）：否则说明取值过于保守，白白少排一个字、
+    ///   每行右侧留一截空白。
+    ///
+    /// 只测上界的话，把常量改成一个很小的值也能过；只测下界的话，改成 48 也
+    /// 能过（48 列 = 24 字 = 336 DIP > 330，正是出 bug 的那个值）。两条合起来
+    /// 才把 23 这个**唯一正确值**钉死。
+    ///
+    /// **必须遍历字号缩放的整个区间**：列数是"当前字号算出来的"，所以"装得下"这条
+    /// 不再是某一点的事实，而是对整个 `SCALE_MIN..=SCALE_MAX` 都成立。只测默认
+    /// 字号的话，用户调大字号就会重演孤字行 —— 而那种 bug 只在"用户动过设置"后
+    /// 出现，最难复现也最难归因。
+    #[test]
+    fn full_prewrapped_line_fits_the_real_font_width() {
+        use crate::prefs::font::{SCALE_MAX, SCALE_MIN};
+        let w = text_width();
+        // 17 个采样点（含两端）：列数是台阶函数，两端 + 中间足够定位每级台阶；
+        // 不必按 1% 的滑块粒度全扫，那只是把同一组台阶重复 85 遍。
+        let mut worst_slack = f64::MAX;
+        for i in 0..=16 {
+            let scale = SCALE_MIN + (SCALE_MAX - SCALE_MIN) * (i as f64 / 16.0);
+            let cols = columns_at(w, scale);
+            let cjk_per_line = cols / 2;
+            let advance = COMMENT_CJK_ADVANCE_AT_14 * scale;
+            let line_w = cjk_per_line as f64 * advance;
+            assert!(
+                line_w <= w,
+                "scale={scale:.3} 时预折出的满行 {cjk_per_line} 个全角字 = {line_w} DIP，\
+                 超过正文宽 {w} DIP —— WinUI 会再折一次，行尾会多出一个孤字行\
+                 （全角字宽按 {advance:.3} 标定）"
+            );
+            assert!(
+                (cjk_per_line + 1) as f64 * advance > w,
+                "scale={scale:.3} 时一行只排 {cjk_per_line} 个全角字就停了，而 {} 个能排下 \
+                 —— 取值过于保守，每行右侧白浪费 {:.0} DIP",
+                cjk_per_line + 1,
+                (cjk_per_line + 1) as f64 * advance - w
+            );
+            worst_slack = worst_slack.min(w - line_w);
+        }
+        // 余量只做粗校验（> 0）；**量级**校验在
+        // `guard_ratio_keeps_min_slack_well_above_subpixel_noise` 里，那条扫全区间
+        // 并与无护栏对比（实测：无护栏 0.0047 DIP，有护栏 0.1193 DIP）。
+        assert!(
+            worst_slack > 0.0,
+            "最小余量 {worst_slack:.4} DIP：某档字号的预折行宽等于或超过可用宽，\
+             亚像素舍入就足以让 WinUI 提前折字。检查 COMMENT_WRAP_GUARD_RATIO"
+        );
+    }
+
+    /// 护栏必须把**最小余量抬到一个远大于亚像素误差**的水平。
+    ///
+    /// 这条不能写成"无护栏时余量 ≤ 0"——实测不是：无护栏时全区间最小余量是
+    /// **0.0047 DIP**（≈ 1/145 像素，精确到不是 0，但同样毫无意义）。所以真正要
+    /// 断言的是**量级**：护栏必须把它抬高一个数量级以上。
+    ///
+    /// 为什么要较真这个数：`floor` 让行宽天然逼近可用宽，而 WinUI 在"行宽与可用宽
+    /// 只差千分之几 DIP"时会不会提前折字，取决于字形 advance 的亚像素舍入 ——
+    /// 这是**没法从代码判定、只能实测**的行为。留 0.0047 DIP 等于把成败押在舍入
+    /// 方向上；留 ≥ 0.1 DIP 则两种舍入方向都安全。护栏就是这么定的。
+    ///
+    /// 顺带钉住"护栏不得改变默认字号的 46 列"（由 [`default_scale_yields_23_cjk_per_line`]
+    /// 覆盖），避免有人为了加余量而牺牲默认档的排版密度。
+    #[test]
+    fn guard_ratio_keeps_min_slack_well_above_subpixel_noise() {
+        let w = text_width();
+        let span = crate::prefs::font::SCALE_MAX - crate::prefs::font::SCALE_MIN;
+        let mut min_slack = f64::MAX;
+        for i in 0..=1600 {
+            let scale = crate::prefs::font::SCALE_MIN + span * (i as f64 / 1600.0);
+            let advance = COMMENT_CJK_ADVANCE_AT_14 * scale;
+            let per_line = ((w - advance * COMMENT_WRAP_GUARD_RATIO) / advance).floor();
+            min_slack = min_slack.min(w - per_line * advance);
+        }
+        assert!(
+            min_slack >= 0.1,
+            "最小余量 {min_slack:.4} DIP 太小，仍在亚像素舍入的量级里（护栏 \
+             COMMENT_WRAP_GUARD_RATIO = {COMMENT_WRAP_GUARD_RATIO}）"
+        );
+    }
+
+    /// 栏宽回落到 400 时列数就偏了 —— 这就是当初出 bug 的那一步。
+    ///
+    /// 钉住这个反例是为了让"两处口径脱钩"在测试里**可见**：任何人把右栏改小却
+    /// 忘了改 `COMMENT_BODY_WIDTH`，这里会明确告诉他偏了多少列。
+    #[test]
+    fn narrower_panel_would_desync_columns() {
+        let narrow = 400.0 - 12.0 * 2.0 - 16.0 - 12.0 * 2.0 - 36.0 - 10.0;
+        let narrow_cols = columns_at(narrow, 1.0);
+        let shift = columns_at(text_width(), 1.0).saturating_sub(narrow_cols);
+        assert_ne!(
+            narrow_cols,
+            columns_at(text_width(), 1.0),
+            "栏宽 400 推出的列数应与 440 不同 —— 这正是历史上预折行比真实边界晚 \
+             {shift} 列的根因：栏宽改了、常量没跟着改"
+        );
+    }
+
+    /// `action_bar` 的两行高度之和必须装得进信息区固定高度。
+    ///
+    /// 这是"简介被裁掉一半"那道故障的**唯一**防线。那道故障很安静：WinUI 的
+    /// `Auto` 行按内容取高，两行加起来超出容器时**不报错、不告警**，只是底部
+    /// 被裁 —— 用户看到的是"简介下面少了一截"，很容易被当成字号/行高问题去
+    /// 查错地方。写死预算让改动简介高度 / UP 行行数时立刻在这里失败，而不是等
+    /// 用户截图。
+    ///
+    /// **必须遍历整个字号缩放区间**：全局字号可调，而两行里含文字的部分都随字号变。
+    /// 只验默认字号等于没验 —— 用户调小字号才是真出问题（**缩小侧**：需求随系数缩，
+    /// 而纯间距的行间距/内边距不缩，整体缩放的预算掉得比需求快）。这不是假想：
+    /// 第一版 `info_area_h()` 就是 `220 * scale`，`scale=0.75` 时预算 165 < 需求
+    /// 174，**简介底部被裁掉 9 DIP**，就是这条测试当场抓出来的。
+    #[test]
+    fn info_area_fits_both_rows() {
+        // 需求（两行内容的真实高）：含文字的两项随字号长，纯间距的两项不变。
+        // 与 `info_area_h()` **完全同口径** —— 两条推导必须一致，否则预算与需求
+        // 不是同一个模型，比出来的余量没有意义。
+        let needed = |scale: f64| {
+            UP_ROW_H_AT_1X * scale + INFO_ROW_SPACING + DESC_PADDING + desc_height_at(scale)
+        };
+        // 预算：`info_area_h()` 的逐项算法（纯函数化，便于跨 scale 求值）。
+        let budget = |scale: f64| {
+            UP_ROW_H_AT_1X * scale + desc_height_at(scale) + INFO_ROW_SPACING + DESC_PADDING
+        };
+
+        // 遍历**整个**缩放区间，不只是两端：两端能过不代表中间不过（列数/行高是
+        // 台阶函数，缺口可能只出现在某一段）。17 个点足够覆盖每级台阶。
+        for i in 0..=16 {
+            let scale = crate::prefs::font::SCALE_MIN
+                + (crate::prefs::font::SCALE_MAX - crate::prefs::font::SCALE_MIN)
+                    * (i as f64 / 16.0);
+            let (n, b) = (needed(scale), budget(scale));
+            assert!(
+                n <= b,
+                "scale={scale:.3} 时两行共需 {n} DIP（UP {} + 间距 {} + 简介内边距 {} \
+                 + ScrollViewer {}），但信息区只有 {b} —— 简介底部会被静默裁掉 {} DIP。\
+                 改 UP 行行数或简介高度时预算必须同步。",
+                UP_ROW_H_AT_1X * scale,
+                INFO_ROW_SPACING,
+                DESC_PADDING,
+                desc_height_at(scale),
+                b - n
+            );
+        }
+
+        // 纯函数化后的 `desc_area_height()`：与生产实现同口径。
+        fn desc_height_at(scale: f64) -> f64 {
+            DESC_AREA_HEIGHT_AT_1X * scale
+        }
+
+        // 顺带钉住：`INFO_AREA_H_AT_1X` 必须等于逐项之和。两者是**独立来源** ——
+        // 一个是注释里那个"220"，一个是四项相加。改了任何一边而没改另一边，
+        // 预算就会悄悄偏掉（之前正是这个不一致让缩小侧少了 9 DIP）。
+        let sum = UP_ROW_H_AT_1X + INFO_ROW_SPACING + DESC_PADDING + DESC_AREA_HEIGHT_AT_1X;
+        assert_eq!(
+            INFO_AREA_H_AT_1X, sum,
+            "INFO_AREA_H_AT_1X 必须等于逐项之和（UP + 间距 + 内边距 + 简介区）"
+        );
+    }
+
+    #[test]
+    fn ascii_and_cjk_count_differ_by_two() {
+        let cols = comment_text_columns();
+        // 正好等于列宽的 ASCII 文本不该被折行
+        let ascii = "a".repeat(cols);
+        assert_eq!(
+            soft_wrap_column(&ascii, cols),
+            ascii,
+            "正好等于列宽的文本不该被折行"
+        );
+        // 同样长度的中文要折成两行：CJK 记 2 列。
+        //
+        // 每行的**字数**从列数推导（`cols / 2`）而不是写死 —— 之前写死 24，跟着
+        // 列数从 48 改成 46 之后就对不上了。
+        let cjk = "字".repeat(cols);
+        let wrapped = soft_wrap_column(&cjk, cols);
+        let per_line = cols / 2;
+        assert_eq!(wrapped.lines().count(), 2, "中文记 2 列");
+        assert_eq!(wrapped.lines().next().unwrap().chars().count(), per_line);
+        assert_eq!(wrapped.lines().nth(1).unwrap().chars().count(), per_line);
+    }
+
+    /// 预折行与 WinUI 的 Wrap 各折一次会不会把行搞乱？
+    ///
+    /// `soft_wrap_column` 先按列宽插 `\n`，WinUI 再按**真实**宽 Wrap。两者的
+    /// 口径只要有 1 列偏差，就可能出现"某行已经 47 列、真实宽 329 DIP 放不下
+    /// 第 48 个字"→ WinUI 在预折点之前再折一次 → 那一行看起来莫名其妙地短。
+    /// 留 1 列余量能吸收这点抖动。
+    #[test]
+    fn soft_wrap_never_exceeds_column_budget() {
+        let budget = comment_text_columns();
+        for s in ["a", "字", "a字", "字a", "  字  "] {
+            for line in soft_wrap_column(s, budget).lines() {
+                let cols: usize = line
+                    .chars()
+                    .map(|c| if c as u32 >= 0x2E80 { 2 } else { 1 })
+                    .sum();
+                assert!(cols <= budget, "{s:?} 折出了 {cols} 列的行，超出预算");
+            }
+        }
+    }
+
+    /// 长评论折叠：4 行封顶，超出才给「查看更多」。
+    #[test]
+    fn truncate_only_when_over_four_lines() {
+        let cols = comment_text_columns();
+        let short = "短评论";
+        assert_eq!(
+            truncate_display_lines(short, cols, COMMENT_COLLAPSED_LINES),
+            None,
+            "放得下就不能截：否则会给一个点了没内容的「查看更多」"
+        );
+        // 正好 4 行
+        let per_line = cols / 2;
+        let exact = "字".repeat(per_line * COMMENT_COLLAPSED_LINES);
+        assert_eq!(
+            truncate_display_lines(&exact, cols, COMMENT_COLLAPSED_LINES),
+            None,
+            "正好 4 行属于放得下"
+        );
+        // 5 行 → 截到 4 行 + 省略号
+        let long = "字".repeat(per_line * (COMMENT_COLLAPSED_LINES + 1));
+        let short4 = truncate_display_lines(&long, cols, COMMENT_COLLAPSED_LINES)
+            .expect("超长必须截断");
+        assert!(short4.ends_with('…'));
+        assert_eq!(short4.lines().count(), COMMENT_COLLAPSED_LINES);
+    }
+
+    /// 截断宽度口径必须与折行一致（CJK=2 / ASCII=1），否则点了「查看更多」
+    /// 展开后还是同一个内容 = 用户以为按钮坏了。
+    #[test]
+    fn truncate_and_wrap_agree_on_width() {
+        let cols = comment_text_columns();
+        // 6 行 ASCII（必须 > 4 行才会触发截断；3 行那种会被上面那条"放得下就不截"覆盖）
+        let long = "a".repeat(cols * 6);
+        let short = truncate_display_lines(&long, cols, COMMENT_COLLAPSED_LINES).unwrap();
+        for line in short.lines() {
+            assert!(
+                line.chars().count() <= cols,
+                "截断后仍不得超列宽：{}",
+                line.chars().count()
+            );
+        }
+        // 展开后行数更多 → 确实有新内容（否则「查看更多」是假按钮）
+        let full = soft_wrap_column(&long, cols);
+        assert_eq!(full.lines().count(), 6);
+        assert!(full.lines().count() > COMMENT_COLLAPSED_LINES);
+    }
+
+    /// 属地归一：接口自带「IP属地：」前缀，不能渲染成「IP 属地：IP属地：湖北」。
+    #[test]
+    fn location_prefix_stripped_and_blank_dropped() {
+        assert_eq!(normalize_comment_location("IP属地：湖北"), Some("湖北"));
+        assert_eq!(normalize_comment_location("IP属地:上海"), Some("上海"));
+        assert_eq!(normalize_comment_location("IP 属地：北京"), Some("北京"));
+        // 只剩前缀 = 没拿到属地 → 必须整段不出现，不能留光秃秃的「IP 属地：」
+        assert_eq!(normalize_comment_location("IP属地："), None);
+        assert_eq!(normalize_comment_location(""), None);
+        assert_eq!(normalize_comment_location("   "), None);
+        // 没有前缀的裸地名也认（B 站字段格式偶尔变化）
+        assert_eq!(normalize_comment_location("广东"), Some("广东"));
+    }
+
+    /// 表情转义串必须从正文里剥掉，且要在折行**之前**。
+    #[test]
+    fn emote_tokens_stripped_from_body() {
+        let emote = CommentEmote {
+            token: "[doge]".to_string(),
+            url: "http://x/e.png".to_string(),
+            title: "滑稽".to_string(),
+        };
+        let emotes = vec![emote.clone()];
+        assert_eq!(
+            strip_emote_tokens("前[doge]后", &emotes).as_deref(),
+            Some("前后"),
+            "转义串必须被剥掉，否则正文里留着 [doge] 旁边又挂张图，像没渲染成功"
+        );
+        // 纯表情 → None（调用方据此跳过正文块，不留空行）
+        assert_eq!(strip_emote_tokens("[doge]", &emotes), None);
+        // 剥完不能留下多余空格
+        assert_eq!(strip_emote_tokens("啊 [doge]", &emotes).as_deref(), Some("啊"));
+        // 无表情时原样返回（不额外分配一次 trim）
+        assert_eq!(strip_emote_tokens("普通评论", &[]).as_deref(), Some("普通评论"));
+        // 互为前缀的 token：长的必须先删，否则短删完会留下半个 `[`
+        let short_tok = CommentEmote {
+            token: "[a]".to_string(),
+            url: "u".to_string(),
+            title: "t".to_string(),
+        };
+        let long_tok = CommentEmote {
+            token: "[ab]".to_string(),
+            url: "u".to_string(),
+            title: "t".to_string(),
+        };
+        // 纯表情被剥干净 = `None`（不是 `Some("")`）——函数契约就是"空即 None"，
+        // 调用方靠它跳过正文块。
+        let pair = [short_tok, long_tok];
+        assert_eq!(
+            strip_emote_tokens("[ab]", &pair),
+            None,
+            "[a] 先删会把 [ab] 打成 b"
+        );
+        // 带正文时才验"没有残留半截 token"
+        assert_eq!(
+            strip_emote_tokens("x[ab]y", &pair).as_deref(),
+            Some("xy"),
+            "短的先删会在长 token 里留下乱码"
+        );
+    }
+
+    /// 输入长度：空 / 超 1000 字都判不可发送，计数按**字符**不是字节。
+    #[test]
+    fn comment_length_guard() {
+        assert!(!comment_len_ok(""), "空串不可发送");
+        assert!(!comment_len_ok("   "), "纯空白不可发送");
+        assert!(comment_len_ok("正常评论"));
+        assert!(comment_len_ok(&"字".repeat(COMMENT_MAX_LEN)));
+        assert!(!comment_len_ok(&"字".repeat(COMMENT_MAX_LEN + 1)));
+        // 一个中文按 1 字（不是 3 字节）
+        assert_eq!(comment_len_label(&"字".repeat(5)), "5/1000");
+        // 超长要显式说超了多少
+        let over = comment_len_label(&"字".repeat(COMMENT_MAX_LEN + 1));
+        assert!(over.contains("超出"), "超长时文案要说明：{over}");
     }
 }

@@ -92,6 +92,13 @@ pub struct UpDynamic {
     pub images: Vec<String>,
     /// 视频动态附带的稿件卡片
     pub video: Option<UpVideoItem>,
+    /// **专栏（opus）id**：图文 / 文字动态的正文载体。
+    ///
+    /// 没有它这类动态就点不开——用户看到一整条图文动态，点了没反应（既没有视频
+    /// 可跳播放器，也没有 cvid 可开阅读窗）。B 站动态接口把它放在
+    /// `major.opus.id`（图文的 `major.opus` 节点）与 `major.opusJumpUrl` 里的
+    /// `opus/<id>` 两种位置，两处都取，取不到就 `None`（卡片不提供点击）。
+    pub opus_id: Option<i64>,
     /// 点赞数
     pub like: u64,
     /// 评论数
@@ -474,6 +481,20 @@ fn parse_dynamic(item: bpi_rs::dynamic::all::DynamicItem) -> UpDynamic {
         .as_i64()
         .unwrap_or(0);
 
+    // 专栏 id：图文/文字动态的正文载体，**两处都取**（实测两种形态都存在）
+    //   ① `major.opus.id`                     —— 图文动态
+    //   ② `major.opusJumpUrl` 里的 `opus/<id>` —— 文字动态
+    // 取不到就 `None`：这类动态没有可打开的目标，卡片不给整卡点击（宁可不可点，
+    // 也不要点了没反应）。
+    let opus_id = mdyn["major"]["opus"]["id"]
+        .as_i64()
+        .or_else(|| mdyn["major"]["opus"]["jump_url"].as_str().and_then(parse_opus_id))
+        .or_else(|| {
+            mdyn["major"]["opusJumpUrl"]
+                .as_str()
+                .and_then(parse_opus_id)
+        });
+
     UpDynamic {
         id: item.id_str,
         avatar: fix_url(author["face"].as_str().unwrap_or_default()),
@@ -487,7 +508,77 @@ fn parse_dynamic(item: bpi_rs::dynamic::all::DynamicItem) -> UpDynamic {
             .to_string(),
         images,
         video,
+        opus_id,
         like: like.max(0) as u64,
         comment: comment.max(0) as u64,
+    }
+}
+
+/// 从 `opusJumpUrl` 里抠出专栏 id。
+///
+/// 形如 `//www.bilibili.com/opus/1234567890` 或
+/// `https://www.bilibili.com/opus/1234567890/?...` —— 取路径段里最后一段数字即可。
+/// 抠不出返回 `None`（不猜：猜错了会打开别人的文章）。
+///
+/// **必须先剥掉 query / fragment**。旧实现直接对整串 `rsplit('/')`，而它自己的
+/// 文档就列了 `…/opus/123/?…` 这种形态 —— 那种 URL 的最后一段是 `123`（`/?` 在
+/// 后面）或 `123?x=1`（无尾斜杠时），后一种含 `?` **不是纯数字** → 直接返回
+/// `None`。而 `None` 的后果是这类动态**不给整卡点击**（见调用点的设计），用户
+/// 看到的是"点了没反应"，且没有任何报错。
+fn parse_opus_id(jump_url: &str) -> Option<i64> {
+    let path = jump_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(jump_url)
+        .trim_end_matches('/');
+    path.rsplit('/')
+        .find(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|seg| seg.parse::<i64>().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_opus_id;
+
+    /// `opusJumpUrl` 的真实形态（协议相对 + 绝对 + 带 query 两种）。
+    ///
+    /// 这条测试的价值全在**带 query 的两种**上：旧实现对它们返回 `None`，而 `None`
+    /// 的后果是"动态点了没反应"（不给整卡点击），既无报错也无提示。
+    #[test]
+    fn parse_opus_id_handles_the_shapes_the_bili_api_actually_returns() {
+        // 文档里列的两种
+        assert_eq!(parse_opus_id("//www.bilibili.com/opus/1234567890"), Some(1234567890));
+        assert_eq!(
+            parse_opus_id("https://www.bilibili.com/opus/1234567890/?from=weibo"),
+            Some(1234567890)
+        );
+        // 无尾斜杠 + query：最后一段是 `123?from=weibo`，含 `?` 不是纯数字 ——
+        // 这正是旧实现漏掉的那一���（剥 query 是本函数存在的理由）
+        assert_eq!(
+            parse_opus_id("https://www.bilibili.com/opus/1234567890?from=weibo"),
+            Some(1234567890)
+        );
+        // fragment 也要剥
+        assert_eq!(
+            parse_opus_id("https://www.bilibili.com/opus/123#reply"),
+            Some(123)
+        );
+        // query 出现在更早的段里也不能干扰（只取最后一段**路径**数字）
+        assert_eq!(
+            parse_opus_id("https://www.bilibili.com/opus/456?x=/opus/999"),
+            Some(456)
+        );
+    }
+
+    /// 抠不出必须返回 `None`，不能瞎猜 —— 猜错会打开别人的专栏。
+    #[test]
+    fn parse_opus_id_refuses_to_guess() {
+        // 别的路径形状：不能把 `cv123` / `read/cv123` 里的数字当 opus id
+        assert_eq!(parse_opus_id("//www.bilibili.com/read/cv12345"), None);
+        assert_eq!(parse_opus_id("//www.bilibili.com/read/cv12345?x=1"), None);
+        assert_eq!(parse_opus_id(""), None);
+        assert_eq!(parse_opus_id("https://www.bilibili.com/"), None);
+        // 纯 query 里的数字不算路径段
+        assert_eq!(parse_opus_id("//www.bilibili.com/opus?id=999"), None);
     }
 }

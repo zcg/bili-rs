@@ -381,6 +381,10 @@ pub fn set_mode(m: Mode) {
     if m == Mode::Manual && !load_names().iter().any(|n| n != AUTO_NAME) {
         write_enum_file(&["default".to_string()]);
     }
+    // **模式变了 = 候选链的来源变了**（自适应走实测排名、手动走用户名单）：
+    // 作废 `playback` 的候选缓存，否则下一次开播会沿用"上一个模式"排出来的顺序，
+    // 用户会以为"切了模式没生效"。
+    crate::playback::invalidate_candidates();
     crate::core::diag::diag(format!("[cdn] 选路模式切换为 {}", m.label()));
 }
 
@@ -653,6 +657,12 @@ pub fn select_multi(names: &[String]) {
 
 /// 把枚举选择写盘（并立即更新内存）。空列表 → ["default"]。
 fn write_enum_file(names: &[String]) {
+    // **名单写入 = 候选链要重排**：作废 `playback` 的候选缓存（它按 base 存的是
+    // 上一份名单排出来的顺序）。不作废的话，用户会看到"改了线路但下次开播还是
+    // 老顺序"，直到 60s TTL 过期——那就是明显的"设置没生效"。
+    // 放在函数入口（而不是"内存更新之后"）：序列化失败也会更新内存并提前返回，
+    // 那种边角下同样需要作废。
+    crate::playback::invalidate_candidates();
     let valid: Vec<String> = if names.is_empty() {
         vec!["default".to_string()]
     } else {
@@ -744,6 +754,13 @@ pub fn clear_custom() {
     // 回到枚举选择：重新从磁盘读（而不是复用当前内存值——当前内存值此刻
     // 仍是 `[custom]`，直接复用会把自定义节点又装回来）
     *current_inner().lock().unwrap_or_else(|p| p.into_inner()) = load_names();
+    // **名单变了 = 候选链要重排**，与 `set_mode` / `write_enum_file` 同一条理由。
+    // 这次改动给那两条路径都补了作废，漏了这条 —— 而它是**活路径**
+    // （设置页的"清除自定义节点"）。不补的后果被放大是因为 `playback` 的松回退
+    // **只比候选 `base`、不比名单**（见 `playback/mod.rs` 的回退比较），所以旧
+    // 顺序会一直命中到 60s 的 `CANDIDATE_CACHE_TTL` 过期为止：用户清完自定义
+    // 节点，接下来一分钟多点几次播放都还在按已删掉的线路顺序试。
+    crate::playback::invalidate_candidates();
     crate::core::diag::diag(format!(
         "[cdn] 已清除自定义节点，回到 {}",
         current_name()

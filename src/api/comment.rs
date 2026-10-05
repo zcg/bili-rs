@@ -13,8 +13,68 @@ use bpi_rs::comment::{
     CommentRepliesParams, CommentTarget, CommentType,
 };
 
-use crate::model::CommentItem;
+use crate::model::{CommentEmote, CommentItem, CommentPicture};
 use crate::api::Service;
+
+/// B 站图片 URL 协议补全：评论接口的 `pictures[].img_src` / `emote[].url` 走
+/// hdslb 图床，常返回协议相对路径 `//i0.hdslb.com/...`，直接喂 WinUI Image 会加载
+/// 失败（WinUI 只认 `http(s)://` / `ms-appx:///` / `file:///`）。
+///
+/// 刻意**不复用** `api::up::fix_url`（那是 up 模块的私有用）：跨模块共用得先把它
+/// 提到 `api::` 层，为两行字符串拼接扩大公共 API 不划算；重复这两行比这个代价小。
+fn fix_url(u: &str) -> String {
+    if u.starts_with("//") {
+        format!("https:{u}")
+    } else {
+        u.to_string()
+    }
+}
+
+/// 挑"该楼总回复数"：优先 `rcount`，为 0 才退回 `count`。
+///
+/// 单独抽成纯函数，是为了能直接单测这两个极易混的字段（`to_item` 里那行三元
+/// 表达式的语义就是"永远优先 rcount"，包在 `to_item` 里就测不到了）。
+///
+/// 实测依据见 [`to_item`] 的注释与活体探针 `probe_reply_count_fields`。
+fn pick_reply_count(rcount: i64, count: i64) -> i64 {
+    // 两支**都要夹 0**。旧实现只让 `rcount` 过 `> 0` 这一关，`count` 原样返回，
+    // 于是 `count` 为负（接口异常）时负数会一路进 UI —— 而本函数自己的测试注释
+    // 写着"负数按 0 处理，不让负数进 UI"，只测了 `rcount` 为负的那一支，把这个洞
+    // 放过去了。结果直接赋给 `CommentItem::reply_count`（同结构其它字段都做了
+    // `.max(0)`），页眉就会显示"共 -3 条回复"。
+    if rcount > 0 { rcount } else { count.max(0) }
+}
+
+#[cfg(test)]
+mod reply_count_field_tests {
+    use super::*;
+
+    /// `rcount` 是总数、`count` 是内联预览数 —— 用错字段会让"共 N 条回复"
+    /// 虚高、且与点进去后的页眉对不上（用户反馈"数量对不上"）。
+    #[test]
+    fn prefers_rcount_over_count() {
+        // 实测样本：count 系统性大于 rcount
+        assert_eq!(pick_reply_count(13, 17), 13);
+        assert_eq!(pick_reply_count(114, 138), 114);
+        assert_eq!(pick_reply_count(330, 335), 330);
+        // 一致的场合两种都对
+        assert_eq!(pick_reply_count(4, 4), 4);
+        // 兜底：老接口只填 count 时不能显示 0（否则「共 0 条回复」但点进去有内容）
+        assert_eq!(pick_reply_count(0, 7), 7);
+        // 两者都 0 = 真的没有回复
+        assert_eq!(pick_reply_count(0, 0), 0);
+        // 负数（接口异常）按 0 处理，不让负数进 UI
+        assert_eq!(pick_reply_count(-1, 5), 5);
+        // **两支都要夹 0**：旧实现只夹了 rcount 这支，`count` 为负时原样返回，
+        // 于是"共 -3 条回复"能进 UI。这两条就是那个洞的钉子。
+        assert_eq!(pick_reply_count(0, -1), 0);
+        assert_eq!(pick_reply_count(-1, -1), 0);
+        assert_eq!(pick_reply_count(-9, -4), 0);
+        // 夹取不能误伤正常值
+        assert_eq!(pick_reply_count(0, 7), 7);
+        assert_eq!(pick_reply_count(3, -1), 3);
+    }
+}
 
 /// bpi-rs 评论条目 → UI 模型
 fn to_item(c: types::Comment) -> CommentItem {
@@ -28,13 +88,63 @@ fn to_item(c: types::Comment) -> CommentItem {
         // action: 0=无 1=已点赞 2=已点踩。只有 1 算"已赞"。
         liked: c.action == 1,
         ctime: c.ctime,
-        reply_count: c.count,
+        // ⚠️ **必须用 `rcount`，不是 `count`**（用户反馈"共 20 条回复"点进去变成
+        // "共 12 条"，两个数字对不上）。
+        //
+        // 这两个字段极易混（`bpi-rs` 的注释都只写"条数"，没写清语义）：
+        //   `rcount` = 该楼**总回复数**
+        //   `count`  = 主列表里**内联预览**的回复条数（≤ 总数，常显著偏小）
+        //
+        // 实测（`probe_reply_count_fields` 活体探针，12 个样本零例外）：
+        //   rpid 314153695281  count=17  rcount=13  回复接口 page.count=13  → rcount 对
+        //   rpid 317876884656  count=19  rcount=14  回复接口 page.count=14  → rcount 对
+        //   rpid 290439178401 count=138 rcount=114  回复接口 page.count=114 → rcount 对
+        //   rpid 292543315968 count=335 rcount=330  回复接口 page.count=330 → rcount 对
+        // 也就是说**楼中楼接口自己给的总数 == `rcount`**，用 `count` 必然虚高。
+        //
+        // 兜底：`rcount` 为 0 时才退回 `count` —— 某些老接口/旧客户端可能只填
+        // `count`（宁可显示一个偏大的数，也不要一条回复都不显示）。
+        reply_count: pick_reply_count(c.rcount, c.count),
         // 官方客户端在昵称右侧挂 LV 药丸、在时间后挂 IP 属地；两者都来自
         // 同一条评论的不同字段，缺省就留空让渲染层跳过（不编造默认值）。
         level: i64::from(c.member.level_info.current_level),
         location: c.reply_control.location.unwrap_or_default(),
         // 接口给的是字符串 mid；解析失败落 0（此时不渲染 UP 徽章，而不是误标）。
         mid: c.member.mid.parse::<u64>().unwrap_or(0),
+        // 附图 / 表情包：两条链（wbi/main 与老接口 x/v2/reply）都填，缺省即空，
+        // 由渲染层跳过。`emote` 是 map（键 = 转义串），只取有图的项。
+        pictures: c
+            .content
+            .pictures
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|p| !p.img_src.is_empty())
+            .map(|p| CommentPicture {
+                url: fix_url(&p.img_src),
+                width: p.img_width.unwrap_or(0),
+                height: p.img_height.unwrap_or(0),
+            })
+            .collect(),
+        emotes: c
+            .content
+            .emote
+            .as_ref()
+            .map(|m| {
+                m.values()
+                    .filter(|e| !e.text.is_empty() && !e.url.is_empty())
+                    .map(|e| CommentEmote {
+                        token: e.text.clone(),
+                        url: fix_url(&e.url),
+                        title: e
+                            .jump_title
+                            .clone()
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| e.text.clone()),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -449,6 +559,95 @@ pub fn check_comment(
             Err(format!(
                 "无法找到你的评论（可能被吞/审核中）。你的评论: {message}"
             ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_probes {
+    use super::*;
+
+    /// **活体探针**：比对"同一条评论的回复数"在三个不同来源里的取值。
+    ///
+    /// 用户反馈的症状是**数量对不上**：主列表写「共 20 条回复」，点进去的回复
+    /// 详情写「共 12 条」。两个数字来自**两个接口的两个不同字段**，靠读代码
+    /// 分不清谁对：
+    ///   ① 主列表 `types::Comment.count`  —— 注释写「二级评论条数」
+    ///   ② 主列表 `types::Comment.rcount` —— 注释写「回复评论条数」
+    ///   ③ 楼中楼接口 `page.count`        —— 实测就是该楼总回复数
+    ///
+    /// 这段把三个值并排打出来，**用真实响应定论**，不去猜。
+    ///
+    /// 默认 `#[ignore]`（要联网）。手动跑：
+    /// `cargo test -p bili-rs probe_reply_count_fields -- --ignored --nocapture`
+    #[test]
+    #[ignore = "活体探针，需要网络；手动跑"]
+    fn probe_reply_count_fields() {
+        Service::init();
+        // 用 bvid 起步：aid 得先从详情换（直接猜 aid 会拿到 -404，探针白跑）。
+        for bvid in ["BV1w8ew6cE6t", "BV1NGZtBwELa"] {
+            let detail = match crate::api::video::video_detail(bvid, 0) {
+                Ok(d) => d,
+                Err(e) => {
+                    println!("\n {bvid}：详情失败 {e}");
+                    continue;
+                }
+            };
+            let aid = detail.aid;
+            println!("\n {bvid} → aid={aid}");
+            let service = Service::get();
+            let (rows, err) = service.block_on(async {
+                let params = match CommentMainParams::new(1, aid) {
+                    Ok(p) => p.mode(CommentMainMode::HotOnly),
+                    Err(e) => return (Vec::new(), format!("params: {e}")),
+                };
+                match service.client().comment().main(params).await {
+                    Ok(data) => (
+                        data.replies
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|v| serde_json::from_value::<types::Comment>(v).ok())
+                            .filter(|c| c.root == 0 && (c.count > 0 || c.rcount > 0))
+                            .take(6)
+                            .map(|c| (c.rpid, c.member.uname.clone(), c.count, c.rcount))
+                            .collect::<Vec<_>>(),
+                        String::new(),
+                    ),
+                    // 错误必须打出来：静默 `return Vec::new()` 会让"接口拉不到"
+                    // 与"这视频没评论"在输出里长得一样，探针就白跑了。
+                    Err(e) => (Vec::new(), e.to_string()),
+                }
+            });
+            if !err.is_empty() {
+                println!("\n aid={aid}：拉不到 → {err}");
+            }
+            if rows.is_empty() {
+                if err.is_empty() {
+                    println!("\n aid={aid}：接口通了但没有带回复的一级评论（跳过）");
+                }
+                continue;
+            }
+            println!("\n aid={aid} —— 有回复的一级评论：");
+            println!(
+                " {:>12}  {:<12} {:>7} {:>7} {:>7}   判定",
+                "rpid", "用户", "count", "rcount", "回复接口"
+            );
+            for (rpid, uname, count, rcount) in rows {
+                let api_total = replies_page(aid, rpid, 1)
+                    .map(|p| p.total)
+                    .unwrap_or(0) as i64;
+                // 哪个字段与「回复接口 page.count」一致，那个才是总数
+                let verdict = if rcount == api_total {
+                    "✅ rcount 对"
+                } else if count == api_total {
+                    "✅ count 对"
+                } else {
+                    "⚠️ 两者都不对"
+                };
+                println!(
+                    " {rpid:>12}  {uname:<12} {count:>7} {rcount:>7} {api_total:>7}   {verdict}"
+                );
+            }
         }
     }
 }

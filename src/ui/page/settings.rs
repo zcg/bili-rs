@@ -852,7 +852,10 @@ pub fn settings_ui(
     let qn_idx = crate::prefs::playback::OPTIONS
         .iter()
         .position(|(v, _)| *v == prefer_qn)
-        .unwrap_or(4);
+        // 回落按**值**反查（`default_index`），不写死魔数下标 —— `OPTIONS`
+        // 加过档（9 → 12 项）之后魔数会静默指到别的画质上（原来 `unwrap_or(4)`
+        // 在 9 项时指的是 1080P60，本来就不是默认的 1080P）。
+        .unwrap_or_else(crate::prefs::playback::default_index);
     rows_play.push(row(
         "默认画质",
         "打开视频时优先使用的清晰度。选「自动」时随网速自适应升降档；选定固定档位后不再自动切换。\
@@ -1484,6 +1487,188 @@ pub fn settings_ui(
                         .map(|(i, v)| KeyedView::new(i as u64, v)),
                 ),
         );
+    }
+    // ---- 字体：字体族下拉 + 字号滑块 ----
+    //
+    // 两者都**直接写 `prefs::font`**，不像别的设置项那样走 `settings_ui` 的回调参数
+    // —— 那张参数表已经 16 项，每加一条要动 `app.rs` 的调用点；而 `font::save()` 自己
+    // 会写盘并 `set_font_scale` 推给 reactor，重渲染由设置页本身的 state 驱动。
+    //
+    // 为什么这**不是**"另开一个字体窗口"（材质/圆角那种）：字体是**阅读体验**，改完
+    // 必须立刻在**当前这一页**看到效果才成立。藏进二级窗口的话，用户关掉窗口才发现
+    // 字号变大了，得反复开关才敢确认 —— 这也是弹幕字号当初就该留在本页的原因。
+    {
+        // 字体族下拉。第 0 项是「默认（微软雅黑）」，其余是本机已装字体。
+        // `choices()` 内部触发 DirectWrite 枚举（本页唯一一次，之后走 OnceLock）。
+        let family_labels = crate::prefs::font::choices();
+        let family_now = crate::prefs::font::choice_index(crate::prefs::font::family().as_deref());
+        rows_look.push(row(
+            "字体",
+            "默认微软雅黑。想换就选本机已装的字体；挑一个缺字的也没关系，\
+             系统会自动回退到别的字体补上那些字。",
+            ComboBox::new()
+                .corner_radius(CARD_RADIUS)
+                .items_source(family_labels)
+                .selected_index(family_now)
+                .on_selection_changed({
+                    // 同画质/音质下拉：值没变也会收到 SelectionChanged，
+                    // 不判值就会每次挂载都写一次盘。
+                    let current = family_now;
+                    move |i: Option<usize>| {
+                        let Some(i) = i else { return };
+                        let picked = crate::prefs::font::choice_family(i);
+                        if crate::prefs::font::choice_index(picked.as_deref()) != current {
+                            crate::prefs::font::set_family(picked);
+                            crate::prefs::font::save();
+                            // ⚠️ 必须借道广播：换字体**不会**改任何组件的声明属性，已经
+                            // 存在的 `TextBlock` 仍带着上一个字体族。要让全站重新 `view()`
+                            //（每个 TextBlock 重建、带上新族），唯一现成的唤醒链就是
+                            // `appearance` 那条，见 `request_redraw`。将来 reactor 若提供
+                            // 字体族变更通知，就该换成它，而不是继续借道。
+                            request_redraw();
+                        }
+                    }
+                })
+                .horizontal_alignment(HorizontalAlignment::Stretch),
+        ));
+
+        // 字号滑块（块式，宽度要放下整条轨道，所以不走 `row()` 的 CONTROL_W 列）。
+        //
+        // ⚠️ **两条 Grid 规则，缺一条就整个控件消失**（都踩过）：
+        //
+        // 1. **不能放横向 StackPanel**。横向 StackPanel 给子元素**无限宽**，
+        //    `horizontal_alignment(Stretch)` 在里面是**无效的** —— 滑块会按 desired
+        //    size 缩成 thumb 那么大。本文件 `row()` 的注释记的就是同一个坑（旧版
+        //    「重新测速」按钮的 `Right` 对齐也因此没生效）。
+        //
+        // 2. **每个子元素都必须写 `.grid_column(n)`**。`Grid` 是按 `grid_column`
+        //    **属性**分列的，**不是**按 `children()` 里的顺序！漏写就全落在第 0 列
+        //    互相叠着；第 0 列是 `Auto`（宽度=内容），于是后面两列被那个最窄的内容
+        //    挤成 **0 宽** —— 症状是"只看得见第一个元素，别的都消失了"，而不是
+        //    "布局歪了"。实测就是这条：像素量出来整条带 1013 DIP 里只有 22 DIP 有内容。
+        //
+        //    这条同样写在 `row()` 的注释里（"附加属性只能挂在控件 builder 上"）：
+        //    `children()` 返回 `View`，而 `View` 上没有 `grid_column`，所以每个子元素
+        //    还得包一层控件来承载。
+        let pct = crate::prefs::font::scale_label(crate::prefs::font::scale());
+        let scale_now = crate::prefs::font::scale();
+        let mut scale_block: Vec<View> = Vec::with_capacity(3);
+        scale_block.push(
+            kit::text_block(format!("字号（当前 {pct}）"))
+                .font_size(ROW_LABEL_SIZE)
+                .foreground(kit::text_primary())
+                .into(),
+        );
+        scale_block.push(
+            kit::caption("同时缩放全站文字（弹幕除外，弹幕有自己的样式设置）。\
+                          评论区、简介区这类按字号手算的固定布局会同步跟着变长，\
+                          所以放大后左列的视频区会相应变小。")
+                .font_size(ROW_DESC_SIZE)
+                .foreground(kit::text_secondary())
+                .text_wrapping(TextWrapping::Wrap)
+                .into(),
+        );
+        scale_block.push(
+            Grid::new()
+                .columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
+                .column_spacing(12.0)
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    // 每个子元素都包一层 `Border`：附加属性（`grid_column`）只能挂在
+                    // 控件 builder 上，而 `children()` 里给的是 `View`。
+                    Border::new().grid_column(0).content({
+                        let small: View = kit::caption("A")
+                            .font_size(ROW_DESC_SIZE)
+                            .into();
+                        small
+                    }),
+                    // range 用**百分比**（75~160）而不是档位号：`SmallChange` 是按
+                    // range 的绝对量走的，用档位号时 WinUI 默认取 `range/10`（3.4%），
+                    // 与"一档 2.5%"不同步 —— 鼠标和键盘落在不同的值上，看起来像控件
+                    // 有 bug。用百分比之后 `small_change(2.5)` 就是"方向键一下 2.5%"，
+                    // 与鼠标拖一格完全同步。
+                    Border::new()
+                        .grid_column(1)
+                        .content(
+                            Slider::new()
+                                // 方法名是 `minimum` / `maximum` / `step_frequency`，没有
+                                // `min` / `max` / `step`；写错的名字在这一层是编译错误。
+                                .minimum(crate::prefs::font::SCALE_MIN * 100.0)
+                                .maximum(crate::prefs::font::SCALE_MAX * 100.0)
+                                // 2.5 = 2.5%：方向键 / 滚轮一档，与鼠标拖动一格同量。
+                                .small_change(crate::prefs::font::SCALE_KEY_STEP * 100.0)
+                                // PageUp/PageDown 一大步（10%）。
+                                .large_change(10.0)
+                                .step_frequency(crate::prefs::font::SCALE_KEY_STEP * 100.0)
+                                .is_thumb_tool_tip_enabled(true)
+                                .value(scale_now * 100.0)
+                                .on_value_changed({
+                                    // 判值同理：`Slider::value` 是受控属性，回写会再送一次。
+                                    // 比较的对象是"**换算回档位**后的当前值"，而不是裸的
+                                    // `current`：滑块送来的是浮点（`110.00000000000001`
+                                    // 这类），不换算就会判成"值变了" → 拖一次写一次盘。
+                                    let current =
+                                        crate::prefs::font::step_from_scale(scale_now);
+                                    move |v: f64| {
+                                        let step = crate::prefs::font::step_from_pct(v);
+                                        let now = crate::prefs::font::step_from_scale(
+                                            crate::prefs::font::scale(),
+                                        );
+                                        if step != current && step != now {
+                                            crate::prefs::font::set_scale(
+                                                crate::prefs::font::scale_from_step(step),
+                                            );
+                                            crate::prefs::font::save();
+                                            // 同换字体：`set_font_scale` 只改全局原子，
+                                            // **不会**把新字号推给已经存在的控件（它们
+                                            // 构造时声明的是旧字号）。必须重渲染，否则滑块
+                                            // 动了、文字纹丝不动 —— 而那个现象与"滑块坏了"
+                                            // 无法区分。
+                                            request_redraw();
+                                        }
+                                    }
+                                })
+                                .horizontal_alignment(HorizontalAlignment::Stretch),
+                        ),
+                    Border::new().grid_column(2).content({
+                        let large: View = kit::body_strong("A")
+                            .font_size(ROW_LABEL_SIZE * 1.6)
+                            .foreground(kit::text_primary())
+                            .into();
+                        large
+                    }),
+                )),
+        );
+        rows_look.push(
+            StackPanel::new()
+                .spacing(10.0)
+                .keyed_children(
+                    scale_block
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, v)| KeyedView::new(i as u64, v)),
+                ),
+        );
+
+        // 「恢复默认」：只在这两个值真的偏离默认时才出现。
+        //
+        // 为什么要条件显示而不是常驻一个灰按钮：默认字体是"系统自带、几乎没人要改"，
+        // 所以「字体=默认、字号=100%」是绝大多数用户的终点。常驻一颗可按的按钮会
+        // 让人以为"我该去按一下"，反而把默认状态变成一个待办。
+        // 与「线路」的 `needs_reset` 同一套判断。
+        if !crate::prefs::font::is_default() {
+            rows_look.push(row_button(
+                "恢复字体默认",
+                "字体回到微软雅黑、字号回到 100%。不影响弹幕样式与外观设置。",
+                "恢复默认",
+                {
+                    move || {
+                        crate::prefs::font::reset();
+                        request_redraw();
+                    }
+                },
+            ));
+        }
     }
     // 外观：一行摘要 + 子页面入口。
     //

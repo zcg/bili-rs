@@ -7,6 +7,16 @@ edition = "2024"
 # --- UI: windows-reactor (WinUI 3 declarative) ---
 windows-reactor = { path = "D:/Projects/windows-rs/crates/libs/reactor" }
 windows = { path = "D:/Projects/windows-rs/crates/libs/windows", features = [
+    # `core::shell::open_url` 需要 `ShellExecuteW` / `SW_SHOWNORMAL`
+    # （都在 `UI_Shell`）、`HWND`（`Foundation`）以及 `GetLastError` 用的
+    # `windef`。reactor 只覆盖 WinUI 控件、不含外壳 API，所以这条能力要在本
+    # crate 里直接调 Win32；只开这几个，不引整个 `UI_*`。
+    # ⚠️ 本地 windows crate 的 feature 名**没有 `Win32_` 前缀**（`Foundation` /
+    # `UI_Shell`），写错会直接报 "does not have that feature" 并把依赖解析卡死。
+    "Foundation",
+    "UI_Shell",
+    "shellapi",
+    "windef",
     "d3d11",
     "d3dcommon",
     "dxgi",
@@ -114,3 +124,27 @@ unsafe_op_in_unsafe_fn = "allow"
 debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
+
+# ── Debug 构建里给「纯计算热路径」依赖开 opt-level ──
+#
+# 起因（用户反馈"雪碧图预览出图太慢，只能看到时间点、看不到图"）：`cargo test`
+# 与日常开发跑的都是 **Debug** 构建，而 `image` / `zune-jpeg` 是纯 Rust 的
+# 像素级热循环，未优化时比 opt-level 3 慢 **10~30 倍**。实测雪碧图整页解码
+# （2400×1350）在 Debug 下 **1000~1900ms**（日志里逐帧可见），手已经挪开了，
+# 预览图永远"追不上指针" —— 看起来就像功能坏了。
+#
+# 为什么按 package 而不是全局设 `[profile.dev] opt-level`：全局设会把**整个
+# 依赖树 + 本 crate** 都优化掉，本地调试的编译速度会退到接近 release（这个
+# 项目带 erika/ffmpeg 那种超大 C++ 依赖，全量优化后一次改动要等很久）。只提
+# 这几个纯计算、无副作用、不含 FFI 的包，本 crate 仍是 0 优化，增量编译不变慢。
+#
+# 覆盖范围刻意包含 `zune-jpeg`（`image` 的 JPEG 后端，真正的 IDCT 循环在它
+# 里面）和 `zune-core`（颜色空间/像素格式）。漏掉任何一个都拿不到大部分收益。
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.zune-core]
+opt-level = 3
+[profile.dev.package.moxcms]
+opt-level = 3

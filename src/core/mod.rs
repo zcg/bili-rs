@@ -9,8 +9,13 @@
 /// 接线完成后即可移除本属性（届时未使用的符号会重新暴露出来，正是想要的效果）。
 #[allow(dead_code)]
 pub mod danmaku_merge;
+/// 墙上时钟与公历换算的**唯一一份**实现（原先散在 player / net_adaptive / shell
+/// 里各抄一份，详见模块文档）。
+pub mod datetime;
 pub mod diag;
 pub mod image_cache;
+/// 调起系统外壳（打开外部链接、保存图片到磁盘）。
+pub mod shell;
 /// 进度条拖动预览的雪碧图（videoshot）计划、单帧切片与帧缓存。
 ///
 /// `allow(dead_code)`：核心切片/缓存逻辑已落地并有单测锁定，UI 接线点

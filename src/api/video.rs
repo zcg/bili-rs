@@ -18,8 +18,9 @@ use bpi_rs::video::params::{
     VideoPlayerInfoParams, VideoPlayUrlParams, VideoRelatedParams, VideoViewParams, VideoId,
 };
 use bpi_rs::historytoview::HistoryListParams;
+use bpi_rs::fav::FavResourceBatchDeleteParams;
 use bpi_rs::video::{SubtitleParams, VideoCoinParams, VideoFavoriteParams, VideoLikeParams, VideoRelationParams, VideoShotParams};
-use bpi_rs::ids::{Bvid, Cid, Mid};
+use bpi_rs::ids::{Bvid, Cid, MediaId, Mid};
 use erika::danmaku::{DanmakuColor, DanmakuItem, DanmakuMode, DanmakuTimeline};
 
 use crate::core::danmaku_merge::{Danmaku, MergeParams, Merged};
@@ -153,6 +154,22 @@ pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
 /// 缺一不可——旧实现（老版字母表 fZodR… + 手写乱序 POSITIONS）生成的
 /// 字符串不是合法 bvid（非 BV1 开头、含空格），view 接口根本不会发出，
 /// APP 推荐卡片点开即黑屏。
+/// aid → BV 号（供外部把 `av` 链接转成可入队的 bvid）。
+///
+/// 存在的理由：评论里的链接常是 `bilibili.com/video/av…` 这种**只有 aid** 的形态，
+/// 而开窗总线（`WindowRequest::Player`）与 `PlayerWindow` 内部都以 **bvid** 为准
+/// （`expected_bvid` 用来丢弃陈旧响应）—— 直接把 AV 号塞进去会让每一条响应都因
+/// "期望 bvid 不符"被丢掉，页面永远转圈。
+///
+/// 本函数是 [`aid_to_bvid`] 的公开薄封装，**不发请求**（纯算法）。
+/// 顺带挡住非法 aid：0 与超过 51 位的值转换出来不是合法 BV 号。
+pub fn bvid_of_aid(aid: u64) -> Result<String, String> {
+    if aid == 0 || aid >= (1u64 << 51) {
+        return Err(format!("aid 超出合法范围：{aid}"));
+    }
+    Ok(aid_to_bvid(aid))
+}
+
 fn aid_to_bvid(aid: u64) -> String {
     const XOR_CODE: u64 = 23442827791579;
     const MAX_AID: u64 = 1 << 51;
@@ -2203,6 +2220,19 @@ async fn fetch_play_stream(
     match play {
         Ok(data) => {
             stream.actual_qn = data.quality;
+            // 权威时长：服务端自己算的、跟着 cid 走的 `timelength`（毫秒）。
+            //
+            // 这一步不是"顺手多带一个字段"，而是播放器**唯一可依赖**的时长来源
+            // ——内核 `Player::duration()` 大多数时候报 0，且真值出现与否不可预测
+            //（三种实测模式见 `model::PlayStream::duration_secs` 的文档）。
+            //
+            // 合理性闸门：`timelength` 偶尔是 0 或明显异常的大值。0 当"没有"；
+            // 24h 上限挡住量纲错误（把毫秒当秒填进来 → 时长变成 1000 倍，进度条
+            // 直接缩到最左，比不显示更糟）。
+            stream.duration_secs = match data.timelength {
+                ms if ms > 0 && ms <= 86_400_000 => Some(ms as f64 / 1000.0),
+                _ => None,
+            };
             qualities = data
                 .accept_quality
                 .into_iter()
@@ -3055,6 +3085,33 @@ pub fn favorite_video(aid: u64, media_id: u64) -> Result<(), String> {
             .favorite(params)
             .await
             .map_err(|e| super::friendly(&e, "收藏失败"))?;
+        Ok(())
+    })
+}
+
+/// **取消收藏**视频（从指定收藏夹移除；需登录）。
+///
+/// 用户反馈的交互问题："已经收藏了，再点收藏按钮应该直接取消收藏，而不是又弹出
+/// 收藏夹面板让我选一个"。所以需要这条与 `favorite_video` 对称的移除链路。
+///
+/// `resources` 的格式是 B 站约定的 `"{aid}:{type}"`，视频的 `type = 2`
+/// （与收藏时 `VideoFavoriteParams` 内部使用的口径一致）。
+/// ⚠️ 格式写错服务端会**静默不删**（返回成功但不生效），所以这里集中拼，
+/// 不让调用方各拼各的。
+pub fn unfavorite_video(aid: u64, media_id: u64) -> Result<(), String> {
+    let service = Service::get();
+    service.block_on(async {
+        let params = FavResourceBatchDeleteParams::new(
+            MediaId::new(media_id).map_err(|e| e.to_string())?,
+            format!("{aid}:2"),
+        )
+        .map_err(|e| e.to_string())?;
+        service
+            .client()
+            .fav()
+            .delete_resources(params)
+            .await
+            .map_err(|e| super::friendly(&e, "取消收藏失败"))?;
         Ok(())
     })
 }

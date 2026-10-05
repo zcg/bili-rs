@@ -24,8 +24,9 @@ use crate::ui::kit;
 // 每秒 FPS / resize 都会高频触发重渲染）。
 pub fn private_tabs(
     history: &[HistoryItemModel],
+    // 历史是否还有下一页。**只用于状态文案**（"已到底"）——不再有手动翻页按钮
+    // （2026-10-04 删），翻页走 `window/up.rs` 的触底自动加载。
     history_has_more: bool,
-    on_load_more: impl Fn() + Clone + 'static,
     folders: &[FavFolderModel],
     toview: &[ToViewItemModel],
     error: &Option<String>,
@@ -135,23 +136,32 @@ pub fn private_tabs(
             })
             .collect();
         let mut sections: Vec<(String, View)> = vec![("grid".to_string(), grid_of(cards))];
-        // 列表非空时也要有错误出口：此前 `err_note` 只挂在"空列表"分支上，
-        // "加载更多"失败后整页没有任何提示，用户只能看着按钮发呆。
+        // 列表非空时也要有错误出口：此前 `err_note` 只挂在"空列表"分支上，翻页失败后
+        // 整页没有任何提示，用户只能干等。
         sections.push(("err".to_string(), err_note()));
-        if history_has_more {
+        // ⚠️ **没有「加载更多」按钮**（2026-10-04 删）。翻页由
+        // `window/up.rs` 的 `observe_scroll_offsets` 触底自动触发（含内容不足一屏
+        // 时的欠填补页），历史 Tab 也在那个 `match tab` 里（`TAB_HISTORY` 分支）。
+        // 按钮是手动时代的遗留，且有害：
+        // - 触底已经先加载过一次，用户再点它几乎总是"点了没反应"（重复入口）；
+        // - 它把后端游标故障（只传 `max`、漏 `view_at`，服务端每页返回第一页，
+        //   见 `api::fav::HistoryCursor`）包装成"按钮坏了"，掩盖了真正的病因；
+        // - 它唯一有意义的场景（触底逻辑失效时兜底）恰好也是它自己失效的场景，
+        //   所以从未兜住过一次故障。
+        //
+        // `history_has_more` 现在只用于**状态文案**（见下），`on_load_more` 参数一并删掉
+        // —— 留着不用的参数比没有更糟，它会让下一个人以为还有一条手动翻页路径。
+        sections.push(("loading".to_string(), loading_row()));
+        // 「已到底」：只在**确定没有下一页**时出现（不是加载中，也不是初次未加载）。
+        // 没有它的话，用户滚到底看到的是一片空白，分不清"到底了"和"还没加载"。
+        if !history_has_more && !is_loading {
             sections.push((
-                "load-more".to_string(),
-                // `Button::content()` 返回 `View`：所有属性/事件必须在 content 之前挂
-                Button::new()
-                    // is_loading 期间禁用：否则连点会重复触发 on_load_more
-                    // （app.rs 侧 me_history_more 重复递增 → 同一游标被追加多次）
-                    .is_enabled(!is_loading)
-                    .horizontal_alignment(HorizontalAlignment::Center)
-                    .on_click(on_load_more)
-                    .content("加载更多"),
+                "end".to_string(),
+                kit::caption("· 已到底 ·")
+                    .foreground(kit::text_secondary())
+                    .into(),
             ));
         }
-        sections.push(("loading".to_string(), loading_row()));
         StackPanel::new()
             .spacing(14.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)

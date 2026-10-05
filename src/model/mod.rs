@@ -52,6 +52,27 @@ pub struct PlayStream {
     pub alt_audio_url: Option<String>,
     /// 服务端实际生效画质
     pub actual_qn: u64,
+    /// **视频时长（秒，来自 playurl 的 `timelength`）**。
+    ///
+    /// 为什么必须从 API 拿、而不能用内核的 `Player::duration()`：内核那个探针
+    /// **极不可靠**，实测同一份日志里出现三种模式（2026-10-04）：
+    ///
+    /// ```text
+    /// A  Opening dur=48.87  → Playing 全程 dur=0.00      真实值一辈子只出现 1 次
+    /// B  Opening dur=0.00   → Playing 2.5s 后 170.50     真值迟到，但之后稳定
+    /// C  Opening dur=524.17 → Playing 全程 dur=0.00
+    /// ```
+    ///
+    /// 也就是说内核**大多数时候报 0**，且真值出现与否**不可预测**。曾经靠
+    /// "连续 3 个 tick 报同一个值才承认"的稳定判据来兜，遇上模式 A/C 永远凑不满，
+    /// 于是进度条永远停在"时长未知"（用户截图：`0:30 / --:--`，滑块死在最左）。
+    ///
+    /// `timelength` 是 B 站服务端自己算的、**跟着 cid 走**的权威值（分 P 切换后
+    /// 也会跟着变），而且这个请求本来就是播放前必做的 —— 所以拿它当唯一真源，
+    /// 内核值只作为"API 没给"时的兜底。
+    ///
+    /// `None` = 服务端没给（`timelength` 缺失），此时播放器退回内核观察。
+    pub duration_secs: Option<f64>,
     /// 拉流失败原因（DASH 双流缺失/失败时填充，供诊断面板/提示用）
     pub error: Option<String>,
 }
@@ -206,6 +227,43 @@ pub struct CommentItem {
     /// 评论者 mid（`member.mid`，接口里是字符串，这里解析成数字）。
     /// 0 = 解析失败。用于和 `VideoDetailModel::up_mid` 比对判定「UP」徽章。
     pub mid: u64,
+    /// 附图（图片评论；`content.pictures`）。空 = 纯文字评论。
+    ///
+    /// 只带渲染要用的两个数：URL 与**原始宽高**。宽高不是冗余——接口给的是原图
+    /// 尺寸（动辄 2000×1500），要按它算缩放后的显示尺寸，否则要么撑破列宽、
+    /// 要么被压成横着的细条。
+    pub pictures: Vec<CommentPicture>,
+    /// 表情包（`content.emote`）。
+    ///
+    /// 官方把它们**内联在正文里**（正文里是转义串如 `[doge]`，旁边挂一张图）。
+    /// reactor 的 [`RichTextInline`](windows_reactor::RichTextInline) 只支持
+    /// `Run` / `Hyperlink` / `LineBreak`，**没有 InlineUIElement**，行内塞不进
+    /// 控件，所以改成"正文剥掉转义串 + 下方一条表情图带"的降级形态。
+    /// `token` 就是正文里那个转义串，渲染层据此从正文删掉它。
+    pub emotes: Vec<CommentEmote>,
+}
+
+/// 评论附图（`content.pictures[]`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentPicture {
+    /// 图 URL（未归一化，由渲染层过 `image_cache::display_uri`）
+    pub url: String,
+    /// 原图宽（像素；接口未给时 0 = 未知）
+    pub width: u64,
+    /// 原图高（像素；接口未给时 0 = 未知）
+    pub height: u64,
+}
+
+/// 评论表情（`content.emote[]`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentEmote {
+    /// 正文里出现的转义串（`emote.text`，如 `[doge]`）。
+    /// 渲染层用它把正文里的占位符换成图。
+    pub token: String,
+    /// 表情图 URL
+    pub url: String,
+    /// 表情名（`emote.jump_title`；缺省则用 `token`）
+    pub title: String,
 }
 
 // ---- 搜索页模型（PiliPlus 式分类搜索）----

@@ -9,43 +9,72 @@ use std::time::Duration;
 
 use windows_reactor::*;
 
+/// 本文件是全站文字的**唯一构造入口**（诊断浮层那两处等宽数字是唯一例外，走
+/// [`text_block_monospace`]），所以字体族在这里设一次就等于**全局生效** —— 这是
+/// reactor 不提供全局字体钩子的情况下唯一能覆盖全站的单点。
+///
+/// 成本：每次构造多一次 `RwLock` 读 + 一次小 `String` 克隆。全站几百处、每帧一次，
+/// 相对元素本身那个必然存在的文本 `String` 分配可以忽略。
+///
+/// `family_for_display()` 返回 `None` 时**不调** `font_family`：留空让元素走主题
+/// 继承，比塞一个空字体名稳 —— 后者是"设成空字体族"，找不到字体就静默退回默认。
+fn new_text(text: impl Into<String>) -> TextBlock {
+    let tb = TextBlock::new().text(text);
+    match crate::prefs::font::family_for_display() {
+        Some(f) => tb.font_family(f),
+        None => tb,
+    }
+}
+
+/// 造一个**不套字体族**的 `TextBlock`。
+///
+/// 只给那些**有意与全站字体脱钩**的地方用（目前只有播放页诊断浮层里要按位对齐的
+/// 数字列，用 `DIAG_NUM_FONT` 等宽字体）。普通文字一律走 [`text_block`]。
+///
+/// ⚠️ 两个方向都会出错，所以两个方向的注释都写在这：
+/// - **误把这里套上字体** → 诊断数字从等宽变成比例字体，两列数字错开半个字符，
+///   而那恰好是排查性能问题时最需要看清的地方。
+/// - **该用这里却用了 [`text_block`]** → 数字列先套上用户字体、再被后面那行
+///   `.font_family(DIAG_NUM_FONT)` 覆盖（声明式属性后写的赢），所以**结果**仍等宽；
+///   但正确性依赖"覆盖顺序"这个隐式事实，很脆。
+pub fn text_block_monospace(text: impl Into<String>) -> TextBlock {
+    TextBlock::new().text(text)
+}
+
 /// 14px Normal —— 与旧 `text_block(s)` 完全一致（WinUI TextBlock 默认字号即 14）。
 pub fn text_block(text: impl Into<String>) -> TextBlock {
-    TextBlock::new().text(text)
+    new_text(text)
 }
 
 /// 28px Semibold —— 页面/分区标题（旧 `title(s)`）。
 pub fn title(text: impl Into<String>) -> TextBlock {
-    TextBlock::new()
-        .text(text)
+    new_text(text)
         .font_size(28.0)
         .font_weight(FontWeight::SEMI_BOLD)
 }
 
 /// 20px Semibold —— 次级标题（旧 `subtitle(s)`）。
 pub fn subtitle(text: impl Into<String>) -> TextBlock {
-    TextBlock::new()
-        .text(text)
+    new_text(text)
         .font_size(20.0)
         .font_weight(FontWeight::SEMI_BOLD)
 }
 
 /// 18px Normal —— 大号正文（旧 `body_large(s)`）。
 pub fn body_large(text: impl Into<String>) -> TextBlock {
-    TextBlock::new().text(text).font_size(18.0)
+    new_text(text).font_size(18.0)
 }
 
 /// 14px Semibold —— 强调正文（旧 `body_strong(s)`）。
 pub fn body_strong(text: impl Into<String>) -> TextBlock {
-    TextBlock::new()
-        .text(text)
+    new_text(text)
         .font_size(14.0)
         .font_weight(FontWeight::SEMI_BOLD)
 }
 
 /// 14px Normal —— 标准正文（旧 `body(s)`）。
 pub fn body(text: impl Into<String>) -> TextBlock {
-    TextBlock::new().text(text).font_size(14.0)
+    new_text(text).font_size(14.0)
 }
 
 /// 12px Normal —— 说明文字与次要标签（旧 `caption(s)`）。
@@ -53,7 +82,7 @@ pub fn body(text: impl Into<String>) -> TextBlock {
 /// 全站播放量/弹幕数/时长角标等小字都走这里，迁移时务必认准 12px
 /// ——旧实现就是这个值，改成 13/14 会让整站小字变粗。
 pub fn caption(text: impl Into<String>) -> TextBlock {
-    TextBlock::new().text(text).font_size(12.0)
+    new_text(text).font_size(12.0)
 }
 
 // ===================== 调色板（全站唯一真源） =====================

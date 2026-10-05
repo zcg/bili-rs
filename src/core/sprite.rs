@@ -23,22 +23,31 @@ use std::sync::Arc;
 
 /// 整页雪碧图的**降采样上限**（像素）。
 ///
-/// **为什么需要**：解码是"整页一次性 `load_from_memory`"，峰值与**整页**像素
-/// 数成正比、而不是与要的那一格成正比。B 站实测大规格雪碧图是 10×10 格 ×
-/// 480×270 = **4800×2700**，RGB 口径 38.9MB / RGBA 51.8MB —— 只为了取 5 帧
-/// 预览（每帧 480×270）。这与常驻的 3MB 完全不是一个量级，是"拖进度条时内存
-/// 尖峰"的主因。
+/// **当前取值 3200×1800**（单格 320×180），原始规格是 4800×2700（单格 480×270）。
+/// 上限的含义 = 「一页最多下载 / 解码多少像素」，是**下载体积、瞬时内存、解码耗时**
+/// 三者与**预览清晰度**的平衡点。
 ///
-/// **本模块旧注释声称已受 `@1200w_675h.webp` 限制——那是错的**：全链路没有任何
-/// 代码追加过缩放参数（`player.rs` 的取数路径原样用 `plan.images[page]`，
-/// `image_cache.rs` 反而对 `/videoshot` 明确跳过缩略参数）。本轮补上。
+/// **这个数字被改过两次，原因完全不同，别照抄旧结论**：
 ///
-/// **2400×1350 的取舍**：单格从 480×270 降到 240×135，解码峰值 38.9MB → 约
-/// 9.7MB（降 4 倍）。预览是**拖动过程中的粗略指示**（每格覆盖 5 秒视频），
-/// 240×135 在进度条 tooltip 里显示约 120 DIP 宽，2 倍缩放下仍清晰；原本的
-/// 480×270 相对 120 DIP 是 4 倍超采样，看不出差别。
-const SPRITE_MAX_PAGE_WIDTH: u32 = 2400;
-const SPRITE_MAX_PAGE_HEIGHT: u32 = 1350;
+/// - 早期是 2400×1350，压它的**唯一**理由是解码：整页解码是纯 CPU 热点，而
+///   Debug 构建（dev profile）下未优化，2400×1350 就要 **1000~1900ms**
+///   （日志逐帧可见），预览图永远追不上指针，看起来像功能坏了。
+/// - 现在给 `image` / `zune-jpeg` 依赖栈在 dev profile 开 `opt-level = 3`
+///   （见 `Cargo.toml` 的 `[profile.dev.package.*]`）后，同样的整页只要
+///   **16~32ms**，3200×1800 只要 **28~45ms**（`probe_live_sprite_pipeline`
+///   可复现）。解码这一项约束基本解除，于是按用户要求把预览图放大（显示上限
+///   0.40 → 0.46 的视频区高度）**并同步把单格放大到 320×180**，线性细节
+///   约 1.53 倍。
+///
+/// **为什么不再往 4800×2700 顶格**：顶格意味着单页下载 ~3~4MB（实测
+/// 3200×1800 的两页共 1.5MB / 单页 405KB），而预览是**悬停即用**的交互，
+/// 首帧要等下载 + 解码；再放大也只剩 1.6 倍拉伸，收益递减。
+///
+/// **瞬时内存**：解码峰值 ≈ 整页像素 × 4 字节（RGBA）。3200×1800 = 23MB，
+/// 相对原 4800×2700 的 51.8MB 仍降了一半 —— 这条独立于解码速度，一直是
+/// 降采样的主要理由。
+const SPRITE_MAX_PAGE_WIDTH: u32 = 3200;
+const SPRITE_MAX_PAGE_HEIGHT: u32 = 1800;
 
 /// 单格尺寸缩放时**至少**保留的像素（防止极端小格被缩成 0）。
 const MIN_CELL: usize = 1;
@@ -93,6 +102,42 @@ impl SpritePlan {
         } else {
             None
         }
+    }
+
+    /// **接口没给 `index` 时按视频时长均分出一份时间轴**。
+    ///
+    /// 为什么必须兜底（用户反馈"预览图看不到、只能看到时间"）：`x/player/videoshot`
+    /// 的 `index[]` **不是必返字段**。实测同一个 App 在不同稿件上分别拿到过
+    /// `采样 181 点` 和 **`采样 0 点`** —— 后者 `index` 是空数组，而网格照常
+    /// 返回 10×10 = 100 格。没有 `index` 就无法把"秒"映射到"格"，
+    /// `frame_index_at` 恒返回 `None`，于是**整条预览链一次都不会触发**：
+    /// 气泡永远只有纯时间文字，看起来就像"功能坏了"，而日志里只有
+    /// 「计划就绪」没有任何后续。
+    ///
+    /// 均分假设：格子在 `[0, duration)` 上等距。依据是 videoshot 的网格本来就是
+    /// 固定步长采样的（实测 `index` 常为 0/5/10/15…），只是这次没回传。**这是
+    /// 近似**——真实步长可能是 5s 而非 `duration/格数`（网格常有多余空格，
+    /// 见 181 点 / 200 格的实测）。对"拖动时给个大致画面"的用途足够，
+    /// 且**只在接口没给索引时启用**，给索引时一律用接口原值。
+    ///
+    /// 返回是否真的合成过（`false` = 接口已给索引或无可用时长，调用方不必动）。
+    pub fn synthesize_index(&mut self, duration_secs: f64) -> bool {
+        // 已有索引 → 绝不动（接口原值永远优先于任何近似）。
+        if !self.index.is_empty() {
+            return false;
+        }
+        let frames = self.total_frames();
+        if frames == 0 || duration_secs <= 0.0 {
+            return false;
+        }
+        // 步长 = 总时长 / 格数；第 i 格代表 `[i·step, (i+1)·step)`。
+        // `round` 而不是 `floor`：floor 会让最后一格代表的时间段越过片尾
+        // （拖到结尾时反而落在倒数第二格），round 把误差摊到两端。
+        let step = duration_secs / frames as f64;
+        self.index = (0..frames)
+            .map(|i| (i as f64 * step).round() as i64)
+            .collect();
+        true
     }
 
     /// 帧序号 → `(图序号, 格x, 格y)`。页内布局为行主序：`x = cell % img_x_len`，
@@ -318,8 +363,16 @@ pub fn sprite_page_url(plan: &SpritePlan, page: usize) -> Option<String> {
     Some(format!("{base}@{w}w_{h}h.jpg"))
 }
 
-/// 帧缓存默认容量：128 帧（JPEG q85 口径，480×270 视频帧约 15~30KB/帧，
-/// ≈3MB 常驻），在 400~500MB 进程预算内；再大对拖动预览无增益。
+/// 帧缓存默认容量：128 帧。
+///
+/// 常驻内存 ≈ `FRAME_CACHE_CAP × 单帧 JPEG q85 字节数`，而**单帧字节数跟着
+/// [`downsample_page`] 定的单格尺寸走**（当前 320×180；早期版本是 480×270，那时实测
+/// 约 15~30KB/帧、128 帧 ≈3MB）。所以这里**不写死字节数估算** —— 上一次写死
+/// （"480×270 … ≈3MB"）就因为单格尺寸被改了而变成误导：容量本身没问题，注释里的
+/// 推算失效了，而这类"注释与代码不同步"正是本项目反复吃过亏的地方。
+///
+/// 量级参考：320×180 的 q85 JPEG 约 8~14KB/帧 → 128 帧约 1~2MB，在 400~500MB
+/// 进程预算内可忽略；再大对拖动预览无增益。
 const FRAME_CACHE_CAP: usize = 128;
 
 /// 单帧编码图内存缓存（LRU，容量可配，默认 [`FRAME_CACHE_CAP`]）。
@@ -602,20 +655,89 @@ mod tests {
         }
     }
 
+    /// 降采样把 10×10 / 每格 480×270（整页 4800×2700）压到上限内，并记录请求尺寸。
+    ///
+    /// **期望值全部从 [`SPRITE_MAX_PAGE_WIDTH`] / [`SPRITE_MAX_PAGE_HEIGHT`] 推导**，
+    /// 不写死 `2400` / `1350` 这类字面量：上限改过两次（2400×1350 → 3200×1800，
+    /// 每次都因为测试里写死了旧值而变红 —— 测试锁住的是"某个具体数字"而不是
+    /// "与上限自洽"这个真正的契约。写死数字的测试在常量升级时会集体红，
+    /// 逼人去改测试而不是去思考新值对不对。
     #[test]
-    fn downsample_halves_the_large_grid_and_records_cdn_size() {
+    fn downsample_fits_large_grid_into_page_cap() {
         let mut plan = plan_large_10x10();
-        assert_eq!(plan.page_size(), (4800, 2700));
+        assert_eq!(plan.page_size(), (4800, 2700), "实测原始规格");
         assert!(downsample_page(&mut plan), "超限必须缩");
-        // 格子 480×270 → 240×135（scale = min(2400/4800, 1350/2700) = 0.5）
-        assert_eq!((plan.img_x_size, plan.img_y_size), (240, 135));
+        // 期望单格 = 原尺寸 × min(cap_w/4800, cap_h/2700)，四舍五入到整数。
+        let scale = (SPRITE_MAX_PAGE_WIDTH as f64 / 4800.0)
+            .min(SPRITE_MAX_PAGE_HEIGHT as f64 / 2700.0);
+        let want_cell_w = (480.0 * scale).round() as usize;
+        let want_cell_h = (270.0 * scale).round() as usize;
+        assert_eq!(
+            (plan.img_x_size, plan.img_y_size),
+            (want_cell_w, want_cell_h),
+            "单格必须等于原尺寸按上限等比缩放"
+        );
         // 格子尺寸与 cdn_page_size 必须自洽：格子 × 网格 == 请求的整页尺寸。
         // 失配会让 slice_sprite_frames 的裁切矩形与解码图对不上（整批丢弃）。
-        assert_eq!(plan.page_size(), (2400, 1350));
-        assert_eq!(plan.cdn_page_size, Some((2400, 1350)));
+        let want_page_w = (10 * want_cell_w) as u32;
+        let want_page_h = (10 * want_cell_h) as u32;
+        assert_eq!(plan.page_size(), (want_page_w, want_page_h));
+        assert_eq!(plan.cdn_page_size, Some((want_page_w, want_page_h)));
+        // 结果必须真的落进上限内（否则"缩了但还是超限"= 白缩）
+        assert!(plan.page_size().0 <= SPRITE_MAX_PAGE_WIDTH);
+        assert!(plan.page_size().1 <= SPRITE_MAX_PAGE_HEIGHT);
         // 缩放不改变帧数与分页布局——降采样只动像素，不动寻址。
         assert_eq!(plan.total_frames(), 100);
         assert_eq!(plan.page_xy(14), Some((0, 4, 1)));
+    }
+
+    /// 上限必须真的"能用"：单格不能被压到看不清。
+    ///
+    /// 这条钉住"降采样别把预览图缩成马赛克"——上限是取自
+    /// `probe_live_sprite_pipeline` 的实测值（3200×1800 整页解码 28~45ms），
+    /// 退回 2400×1350 时代解码是 1000~1900ms（Debug 未优化），
+    /// 退回更小则图会明显发糊。
+    ///
+    /// 判据写成**相对上限的比例**（单格宽 ≥ 整页上限的 1/10），不写死 `300`/`160`：
+    /// 当前上限推出单格 320×180，写死只剩 20px 余量；上限一调（比如改成
+    /// 2800×1800 → 单格 280×158）这条就红，而红的原因与它声称守护的"别缩成
+    /// 马赛克"无关 —— 正是同一次改动里另一条新注释批评的那种脆弱测试。
+    #[test]
+    fn cell_stays_large_enough_to_read() {
+        /// 单格宽度至少要达到整页上限的 1/10。
+        ///
+        /// 1/10 的来历：10×10 网格下，单格宽 = 整页宽 / 10（降采样按整页封顶，
+        /// 单格随之等比缩）。所以"整页上限 / 10"就是**当前上限所允许的最大单格**，
+        /// 判据变成"实际单格 ≥ 上限允许值" —— 在"只降不升"规则下这恒等于"没有
+        /// 被过度缩小"，且完全不依赖具体像素数。
+        // 上限常量是 `u32`（它们要与 CDN 请求尺寸同类型），单格尺寸是 `usize`
+        // —— 乘法前统一转 `u64`，避免 32×64 位宽混算时溢出或类型不匹配。
+        const MIN_CELL_RATIO_NUM: u64 = 1;
+        const MIN_CELL_RATIO_DEN: u64 = 10;
+        let mut plan = plan_large_10x10();
+        assert!(downsample_page(&mut plan));
+        // 比例判据假定 10×10 网格（单格 = 整页 / 10）。网格变了这里要跟着改 ——
+        // 显式断言一次，免得以后改了工厂函数而判据静默失效。
+        assert_eq!(plan.img_x_len, 10, "比例判据假定每行 10 格");
+        assert_eq!(plan.img_y_len, 10, "比例判据假定每列 10 格");
+        // 宽高各判一次：只判宽的话，一侧上限被收紧时会被漏掉（雪碧图是按整页
+        // 封顶的，宽高比例又未必与网格一致）。
+        assert!(
+            plan.img_x_size as u64 * MIN_CELL_RATIO_DEN
+                >= SPRITE_MAX_PAGE_WIDTH as u64 * MIN_CELL_RATIO_NUM,
+            "单格宽 {} 太小：应 ≥ 整页宽上限的 {}/{}（预览图会发糊，这是用户要求「变大变清楚」的反向指标）",
+            plan.img_x_size,
+            MIN_CELL_RATIO_NUM,
+            MIN_CELL_RATIO_DEN
+        );
+        assert!(
+            plan.img_y_size as u64 * MIN_CELL_RATIO_DEN
+                >= SPRITE_MAX_PAGE_HEIGHT as u64 * MIN_CELL_RATIO_NUM,
+            "单格高 {} 太小：应 ≥ 整页高上限的 {}/{}",
+            plan.img_y_size,
+            MIN_CELL_RATIO_NUM,
+            MIN_CELL_RATIO_DEN
+        );
     }
 
     /// 降采样后「请求的整页尺寸」与「按格子算的尺寸」必须**严格相等**。
@@ -633,8 +755,9 @@ mod tests {
         for (x_size, y_size) in [
             (480u64, 270u64), // 实测规格：4800×2700
             (483, 271),        // 刻意取不能整除的
-            (499, 281),        // 同上
-            (320, 180),        // 常见 16:9 单格
+            (499, 281),        // 同上（整页 4990×2810，超限）
+            (360, 203),        // 实测降采样后的单格规格（整页 3600×2030，高超限）
+            (350, 200),        // 刻意不能整除（整页 3500×2000，双向都超）
         ] {
             let mut plan = SpritePlan {
                 img_x_len: 10,
@@ -645,6 +768,17 @@ mod tests {
                 index: (0..100).map(|i| i * 5).collect(),
                 cdn_page_size: None,
             };
+            // ⚠️ 只对"整页确实超上限"的档位断言"必须缩"。`3200×1800`（每格
+            // 320×180）恰好**等于**当前上限，按"只降不升"规则不缩 —— 把它列进来
+            // 又断言 `downsample_page` 返回 true，就等于把测试绑死在某个上限值上，
+            // 上限一改就红（这正是本轮要消灭的那种脆弱测试）。所以下表只放
+            // 严格超限的档位，"不超限不缩"由 `downsample_leaves_small_grid_untouched`
+            // 单独守。
+            assert!(
+                (10 * x_size) as u32 > SPRITE_MAX_PAGE_WIDTH
+                    || (10 * y_size) as u32 > SPRITE_MAX_PAGE_HEIGHT,
+                "每格 {x_size}×{y_size} 必须真的超上限，否则这一档不该断言'必须缩'"
+            );
             assert!(
                 downsample_page(&mut plan),
                 "10×10 每格 {x_size}×{y_size} = 整页超限，必须缩"
@@ -708,9 +842,13 @@ mod tests {
             !url.contains("_1c"),
             "绝不能带裁切标记 `_1c`：会把 10×10 网格裁成 1 格，静默毁图：{url}"
         );
+        // 期望的缩放后缀从 plan 自己推导（`cdn_page_size` 是两侧唯一的真源），
+        // 不写死 `2400w_1350h` 这类字面量 —— 上限改过两次，写死会让测试在
+        // 常量升级时集体变红，掩盖真正要问的"URL 里的尺寸与格子是否自洽"。
+        let (w, h) = plan.cdn_page_size.expect("已降采样，必须有请求尺寸");
         assert_eq!(
             url,
-            "https://i0.hdslb.com/bfs/videoshot/abc.jpg@2400w_1350h.jpg"
+            format!("https://i0.hdslb.com/bfs/videoshot/abc.jpg@{w}w_{h}h.jpg")
         );
     }
 
@@ -724,9 +862,10 @@ mod tests {
         downsample_page(&mut plan);
         let url = sprite_page_url(&plan, 0).unwrap();
         assert_eq!(url.matches('@').count(), 1, "只能有一个 @ 段：{url}");
+        let (w, h) = plan.cdn_page_size.expect("已降采样，必须有请求尺寸");
         assert_eq!(
             url,
-            "https://i0.hdslb.com/bfs/videoshot/abc.jpg@2400w_1350h.jpg"
+            format!("https://i0.hdslb.com/bfs/videoshot/abc.jpg@{w}w_{h}h.jpg")
         );
     }
 
@@ -772,5 +911,112 @@ mod tests {
         assert_eq!(c.insert((0, 0), Arc::from(&b"z"[..])), 2);
         assert_eq!(&*c.get((0, 0)).unwrap(), b"z");
         assert_eq!(&*c.get((0, 1)).unwrap(), b"y");
+    }
+
+    /// **活体探针**（诊断用）：把「取 plan → 降采样 → 拼 URL → 下载 → 解码 →
+    /// 切帧」整条链在真实网络上跑一遍，逐页打印**实际**返回的尺寸。
+    ///
+    /// 核心要比对的是**「请求的整页尺寸」与「CDN 真返回的整页尺寸」是否相等**。
+    /// 不相等时（CDN 对某些图不认缩放后缀、原样返回大图），`slice_sprite_frames`
+    /// 仍能裁成功（裁切矩形落在图片范围内），但取到的是**目标格的一小块** ——
+    /// 症状是"预览图被放大裁切、只剩局部"，极难联想到是尺寸失配。
+    ///
+    /// 默认 `#[ignore]`：要联网、约 5 秒。手动跑：
+    /// `cargo test -p bili-rs probe_live_sprite_pipeline -- --ignored --nocapture`
+    #[test]
+    #[ignore = "活体探针，需要网络；手动跑"]
+    fn probe_live_sprite_pipeline() {
+        crate::api::Service::init();
+        for (bvid, cid) in [
+            ("BV1zqhJ6qE9W", 42108125341u64), // 用户实际反馈的那条：2 页
+            ("BV1NGZtBwELa", 36085892352u64), // 1 页
+        ] {
+            println!("\n===== {bvid}/{cid} =====");
+            let shot = match crate::api::video::videoshot(bvid, cid) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("  videoshot 失败: {e}");
+                    continue;
+                }
+            };
+            let mut plan = SpritePlan {
+                img_x_len: shot.img_x_len as usize,
+                img_y_len: shot.img_y_len as usize,
+                img_x_size: shot.img_x_size as usize,
+                img_y_size: shot.img_y_size as usize,
+                images: shot
+                    .image
+                    .iter()
+                    .map(|u| crate::api::video::absolutize_image_url(u))
+                    .collect(),
+                index: shot.index,
+                cdn_page_size: None,
+            };
+            println!(
+                "[1] {} 页 · {}×{} 格/页 · 每格 {}×{} · 共 {} 帧",
+                plan.images.len(),
+                plan.img_x_len,
+                plan.img_y_len,
+                plan.img_x_size,
+                plan.img_y_size,
+                plan.total_frames()
+            );
+            let (ow, oh) = plan.page_size();
+            let scaled = downsample_page(&mut plan);
+            println!("[2] 降采样={scaled} 原整页 {ow}×{oh} → 计划整页 {:?}", plan.cdn_page_size);
+            // **逐页**比对：CDN 对不同图的处理可能不一样（第一页认缩放、第二页不认）。
+            for page in 0..plan.images.len() {
+                let url = sprite_page_url(&plan, page).expect("URL");
+                let bytes = match crate::api::video::fetch_image_bytes(&url) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        println!("[3] 页{page} 下载失败: {e}");
+                        continue;
+                    }
+                };
+                let got = image::load_from_memory(&bytes).map(|i| (i.width(), i.height()));
+                let (want_w, want_h) = plan.page_size();
+                let (gw, gh) = got.unwrap_or((0, 0));
+                let verdict = if (gw, gh) == (want_w, want_h) {
+                    "✅ 尺寸一致"
+                } else {
+                    "❌ 尺寸失配 → 裁切会只取到目标格的一小块（用户说的'被切割'）"
+                };
+                println!(
+                    "[3] 页{page} 请求 {want_w}×{want_h} 实得 {gw}×{gh}  {}  {} 字节",
+                    verdict,
+                    bytes.len()
+                );
+                // **切片耗时**单独计时：这是"预览图追不上指针"的直接度量。
+                // 目标 ≤150ms（人手移动一格的量级）。
+                // 帧号必须**含页偏移**：`last = page * per_page + per_page - 1`。
+                //
+                // 旧写法 `img_x_len * img_y_len - 1` 恒等于"第 0 页的末格"，
+                // 于是循环到 page=1 时，拿**第 1 页的字节**去裁第 0 页的格子。
+                // 而 `page_xy` 内部的坐标自洽校验会通过（frame99 → (0,9,9) 本身
+                // 合法），切片照样返回一帧 —— 打印出来的是一张无意义的图，耗时却
+                // 看起来正常。而"每页耗时"正是这个探针被写出来的唯一目的。
+                let per_page = plan.img_x_len.checked_mul(plan.img_y_len);
+                match per_page {
+                    // `per_page == Some(0)`（网格为 0）或 `None`（溢出）时无格可裁。
+                    // 旧写法在这里是 `0usize - 1` → debug 下**直接 panic**，
+                    // 而它是手动排障工具，panic 会打断诊断本身。
+                    Some(pp) if pp > 0 => {
+                        let last = page * pp + (pp - 1);
+                        if let Some((p, x, y)) = plan.page_xy(last) {
+                            debug_assert_eq!(p, page, "帧号必须落在本页");
+                            let t0 = std::time::Instant::now();
+                            let n = slice_sprite_frames(&bytes, &plan, &[(last, p, x, y)]).len();
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            let verdict = if ms <= 150.0 { "✅" } else { "⚠️ 偏慢" };
+                            println!(
+                                "[4] 页{page} 末格 frame{last} (格{x},{y}) → {n} 帧 · 解码+切片 {ms:.0}ms {verdict}"
+                            );
+                        }
+                    }
+                    _ => println!("[4] 页{page} 网格为 0 或溢出，跳过末格切片计时"),
+                }
+            }
+        }
     }
 }

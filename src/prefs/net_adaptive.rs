@@ -182,25 +182,33 @@
 //! | **系统网络变化**（最高优先级） | [`network_fingerprint`]（连接配置文件 + SSID + 连通级别）变化 ⇒ 旧排名作废 | 任意阶段（含播放中） | ≥[`PROBE_COOLDOWN_MS`] 60s 合并；只测 2 条 ×48KB | 播放中最多 ~96KB 突发，理论上有一次极短竞争 |
 //! | **体验差**（停滞且缓冲被吃空） | 字节 ≥[`BAD_EXPERIENCE_STALL_SEC`] 6s 无增长 **且** demux 缓冲窗 < 预读窗口 1/4（区分"暂停/预读满"与"真断粮"） | **只打标记**；到"数据不在流"（暂停/缓冲满/空闲）或开播前才执行 | 标记 10 分钟内只打一次；执行 ≥60s/次 | 执行时链路本来就空闲 ⇒ 无 |
 //! | **排名过期** | 样本年龄 >[`STALE_REPROBE_AFTER_MS`] 180s | 仅 Idle / Holding（**数据在流时不测**） | Idle ≥180s；Holding（暂停/缓冲充足）≥300s | 无（≤64KB/次，且此时链路空闲） |
-//! | **开播前**（种子探测，见 §7） | 数据缺失或年龄 >[`SEED_STALE_MS`] 90s | 开播前（`warm_cdn` 后台 / 点播放时） | ≥[`SEED_COOLDOWN_MS`] 60s；总耗时 ≤[`SEED_TOTAL_MAX_MS`] 4s | **可能多等 ≤4s 才出画面**（用户已确认可接受） |
+//! | **开播前**（种子探测，见 §7） | 数据缺失或年龄 >[`SEED_STALE_MS`] 90s | 详情就绪 / 开播前（宿主调 [`kick_seed_probe`]，**后台线程**） | ≥[`SEED_COOLDOWN_MS`] 60s；总耗时 ≤[`SEED_TOTAL_MAX_MS`] 4s | 无（UI 零等待；赶得上就用新排名开播，赶不上供下一次开播） |
 //!
 //! **禁止探测的时机**（③ 明确要求）：用户正在拖进度条 / 正在切画质 / 缓冲告急。
 //! 前两者本模块**看不到**（那是宿主 UI 状态），因此用更保守的等价规则兜住：
 //! **只要数据还在流（[`Phase::Streaming`]）就一律不做主动探测**——拖拽与切画质
 //! 都发生在播放中，缓冲告急时更不可能去抢带宽。
 //!
-//! ## 7. 开播前先探测（方案 A；[`SEED_PROBE_FIRST`] 是回退开关）
+//! ## 7. 开播前探测（**后台线程，UI 绝不等待**）
 //!
-//! 用户选了 A："先探测再开播"（多等两三秒可以接受）。开播前对**前几条候选**
-//! 并行做微量化探测（延迟 + 短时吞吐），拿到评分直接用最优线路开播：
+//! 进播放页/开播前对**前几条候选**并行做微量化探测（延迟 + 短时吞吐），拿到
+//! 评分后**直接采纳第 1 名**（开播边界例外，见 §5）：
 //!
+//! * **异步**：[`kick_seed_probe`] 只 `spawn` 一条 `net-seed-probe` 线程就返回，
+//!   调用者（详情就绪的宿主回调）零等待；成绩写回统计表后**排名随即生效**——
+//!   赶在 open 提交之前跑完就用新排名开播，没赶上就供下一次开播（切档 /
+//!   自愈重开 / 下一个视频）使用。
 //! * **并行**（每候选一条线程，`std::thread::scope`）、**微量化**
 //!   （[`SEED_BUDGET_BYTES`] 96KB/条）、**限速**（最多 [`SEED_ROUTES`] 4 条）；
-//! * **总耗时上限 [`SEED_TOTAL_MAX_MS`] 4s**（含样本直链获取）：超时就**用当前
-//!   排名直接开播**，绝不无限等——探测永远不能把"能播"变成"播不了"；
-//! * **回退开关**：`SEED_PROBE_FIRST = false` 即退回方案 B（不阻塞开播，靠后台
-//!   探测 + 下次开播生效）。这是用户选 A 时留下的退路：若真机体验不好，
-//!   改一个字就能回到 B，其余逻辑（触发式重测、不切即用）完全不变。
+//! * **总耗时上限 [`SEED_TOTAL_MAX_MS`] 4s**（含样本直链获取）：超时就用当前
+//!   排名，绝不无限等——探测永远不能把"能播"变成"播不了"；
+//! * **回退开关**：`SEED_PROBE_FIRST = false` 即不做这次开播前探测，只靠后台
+//!   轮换测量（下一次开播生效）；其余逻辑（触发式重测、不切即用）完全不变。
+//!
+//! ⚠️ **历史上这一步是同步的**：`ranked_names_now` 在调用者线程上直接跑
+//! `seed_probe`（最长 4s），而那条路径正是 UI 线程上的
+//! `open_streams` → `cdn::current_names`——于是"每次进播放页先冻住界面一两秒"。
+//! 现在探测与 UI 线程彻底解耦：UI 只 `spawn`，一秒都不等。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -294,11 +302,16 @@ const STALE_REPROBE_AFTER_MS: u64 = STATS_FRESH_MS;
 /// 网络指纹的检查间隔（配置文件/SSID 查询是本地调用，不必每 5s 一次）。
 const NET_FINGERPRINT_INTERVAL_MS: u64 = 15_000;
 
-/// **开播前先探测（方案 A）的开关**。
+/// **开播前探测的开关**（探测本身永远是异步的，见 [`kick_seed_probe`]）。
 ///
-/// `true` = 开播前对前几条候选并行微量化探测，拿到评分直接用最优线路开播
-/// （用户选 A："多等两三秒可以接受"）。`false` = 退回**方案 B**：不阻塞开播，
-/// 只用后台探测的结果（下次开播生效）。这是用户选 A 时留下的退路。
+/// `true` = 开播前对前几条候选并行微量化探测一次，拿到评分后直接采纳第 1 名
+/// （开播边界例外，见模块头 §5）；`false` = 不做这次探测，只靠后台轮换测量
+/// （下一次开播生效）。
+///
+/// ⚠️ 这个开关**不再**决定"是否阻塞开播"：旧实现 `true` = 在调用者线程上同步
+/// 等探测跑完（上限 [`SEED_TOTAL_MAX_MS`]），而那条路径正是 UI 线程——
+/// 这就是"点播放后界面整块空白"的元凶。现在无论取值如何，探测都只在
+/// `net-seed-probe` 线程上跑。
 pub const SEED_PROBE_FIRST: bool = true;
 /// 种子探测的总耗时上限（ms，含样本直链获取）：超时就用当前排名直接开播。
 const SEED_TOTAL_MAX_MS: u64 = 4_000;
@@ -308,7 +321,8 @@ const SEED_PROBE_TIMEOUT_MS: u64 = 2_000;
 const SEED_ROUTES: usize = 4;
 /// 种子探测每条线路的字节预算。
 const SEED_BUDGET_BYTES: u64 = 96 * 1024;
-/// 种子探测最小间隔（`warm_cdn` 对视频/音频各调一次，必须只真测一次）。
+/// 种子探测最小间隔（宿主在"详情就绪 / 开播前"都会调 [`kick_seed_probe`]，
+/// 这条冷却 + 那把 `INFLIGHT` 闸保证 60s 内只真测一次）。
 const SEED_COOLDOWN_MS: u64 = 60_000;
 /// 数据多久算"开播前够旧、值得再测一次"（新鲜数据不再重复探测）。
 const SEED_STALE_MS: u64 = 90_000;
@@ -1247,6 +1261,11 @@ struct Engine {
     net_check_ms: u64,
     /// 上一次开播前种子探测的时间。
     last_seed_ms: u64,
+    /// 开播前种子探测**正在飞**（[`kick_seed_probe`] 起的后台线程尚未收工）。
+    ///
+    /// 用途只有一个：让后台 worker 的常规轮换测量让路——两者测的是同一件事
+    /// （"哪条线路更好"），同时跑只是双份流量、双份抢带宽。
+    seed_inflight: bool,
 }
 
 impl Default for Engine {
@@ -1273,6 +1292,7 @@ impl Default for Engine {
             net_fp: None,
             net_check_ms: 0,
             last_seed_ms: 0,
+            seed_inflight: false,
         }
     }
 }
@@ -1503,6 +1523,13 @@ impl Engine {
         }
         if self.pool.is_empty() {
             self.pool.push("default".to_string());
+        }
+
+        // 开播前种子探测在飞 → 本轮不另起探测：两者测的是同一件事（"哪条线路
+        // 更好"），同时跑只会双份流量、双份抢带宽。让路的只是**本轮**：探测
+        // 收工后（`seed_inflight` 清位）轮换测量照常继续。
+        if self.seed_inflight {
+            return None;
         }
 
         // ---- 探测时机闸门（用户决策 ②/③：触发式 + 不打扰）----
@@ -1841,7 +1868,7 @@ fn cross_check(now: u64) {
     ));
 }
 
-// ===================== 开播前种子探测（方案 A，模块头 §7） =====================
+// ===================== 开播前种子探测（后台线程，模块头 §7） =====================
 
 /// 开播前是否值得再测一次（数据缺失或已经够旧）。
 fn seed_needed(e: &Engine, now: u64) -> bool {
@@ -1855,17 +1882,56 @@ fn seed_needed(e: &Engine, now: u64) -> bool {
     last == 0 || now.saturating_sub(last) >= SEED_STALE_MS
 }
 
-/// **开播前先探测**：并行微量化探测前几条候选，拿到评分后**直接采纳第 1 名**
-/// （开播边界例外，见模块头 §5）。
+/// **异步**发起一次"开播前探测"（幂等、非阻塞，可在任何线程调用）。
 ///
-/// 硬约束（都在注释里对应用户决策）：
+/// 调用者（宿主：详情就绪 / 开播前的那一拍）**零等待**：本函数只 `spawn` 一条
+/// `net-seed-probe` 线程就返回。探测跑完把成绩写进统计表，排名随即生效——
+/// 赶在 open 提交之前跑完就用新排名开播，没赶上就供下一次开播（切档 /
+/// 自愈重开 / 下一个视频）使用。
+///
+/// 幂等：同一时刻只允许一条种子探测（`INFLIGHT`）；60s 冷却与数据新鲜度门槛
+/// 由 [`seed_probe`] 自己判，所以重复调用是免费的。
+///
+/// ⚠️ 与旧实现的区别见模块头 §7：旧路径由 [`ranked_names_now`] 在**调用者线程**
+/// 上同步跑完探测（最长 [`SEED_TOTAL_MAX_MS`]），而那条路径在 UI 线程上——
+/// "点播放后界面整块空白"就是这么来的。现在 UI 线程只 `spawn`。
+pub fn kick_seed_probe() {
+    // 单测里绝不发起网络探测（与 [`ensure_worker`] 同一守卫）：本函数会拉样本
+    // 直链并并行测速，任何测试都不该意外打到真实网络。
+    if cfg!(test) {
+        return;
+    }
+    static INFLIGHT: AtomicBool = AtomicBool::new(false);
+    if INFLIGHT.swap(true, Ordering::SeqCst) {
+        return; // 已有一条在跑：不排队、不重复（重复测只会抢带宽）
+    }
+    let spawned = std::thread::Builder::new()
+        .name("net-seed-probe".to_string())
+        .spawn(|| {
+            let ok = seed_probe(now_ms());
+            INFLIGHT.store(false, Ordering::SeqCst);
+            if ok {
+                crate::core::diag::diag("[net] 开播前探测收工（后台线程）");
+            }
+        });
+    if spawned.is_err() {
+        INFLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 真正执行一次开播前探测（**只在 [`kick_seed_probe`] 起的后台线程上跑**）：
+/// 并行微量化探测前几条候选，拿到评分后**直接采纳第 1 名**（开播边界例外，
+/// 见模块头 §5）。
+///
+/// 硬约束：
 /// * 并行（`thread::scope`，每候选一条线程）——绝不串行等 N 个候选；
 /// * 微量化 [`SEED_BUDGET_BYTES`] 96KB/条 × 最多 [`SEED_ROUTES`] 4 条；
 /// * 单条 HTTP 超时 [`SEED_PROBE_TIMEOUT_MS`] 2s、**总耗时上限
-///   [`SEED_TOTAL_MAX_MS`] 4s**（含样本直链获取）：超时/失败就**用当前排名
-///   直接开播**，绝不无限等；
-/// * 只在"开播/预热"这条路径上被调用（[`ranked_names_now`]），且 60s 内只做一次
-///   （`warm_cdn` 对视频/音频各调一次）。
+///   [`SEED_TOTAL_MAX_MS`] 4s**（含样本直链获取）：超时/失败就用当前排名，
+///   绝不无限等——探测永远不能把"能播"变成"播不了"；
+/// * 60s 内只做一次（`seed_needed` 的冷却门槛）。
+///
+/// 返回 `true` = 这次真的测了（供调用方记一条收工日志）。
 fn seed_probe(now: u64) -> bool {
     // 单测里绝不发起网络探测（与 [`ensure_worker`] 同一守卫）：本函数会拉样本
     // 直链并并行测速，任何测试都不该意外打到真实网络。
@@ -1875,16 +1941,19 @@ fn seed_probe(now: u64) -> bool {
     // 不在 tokio runtime 线程上做种子探测：它最长阻塞 [`SEED_TOTAL_MAX_MS`]，而
     // 服务层共享 runtime 只有 2 个工作线程——在 runtime 线程上阻塞会拖住别的
     // API 请求（`Service::block_on` 的兜底 runtime 只是"不 panic"，并不解决占用）。
-    // 真正"开播前"的那次调用来自播放窗口的 UI 线程（`warm_cdn`），不在 runtime 里，
-    // 因此这道守卫不会挡住我们要的那次探测。
+    // 宿主经 [`kick_seed_probe`] 起的专用线程不在任何 runtime 里，这道守卫不会
+    // 挡住那次探测。
     if tokio::runtime::Handle::try_current().is_ok() {
         return false;
     }
     let targets: Vec<String> = {
-        let e = lock();
-        if !seed_needed(&e, now) {
+        let mut e = lock();
+        if e.seed_inflight || !seed_needed(&e, now) {
             return false;
         }
+        // 占位：本轮探测在飞期间，worker 的常规轮换测量让路（见 `Engine::plan`）。
+        // 出口统一在函数末尾清位（成功/失败都清）。
+        e.seed_inflight = true;
         // 候选顺序 = 当前排名（含池里的挑战者）+ 官方直链保底，取前 SEED_ROUTES 条
         let ranked = rank_all(&e.stats, now);
         let mut list = ranked_names(e.pinned.as_deref(), &ranked, SEED_ROUTES);
@@ -1902,6 +1971,13 @@ fn seed_probe(now: u64) -> bool {
         list.truncate(SEED_ROUTES);
         list
     };
+    let ok = seed_probe_body(&targets, now);
+    lock().seed_inflight = false;
+    ok
+}
+
+/// 种子探测主体（网络调用全在锁外；`targets` 由 [`seed_probe`] 在锁内备好）。
+fn seed_probe_body(targets: &[String], now: u64) -> bool {
     let started = std::time::Instant::now();
     let Some(sample) = ensure_sample(now) else {
         // 样本都拿不到（未登录/网络不通）：直接用当前排名开播
@@ -1981,13 +2057,13 @@ fn seed_probe(now: u64) -> bool {
 /// 这是 `cdn::current_names()` 在自适应模式下的返回值，也是内核"无缝换 host"
 /// 的候选顺序来源（见模块头"与既有换 host 自愈的协调"）。
 ///
-/// 这里也是**开播前种子探测**的入口（模块头 §7）：`warm_cdn`（详情就绪、点播放
-/// 之前）与应用点播放时都会走到本函数，于是"开播前先测一次"不需要任何新接线点。
-/// 探测有硬上限，超时就用当前排名——**绝不把"能播"变成"播不了"**。
+/// ⚠️ **本函数只读，绝不探测**（也不阻塞）：它挂在 UI 线程的
+/// `open_streams` → `cdn::current_names` 上，任何在这里发起的网络等待都会直接
+/// 变成"点播放后界面卡住"。开播前的探测由宿主另行调 [`kick_seed_probe`]
+/// 在后台线程做（详情就绪时），本函数只把已测出的排名读出来。
 pub fn ranked_names_now() -> Vec<String> {
     ensure_worker();
     let now = now_ms();
-    let _ = seed_probe(now);
     let e = lock();
     let ranked = rank_all(&e.stats, now);
     let pinned = e.pinned.clone();
@@ -2585,7 +2661,7 @@ mod tests {
         assert_eq!(classify_phase(true, f64::INFINITY), Phase::Streaming);
     }
 
-    /// 种子探测的门槛：只在新用户/数据过期时触发，且带冷却（warm_cdn 会连调两次）。
+    /// 种子探测的门槛：只在新用户/数据过期时触发，且带冷却。
     #[test]
     fn seed_probe_is_gated_by_freshness_and_cooldown() {
         let now = 1_000_000;
@@ -2596,13 +2672,35 @@ mod tests {
         assert!(!seed_needed(&e, now), "刚测过的数据不该再测一遍");
         // 数据过期 → 测
         assert!(seed_needed(&e, now + SEED_STALE_MS + 1));
-        // 刚做过种子探测 → 冷却期内不测（warm_cdn 对视频/音频各调一次）
+        // 刚做过种子探测 → 冷却期内不测（宿主在详情就绪/开播前会重复调 kick）
         let mut e2 = Engine::default();
         e2.last_seed_ms = now;
         assert!(!seed_needed(&e2, now + 1));
         assert!(seed_needed(&e2, now + SEED_COOLDOWN_MS + 1));
         // 从来没有数据 → 一开始就该测一次
         assert!(seed_needed(&Engine::default(), now));
+    }
+
+    /// **种子探测在飞时，后台轮换测量让路**：两者测的是同一件事（"哪条线路更好"），
+    /// 同时跑只是双份流量、双份抢带宽。
+    #[test]
+    fn worker_plan_yields_while_seed_probe_is_inflight() {
+        let now = 1_000_000;
+        // 默认引擎（从未测过 ⇒ 排名过期）在空闲阶段本来就该探测
+        let mut e = Engine::default();
+        assert!(
+            e.plan(now, cdn::Mode::Auto, Phase::Idle, false, None)
+                .is_some(),
+            "没有数据时后台轮换测量应当探测"
+        );
+        // 种子探测在飞 → 让路（本轮不另起探测）
+        let mut e2 = Engine::default();
+        e2.seed_inflight = true;
+        assert!(
+            e2.plan(now, cdn::Mode::Auto, Phase::Idle, false, None)
+                .is_none(),
+            "种子探测在飞时不该再起一轮探测"
+        );
     }
 
     /// 被动样本（播放中读内核填窗吞吐）：没有主动样本时**不采信**（延迟未知会

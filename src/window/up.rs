@@ -221,8 +221,12 @@ pub struct UpWindow {
     // 数据由本组件自己拉（`spawn_me_load`），不依赖 app.rs 的共享槽。
     /// 云历史列表（`api::fav::history_list`）
     me_history: Arc<Mutex<Vec<HistoryItemModel>>>,
-    /// 历史分页游标（`cursor.max`；None = 已到底）
-    me_history_max: Arc<Mutex<Option<u64>>>,
+    /// 历史的下一页游标（`None` = 第一页 / 已到底）。
+    ///
+    /// 类型是 [`crate::api::fav::HistoryCursor`]（三元组）而不是 `Option<u64>`：
+    /// 旧实现只存 `cursor.max`，而这个接口的游标**必须三个字段一起带回去**，
+    /// 少一个服务端就每页都返回第一页。故障记录见该类型的文档。
+    me_history_cursor: Arc<Mutex<Option<crate::api::fav::HistoryCursor>>>,
     /// 收藏夹列表（`api::fav::fav_folders`）
     me_folders: Arc<Mutex<Vec<FavFolderModel>>>,
     /// 稍后再看列表（`api::fav::toview_list`）
@@ -244,6 +248,30 @@ pub struct UpWindow {
     /// 窗口客户区尺寸（原 `use_inner_size`）：列数随宽度自适应。
     /// 新版无 `use_inner_size`，改为 `cx.on_window_size` 事件 + 初始默认值。
     window_size: (f64, f64),
+    /// **内嵌模式**下宿主每帧写入的窗口宽度（`f64` 的位模式）。
+    ///
+    /// # 为什么需要这个槽
+    ///
+    /// 内嵌到"我的"页时，组件**不能**自己订阅 `on_window_size`：reactor 对同一
+    /// 窗口只允许注册一次，宿主 `Root` 已经订阅了，再注册会
+    /// `DuplicateWindowSizeObservation` **直接终止进程**（实测崩溃点）。
+    ///
+    /// 而宽度是算卡片列数的**唯一输入**。旧实现没有这条通路，
+    /// `window_size` 永远停在 `create` 里的默认值 `(1120, 720)` —— 于是
+    /// **内嵌视图的列数与窗口实际宽度完全无关**：把窗口从 1200 拉到 2400，
+    /// 卡片数量一动不动。用户反馈"改了跟没改一样"，我第一反应是自己算错了
+    /// 公式，其实公式没错、**喂进去的是个死值**。
+    ///
+    /// # 为什么是原子槽而不是消息
+    ///
+    /// 宽度是**连续量**，每帧都变。走消息会有两个问题：宿主每帧排一条消息、
+    /// 组件每帧处理一条，而值本身没变；更要命的是让依赖宽度的 effect 每帧重挂
+    /// （滚动观察注册在同一个组件里）。原子槽无分配、无消息、可无锁读，
+    /// 渲染路径上只多一次原子读。
+    ///
+    /// 存位模式而不是 `AtomicU64` 直接存整数：`f64` 的位模式往返无损，
+    /// 而"宽度 × 1000 取整"会引入 0.001 DIP 的台阶，列宽会出现抖动。
+    host_width_slot: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// 内容区 `ScrollViewer` 的引用（跨渲染稳定，`ElementRef` 由 reactor 在控件
     /// 挂载时发布绑定）：`up_space_view` 的 `use_effect` 用它注册
     /// `observe_scroll_offsets`，滚动触底（提前 450px）时按当前 Tab 发
@@ -326,8 +354,8 @@ pub enum UpMsg {
     // —— 自己空间专属 Tab（历史 / 收藏 / 稍后）——
     /// 历史 / 收藏夹 / 稍后再看三套数据首次加载完成（回填到对应 `Arc<Mutex<..>>`）
     MeLoaded(MeBatch),
-    /// 历史「加载更多」完成（游标分页；携带新的下一页游标）
-    MeHistoryMoreLoaded(Result<(Vec<HistoryItemModel>, Option<u64>), String>),
+    /// 历史「加载更多」完成（游标分页；携带新的下一页游标**三元组**）
+    MeHistoryMoreLoaded(Result<(Vec<HistoryItemModel>, Option<crate::api::fav::HistoryCursor>), String>),
     /// 历史「加载更多」（滚动触底自动触发，或点底部兜底按钮）
     LoadMoreMeHistory,
     /// 点收藏夹卡：展开该夹（同夹再点 = 收起，见 `fav_open_id`）
@@ -344,7 +372,8 @@ pub enum UpMsg {
 /// 不阻塞其余两套（与 app.rs `spawn_me_load` 的容错语义一致）。
 #[derive(Clone)]
 pub struct MeBatch {
-    history: Result<(Vec<HistoryItemModel>, Option<u64>), String>,
+    /// 历史（条目 + 下一页游标三元组，见 `api::fav::HistoryCursor`）。
+    history: Result<(Vec<HistoryItemModel>, Option<crate::api::fav::HistoryCursor>), String>,
     folders: Result<Vec<FavFolderModel>, String>,
     toview: Result<Vec<ToViewItemModel>, String>,
 }
@@ -463,9 +492,11 @@ impl UpWindow {
 
     /// 历史「加载更多」（游标分页下一页；后台线程）
     fn spawn_me_history_more(&self, cx: &ComponentContext<Self>) {
-        let max = *self.me_history_max.lock().unwrap();
+        // `HistoryCursor` 含 `String` → 不是 `Copy`，锁外要先克隆一份再进闭包
+        // （后台闭包要 `'static`，不能借用锁里的值）。
+        let cursor = self.me_history_cursor.lock().unwrap().clone();
         cx.spawn_background(move |_cancel| {
-            UpMsg::MeHistoryMoreLoaded(crate::api::fav::history_list(max))
+            UpMsg::MeHistoryMoreLoaded(crate::api::fav::history_list(cursor))
         });
     }
 
@@ -478,11 +509,30 @@ impl UpWindow {
 }
 
 /// UP 空间组件的入参。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// **手动实现 `PartialEq`**（只比 `mid` 与 `embedded`）：`host_width_slot` 是
+/// `Arc<AtomicU64>`，而 `AtomicU64` 没有 `PartialEq`，`#[derive]` 会直接编不过。
+/// 而且**它本来就不该参与比较** —— 槽的内容每帧都变，拿它做相等判定会让
+/// reactor 认为 input 一直在变。宽度真正的传递通路是"宿主每帧写、组件每帧读"，
+/// 与 input 无关。
+#[derive(Clone, Debug)]
 pub struct UpInput {
     pub mid: u64,
     /// `true` = 内嵌渲染（"我的"页面），跳过窗口装饰。见 [`UpWindow::embedded`]。
     pub embedded: bool,
+    /// 内嵌模式下的**宿主宽度共享槽**（宿主每帧写、组件每帧读）。
+    ///
+    /// 只有内嵌模式需要：独立窗口自己订阅 `on_window_size`，而内嵌时组件不能
+    /// 再订阅一次（reactor 对同一窗口只允许一个观察者，再注册直接终止进程）。
+    /// 为什么不放在 `UpInput` 里直接给数值：input 是**一次性**的，而宽度每帧
+    /// 都变 —— 必须是一条逐帧的通路。详见 [`UpWindow::host_width_slot`]。
+    pub host_width_slot: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl PartialEq for UpInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.mid == other.mid && self.embedded == other.embedded
+    }
 }
 
 impl From<u64> for UpInput {
@@ -490,6 +540,7 @@ impl From<u64> for UpInput {
         Self {
             mid,
             embedded: false,
+            host_width_slot: None,
         }
     }
 }
@@ -558,7 +609,7 @@ impl Component for UpWindow {
             dyn_more_error: None,
             dyn_card_handlers: Arc::new(Mutex::new(std::collections::HashMap::new())),
             me_history: Arc::new(Mutex::new(Vec::new())),
-            me_history_max: Arc::new(Mutex::new(None)),
+            me_history_cursor: Arc::new(Mutex::new(None)),
             me_folders: Arc::new(Mutex::new(Vec::new())),
             me_toview: Arc::new(Mutex::new(Vec::new())),
             me_error: Arc::new(Mutex::new(None)),
@@ -576,6 +627,8 @@ impl Component for UpWindow {
             },
             // 独立窗口固定 1120×720（与 window_visuals 一致）；resize 事件到达后更新
             window_size: (1120.0, 720.0),
+            // 内嵌模式下宿主持有同一个槽、每帧写入宽度；独立窗口用不到（自己订阅）。
+            host_width_slot: input.host_width_slot.clone(),
             viewer: ElementRef::new(),
             scroll_armed: Rc::new(Cell::new((false, f64::NAN))),
         };
@@ -692,7 +745,7 @@ impl Component for UpWindow {
                 // 的兜底（`!me_loaded && !me_loading`）不会重拉，界面会直接显示上一
                 // 会话（多账号下就是别人的）历史 / 收藏 / 稍后再看。
                 *self.me_history.lock().unwrap() = Vec::new();
-                *self.me_history_max.lock().unwrap() = None;
+                *self.me_history_cursor.lock().unwrap() = None;
                 *self.me_folders.lock().unwrap() = Vec::new();
                 *self.me_toview.lock().unwrap() = Vec::new();
                 *self.me_error.lock().unwrap() = None;
@@ -761,7 +814,7 @@ impl Component for UpWindow {
                         let capped = list.len() >= ME_HISTORY_CAP;
                         *self.me_history.lock().unwrap() = list;
                         // 首屏就撞上限：游标直接置 None（视同到底），别让触底再拉
-                        *self.me_history_max.lock().unwrap() = if capped { None } else { next };
+                        *self.me_history_cursor.lock().unwrap() = if capped { None } else { next };
                     }
                     Err(e) => errs.push(format!("历史: {e}")),
                 }
@@ -781,40 +834,70 @@ impl Component for UpWindow {
             }
             // 历史「加载更多」：游标追加（不重置已有列表）
             UpMsg::LoadMoreMeHistory => {
+                // ⚠️ 打点：这个分支有**三道早退**，而症状（点「加载更多」没反应）
+                // 对应哪一道从界面上完全看不出来 —— 按钮照常显示、不转圈、不报错。
+                // 所以把每一道退出的原因都记下来，否则只能靠读代码猜。
+                let cur_len = self.me_history.lock().unwrap().len();
+                let cursor = self.me_history_cursor.lock().unwrap().clone();
+                crate::core::diag::diag(format!(
+                    "[me-history] 请求加载更多：已有 {cur_len} 条 游标={cursor:?} \
+                     上限={ME_HISTORY_CAP} loading={}",
+                    self.me_loading
+                ));
                 // 上限守卫放在最前面：连请求都省掉（见 ME_HISTORY_CAP）。
                 // 游标置 None = "已到底"，底部提示随之变"已加载上限"。
-                if self.me_history.lock().unwrap().len() >= ME_HISTORY_CAP {
-                    *self.me_history_max.lock().unwrap() = None;
+                if cur_len >= ME_HISTORY_CAP {
+                    *self.me_history_cursor.lock().unwrap() = None;
+                    crate::core::diag::diag("[me-history] 早退：已达内存上限");
                     return;
                 }
-                let has_more = self.me_history_max.lock().unwrap().is_some();
-                if self.me_loading || !has_more {
+                let has_more = cursor.is_some();
+                if !has_more {
+                    crate::core::diag::diag("[me-history] 早退：游标为空（已到底）");
+                    return;
+                }
+                if self.me_loading {
+                    crate::core::diag::diag("[me-history] 早退：上一次请求还没回来");
                     return;
                 }
                 self.me_loading = true;
+                crate::core::diag::diag(format!("[me-history] 已发出请求，游标={cursor:?}"));
                 self.spawn_me_history_more(cx);
             }
             UpMsg::MeHistoryMoreLoaded(Ok((list, next))) => {
-                let capped = {
+                let list_len = list.len();
+                // 返回 (实际新增条数, 是否撞上限)
+                let (added, capped) = {
                     let mut hist = self.me_history.lock().unwrap();
                     // 追加前按 bvid 去重（照抄 `DynMoreLoaded`）：游标分页在"浏览期间
                     // 又看了视频"时会与已加载页重叠，而卡片 keyed key 用业务 id ——
                     // 运行期重复 key 会让 reactor 直接 `exit_ui_thread()` 退出整个应用。
                     let known: std::collections::HashSet<String> =
                         hist.iter().map(|h| h.bvid.clone()).collect();
+                    let before = hist.len();
                     hist.extend(list.into_iter().filter(|h| !known.contains(&h.bvid)));
                     cap_truncate(&mut hist, ME_HISTORY_CAP);
-                    hist.len() >= ME_HISTORY_CAP
+                    (hist.len() - before, hist.len() >= ME_HISTORY_CAP)
                 };
                 // 游标是否延续由服务层按"原始页满页"裁决（list 可能因 archive
                 // 过滤为空，但满页时仍有下一页）——不能按 list.is_empty() 判到底。
                 // 唯一例外是撞到内存上限：此时**必须**把游标置 None（视同到底），
                 // 否则下一次触底又会照游标再拉一页（见 ME_HISTORY_CAP）。
-                *self.me_history_max.lock().unwrap() = if capped { None } else { next };
+                *self.me_history_cursor.lock().unwrap() = if capped { None } else { next };
                 self.me_loading = false;
+                // **added == 0 必须显式打点**：它是"游标没推进、服务端把同一页又发
+                // 一遍"的唯一信号，而这在界面上完全看不出来（请求成功、无报错、
+                // 按钮照常可点）。修好游标之前，每次点按钮都会看到 added=0。
+                crate::core::diag::diag(format!(
+                    "[me-history] 追加完成：本页 {list_len} 条，实际新增 {added} 条，\
+                     加载后共 {} 条，新游标={:?} 撞上限={capped}",
+                    self.me_history.lock().unwrap().len(),
+                    self.me_history_cursor.lock().unwrap(),
+                ));
             }
             UpMsg::MeHistoryMoreLoaded(Err(e)) => {
                 self.me_loading = false;
+                crate::core::diag::diag(format!("[me-history] 加载失败：{e}"));
                 *self.me_error.lock().unwrap() = Some(format!("历史: {e}"));
             }
             // 收藏夹展开 / 收起（同 app.rs：同夹再点 = 收起，异夹 = 切换并拉取）
@@ -1188,13 +1271,33 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 .into(),
         );
     }
+    // 内嵌模式的宿主宽度（宿主每帧写槽；独立窗口为 0）。
+    let mut embedded_content_w = 0.0;
     // 原 `use_inner_size`：新版无此 hook → 用窗口尺寸事件 + 组件内默认值。
     //
     // **只有独立窗口才订阅**：reactor 对同一窗口的 `on_window_size` 只允许注册一次，
     // 内嵌到"我的"页时宿主（Root）已经订阅过，再注册会被判
     // `DuplicateWindowSizeObservation` 并**直接终止进程**（实测崩溃点）。
-    // 内嵌时列数按组件默认宽度计算（1120 → 4 列），足够稳定。
-    if !win.embedded {
+    //
+    // 内嵌模式的宽度走 `host_width_slot`（一个 `Arc<AtomicU64>` 位模式槽）：宿主
+    // 每帧写入，本处每帧读取。**不用消息**，因为消息只在"有东西可发"时才发，而
+    // 宽度是连续量 —— 每帧发一条消息只是把同一个值搬来搬去，还会让 effect 的
+    // 依赖每帧变（重挂观察）。原子槽是连续量该用的形态：无分配、无消息、可无锁读。
+    //
+    // 旧实现在这里什么都不做，于是 `window_size` 停在组件默认值 `(1120, 720)`，
+    // **内嵌视图的列数与窗口实际宽度完全无关** —— 拉宽窗口卡片纹丝不动，
+    // 看起来就是"改了跟没改一样"。
+    if win.embedded {
+        // 槽里已经是**内容宽**（宿主减过侧栏），直接用，不做减法。
+        // `win` 是 `&self` 不能写字段，所以这里只算不存：下面的 `window_w`
+        // 从槽单独读一次即可，不需要借道 `window_size`。
+        if let Some(slot) = win.host_width_slot.as_ref() {
+            let w = f64::from_bits(slot.load(Ordering::Relaxed));
+            if w > 0.0 {
+                embedded_content_w = w;
+            }
+        }
+    } else {
         let sender = cx.sender();
         cx.on_window_size(move |size: WindowSize| {
             let _ = sender.send(UpMsg::Resized(size.width, size.height));
@@ -1203,10 +1306,28 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
 
     let sender = cx.sender();
 
-    // 列宽随窗口宽度连续自适应（原 use_inner_size 计算，数值不变）
-    let width = win.window_size.0;
-    let cols = (((width - 40.0) / 260.0).ceil() as usize).clamp(2, 4);
-    let col_w = (width - 40.0 - 16.0 * (cols as f64 - 1.0)) / cols as f64;
+    // 列数与卡片尺寸：**与首页同一套口径**（`app.rs` 的 `home_ui`）。
+    //
+    // 旧值 `clamp(2, 4)` + 列宽基数 260 把最大列数锁死在 4 列，于是卡片又大、
+    // 一屏又少 —— 用户反馈"每个 tab 还是很大，没做成首页那种自适应"。
+    // 同一段代码里 `app.rs:1279`（首页）用的是
+    // `ceil((content_w + 16) / 256)` 且 `.max(2)`，**没有上限**，窗口越宽列数越多。
+    //
+    // 现在两边同源：基数 256、同样 `(w + 16)` 的进一、同样只保下限不设上限。
+    // 保留 `.max(2)`：极窄窗口（拖到最小）时至少两列，否则卡片被压到不可读。
+    let window_w = win.window_size.0;
+    // ⚠️ **两条来源的口径不同**：内嵌槽里存的已是**内容宽**（宿主减过侧栏），
+    // 独立窗口的 `Resized` 给的是**窗口宽**。用错口径就会减两遍侧栏 → 列数偏少、
+    // 卡片偏大，且窗口越宽偏差越大（正是"看着没生效"的那种观感）。
+    let content_w = if embedded_content_w > 0.0 {
+        embedded_content_w
+    } else {
+        // 独立窗口 / 槽还没写过（首帧）：减掉侧栏 244 DIP，与 `app.rs:1271` 同法。
+        (window_w - 244.0).max(220.0)
+    };
+    let cols = (((content_w + 16.0) / 256.0).ceil() as usize).max(2);
+    let col_w = (content_w - 16.0 * (cols as f64 - 1.0)) / cols as f64;
+    // 封面 16:10（首页同值），卡片整体随列宽等比缩放。
     let cover_h = col_w / 1.6;
 
     // 渲染数据一律**持锁借用**：guard 存活到渲染函数结束，使用点全是只读借用。
@@ -1244,7 +1365,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
     // 自己空间专属 Tab（历史 / 收藏 / 稍后）的数据：同样持锁借用（只为
     // `is_self` 时才构建内容，但守卫统一在此声明，保证借用点集中可见）。
     let me_history_data = win.me_history.lock().unwrap();
-    let me_history_more = win.me_history_max.lock().unwrap().is_some();
+    let me_history_more = win.me_history_cursor.lock().unwrap().is_some();
     let me_folders_data = win.me_folders.lock().unwrap();
     let me_toview_data = win.me_toview.lock().unwrap();
     let me_err = win.me_error.lock().unwrap();
@@ -1579,12 +1700,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 }
             })
         } else {
-            load_footer(loading, is_end_val, videos_data.len() >= UP_VIDEO_CAP, {
-                let s = sender.clone();
-                move || {
-                    let _ = s.send(UpMsg::LoadMoreUp);
-                }
-            })
+            load_footer(loading, is_end_val, videos_data.len() >= UP_VIDEO_CAP)
         };
         StackPanel::new()
             .spacing(14.0)
@@ -1682,12 +1798,6 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     coll_loading,
                     coll_end_val,
                     coll_videos_data.len() >= UP_VIDEO_CAP,
-                    {
-                        let s = sender.clone();
-                        move || {
-                            let _ = s.send(UpMsg::LoadMoreColl);
-                        }
-                    },
                 )
             };
             StackPanel::new()
@@ -1789,7 +1899,12 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 // 数据侧去重（`DynMoreLoaded` 已按 id 过滤）才是根治，两者都要有。
                 (
                     format!("{}-{i}", d.id),
-                    dynamic_card(d, cover_h, dyn_card_handlers(&win.dyn_card_handlers, d)),
+                    dynamic_card(
+                        d,
+                        cover_h,
+                        dyn_card_handlers(&win.dyn_card_handlers, d),
+                        dyn_open_handler(&win.dyn_card_handlers, d),
+                    ),
                 )
             })
             .collect();
@@ -1807,12 +1922,6 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 dyn_loading,
                 !dyn_has_more_val && dyn_loaded_val,
                 dyn_data.len() >= UP_DYNAMIC_CAP,
-                {
-                    let s = sender.clone();
-                    move || {
-                        let _ = s.send(UpMsg::LoadMoreDyn);
-                    }
-                },
             )
         };
         StackPanel::new()
@@ -1856,12 +1965,6 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 let _ = s.send(UpMsg::SetHover(h));
             }
         };
-        let on_load_more = {
-            let s = sender.clone();
-            move || {
-                let _ = s.send(UpMsg::LoadMoreMeHistory);
-            }
-        };
         let on_open_folder = {
             let s = sender.clone();
             move |id: u64, _title: String| {
@@ -1871,7 +1974,6 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
         let tabs = crate::ui::private_tabs::private_tabs(
             &me_history_data,
             me_history_more,
-            on_load_more,
             &me_folders_data,
             &me_toview_data,
             &me_err,
@@ -2102,22 +2204,33 @@ fn card_grid(cards: Vec<(String, View)>, cols: usize) -> View {
         .keyed_children(placed)
 }
 
-/// 列表底部状态行（加载中 / 已到底 / 已加载上限 / 手动「加载更多」；保持存在防布局跳变）。
+/// 列表底部**状态提示**（加载中 / 已到底 / 已加载上限）。保持元素存在以防布局跳变。
 ///
-/// 翻页主路径是滚动触底自动加载（见 [`up_space_view`] 的 `observe_scroll_offsets`
-/// 注册）与 [`dynamic_comments_view`] 的同款注册；此处的按钮是显式兜底入口
-/// （内容不足一屏、无滚动条时仍可翻页），`on_more` 由调用方以对应 Tab 的
-/// `UpMsg::LoadMore*` / `DynCmtMsg::LoadMore` 入队。
+/// # 为什么没有「加载更多」按钮了（2026-10-04 改）
+///
+/// 按钮是"翻页主路径是手动点击"时代的遗留。那条主路径今天**已经不存在**了 ——
+/// [`up_space_view`] 的 `observe_scroll_offsets` 给四个 Tab（历史/投稿/合集/动态）
+/// 都接了触底自动加载，**包括内容不足一屏时的欠填补页**（`scrollable <= 0` 分支）。
+/// 也就是说：能滚到底的会自动加载，滚不到底的也主动补，而按钮点下去做的事
+/// **和触底完全一样**。
+///
+/// 留着它的代价是实打实的：
+/// - 用户反馈"点了加载更多没反应"——而**根因不在按钮**（是游标只传了 `max`、
+///   `view_at` 缺失，服务端每页都返回第一页，见 [`crate::api::fav::HistoryCursor`]）。
+///   按钮把那个后端故障包装成了"按钮坏了"的观感，掩盖了真正的病因。
+/// - 无限滚动已经生效时，底部那颗按钮是**重复入口**：用户滚到底部时它就在那里，
+///   而触底已经先触发过一次，于是同一次浏览里点它几乎总是"点了没反应"（因为
+///   已经加载过了，`is_end` 或忙态让它失效）。
+/// - 而当它**真的**需要存在时（触底逻辑出错），它恰好也会失效 —— 所以它从来没有
+///   兜住过一次故障。
+///
+/// 现在只留状态文案：「已到底 / 已加载上限」让用户知道"没有更多了"，
+/// 「加载中…」让用户知道"还有正在来的"。
 ///
 /// `capped` 单独一态：撞到内存上限（如 [`UP_VIDEO_CAP`]）与"接口说到此为止"是
 /// 两件事——都显示"已到底"会让用户以为这个 UP 主真的只有这么多投稿（`window/
 /// player.rs` 的评论区同样把上限单独写成"已加载上限 N 条"）。
-fn load_footer(
-    loading: bool,
-    is_end: bool,
-    capped: bool,
-    on_more: impl Fn() + Clone + 'static,
-) -> View {
+fn load_footer(loading: bool, is_end: bool, capped: bool) -> View {
     let inner: View = if loading {
         StackPanel::new()
             .orientation(Orientation::Horizontal)
@@ -2138,9 +2251,10 @@ fn load_footer(
     } else if is_end {
         kit::caption("· 已到底 ·").foreground(kit::text_secondary()).into()
     } else {
-        Button::new()
-            .on_click(move || on_more())
-            .content("加载更多")
+        // 还有下一页、但当前空闲 —— 触底会自动补，这里**留一行空高**而不是写
+        // "上滑加载"之类的提示：那行字必须在列表**不足一屏**时也占位（否则用户
+        // 看不到任何"下面还有"的暗示），而提示语又得解释一个自动行为。
+        View::empty()
     };
     Border::new()
         .horizontal_alignment(HorizontalAlignment::Center)
@@ -2484,6 +2598,47 @@ fn up_video_card(
         )
 }
 
+/// 动态卡**整卡点击**的稳定 `Callback`：视频动态 → 播放窗，图文/文字动态 →
+/// 专栏阅读窗（用户反馈"动态点不开"）。
+///
+/// 为什么与 [`dyn_card_handlers`] 分开：那个回调是"打开评论区"，语义不同。混用会
+/// 让"点卡片"跳评论区、"点评论按钮"跳播放窗。
+///
+/// 同样按动态 id 缓存成稳定 `Callback`（理由见 [`dyn_card_handlers`]：闭包跨渲染
+/// 复用同一 `Rc`，省掉每帧重新下发 `SetRoutedCallback`）。缓存键加 `open-` 前缀，
+/// 与评论区回调分开存，两种语义不会互相顶掉。
+///
+/// 返回 `None` = 这条动态没有可打开的目标（图文/文字动态没解析出 `opus_id`），
+/// 调用方据此**不给整卡点击区**——宁可不可点，也不要点了没反应。
+fn dyn_open_handler(
+    cache: &Arc<Mutex<std::collections::HashMap<String, Callback<()>>>>,
+    d: &UpDynamic,
+) -> Option<Callback<()>> {
+    let key = format!("open-{}", d.id);
+    let mut m = cache.lock().unwrap();
+    // 死键清理：与 `dyn_card_handlers` 同一个 map、同一个阈值（两者共享缓存）。
+    if m.len() > 600 {
+        m.clear();
+    }
+    if let Some(cb) = m.get(&key) {
+        return Some(cb.clone());
+    }
+    let cb: Callback<()> = match (&d.video, d.opus_id) {
+        (Some(v), _) => {
+            let bvid = v.bvid.clone();
+            Callback::<()>::new(move |()| request_player(bvid.clone()))
+        }
+        (None, Some(cvid)) => {
+            // 图文/文字动态的正文就是一篇专栏（`opus_id` 即 cvid），打开阅读窗。
+            Callback::<()>::new(move |()| crate::window::article::open_article_window(cvid))
+        }
+        // 既没视频也没专栏 → 这条动态点不开，不给点击区。
+        (None, None) => return None,
+    };
+    m.insert(key, cb.clone());
+    Some(cb)
+}
+
 /// 动态卡「评论 / 播放」入口回调构造（按动态 id 缓存复用）。
 ///
 /// 与投稿卡 [`up_video_handlers`] 同款理由：闭包跨渲染复用同一 `Rc`
@@ -2524,7 +2679,16 @@ fn dyn_card_handlers(
 /// （时长/播放/弹幕叠加）→ 正文 → 配图 → 转发摘要 → 操作行（评论可点）。
 ///
 /// `comment_tap` 由调用方按动态 id 缓存为稳定 `Callback`（见 [`dyn_card_handlers`]）。
-fn dynamic_card(d: &UpDynamic, cover_h: f64, comment_tap: Callback<()>) -> View {
+///
+/// `open_tap` 是**整卡点击**：视频动态 → 播放窗；图文/文字动态 → 专栏阅读窗
+/// （用户反馈"动态点不开"）。取不到打开目标时给 `None`，此时整卡不可点——宁可
+/// 不可点，也不要点了没反应。
+fn dynamic_card(
+    d: &UpDynamic,
+    cover_h: f64,
+    comment_tap: Callback<()>,
+    open_tap: Option<Callback<()>>,
+) -> View {
     let white = Color {
         a: 255,
         r: 0xFF,
@@ -2754,20 +2918,40 @@ fn dynamic_card(d: &UpDynamic, cover_h: f64, comment_tap: Callback<()>) -> View 
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .keyed_children(actions),
     ));
-    Border::new()
+    // **整卡可点**（用户反馈"动态点不开"）：视频动态 → 播放窗，图文/文字动态 →
+    // 专栏阅读窗。`on_tapped` 挂在最外层 Border 上——内部的评论/转发/赞各自是
+    // 独立子 Border，Tapped 会先被命中最深的那个，事件不会"穿透"上来，所以三
+    // 个操作行的点击不受影响。
+    //
+    // `open_tap` 是空回调（取不到打开目标）时**不挂** `on_tapped`：挂一个永远
+    // 不响应的点击区，用户点了没反应只会以为界面卡了。
+    let card = Border::new()
         .corner_radius(10.0)
         .background(kit::card_bg())
         .border_brush(kit::card_border())
         .border_thickness(Thickness::uniform(1.0))
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .content(
-            // 卡片内边距由 `StackPanel::padding` 承担（旧
-            // `vstack(rows).spacing(8.0).padding(14.0)`）。
-            StackPanel::new()
-                .spacing(8.0)
-                .padding(14.0)
-                .keyed_children(rows),
-        )
+        .horizontal_alignment(HorizontalAlignment::Stretch);
+    // 卡片内边距由 `StackPanel::padding` 承担（旧
+    // `vstack(rows).spacing(8.0).padding(14.0)`）。
+    let inner = StackPanel::new()
+        .spacing(8.0)
+        .padding(14.0)
+        .keyed_children(rows);
+    // `on_tapped` 定义在 `Into<View>` 的扩展上：**必须在 `content()` 之前**调用，
+    // `content()` 已经把 `Border` 变成 `View`，再链就找不到这个方法了。
+    //
+    // `open_tap = None`（没解析出可打开的目标）→ 不挂 `on_tapped`：挂一个永远不
+    // 响应的点击区，用户点了没反应只会以为界面卡了。
+    match open_tap {
+        Some(cb) => card
+            .on_tapped(move || {
+                // `Callback::call` 返回 `bool`（是否已派发），但 `on_tapped` 要
+                // `()` —— 显式丢弃，否则闭包返回类型不匹配。
+                let _ = cb.call(());
+            })
+            .content(inner),
+        None => card.content(inner).into(),
+    }
 }
 
 /// 发布时间相对化：刚刚 / N分钟前 / N小时前 / N天前 / YYYY-MM-DD（完整年月日）
@@ -3107,12 +3291,7 @@ fn dynamic_comments_view(
                 }
             })
         } else {
-            load_footer(loading, is_end_val, items.len() >= UP_COMMENT_CAP, {
-                let s = sender.clone();
-                move || {
-                    let _ = s.send(DynCmtMsg::LoadMore);
-                }
-            })
+            load_footer(loading, is_end_val, items.len() >= UP_COMMENT_CAP)
         };
         StackPanel::new()
             .spacing(8.0)

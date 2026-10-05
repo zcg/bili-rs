@@ -5,6 +5,8 @@
 .codegraph/
 .omo/
 .opencode/
+.rpi/
+.zcodeignore
 
 # 编辑器 / IDE
 .vscode/
@@ -33,3 +35,6 @@ dump_stack.py
 
 # 临时验证产物（截图/stderr/调试脚本）；保留但不入库
 /.scratch/
+
+# 一次性 API 探测的原始响应 dump（体积大、会过期，且常内嵌登录态）
+*_probe_raw.json

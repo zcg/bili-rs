@@ -312,6 +312,16 @@ pub fn diag_trusted() -> bool {
     LIVE_PLAYERS.load(Ordering::Relaxed) <= 1
 }
 
+/// 当前存活的 [`Player`] 实例数（诊断用）。
+///
+/// 单独暴露一个读取口，是为了让"缓冲 % 恒为 0"这类症状**能被日志直接定位**：
+/// `diag_trusted()` 只给布尔值，看到 `false` 时不知道是"有 2 个实例"还是"计数
+/// 泄漏到 3 了"——而这两种的成因与后果完全不同（前者是正常的多窗口，后者是
+/// `Drop` 没跑干净的 bug，会让缓冲前沿**永久**不推进）。
+pub fn live_player_instances() -> usize {
+    LIVE_PLAYERS.load(Ordering::Relaxed)
+}
+
 /// 视频流的**前向预读上限**（字节）= 内核 `HttpRangeSource::read_ahead_bytes`。
 ///
 /// 宿主只在一处用它：判定"前向预读窗口是否已满"（`policy::is_read_ahead_saturated`）
@@ -365,45 +375,247 @@ impl Drop for Player {
     }
 }
 
-/// 候选排序结果缓存的保留期。命中判断与插入前清理**共用这一个常量**：两处各写
-/// 一个字面量迟早会漂移（清理阈值 > 命中阈值 = 过期条目永远留着；反过来 = 刚插
-/// 进去就被清掉，等于没有缓存）。
+/// 候选链缓存的保留期。命中判断与插入前清理**共用这一个常量**：两处各写一个
+/// 字面量迟早会漂移（清理阈值 > 命中阈值 = 过期条目永远留着；反过来 = 刚插进去
+/// 就被清掉，等于没有缓存）。
+///
+/// 为什么是 60s：这份缓存的价值只有一个——让**后台**算好的候选被紧接着的那次
+/// open 直接取用（"详情就绪 → 点播放"这条几百 ms 的窗口）。B 站直链签名本身
+/// 也只有几十分钟有效期，留更久没有意义；而条目里存的是带签名的候选 URL，
+/// 留太久只是在进程里堆一串再也用不到的签名串。
 const CANDIDATE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// `CANDIDATE_CACHE` 的条目上限。
+/// 候选链缓存的条目上限。
 ///
-/// TTL 只约束"时间"，不约束"同一窗口内插入多少条"：key 含完整签名，而签名每次
-/// 重拉 `play_url` 都变，于是**同一个视频**在 60 秒内反复自愈/预热就能塞进几十
-/// 个各不相同的 key（每条 value 是若干条带签名的候选 URL 克隆，~250B/条）。
-/// 单条量级不大，但一个"网络不好反复重试"的会话能把它顶到几百条。
-///
+/// key 含完整签名，而签名每次重拉 `play_url` 都变，于是"反复自愈 / 换视频"的
+/// 会话能在 60s 内塞进不少条目（每条 value 是若干条带签名的候选 URL）。
 /// 到顶**整体清空**而不是维护 LRU：与 `core/image_cache.rs::URI_CACHE`、
 /// `playback::PROGRESS_CACHE` 同一套取舍——省掉每条记录的时间戳/链表开销，
-/// 重建成本只是一次重新测速（本缓存本来就是纯加速、miss 时行为与 hit 完全
-/// 一致）。128 远高于任何正常会话的条目数（一个视频 + 一次换源就够）。
-const CANDIDATE_CACHE_CAP: usize = 128;
+/// 重建成本只是一次后台重算（本缓存是纯加速，miss 时行为与 hit 一致）。
+const CANDIDATE_CACHE_CAP: usize = 64;
 
-/// 候选排序结果缓存：按「base URL + 所选 CDN 名集合」缓存，避免 self-heal
-/// 重开时重复测速冻结 UI。测速是有限时长的同步探测，仅首次开播触发（且 ≥2 候选）。
+/// 一条候选链缓存记录。
 ///
-/// **key 必须含完整 base（含 query），不要"优化"成 host+path**：value 里的候选
-/// URL 是从 base 派生出来的，而带签名的 query（`deadline`/`upsig`/`trid`）每次
-/// 重拉 `play_url` 都会变。剔掉 query 看似能提高命中率，实则会命中**上一次签名
-/// 的候选 URL** → 换源即 403。因此这里只做保留期清理，不动 key。
-static CANDIDATE_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<
-        std::collections::HashMap<String, (std::time::Instant, Vec<(String, f64)>)>,
-    >,
-> = std::sync::OnceLock::new();
+/// **`base` 必须是完整 URL（含签名 query），不要"优化"成 host+path**：value 里的
+/// 候选 URL 从 base 派生（只换 host、保留签名），而签名（`deadline`/`upsig`/`trid`）
+/// 每次重拉 `play_url` 都会变。剔掉 query 看似能提高命中率，实则会命中**上一次
+/// 签名**的候选 URL → 换源即 403。这里只做保留期清理，不动 key。
+struct CachedCandidates {
+    /// 插入时刻（TTL 判据）。
+    at: std::time::Instant,
+    /// 生成这组候选用的完整 base URL（含签名 query）。
+    base: String,
+    /// 生成这组候选时的 CDN 名单。命中时**优先**取名单也一致的那条（名单变了 =
+    /// 用户改了选路 / 自适应排名变了，顺序本来就该重算）；找不到再退而接受同 base
+    /// 的近期条目——候选 URL 的签名来自 base，仍然有效，只是顺序不是最新，
+    /// 远好过让调用方再等一轮测速。
+    names: Vec<String>,
+    /// 按快→慢排好的候选 `(url, score)`。
+    list: Vec<(String, f64)>,
+}
+
+/// 候选链缓存（进程级）。
+///
+/// **写入者只有一个**：[`prepare_candidates`]（后台线程）。**读取者**：
+/// [`peek_candidates`]（UI 线程，零成本）与 [`build_cdn_candidates`]（后台，避免
+/// 自愈重开时重复测速）。
+static CANDIDATE_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CachedCandidates>>> =
+    std::sync::OnceLock::new();
+
+fn cache_cell() -> &'static std::sync::Mutex<Vec<CachedCandidates>> {
+    CANDIDATE_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// 清空候选链缓存。
+///
+/// 调用时机：**用户改动了选路名单 / 模式**（`api::cdn::select_multi`）。名单是
+/// 候选顺序的唯一来源，名单一改，缓存里那份顺序就不再代表用户的选择——不主动
+/// 作废的话，用户会看到"改了线路但下次开播还是老顺序，等 60s 才生效"。
+pub fn invalidate_candidates() {
+    if let Ok(mut g) = cache_cell().lock() {
+        g.clear();
+    }
+}
+
+/// 只读查询候选链缓存（**零网络、零测速**，任何线程可调）。
+///
+/// 两级命中：先找"同 base + 同名单"（精确），再退而接受"同 base"（宽松）。
+/// 宽松命中存在的理由：名单由自适应的后台测量驱动，随时可能微调（同一次开播的
+/// `peek` 与上一次 `prepare` 之间就会不同）；如果只认精确命中，调用方会陷入
+/// "准备完 → 名单变了 → 又未命中 → 再准备"的循环，而候选 URL 的签名来自 base，
+/// 名单不同只影响**顺序**，不影响可用性。
+fn cached_cdn_candidates(base: &str, names: &[String]) -> Option<Vec<(String, f64)>> {
+    let mut g = cache_cell().lock().ok()?;
+    g.retain(|c| c.at.elapsed() < CANDIDATE_CACHE_TTL);
+    let exact = g
+        .iter()
+        .rev()
+        .find(|c| c.base == base && c.names == names)
+        .map(|c| c.list.clone());
+    exact.or_else(|| {
+        g.iter()
+            .rev()
+            .find(|c| c.base == base)
+            .map(|c| c.list.clone())
+    })
+}
+
+/// 写回缓存（插入前先淘汰过期项；到顶整体清空，见 [`CANDIDATE_CACHE_CAP`]）。
+fn cache_candidates(base: &str, names: &[String], list: &[(String, f64)]) {
+    let Ok(mut g) = cache_cell().lock() else {
+        return;
+    };
+    g.retain(|c| c.at.elapsed() < CANDIDATE_CACHE_TTL);
+    if g.len() >= CANDIDATE_CACHE_CAP {
+        g.clear();
+    }
+    g.push(CachedCandidates {
+        at: std::time::Instant::now(),
+        base: base.to_string(),
+        names: names.to_vec(),
+        list: list.to_vec(),
+    });
+}
+
+/// 一次 open 需要的**全部候选链**（视频 + 音频），跨线程传递的纯数据。
+///
+/// 之所以单独拎出来：候选构建（[`build_cdn_candidates`]）含**并行网络测速**，
+/// 而它历史实现在 **UI 线程**上跑（`open_streams` 内），实测冻结界面 667ms——
+/// 用户看到的就是"点播放后整块界面空白一下"。现在构建只在后台线程做
+/// （[`prepare_candidates`]），UI 线程只做零成本的 [`peek_candidates`] 查询，
+/// 拿到结果后交给 `Player::open_dash_prepared` 提交。
+#[derive(Clone, Default, Debug)]
+pub struct PreparedCandidates {
+    /// 视频候选（快→慢，首条 = 本次要用的 host）。
+    pub video: Vec<(String, f64)>,
+    /// 音频候选（同上；无音频流时为空）。
+    pub audio: Vec<(String, f64)>,
+}
+
+/// **UI 线程用的只读查询**：视频 + 音频两条链都命中缓存才返回。
+///
+/// 返回 `None` = 还没备好（后台准备在飞，或本次是首个 open）→ 调用方应当起
+/// [`prepare_candidates`] 并把 open 提交推迟到结果回来之后，**绝不在 UI 线程
+/// 现算**。这里的成本 = 一次名单读取 + 两次哈希/线性查找（微秒级）。
+pub fn peek_candidates(video: &str, audio: Option<&str>) -> Option<PreparedCandidates> {
+    let names = crate::api::cdn::current_names();
+    let video_list = cached_cdn_candidates(video, &names)?;
+    let audio_list = match audio {
+        Some(a) => cached_cdn_candidates(a, &names)?,
+        None => Vec::new(),
+    };
+    Some(PreparedCandidates {
+        video: video_list,
+        audio: audio_list,
+    })
+}
+
+/// **后台准备候选链**（含每条链的并行网络测速）：算完写回缓存并返回。
+///
+/// ⚠️ **只能在后台线程调用**（宿主用 `spawn_background` / 专用线程）。它内部会
+/// 发 Range 探测请求测吞吐，最坏耗时 = 单候选超时（2s）× 一轮（并行，不随候选数
+/// 增长）。放在 UI 线程上就是历史上那个"点播放界面整块空白 0.67s"的复现。
+pub fn prepare_candidates(video: &str, audio: Option<&str>) -> PreparedCandidates {
+    let started = std::time::Instant::now();
+    let names = crate::api::cdn::current_names();
+    // 视频链与音频链**并行**。
+    //
+    // 旧实现是串行两次 `build_cdn_candidates`，而宿主的等待上限（`player.rs` 的
+    // `PREPARE_MAX_WAIT_MS`）是按"并行一轮"推的 —— 串行最坏 = PROBE_TIMEOUT × 2，
+    // **正好顶死**那个上限，于是慢 CDN 上准备几乎必然被判超时、测速白做、每次
+    // 都退回名单顺序。这不是"慢一点"，是"测速这个功能在慢网下等于没做"。
+    //
+    // 两条链各自读同一份 `names`（不可变借用，`thread::scope` 保证两个 scope
+    // 线程都 join 完才返回），没有共享可变状态，不需要锁。
+    let (video_list, audio_list) = std::thread::scope(|s| {
+        let names_ref = &names;
+        let vh = s.spawn(move || build_cdn_candidates(video, names_ref));
+        let ah = audio.map(|a| s.spawn(move || build_cdn_candidates(a, names_ref)));
+        let v = vh.join().unwrap_or_default();
+        let a = ah.and_then(|h| h.join().ok()).unwrap_or_default();
+        (v, a)
+    });
+    // 诊断：两条链各自的候选数与本轮总耗时。UI 线程一侧的耗时由
+    // `open-begin` 打点给出（应当 ≈0ms）——两者对照就能证明"测速真的不在
+    // UI 线程上了"。
+    crate::core::diag::diag(format!(
+        "[prep] 候选链准备完成（后台线程）：v={} a={} 名单={:?} 耗时={:.0}ms",
+        video_list.len(),
+        audio_list.len(),
+        names,
+        started.elapsed().as_millis()
+    ));
+    PreparedCandidates {
+        video: video_list,
+        audio: audio_list,
+    }
+}
+
+/// **不测速**的候选链（纯内存：名单顺序 + 会话级失败分微调）。
+///
+/// 唯一用途：**兜底**。后台准备若迟迟不回（任务被取消 / 线程池异常），宿主的等待
+/// 上限一到就用这份顺序开播——与"探测永远不能把能播变成播不了"同一条原则
+/// （见 `prefs::net_adaptive` 的种子探测超时）。
+pub fn candidates_without_probe(video: &str, audio: Option<&str>) -> PreparedCandidates {
+    let names = crate::api::cdn::current_names();
+    PreparedCandidates {
+        video: ranked_url_candidates(video, &names),
+        audio: audio
+            .map(|a| ranked_url_candidates(a, &names))
+            .unwrap_or_default(),
+    }
+}
+
+/// **单个候选**的测速超时。
+///
+/// 必须是具名常量而不是匿名字面量，因为**宿主的等待上限是从它推导出来的**：
+/// `player.rs` 的 `PREPARE_MAX_WAIT_MS` 取的是"两条链并行时的一轮超时 × 余量"。
+/// 匿名写 2s 的话，改这里不会有任何编译期提示，只会让宿主那个上限悄悄失配 ——
+/// 而失配的后果是"慢 CDN 上准备必然超时 → 测速白做 → 每次都退回名单顺序"，
+/// 一个没有任何报错的功能失效。
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 两条候选链（视频 + 音频）**并行**准备时的最坏耗时上界（ms）。
+///
+/// = [`PROBE_TIMEOUT`] 再加 500ms 余量（线程调度 + 多候选并发抢带宽）。
+/// 写成毫秒整数而不是 `Duration`：`Duration` 的 `Add` 在 `const` 里还不稳定
+/// （编译期报 "conditionally-const operator"），而宿主要的正是毫秒数。
+///
+/// 供宿主推导等待上限用（见 `player.rs` 的 `PREPARE_MAX_WAIT_MS`）。**不要在宿主
+/// 里另写一份数字** —— 那正是本条存在的理由。
+///
+/// ⚠️ 旧实现里视频链与音频链是**串行** `build_cdn_candidates` 的，而宿主的 4000ms
+/// 却按"并行一轮 2s"推出来 —— 串行最坏 2s + 2s = 4s **正好顶死**上限，于是慢 CDN
+/// 上准备几乎必然被判超时，测速等于白做。两条链现在走 `thread::scope` 并行。
+const _: () = assert!(
+    PREPARE_WORST_CASE_MS >= PROBE_TIMEOUT.as_millis() as u64,
+    "最坏耗时必须容得下一次完整探测，否则宿主会把「还在正常测速」误判成「卡死」"
+);
+pub const PREPARE_WORST_CASE_MS: u64 = 2_500;
+
+/// 测速分块读取时复用的缓冲大小。
+///
+/// 与 `probe_one` 里的 `PROBE_BYTES`（读取总量上限）**不是同一个量**：那是"最多读
+/// 多少"，这是"一次读多少"。两者混成一个常量会在有人调读取上限时连带把栈上缓冲
+/// 改大/改小。
+const PROBE_READ_BUF: usize = 8 * 1024;
+
+/// 排序权重：本次测速 vs 历史成功率。
+///
+/// 测速 0.6 / 历史 0.4。历史占 40% 是为了在"这轮测速全超时"（`max_speed == 0`）
+/// 或"某候选网络恰好抖动"时仍能排出一个合理顺序；测速占多数是因为它更接近当下
+/// 的真实可用性。改成纯历史分会让慢时段的开播一直用陈旧排名。
+const SPEED_WEIGHT: f64 = 0.6;
+const HISTORY_WEIGHT: f64 = 0.4;
 
 /// 测速专用 HTTP 客户端（整个进程只构造一次）。
 ///
 /// **为什么复用**：`reqwest::blocking::Client::build()` 每次调用都会新建连接池，
 /// 而 reqwest 0.12 的 blocking 封装为此还要拉起自己的 runtime 与后台线程；
 /// `probe_speeds` 又是「每个候选一个 OS 线程」，于是 N 个候选 = N 个 Client =
-/// N 套 runtime/线程，只为了各发一次 64KB 的 Range 请求。更贵的是这段跑在
-/// **UI 线程**上（缓存未命中时由 `open_streams` 同步调用，见那里的打点注释），
-/// 构造开销直接叠进「点播放后没反应」的时长。复用后：连接池跨候选、跨次调用
+/// N 套 runtime/线程，只为了各发一次 64KB 的 Range 请求。整段测速现在跑在
+/// **后台线程**（[`prepare_candidates`]）上，构造开销落进的是"候选链准备耗时"
+/// 那条 `[prep]` 诊断，不再落进任何 UI 路径。复用后：连接池跨候选、跨次调用
 /// 共享（同一 host 再探测免重新握手），构造只在首次发生。
 ///
 /// 缓存 `Option` 而非直接缓存 Client：`OnceLock::get_or_init` 无法把构建失败
@@ -415,7 +627,7 @@ fn probe_client() -> Option<&'static reqwest::blocking::Client> {
     CLIENT
         .get_or_init(|| {
             reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(2))
+                .timeout(PROBE_TIMEOUT)
                 .build()
                 .ok()
         })
@@ -428,9 +640,8 @@ fn probe_client() -> Option<&'static reqwest::blocking::Client> {
 ///
 /// **测量上限 64KB**（与 Range 请求量一致）：旧实现用 `resp.bytes()` 整体缓冲，
 /// 而 B 站 CDN **有忽略 Range、直接回 200 + 整个 m4s 的行为**——高带宽机器在
-/// 2s 超时内能把几十~上百 MB（1080P 整片）读进内存，而这段代码位于
-/// `build_cdn_candidates → open_streams` 的 **UI 线程同步**路径上，项目常驻
-/// 内存预算只有 200~300MB。现在用 `Read::take(64KB)`，读满即停。
+/// 2s 超时内能把几十~上百 MB（1080P 整片）读进内存，而这份探测虽然跑在后台
+/// 线程上（不会冻结界面），内存一样是内存。现在用 `Read::take(64KB)`，读满即停。
 ///
 /// 状态码：**206**（Range 生效）、或 **200 且 Content-Length 已知**（服务端
 /// 忽略 Range，但吞吐仍可测——我们只读 64KB 就主动停）才计分；其余（3xx/4xx/
@@ -458,7 +669,7 @@ fn probe_one(url: &str) -> f64 {
         return 0.0;
     }
     let mut reader = resp.take(PROBE_BYTES);
-    let mut buf = [0u8; 8 * 1024];
+    let mut buf = [0u8; PROBE_READ_BUF];
     let mut total: u64 = 0;
     loop {
         match reader.read(&mut buf) {
@@ -500,21 +711,11 @@ fn probe_speeds(urls: &[String]) -> Vec<f64> {
     speeds
 }
 
-/// 按所选 CDN 构建多源候选 URL 列表（按快→慢排序，供 Erika 无缝换 host）。
-///
-/// 排序依据「历史成功率 + 本次测速」混合（用户所选策略）：
-/// - 每个所选 CDN 名 → `cdn_candidate_url` 生成 host 替换后的 URL（保留
-///   path+签名，字节与官方直链一致）。
-/// - 单一候选时跳过测速（默认单源场景，免冻结 UI），直接返回。
-/// - ≥2 候选：并行限时测速取 bps，与历史失败分（`host_error_score`，失败少=稳）
-///   归一化后加权（测速 0.6 / 历史 0.4）综合排序；测速全超时则回退纯历史序。
-/// 返回 `(url, score)`，`score` 仅用于诊断展示。
-// `pub(crate)`：供 `window/player.rs::warm_cdn` 在 detail 就绪时后台预热 `CANDIDATE_CACHE`，
-// 使用户点播放时 `open_streams` 命中缓存、无需在 UI 线程同步测速冻结。
-pub(crate) fn build_cdn_candidates(base: &str, names: &[String]) -> Vec<(String, f64)> {
-    use crate::api::video::{cdn_candidate_url, host_error_score};
+/// 生成候选 URL 列表（**纯内存、无网络**）：所选 CDN 名 → `cdn_candidate_url`
+/// 生成 host 替换后的 URL（保留 path+签名，字节与官方直链一致），按名单顺序去重。
+fn url_candidates(base: &str, names: &[String]) -> Vec<String> {
+    use crate::api::video::cdn_candidate_url;
     use std::collections::HashSet;
-    // 去重候选 URL
     let mut seen = HashSet::new();
     let mut urls: Vec<String> = Vec::new();
     for name in names {
@@ -523,23 +724,81 @@ pub(crate) fn build_cdn_candidates(base: &str, names: &[String]) -> Vec<(String,
             urls.push(url);
         }
     }
+    urls
+}
+
+/// [`url_candidates`] + **会话级失败分**稳定微调（仍是纯内存，微秒级）。
+///
+/// 顺序以**名单顺序**为主序（自适应模式下那本来就是实测排名；手动模式下就是
+/// 用户勾选顺序），只把"本会话已经失败过的 host"整体往后压
+/// （`host_error_score`）。这条微调零成本，而且与内核自愈、宿主换源用的是同一份
+/// 失败证据——三处对"哪条 host 有问题"的看法因此是一致的。
+///
+/// `score` 仅用于诊断展示：Erika 只按**列表顺序**取候选（`set_candidates` 把
+/// 首条设为活跃 host），所以顺序就是全部语义。
+fn ranked_url_candidates(base: &str, names: &[String]) -> Vec<(String, f64)> {
+    // 失败分表是**进程级全局**（`api::video::host_errors_cell`）。排序本体抽成
+    // [`rank_by_failure_score`] 并把"失败分"做成入参，这样它的测试**不必**往全局
+    // 里写数据 —— 旧实现把 `host_error_score` 写死在闭包内，唯一能测它的办法就是
+    // 调 `note_host_error`，而 `cargo test` 同进程多线程，那个 host 会从此在进程
+    // 余下生命周期里恒带 1 分，任何并行断言候选顺序的测试都会莫名变红，且红的原因
+    // 与本测试毫无因果关系（这类"测试锁不住真正契约"的失败最难查）。
+    let fail_of = |u: &str| crate::api::video::host_error_score(u);
+    rank_by_failure_score(url_candidates(base, names), &fail_of)
+}
+
+/// 按 `fail_of` 给出的失败分对候选排序，返回 `(url, score)`。
+///
+/// **纯函数**（`fail_of` 是入参）：排序规则可以完全单测而不碰进程级全局状态。
+///
+/// 规则与旧实现逐字一致：失败分升序，**组内保持名单顺序**（`sort_by` 先比失败分、
+/// 再比原下标）。
+fn rank_by_failure_score(urls: Vec<String>, fail_of: &dyn Fn(&str) -> u32) -> Vec<(String, f64)> {
     if urls.is_empty() {
         return Vec::new();
     }
-    // 单候选：不测速，直接返回（默认单源场景免 UI 冻结）
     if urls.len() <= 1 {
         return urls.into_iter().map(|u| (u, 1.0)).collect();
     }
-    // 缓存命中（同 base + 同 CDN 集合，60s 内）→ 复用上次排序，避免自愈重开重复测速
-    let cache_key = format!("{:?}|{}", names, base);
-    if let Some(cell) = CANDIDATE_CACHE.get() {
-        if let Ok(g) = cell.lock() {
-            if let Some((ts, list)) = g.get(&cache_key) {
-                if ts.elapsed() < CANDIDATE_CACHE_TTL {
-                    return list.clone();
-                }
-            }
-        }
+    let mut scored: Vec<(u32, usize, String, f64)> = urls
+        .into_iter()
+        .enumerate()
+        .map(|(i, u)| {
+            let fails = fail_of(&u);
+            let score = 1.0 / (1.0 + fails as f64);
+            (fails, i, u, score)
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, u, s)| (u, s)).collect()
+}
+
+/// **后台**构建候选链：缓存命中直接用，否则并行测速 + 历史失败分综合排序。
+///
+/// 排序依据「历史成功率 + 本次测速」混合（既有策略）：
+/// - 单一候选时跳过测速（默认单源场景，测了也没有可比较对象），直接返回；
+/// - ≥2 候选：并行限时测速取 bps，与历史失败分（`host_error_score`，失败少=稳）
+///   归一化后加权（测速 0.6 / 历史 0.4）综合排序；测速全超时则回退纯历史序。
+///
+/// ⚠️ **只在后台线程调用**（唯一调用方是 [`prepare_candidates`]）：≥2 候选且缓存
+/// 未命中时这里做并行 Range 测速，真机实测 600ms 上下——历史上它就挂在 UI 线程的
+/// `open_streams` 里，"点播放后界面整块空白 0.667s"就是它。UI 线程要取候选请走
+/// [`peek_candidates`]（只查缓存）或 [`candidates_without_probe`]（不测速兜底）。
+fn build_cdn_candidates(base: &str, names: &[String]) -> Vec<(String, f64)> {
+    use crate::api::video::host_error_score;
+    // 缓存命中（同 base；两级命中见 [`cached_cdn_candidates`]）→ 复用上次排序
+    if let Some(list) = cached_cdn_candidates(base, names) {
+        return list;
+    }
+    let urls = url_candidates(base, names);
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    // 单候选：不测速，直接返回并写缓存
+    if urls.len() <= 1 {
+        let list: Vec<(String, f64)> = urls.into_iter().map(|u| (u, 1.0)).collect();
+        cache_candidates(base, names, &list);
+        return list;
     }
     // 并行测速 + 历史失败分 → 综合排序（快→慢）
     let speeds = probe_speeds(&urls);
@@ -555,7 +814,7 @@ pub(crate) fn build_cdn_candidates(base: &str, names: &[String]) -> Vec<(String,
             };
             let hist = 1.0 / (1.0 + host_error_score(u) as f64);
             let score = if max_speed > 0.0 {
-                0.6 * speed_norm + 0.4 * hist
+                SPEED_WEIGHT * speed_norm + HISTORY_WEIGHT * hist
             } else {
                 hist
             };
@@ -563,23 +822,7 @@ pub(crate) fn build_cdn_candidates(base: &str, names: &[String]) -> Vec<(String,
         })
         .collect();
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    // 写入缓存（自愈重开可复用，避免重复测速冻结 UI）。
-    // **插入前先淘汰过期项**：key 含完整签名，而签名每次重拉 play_url 都变 →
-    // 每个视频 / 每次自愈 / 每次预热（`window/player.rs::warm_cdn` 详情就绪时走同一函数）都
-    // 产生一个再也命中不到的新 key。旧实现只在命中时判过期、从不删除 = 只判不
-    // 删，条目连同 value 里整条带签名的 URL 克隆会在进程生命周期内持续堆积。
-    // 清理放在插入前而非命中路径上：未命中本来就要付测速的代价，淘汰扫描摊在
-    // 这里不影响开播；命中路径（open 提交前的热路径）保持 O(1) 查表。
-    if let Some(cell) = CANDIDATE_CACHE.get() {
-        if let Ok(mut g) = cell.lock() {
-            g.retain(|_, (ts, _)| ts.elapsed() < CANDIDATE_CACHE_TTL);
-            // 容量兜底：TTL 约束不了"60s 内塞进多少条"（见 CANDIDATE_CACHE_CAP）。
-            if g.len() >= CANDIDATE_CACHE_CAP {
-                g.clear();
-            }
-            g.insert(cache_key, (std::time::Instant::now(), scored.clone()));
-        }
-    }
+    cache_candidates(base, names, &scored);
     scored
 }
 
@@ -603,6 +846,111 @@ fn idle_skip_render(
     let keepalive_due =
         has_stream && now_ms.saturating_sub(last_render_ms) >= IDLE_KEEPALIVE_MS;
     !in_window && !keepalive_due
+}
+
+#[cfg(test)]
+mod candidate_cache_tests {
+    use super::*;
+
+    /// 候选缓存的命中语义：**精确（同 base + 同名单）优先，宽松（同 base）兜底**，
+    /// 其他 base 不命中，`invalidate_candidates` 之后全清。
+    ///
+    /// 宽松命中是刻意保留的（见 [`cached_cdn_candidates`] 的注释）：名单由自适应的
+    /// 后台测量驱动、随时会微调，只认精确命中会让调用方陷入"准备完 → 名单变了 →
+    /// 又未命中 → 再准备"的循环；而候选 URL 的签名来自 base，名单不同只影响顺序。
+    #[test]
+    fn cache_prefers_exact_then_accepts_same_base() {
+        invalidate_candidates();
+        let base =
+            "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/1/2/3.m4s?deadline=1&upsig=a";
+        let list = vec![(base.to_string(), 1.0)];
+        let names_a = vec!["ali".to_string(), "hw".to_string()];
+        let names_b = vec!["hw".to_string(), "ali".to_string()];
+        cache_candidates(base, &names_a, &list);
+        // 精确命中（同 base + 同名单）
+        assert_eq!(
+            cached_cdn_candidates(base, &names_a).map(|l| l.len()),
+            Some(1)
+        );
+        // 宽松命中（同 base、名单不同）
+        assert_eq!(
+            cached_cdn_candidates(base, &names_b).map(|l| l.len()),
+            Some(1)
+        );
+        // 另一个 base：不命中（签名不同 = 另一批候选，换源会 403）
+        assert!(
+            cached_cdn_candidates(
+                "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/1/2/4.m4s?deadline=2",
+                &names_a
+            )
+            .is_none()
+        );
+        // 作废后不命中（选路名单/模式变了 → 调用方会重排）
+        invalidate_candidates();
+        assert!(cached_cdn_candidates(base, &names_a).is_none());
+    }
+
+    /// 不测速的候选链：顺序 = 名单顺序，但**失败过的 host 一律压到最后**。
+    ///
+    /// 这条兜底顺序只在"后台准备超时"时用（见 [`candidates_without_probe`]），
+    /// 它必须仍然尊重两份既有证据：名单顺序（自适应排名 / 用户勾选）+ 失败分。
+    ///
+    /// ⚠️ 这里**刻意不调 `note_host_error`**：那是进程级全局表，`cargo test` 同进程
+    /// 多线程，一旦写进去，本进程余下所有断言候选顺序的测试都会莫名带上这 1 分。
+    /// 排序规则由纯函数 [`rank_by_failure_score`] 单独测（下一条），本条只测
+    /// "URL 生成 → 交给排序"这段接线。
+    #[test]
+    fn candidate_urls_are_generated_in_name_order() {
+        let base = "https://upos-sz-mirror08c.bilivideo.com/upgcxcode/7/7/7.m4s?deadline=9";
+        let names: Vec<String> = vec!["ali".to_string(), "hw".to_string(), "default".to_string()];
+        let ranked = ranked_url_candidates(base, &names);
+        assert_eq!(ranked.len(), 3, "名单里每个名字都应生成一个候选");
+        // 全部失败分为 0 时，顺序**必须**等于名单顺序
+        assert_eq!(ranked[0].0, crate::api::video::cdn_candidate_url(base, "ali"));
+        assert_eq!(ranked[1].0, crate::api::video::cdn_candidate_url(base, "hw"));
+        assert_eq!(ranked[2].0, crate::api::video::cdn_candidate_url(base, "default"));
+    }
+
+    /// 排序规则本体（纯函数，不碰全局）：失败过的压到最后，**组内保持名单顺序**。
+    ///
+    /// "组内保持名单顺序"这条最容易被改坏 —— 一旦换成不稳定排序或去掉了下标
+    /// 次级键，失败分相同的候选之间顺序就会随机漂，而 `Erika` 只按**列表顺序**
+    /// 取候选（见 `ranked_url_candidates` 的文档），于是表现为"同一份名单每次开播
+    /// 试的线路不一样"，极难归因。
+    #[test]
+    fn rank_demotes_failed_but_keeps_name_order_within_a_group() {
+        let urls: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        // b 失败过一次，其余 0
+        let fail_of = |u: &str| if u == "b" { 1 } else { 0 };
+        let ranked = rank_by_failure_score(urls.clone(), &fail_of);
+        assert_eq!(
+            ranked.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c", "d", "b"],
+            "失败项要压到最后，其余保持原相对顺序"
+        );
+        // 分数随失败分单调递减，且与排序一致（第 4 名分最低）
+        assert!(
+            ranked[3].1 < ranked[0].1,
+            "失败项的分数必须更低，实际 {:?}",
+            ranked.iter().map(|(u, s)| (u.as_str(), *s)).collect::<Vec<_>>()
+        );
+
+        // 全都失败过（分数相同）→ 仍必须保持原顺序，不能漂
+        let all_fail = |_: &str| 3u32;
+        let ranked = rank_by_failure_score(urls.clone(), &all_fail);
+        assert_eq!(
+            ranked.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c", "d"],
+            "同分时必须保持名单顺序"
+        );
+
+        // 边界：空 / 单条
+        assert!(rank_by_failure_score(Vec::new(), &all_fail).is_empty());
+        let one = rank_by_failure_score(vec!["solo".to_string()], &all_fail);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].0, "solo");
+        assert_eq!(one[0].1, 1.0, "单候选不参与打分");
+    }
 }
 
 #[cfg(test)]
@@ -780,6 +1128,11 @@ impl Player {
     /// 服务端会按账号权限降级，**用实际档**才不会算错）。取值见
     /// [`read_ahead_for_qn`]。
     ///
+    /// `prepared` = **候选链**，必须由调用方在后台线程用
+    /// [`prepare_candidates`] 备好（UI 线程只能用 [`peek_candidates`] 查缓存）。
+    /// 本函数不再自己构建候选：那是并行网络测速，历史实现在 UI 线程上跑，
+    /// 实测冻结界面 667ms（"点播放后整块空白"的直接原因）。
+    ///
     /// **没有"不带 qn"的重载**：曾经有 `open` / `open_dash` 两个不带 qn 的
     /// 包装，本轮删掉了。read-ahead 改成按画质分档之后，"忘了传 qn"不再是
     /// 无害的——它会静默退回 32MB 的进程级配置值，而
@@ -787,13 +1140,18 @@ impl Player {
     /// 饱和判据拿错阈值。让**每个**点播 open 都必须显式声明画质，是消除这个
     /// 漂移最省事的办法。直播（[`Self::open_live`]）不走这里，它自建请求、
     /// 沿用进程级配置值，语义上本就是"流式无总长"。
-    pub fn open_for_qn(&mut self, url: &str, qn: u64) -> Result<(), String> {
-        self.open_streams(url, None, Some(qn))
+    pub fn open_for_qn(
+        &mut self,
+        url: &str,
+        qn: u64,
+        prepared: &PreparedCandidates,
+    ) -> Result<(), String> {
+        self.open_streams_with(url, None, Some(qn), prepared)
     }
 
     /// 打开 DASH 双流（video + audio m4s，Erika 内核合并为统一时间轴）。
     /// 按**画质档**决定视频流 read-ahead 窗口，取值与理由见
-    /// [`Self::open_for_qn`]。
+    /// [`Self::open_for_qn`]；候选链的约定同样见那里。
     ///
     /// 该值**只作用于视频流**：DASH 音频流由内核侧独立限幅
     /// （`ERIKA_HTTP_READAHEAD_BYTES_AUDIO`，音频码率 ~40-96KB/s，2MB 已是
@@ -803,8 +1161,9 @@ impl Player {
         video_url: &str,
         audio_url: &str,
         qn: u64,
+        prepared: &PreparedCandidates,
     ) -> Result<(), String> {
-        self.open_streams(video_url, Some(audio_url), Some(qn))
+        self.open_streams_with(video_url, Some(audio_url), Some(qn), prepared)
     }
 
     /// 打开直播流（HTTP-FLV over HTTPS）：以流式源打开（不可 seek、无总
@@ -878,11 +1237,20 @@ impl Player {
         result
     }
 
-    fn open_streams(
+    /// 打开流的**提交**部分：候选链由调用方在后台备好传进来（见
+    /// [`PreparedCandidates`]），本函数只组装 request 并提交内核。
+    ///
+    /// 为什么把候选构建踢出去：`build_cdn_candidates` 含并行网络测速，实测在
+    /// 真机上 667ms——历史实现把它放在这里同步跑，而本函数在 **UI 线程**上，
+    /// 于是"点播放后整块界面空白 0.667s"。现在本函数的 UI 线程成本只剩
+    /// 组装 + `runtime.open` 提交（Erika 的 open 是异步的：递增 epoch +
+    /// spawn 后台线程就返回）。
+    fn open_streams_with(
         &mut self,
         url: &str,
         audio_url: Option<&str>,
         video_qn: Option<u64>,
+        prepared: &PreparedCandidates,
     ) -> Result<(), String> {
         let started = std::time::Instant::now();
         // 性能打点锚点重置（见 open_live 同名注释）。
@@ -898,22 +1266,23 @@ impl Player {
         // 用户说的"播放之前渲染一部分就够了"。
         self.request_render();
         let kind = if audio_url.is_some() { "DASH" } else { "MP4" };
-        // 多源无缝换 host：按所选 CDN（最多 3 个）生成候选 URL，按历史失败分
-        // 升序排快→慢（失败少=稳/快），注入 request。当前 host 慢/死时 Erika
-        // 会零缓存丢失地切到下一个候选并循环回起点。
-        let names = crate::api::cdn::current_names();
-        let video_candidates = build_cdn_candidates(url, &names);
-        let audio_candidates = audio_url
-            .map(|a| build_cdn_candidates(a, &names))
-            .unwrap_or_default();
-        // 性能打点：open-begin。候选构建耗时单独标出——≥2 候选且缓存未命中
-        // 时会同步并行测速（probe_speeds），这段是「点播放后没反应」的常见
-        // 元凶；缓存命中时应 <1ms。
+        // 多源无缝换 host：候选 URL 已由宿主在**后台**备好（后台准备 + 缓存，
+        // 见 `prepare_candidates` / `peek_candidates`），按快→慢排好序注入
+        // request。当前 host 慢/死时 Erika 会零缓存丢失地切到下一个候选。
+        let video_candidates = prepared.video.clone();
+        let audio_candidates = if audio_url.is_some() {
+            prepared.audio.clone()
+        } else {
+            Vec::new()
+        };
+        // 性能打点：open-begin。这里的"耗时"现在只剩组装（应当 <1ms）——
+        // 候选链的准备成本在后台线程上，由 `[prep]` 诊断单独报告。
+        // 这两个数一旦又变成几百 ms，说明候选构建被挪回了 UI 线程。
         crate::core::diag::event(
             crate::core::diag::Source::Client,
             "open-begin",
             format!(
-                "{kind} wall={} 候选 v={} a={} 候选构建耗时={:.0}ms",
+                "{kind} wall={} 候选 v={} a={} 组装耗时={:.0}ms（候选中后台准备）",
                 crate::core::diag::wall_now(),
                 video_candidates.len(),
                 audio_candidates.len(),

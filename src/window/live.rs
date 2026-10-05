@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -482,9 +482,12 @@ pub struct LiveWindow {
     send_status: Option<std::result::Result<String, String>>,
     /// 弹幕发送是否进行中（发送中按钮 disabled，不重复触发）
     send_loading: bool,
-    /// 发送成功清空输入框用的 remount key：递增 → 输入框的 key 变化 →
-    /// reconciler 重建空 TextBox（非受控框无法直接改 value，靠重建）
-    send_clear_key: u32,
+    /// **已删除**：`send_clear_key`（"发送成功就自增、逼 reconciler 重建一个空
+    /// TextBox"）。
+    ///
+    /// 它是给"非受控输入框"打的补丁，而它**自己就是元凶**：重建 `TextBox` 会丢
+    /// 焦点、打断中文输入法候选。改成受控（`.text(danmaku_input 的当前值)`）之后，
+    /// 清空只是把真源置空、下一帧自动声明空串 —— 见 `view` 里那个输入框的注释。
     /// 断流自动重连状态（轮询内维护）
     reconnect_state: AutoReconnectState,
     /// 待处理的交换链尺寸：**(宽, 高) 是 DIP**，即直接取
@@ -955,6 +958,17 @@ impl Component for LiveWindow {
             danmaku_version: 0,
             danmaku_input: danmaku_input.clone(),
             danmaku_input_cb: Callback::new(move |s: String| {
+                // 诊断：这条回调**能到达**就证明原生 `TextChanged` 绑上了、事件
+                // 没被 revision 检查丢掉（用户 2026-09-29 反馈直播页"弹幕输不进
+                // 字、也点不了发送"）。日志里有 → 事件通；日志空 → 事件没上来。
+                // 按长度节流：打字期间可能每帧一条，逐条记会冲垮诊断日志。
+                static LAST_LEN: AtomicUsize = AtomicUsize::new(usize::MAX);
+                let len = s.chars().count();
+                if len != LAST_LEN.swap(len, Ordering::Relaxed) {
+                    crate::core::diag::diag(format!(
+                        "[live_window] 弹幕输入回调到达 len={len}"
+                    ));
+                }
                 // 只写本窗口的 cell：不重渲染、不打断 IME 组合（见文件顶部说明）
                 *danmaku_input.lock().unwrap() = s;
             }),
@@ -962,7 +976,6 @@ impl Component for LiveWindow {
             danmaku_alpha: danmaku_alpha(),
             send_status: None,
             send_loading: false,
-            send_clear_key: 0,
             reconnect_state: AutoReconnectState::default(),
             pending_size: None,
             surface: ElementRef::new(),
@@ -1265,9 +1278,11 @@ impl Component for LiveWindow {
                 match result {
                     Ok(()) => {
                         crate::core::diag::diag("[live_window] 弹幕发送成功");
-                        // 清本窗口的输入缓存（不是进程级 static：多窗口会串）
+                        // 清本窗口的输入缓存（不是进程级 static：多窗口会串）。
+                        // 受控输入框：置空真源即可，下一帧 `.text("")` 自动生效，
+                        // **不需要**旧实现那句 `send_clear_key += 1` 去逼 reconciler
+                        // 重建 TextBox —— 重建恰恰是丢焦点/打断 IME 的元凶。
                         *self.danmaku_input.lock().unwrap() = String::new();
-                        self.send_clear_key += 1;
                         self.send_status = Some(Ok("已发送".to_string()));
                     }
                     Err(e) => {
@@ -1582,32 +1597,66 @@ impl Component for LiveWindow {
         // 输入框非受控（打字只写全局 cell，不触发重渲染/不打断 IME），点"发送"时
         // 读取；发送成功递增 key 重建空框实现清空（新版无 `.with_key`，改用
         // `KeyedView` 包一层，key 变化 → reconciler 重建）。
-        let send_status_text: View = match &self.send_status {
-            Some(Ok(_)) => kit::text_block("已发送")
-                .font_size(12.0)
-                .foreground(kit::text_secondary())
-                .into(),
-            Some(Err(e)) => kit::text_block(e.clone())
-                .font_size(12.0)
-                .foreground(kit::accent())
-                .into(),
-            None => View::empty(),
-        };
-        let danmaku_input: View = View::keyed_fragment([KeyedView::new(
-            format!("live-danmaku-input-{}", self.send_clear_key),
-            TextBox::new()
-                .placeholder_text(if crate::api::auth::is_logged_in() {
-                    "发条弹幕，参与直播互动……"
-                } else {
-                    "登录后即可发送弹幕……"
-                })
-                // clone 的是本组件实例的同一个 Callback（Rc 指针不变）：
-                // 每次渲染新建闭包会反复 detach/attach TextChanged → 打断 IME 组合
-                .on_text_changed(self.danmaku_input_cb.clone())
-                .height(32.0)
-                .font_size(14.0)
-                .horizontal_alignment(HorizontalAlignment::Stretch),
+        // 发送状态文本。
+        //
+        // ⚠️ **刻意包一层 `keyed_fragment` + 固定 key**：原来是
+        // `Some(..) => View::from(TextBlock)` / `None => View::empty()` 直接进
+        // `danmaku_input_row` 的 `children`。那意味着这一格的 `ViewKind` 在
+        // 「Empty ↔ Children」之间来回切，而它**和输入框是同一行 StackPanel 的兄弟**
+        // ——本文件多处注释都记着"元素类型切换会触发 reactor 的 mirror 跟踪问题"
+        // （"外层固定元素类型 + 内层动态"是这里反复用的一套路子）。
+        //
+        // 固定 key 之后，这一格永远是一个 Fragment，只有它的**内层**在三种内容之间
+        // 变，输入框那一格的子树完全不参与这次切换。
+        let send_status_text: View = View::keyed_fragment([KeyedView::new(
+            "live-danmaku-send-status",
+            match &self.send_status {
+                Some(Ok(_)) => kit::text_block("已发送")
+                    .font_size(12.0)
+                    .foreground(kit::text_secondary())
+                    .into(),
+                Some(Err(e)) => kit::text_block(e.clone())
+                    .font_size(12.0)
+                    .foreground(kit::accent())
+                    .into(),
+                None => View::empty(),
+            },
         )]);
+        // ⚠️⚠️ **`.text(..)` 是这个输入框能不能用的关键,不能删**。
+        //
+        // 症状与播放页同源（用户 2026-09-29："直播的发弹幕也是输不进字"）：字会
+        // 一闪一闪、攒不下一句完整的话。
+        //
+        // 机制：reactor 的 `TextBox.text` 是 `Property<String>`、默认 `""`。**不声明
+        // 它，就等于每次 reconcile 都往原生框里推一个空串** —— 于是"敲一个字 →
+        // 推空 → 原生 TextChanged("") → 再推空"的循环。播放页的诊断日志把这循环
+        // 抓得清清楚楚：`len=1 → len=0 → len=3 → len=0 → …`，那串 `len=0` 就是
+        // 框被重置回空时原生派发的事件。
+        //
+        // 正确写法是**受控输入框**：`danmaku_input` 是唯一真源，`TextChanged` 把它
+        // 写回去，下一帧声明的就是用户刚敲的内容 —— 声明值与原生值一致，没有空串
+        // 可推。全项目另一个输入框（`player.rs` 的 `composer_box` 评论/回复框）
+        // 一直是这么写的，也一直是唯一打字正常的那个；本框是漏网的第二个。
+        //
+        // 顺带拆掉了 `send_clear_key` + `KeyedView` 那套"发送后换 key 重建空框"的
+        // hack：它是为了绕开"声明值恒空"而存在的，一旦声明真值就没有存在理由，
+        // 而它**自己**正是"重建 TextBox → 丢焦点 → 打断 IME 候选"的那个坑
+        // （`a169fac` 之前的注释记的就是这个）。清空现在只需要把
+        // `danmaku_input` 置空，下一帧自动声明空串。
+        let danmaku_input: View = TextBox::new()
+            .text(self.danmaku_input.lock().unwrap().clone())
+            .placeholder_text(if crate::api::auth::is_logged_in() {
+                "发条弹幕，参与直播互动……"
+            } else {
+                "登录后即可发送弹幕……"
+            })
+            // clone 的是本组件实例的同一个 Callback（Rc 指针不变）：每次渲染新建
+            // 闭包会反复 detach/attach TextChanged → 打断 IME 组合
+            .on_text_changed(self.danmaku_input_cb.clone())
+            .height(32.0)
+            .font_size(14.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .into();
         let danmaku_input_row = StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(10.0)

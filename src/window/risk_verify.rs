@@ -240,8 +240,7 @@ impl Component for RiskVerifyWindow {
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .content(webview_result(cx.callback(RiskVerifyMsg::Initialized)));
 
-        let status_line = TextBlock::new()
-            .text(self.status.as_str())
+        let status_line = kit::text_block(self.status.as_str())
             .text_wrapping(TextWrapping::Wrap)
             .font_size(12.0)
             .foreground(kit::text_secondary())
@@ -256,15 +255,14 @@ impl Component for RiskVerifyWindow {
         let header = kit::text_block("安全验证")
             .font_size(16.0)
             .font_weight(FontWeight::BOLD);
-        let hint = TextBlock::new()
-            .text(if dry_run_enabled() {
-                "演练模式：仅验证本窗口的管道，不会真的连接极验。"
-            } else {
-                "请求过于频繁，请完成下方验证以继续使用。"
-            })
-            .text_wrapping(TextWrapping::Wrap)
-            .font_size(13.0)
-            .foreground(kit::text_secondary());
+        let hint = kit::text_block(if dry_run_enabled() {
+            "演练模式：仅验证本窗口的管道，不会真的连接极验。"
+        } else {
+            "请求过于频繁，请完成下方验证以继续使用。"
+        })
+        .text_wrapping(TextWrapping::Wrap)
+        .font_size(13.0)
+        .foreground(kit::text_secondary());
 
         // 错误行没有就渲染空视图，而不是走 `Option` + 提前 return：后者会把上面
         // 那批已经 move 进来的子视图再搬一次（`children` 消耗元组）。

@@ -487,6 +487,19 @@ pub struct Root {
     /// 视觉（左侧一大片空白、只剩图标）。
     pane_open: bool,
     content_w_committed: Option<f64>,
+    /// 内嵌 UP 空间视图的**内容宽共享槽**（`f64` 位模式；宿主每帧写）。
+    ///
+    /// 内嵌视图（"我的"页 → 历史/收藏/稍后，以及整个空间窗口）算卡片列数需要
+    /// 窗口宽度，但它**不能自己订阅** `on_window_size` ——reactor 对同一窗口只
+    /// 允许一个观察者，Root 已经订阅了，组件再订阅会
+    /// `DuplicateWindowSizeObservation` **直接终止进程**（实测崩溃点）。
+    ///
+    /// 之前这条通路根本不存在：组件的 `window_size` 停在构造默认值 `(1120,720)`，
+    /// 于是**列数与窗口宽度完全无关** —— 拉宽窗口卡片纹丝不动。用户两次反馈
+    /// "卡片还是很大 / 改了跟没改一样"，我第一次改了公式没检查输入是否是死值。
+    ///
+    /// 存位模式而非整数：`f64` 往返无损，而"×1000 取整"会引入台阶导致列宽抖动。
+    up_host_width: Arc<std::sync::atomic::AtomicU64>,
     feed_pull_visible: bool,
     feed_scroll: f64,
     /// 首页下拉手势的当前拖动距离（DIP，0 = 没在下拉）。
@@ -588,7 +601,9 @@ pub struct Root {
     me_fav_videos: Arc<Mutex<Vec<FavVideoModel>>>,
     me_fav_cur: Arc<Mutex<(u64, String)>>,
     me_history: Arc<Mutex<Vec<HistoryItemModel>>>,
-    me_history_max: Arc<Mutex<Option<u64>>>,
+    /// 历史下一页游标（三元组，见 `api::fav::HistoryCursor` 的文档：只传 `max`
+    /// 会让服务端每页都返回第一页 —— 这正是「加载更多」点了没反应的根因）。
+    me_history_cursor: Arc<Mutex<Option<api::fav::HistoryCursor>>>,
     me_toview: Arc<Mutex<Vec<ToViewItemModel>>>,
     me_error: Arc<Mutex<Option<String>>>,
     me_cur_view: Arc<Mutex<MeView>>,
@@ -710,6 +725,7 @@ impl Component for Root {
             appearance_rev: crate::prefs::appearance::revision(),
             pane_open: true,
             content_w_committed: None,
+            up_host_width: Arc::new(std::sync::atomic::AtomicU64::new(0.0f64.to_bits())),
             feed_pull_visible: false,
             feed_pull_distance: 0.0,
             pull_start: Rc::new(Cell::new(None)),
@@ -771,7 +787,7 @@ impl Component for Root {
             me_fav_videos: Arc::new(Mutex::new(Vec::new())),
             me_fav_cur: Arc::new(Mutex::new((0u64, String::new()))),
             me_history: Arc::new(Mutex::new(Vec::new())),
-            me_history_max: Arc::new(Mutex::new(None)),
+            me_history_cursor: Arc::new(Mutex::new(None)),
             me_toview: Arc::new(Mutex::new(Vec::new())),
             me_error: Arc::new(Mutex::new(None)),
             me_cur_view: Arc::new(Mutex::new(MeView::Overview)),
@@ -1153,6 +1169,8 @@ impl Component for Root {
                                 crate::window::up::UpInput {
                                     mid,
                                     embedded: false,
+                                    // 独立窗口自己订阅 `on_window_size`，用不到宿主槽。
+                                    host_width_slot: None,
                                 },
                             ),
                         ),
@@ -1623,10 +1641,11 @@ impl Component for Root {
         let set_fav_detail_req = cx.callback(RootMsg::SetFavDetailReq);
         // 旧 hooks：cx.use_ref(Arc::new(Mutex::new(Vec::<HistoryItemModel>::new())))
         let me_history = self.me_history.clone();
-        // 历史记录分页游标（cursor.max；None = 已到末尾）。加载更多时以它为
-        // 下一页游标追加（B 站 history/cursor 是游标分页，非页码）。
-        // 旧 hooks：cx.use_ref(Arc::new(Mutex::new(None::<u64>)))
-        let me_history_max = self.me_history_max.clone();
+        // 历史记录分页游标（三元组；None = 已到末尾）。加载更多时以它为
+        // 下一页游标追加（B 站 history/cursor 是游标分页，非页码）——**三个字段
+        // 必须一起回传**，只传 `max` 会让服务端每页都返回第一页，见
+        // `api::fav::HistoryCursor` 的故障记录。
+        let me_history_cursor = self.me_history_cursor.clone();
         // 旧 hooks：cx.use_ref(Arc::new(Mutex::new(Vec::<ToViewItemModel>::new())))
         let me_toview = self.me_toview.clone();
         // 旧 hooks：cx.use_ref(Arc::new(Mutex::new(None::<String>)))
@@ -1935,9 +1954,18 @@ impl Component for Root {
         } else {
             0
         };
-        // "我的"页卡片网格：私密 Tab（历史/收藏/稍后）卡片更小更密——列宽 ~220px、
-        // 3-5 列（沿用旧 private_tabs 计算，数值不变）。
-        let me_cols = ((content_w / 220.0).ceil() as usize).clamp(3, 5);
+        // 内嵌 UP 空间视图的卡片列数靠这个槽（每帧写，组件每帧读）。
+        //
+        // 放在**建槽之后、`me_cols` 之前**：列数要在本拍算出来，而槽里的值
+        // 必须已经是本拍的宽度 —— 否则新嵌入的视图要等下一帧才对。
+        self.up_host_width
+            .store(content_w.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        // "我的"页卡片网格（私密 Tab：历史/收藏/稍后）：**与首页同一套口径**。
+        //
+        // 旧值是 `clamp(3, 5)` + 列宽基数 220 —— 上限 5 列、基数比首页小，于是
+        // 卡片偏大、一屏偏少，与首页观感不一致（用户反馈"没做成首页那种自适应"）。
+        // 现在直接复用首页那个 `cols`，两处不再各算一套。
+        let me_cols = cols;
         let me_cover_h = (content_w - 16.0 * (me_cols as f64 - 1.0)) / me_cols as f64 / 1.6;
         let content: View = match &route {
             Route::Home => {
@@ -2481,7 +2509,7 @@ impl Component for Root {
                         me_history_guard.as_slice(),
                         me_cols,
                         me_cover_h,
-                        me_history_max.lock().unwrap().is_some(),
+                        me_history_cursor.lock().unwrap().is_some(),
                         {
                             let set_more = set_me_history_more.clone();
                             move || {
@@ -2579,6 +2607,13 @@ impl Component for Root {
                                 crate::window::up::UpInput {
                                     mid: u.mid,
                                     embedded: true,
+                                    // 内嵌视图的卡片列数完全由这个宽度决定，而组件
+                                    // 自己不能订阅 `on_window_size`（Root 已订阅，
+                                    // 再注册会 `DuplicateWindowSizeObservation`
+                                    // **终止进程**）。所以这里每帧写一次。
+                                    // 槽是 `Arc<AtomicU64>`，不是 input 里的数值 ——
+                                    // input 是一次性的，宽度是每帧变的连续量。
+                                    host_width_slot: Some(self.up_host_width.clone()),
                                 },
                             )
                         }),
@@ -3571,7 +3606,7 @@ impl Root {
     fn spawn_me_load(&self, cx: &ComponentContext<Self>) {
         let folders = self.me_folders.clone();
         let history = self.me_history.clone();
-        let history_max = self.me_history_max.clone();
+        let history_cursor = self.me_history_cursor.clone();
         let toview = self.me_toview.clone();
         let err = self.me_error.clone();
         cx.spawn_background_with_rejection(
@@ -3579,7 +3614,7 @@ impl Root {
                 // 三套独立拉取；单套失败不阻塞其余（错误聚合显示在对应 Tab）
                 if let Err(e) = api::fav::history_list(None).map(|(list, next)| {
                     *history.lock().unwrap() = list;
-                    *history_max.lock().unwrap() = next;
+                    *history_cursor.lock().unwrap() = next;
                 }) {
                     *err.lock().unwrap() = Some(format!("历史: {e}"));
                 }
@@ -3612,22 +3647,36 @@ impl Root {
             return;
         }
         let history = self.me_history.clone();
-        let history_max = self.me_history_max.clone();
+        let history_cursor = self.me_history_cursor.clone();
         let err = self.me_error.clone();
         cx.spawn_background_with_rejection(
             move |_cancel| {
-                let max = *history_max.lock().unwrap();
-                match api::fav::history_list(max) {
+                let cursor = history_cursor.lock().unwrap().clone();
+                match api::fav::history_list(cursor) {
                     Ok((list, next)) => {
                         // 游标是否延续由服务层按"原始页满页"裁决（list 可能为
                         // archive 过滤后的空集，但满页时仍有下一页）——这里
                         // 不能再按 list.is_empty() 置 None，会提前误判到底。
                         let mut g = history.lock().unwrap();
+                        // ⚠️ **必须去重**：B 站历史按**分 P** 记录，同一稿件看过两个
+                        // 分 P 就是两条同 bvid 的记录；而卡片的 keyed key 用 bvid ——
+                        // 运行期重复 key 会让 reactor 直接 `exit_ui_thread()` **退出整个
+                        // 应用**（不是丢一帧）。旧写法 `g.extend(list)` 无条件追加，
+                        // 一旦某页与已加载页重叠就会踩中。
+                        let known: std::collections::HashSet<String> =
+                            g.iter().map(|h: &crate::model::HistoryItemModel| h.bvid.clone()).collect();
+                        let before = g.len();
                         if g.len() < ME_HISTORY_CAP {
-                            g.extend(list);
+                            g.extend(list.into_iter().filter(|h| !known.contains(&h.bvid)));
                         }
+                        let added = g.len() - before;
                         drop(g);
-                        *history_max.lock().unwrap() = next;
+                        crate::core::diag::diag(format!(
+                            "[me-history/app] 本页实际新增 {added} 条，共 {} 条，\
+                             新游标={next:?}",
+                            history.lock().unwrap().len()
+                        ));
+                        *history_cursor.lock().unwrap() = next;
                         *err.lock().unwrap() = None;
                     }
                     Err(e) => {

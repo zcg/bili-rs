@@ -210,6 +210,22 @@ fn main() -> windows_core::Result<()> {
     crate::core::storage::init();
     // 主题：强调色（设置页可调，先加载后渲染）
     prefs::theme::load_accent();
+    // 播放实例计数启动值。
+    //
+    // 这个计数一旦**泄漏**（某个 `Player` 的 `Drop` 没跑完，比如上次异常退出、
+    // 或窗口析构被跳过），`diag_trusted()` 就**永久**返回 false，而它的唯一
+    // 后果是 `advance_cache_frontier` 直接 return —— 于是「已缓冲 0.0%」
+    // **永久**停在 0，而同一面板下方的「可跳转范围」却照常有数据（那行直接读
+    // 内核 `cache_end`，不过这道闸门）。这个组合症状就是计数泄漏的指纹。
+    //
+    // 启动就打一条基线：泄漏发生时日志里会有 `实例=2` 而界面只有一个窗口。
+    crate::core::diag::diag(format!(
+        "[startup] 播放实例计数基线 = {}",
+        playback::live_player_instances()
+    ));
+    // 字体族 + 全局字号缩放。**必须早于任何窗口创建**：`set_font_scale` 是全局原子，
+    // 首次下发字号就按它乘系数 —— 晚加载会让首帧用 1.0 渲染、再整窗重排一遍。
+    prefs::font::load_from_disk();
     // 偏好画质/音质（OnceLock 内存缓存，渲染路径零 I/O）
     prefs::playback::load_from_disk();
     prefs::audio::load_from_disk();

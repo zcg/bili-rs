@@ -6,13 +6,15 @@
 //!   [`crate::ui::color_picker_window`]（同 `ui/appearance_window.rs` 的归置——
 //!   `prefs` 是数据层，不该认识 UI）。
 //! - 字体子系统（`load_font` / `set_font` / `font` / `font_cell` / `font_path`
-//!   / `static FONT`）：**已删除**。旧版靠 `set_default_font_family` 全局生效，
-//!   新版 reactor 删掉了该入口、`TextBlock` 也不再暴露 `font_family`（全库只有
-//!   `Button::resource_overrides` 能改字体资源）——既不能运行时应用，设置页也
-//!   没有任何字体入口（配套的字体下拉依赖 [`system_fonts`]，同样无调用方）。
-//!   全仓 grep 确认这六个符号**零调用方**（只命中定义自身；`main.rs` 启动阶段
-//!   只调 `load_accent()`），于是整段连同 `font.json` 的读写一起删掉：留着的
-//!   唯一实际效果是"可能读写一个没有任何读者的隐藏状态文件"。
+//!   / `static FONT`）：**已删除**，取而代之的是 [`super::font`]（字体族偏好 +
+//!   全局字号缩放，持久化在独立的 `font.json`）。旧版靠 `set_default_font_family`
+//!   全局生效，新版 reactor 删掉了该入口 —— 而当时 `TextBlock` 也不暴露
+//!   `font_family`，所以既不能逐元素换字体、设置页也没有任何字体入口（配套的
+//!   字体下拉依赖 [`system_fonts`]，于是一起零调用）。**现在 reactor 的
+//!   `TextBlock` 重新暴露了 `font_family`**（见其 `generated.rs`），逐元素换字体
+//!   可行，`system_fonts`] 也重新有了调用方。
+//! - 本模块保留 [`system_fonts`]：它是字体下拉的数据源（见 [`super::font`]），
+//!   且依赖 Cargo 的 `dwrite` feature，跟着字体偏好一起存亡最合适。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -80,10 +82,9 @@ pub const PRESETS: [(&str, u32); 6] = [
 /// 系统已安装字体族（DirectWrite 枚举，按本地化名取中文/英文名，排序去重）。
 /// 枚举较慢（数百族），OnceLock 缓存——设置页打开时取一次。
 ///
-/// **当前无调用方**：字体子系统删除后没有任何 UI 读它（它本是字体下拉的数据源）。
-/// 此处保留未删是因为它依赖 `windows::Win32::dwrite`，删除要同步调整 Cargo 的
-/// windows feature 集合，属于另一笔独立清理。惰性初始化，未被调用就不产生任何
-/// 枚举开销，先留着不构成行为或性能负担。
+/// **唯一调用方是 [`super::font`]**（字体下拉的数据源）。它留在这里而不是搬进
+/// `font.rs`，是因为它只依赖 `windows::Win32::dwrite` 这一项 Cargo feature；
+/// 将来若字体偏好被整个删掉，删这一处连带那条 feature 即可。
 pub fn system_fonts() -> &'static Vec<String> {
     static FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     FONTS.get_or_init(|| {
