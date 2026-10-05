@@ -1145,6 +1145,33 @@ pub struct PlayerWindow {
     max_video_cache_end: Rc<Cell<u64>>,
     /// 同上，音频流。
     max_audio_cache_end: Rc<Cell<u64>>,
+    /// **单调前沿当前是否被冻结**（`true` = 因多实例并存而无法采信内核槽）。
+    ///
+    /// # 为什么需要这个标志（实测事故，2026-10-05）
+    ///
+    /// 症状：用户同时开了两个播放器，面板里「已缓冲（视频）0.0%（前沿 0.0）」，
+    /// 而**同一张表**的「可跳转范围 0.0 – 35.2 MB」「累计下载 50.9 MB」
+    /// 「文件大小 56.8 MB」全都自洽有数据 —— 上下两行自相矛盾。
+    ///
+    /// 根因（`[frontier] … 可信=false 实例=2` 直接给出）：`advance_cache_frontier`
+    /// 的第一行 `if !diag_trusted() { return; }` 把前沿**永久**冻结在初始 0。
+    /// 而 `diag_trusted()` 是**进程级**判据（`LIVE_PLAYERS <= 1`），被保护的
+    /// `max_*_cache_end` 却是**实例级**观测值 —— 粒度错配，于是**多开一个播放器
+    /// 就让所有窗口的缓冲条与缓冲%一起失效**。
+    ///
+    /// # 为什么不能直接删掉那个门控
+    ///
+    /// 删掉之后两个实例会各自采信同一个全局槽，A 可能读到 B 的 `cache_end`。
+    /// 前缀是**单调值**，一旦被别人的大数值抬高就**不可逆**（自己的真实前沿之后
+    /// 永远追不上）→ 缓冲条一直虚高，用户会以为"缓冲够了"却在卡。**虚高的假数据
+    /// 比 0 更坏**：0 至少看起来像"没数据"，而虚高看起来"正常"却骗人。
+    ///
+    /// # 所以这个标志的用途
+    ///
+    /// 让"**不可采信**"在界面上显示成"**不可采信**"，而不是伪装成 `0.0%` ——
+    /// 后者会被读成"缓冲是零"，也就是"功能坏了"。冻结时面板改显
+    /// 「—（多实例并存，不可采信）」，并提示关掉多余窗口即可恢复。
+    frontier_frozen: Cell<bool>,
     /// **内核观测到的已确认时长**（秒，0 = 还没拿到可信值）。
     ///
     /// ⚠️ **这只是 `api_duration` 缺失时的兜底**，正常路径不走这里。
@@ -2375,6 +2402,7 @@ impl Component for PlayerWindow {
             play_state: PlayState::default(),
             danmaku_enabled: Rc::new(Cell::new(true)),
             max_video_cache_end: Rc::new(Cell::new(0)),
+        frontier_frozen: Cell::new(false),
             max_audio_cache_end: Rc::new(Cell::new(0)),
             stable_duration: Rc::new(Cell::new(0.0)),
             api_duration: Rc::new(Cell::new(None)),
@@ -3604,6 +3632,9 @@ impl PlayerWindow {
         // （换源 / 切画质不清：那两种情况缓冲**不该**倒退，新源会自己追上来。）
         self.max_video_cache_end.set(0);
         self.max_audio_cache_end.set(0);
+        // 冻结标志同样要清：上一个视频可能是在单实例下正常推进的，冻结标志还
+        // 留着会让新视频一进来就显示"不可采信"（而它其实是可采信的）。
+        self.frontier_frozen.set(false);
         // 时长的稳定状态也必须清：留着上一个视频的 `stable_duration`，新视频的
         // 内核错值会因为"与旧稳定值不符"而直接被判为不可信 → 进度条一直空着
         // 直到新视频的时长稳定满 3 个 tick（多等 1.5s，可接受），但更糟的是
@@ -9678,13 +9709,31 @@ impl PlayerWindow {
             .map(|s| format!(" · 弹幕 {}", s.brief()))
             .unwrap_or_default();
         let diag_summary = if has_media {
+            // 冻结时**不显示 `缓存 0.0%`** —— 小浮窗是常驻可见的那一行，写死 0.0
+            // 会被读成"缓冲一直是零"。`缓存?` 一眼就知道"这个数现在拿不到"。
+            // 同一行的「窗 X MB」是**当前窗口**口径（不需要单调保护），所以
+            // 多实例时它照样是真的，不受冻结影响。
+            let cache_seg = if self.frontier_frozen.get() {
+                // 用**窗口**口径给个数，而不是 `缓存?` —— 「窗 X MB」下一行的
+                // 「窗{cache_window_mb}」与这里同源，都是真实可跳转范围的大小。
+                // 小浮窗是常驻可见的一行，只写"?"等于什么都不给。
+                format!(
+                    "缓存?（窗 {:.1}%） ",
+                    net.video.content_length
+                        .filter(|t| *t > 0)
+                        .map(|t| (cache_window_mb * 1_048_576.0 / t as f64) * 100.0)
+                        .unwrap_or(0.0)
+                )
+            } else {
+                format!("缓存 {cache_pct:.1}% ")
+            };
             match audio_mb {
                 Some(am) => format!(
-                    "{status} · 缓存 {cache_pct:.1}% · 窗{cache_window_mb:.1}MB{mhost} · 音频 {am:.1}MB · {speed_mb:.1}MB/s · {n}段{dm_brief}",
+                    "{status} · {cache_seg}· 窗{cache_window_mb:.1}MB{mhost} · 音频 {am:.1}MB · {speed_mb:.1}MB/s · {n}段{dm_brief}",
                     n = net.video.prefetch_in_flight
                 ),
                 None => format!(
-                    "{status} · 缓存 {cache_pct:.1}% · 窗{cache_window_mb:.1}MB{mhost} · {speed_mb:.1}MB/s · {n}段{dm_brief}",
+                    "{status} · {cache_seg}· 窗{cache_window_mb:.1}MB{mhost} · {speed_mb:.1}MB/s · {n}段{dm_brief}",
                     n = net.video.prefetch_in_flight
                 ),
             }
@@ -10452,10 +10501,16 @@ impl PlayerWindow {
     ///
     /// 推进点放在渲染期（每帧读一次快照）：缓冲前沿只在数据到达时前进，正常
     /// 帧率足够采样到每一次前进，又不必给 500ms 轮询再加一次 `network_diag()`。
+    ///
+    /// 冻结时**不静默 return**：把 [`Self::frontier_frozen`] 置上，让显示层能
+    /// 把"不可采信"如实告诉用户。详见该字段的文档（粒度错配导致多开播放器
+    /// 就让缓冲%永久显示 0.0%）。
     fn advance_cache_frontier(&self) {
         if !diag_trusted() {
+            self.frontier_frozen.set(true);
             return;
         }
+        self.frontier_frozen.set(false);
         let v = self.diag_net.video.cache_end;
         if v > self.max_video_cache_end.get() {
             self.max_video_cache_end.set(v);
@@ -10588,7 +10643,7 @@ impl PlayerWindow {
         let a = &self.diag_net.audio;
         diag(format!(
             "[frontier] 内核 v(cache_end={} cache_start={} len={:?}) a(cache_end={} len={:?}) \
-             || 单调 v={} a={} || 可信={} 实例={}",
+             || 单调 v={} a={} || 可信={} 实例={} 冻结={}",
             v.cache_end,
             v.cache_start,
             v.content_length,
@@ -10598,6 +10653,7 @@ impl PlayerWindow {
             self.max_audio_cache_end.get(),
             diag_trusted(),
             live_player_instances(),
+            self.frontier_frozen.get(),
         ));
     }
 
@@ -10677,6 +10733,32 @@ impl PlayerWindow {
         };
         let v = &net.video;
         let a = &net.audio;
+        // 单调前沿**是否被冻结**（多实例并存时无法采信内核槽，见 `frontier_frozen`）。
+        //
+        // 冻结时下面两行必须显示"不可采信"，**不能显示 `0.0%`** —— 后者会被读成
+        // "缓冲是零 / 功能坏了"，而同一张表里「可跳转范围」「累计下载」「文件大小」
+        // 全都有数据，用户看到的就是自相矛盾（2026-10-05 实测事故）。
+        let frontier_frozen = self.frontier_frozen.get();
+        // 冻结时**不只说"不可用"，还给出当前窗口占全片的百分比** ——
+        // 「可跳转范围」那行的数据来自内核 demux 窗口，**不需要单调保护**，
+        // 所以多实例时它照样是真的。让用户在这一行就还能得到一个可用结论
+        // （"当前位置前后这一段是下好的"），而不是只得到一句拒绝回答。
+        let window_pct = |len: Option<u64>, start: u64, end: u64| {
+            len.filter(|t| *t > 0)
+                .map(|t| (end.saturating_sub(start)) as f64 / t as f64 * 100.0)
+                .unwrap_or(0.0)
+        };
+        let frozen_note = |len: Option<u64>, start: u64, end: u64| {
+            format!(
+                "—（多实例并存，单调前沿不可采信）· 当前窗口 {:.1}%　关掉多余窗口即恢复",
+                window_pct(len, start, end)
+            )
+        };
+        let frontier_note = if frontier_frozen {
+            frozen_note(v.content_length, v.cache_start, v.cache_end)
+        } else {
+            String::new()
+        };
         // 单调缓冲前沿（历史最高）——与控制条缓存条同一口径，见 `advance_cache_frontier`。
         let frontier_v = self.max_video_cache_end.get();
         let frontier_a = self.max_audio_cache_end.get();
@@ -10899,14 +10981,20 @@ impl PlayerWindow {
             diag_section("缓冲"),
             diag_row(
                 "已缓冲（视频）",
-                format!(
-                    "{cache_v_pct:.1}%（前沿 {:.1} / {} MB）",
-                    frontier_v as f64 / 1_048_576.0,
-                    mb_text(v.content_length)
-                ),
+                if frontier_frozen {
+                    frontier_note.to_string()
+                } else {
+                    format!(
+                        "{cache_v_pct:.1}%（前沿 {:.1} / {} MB）",
+                        frontier_v as f64 / 1_048_576.0,
+                        mb_text(v.content_length)
+                    )
+                },
             ),
+            // 冻结时条形图归零：条形图没有"不可用"这个状态，而**空条比画一条
+            // 不可信的条诚实**（画了会被读成"缓冲真的只有这么点"）。
             ProgressBar::new()
-                .value(cache_v_pct)
+                .value(if frontier_frozen { 0.0 } else { cache_v_pct })
                 .minimum(0.0)
                 .maximum(100.0)
                 .height(4.0)
@@ -10928,14 +11016,18 @@ impl PlayerWindow {
             diag_body.extend([
                 diag_row(
                     "已缓冲（音频）",
-                    format!(
-                        "{cache_a_pct:.1}%（前沿 {:.1} / {} MB）",
-                        frontier_a as f64 / 1_048_576.0,
-                        mb_text(a.content_length)
-                    ),
+                    if frontier_frozen {
+                        frozen_note(a.content_length, a.cache_start, a.cache_end)
+                    } else {
+                        format!(
+                            "{cache_a_pct:.1}%（前沿 {:.1} / {} MB）",
+                            frontier_a as f64 / 1_048_576.0,
+                            mb_text(a.content_length)
+                        )
+                    },
                 ),
                 ProgressBar::new()
-                    .value(cache_a_pct)
+                    .value(if frontier_frozen { 0.0 } else { cache_a_pct })
                     .minimum(0.0)
                     .maximum(100.0)
                     .height(4.0)
