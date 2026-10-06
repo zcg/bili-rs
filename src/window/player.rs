@@ -7158,7 +7158,16 @@ impl PlayerWindow {
                 "[timer100] open 仍在 Opening（bg_open 未完成），委托就绪探测链续播（resume={saved:.1}s switch={switch_now:?}）"
             ));
             // 黑屏期反馈"缓冲中"（转圈），open 完成由 poll 清
-            self.play_state.is_playing = false;
+            //
+            // ⚠️ **不要在这里把 `is_playing` 硬写成 false**（2026-10-06 用户反馈
+            // "切换时看到播放按钮暂停、然后又开始播放"）。切换期间内核必然短暂
+            // 无画面，但那是**切换中**，不是**已暂停** —— 按钮翻成 ▶ 会被读成
+            // "视频自己停了又自己开始"，观感像故障。
+            //
+            // 改为保留"用户意图"：`switch_playing` 记的是切换前是否在播。是就
+            // 继续显示「暂停」，配合 `switch_notice`（"正在切换画质…"）表达进度。
+            // 失败路径（`StreamFailed`）会自己纠正，不用这里兜。
+            self.play_state.is_playing = self.switch_playing.get().unwrap_or(false);
             self.play_state.buffering = true;
         } else if switch_now == Some(true) {
             // 切画质/分P 前在播放 → 恢复播放（seek 在下文恢复）
