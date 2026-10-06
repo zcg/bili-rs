@@ -11532,6 +11532,42 @@ impl PlayerWindow {
         }
         diag_body.extend([
             diag_row("提示", notice_text),
+            // ★ 取流失败状态（用户 2026-10-06 要求在诊断窗里能看到这个，
+            // "以防没解决好"）。之前只有 UI 上的一句提示 + 一条日志，诊断窗里
+            // **看不到**"这次到底有没有取到地址"，于是"打不开"与"打开了但没播"
+            // 在诊断窗里长得一模一样。
+            //
+            // 三态显式区分，别让"未知"和"没有"混为一谈：
+            //   · `d_dash_video`/`d_dash_audio` 任一为 None → 写明缺哪一条
+            //   · `play_error` 有值 → 原样展示（那是服务端/风控给的原因）
+            //   · 两者都正常 → 「正常」
+            diag_row("取流", {
+                let no_v = detail.dash_video_url.is_none();
+                let no_a = detail.dash_audio_url.is_none();
+                match (no_v, no_a, detail.play_error.as_deref()) {
+                    (false, false, None) => "正常".to_string(),
+                    (false, false, Some(e)) => format!("地址已取到，但带错误标记：{e}"),
+                    (tv, ta, err) => {
+                        let mut s = String::from("✗ 没取到播放地址（");
+                        if tv {
+                            s.push_str("视频流缺");
+                        }
+                        if ta {
+                            if tv {
+                                s.push('+');
+                            }
+                            s.push_str("音频流缺");
+                        }
+                        s.push(')');
+                        if let Some(e) = err {
+                            s.push_str(" · 原因：");
+                            s.push_str(e);
+                        }
+                        s.push_str(" · 日志搜 [play_url:empty] 看响应原貌");
+                        s
+                    }
+                }
+            }),
             diag_section("源"),
             diag_row("源策略", source_policy),
             diag_row("当前源（视频）", host_of_stream(v)),

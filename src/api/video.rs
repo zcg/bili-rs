@@ -3191,6 +3191,39 @@ async fn fetch_play_stream(
                     bvid.as_str(),
                     cid.get()
                 ));
+                // ★ 把**响应原貌**打全（2026-10-06 用户反馈"个别视频在官方
+                // APP 能播、这里显示找不到地址"）。
+                //
+                // 为什么必须打全：这个分支的原因**至少有四种**，而它们的修法**完全
+                // 相反**，日志若只写"未返回流数据"就等于什么也没说：
+                //   1. `dash` 为 null           → 请求形状不对（fnval/平台）
+                //   2. `dash.video[]` 为空      → 服务端压档 / 稿件权限
+                //   3. 有流但 `base_url` 全空    → 服务端只给了 TF 试看链
+                //   4. `code`/`message` 非成功但没走 Err 分支（信封层吞掉）
+                // 不区分就上兜底 = 又一次"读别的项目源码猜 B 站行为"，本轮已经
+                // 这样错过三轮。所以先留证据，再定兜底。
+                diag(format!(
+                    "[play_url:empty] bvid={} cid={} qn={qn} result={:?} message={:?} \
+                     quality={} dash_is_none={} durl={} support_formats={}",
+                    bvid.as_str(),
+                    cid.get(),
+                    data.result,
+                    data.message,
+                    data.quality,
+                    data.dash.is_none(),
+                    data.durl.as_ref().map_or(0, |d| d.len()),
+                    data.support_formats.len(),
+                ));
+                // `accept_*` 上面已被 `qualities` 移走，这里单独从 `qualities`
+                // 反查（它就是 `accept_quality` 与 `accept_description` 的 zip，
+                // 信息等价，且不用再动已移走的字段）。
+                diag(format!(
+                    "[play_url:empty] 声称档位 accept={:?}",
+                    qualities
+                        .iter()
+                        .map(|(q, d)| format!("{q}:{d}"))
+                        .collect::<Vec<_>>()
+                ));
                 stream.error = Some("DASH 未返回流数据".to_string());
             }
         }
