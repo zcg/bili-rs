@@ -29,7 +29,7 @@
 //! 二者并存不互斥：`cdn::current_names()` 仍是持久化的选路真源，节点 host 以
 //! `node:<host>` 形式走同一条链（见 `cdn::resolve_host`）。
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use crate::api::Service;
@@ -96,11 +96,29 @@ fn cache_path() -> PathBuf {
 // 内存缓存：`None` = 尚未从磁盘读（或磁盘无有效数据）。
 // 包 `Mutex` 而非 `RwLock`：读也只是一次 clone 小表，锁竞争可忽略，不必为
 // 读写分离付出额外复杂度。
-static NODES: OnceLock<Mutex<Option<Nodes>>> = OnceLock::new();
+//
+// 表内存 `Arc<Nodes>` 而不是 `Nodes`：这张表有 25 个地区 × 362 个 host（约 390 个
+// String ≈ 20KB），而 `nodes()` 的调用方**每个都立刻整表深拷贝**——设置页每次
+// 渲染要调 4~5 次（`flat_items` 1 次 + `label_of` 2~3 次），也就是每次渲染白拷
+// 4~5 份 390 个 String。改 `Arc` 后取表是引用计数递增（O(1)），真正需要自己那份
+// 副本的调用方（刷新流程）再 `Arc::make_mut`。
+static NODES: OnceLock<Mutex<Option<Arc<Nodes>>>> = OnceLock::new();
 static UPDATED_MS: OnceLock<Mutex<u64>> = OnceLock::new();
 
-fn nodes_cell() -> &'static Mutex<Option<Nodes>> {
-    NODES.get_or_init(|| Mutex::new(load_from_disk().map(|(n, _)| n)))
+/// `flat_items()` 的记忆化结果（按 `updated_ms` 版本号失效）。
+///
+/// 设置页每次渲染都要展开这张表（362 条 × 3 个 String ≈ 1086 次分配），
+/// 而表本身**只在用户点「更新节点列表」时才变**。缓存整份展开结果，
+/// 版本号一变就重算——省掉每次渲染上千次分配。
+pub type FlatItem = (String, String, String);
+
+/// [`FLAT_ITEMS`] 里的一项：`(节点表版本, 展开结果)`。
+type FlatItemsCache = (u64, Arc<Vec<FlatItem>>);
+
+static FLAT_ITEMS: OnceLock<Mutex<Option<FlatItemsCache>>> = OnceLock::new();
+
+fn nodes_cell() -> &'static Mutex<Option<Arc<Nodes>>> {
+    NODES.get_or_init(|| Mutex::new(load_from_disk().map(|(n, _)| Arc::new(n))))
 }
 
 fn updated_cell() -> &'static Mutex<u64> {
@@ -124,8 +142,14 @@ fn load_from_disk() -> Option<(Nodes, u64)> {
 ///
 /// 返回 `None` = 尚无节点表（用户从没刷新成功过）。这是**正常状态**，不是
 /// 错误：节点表要联网拉，首启/断网时就是没有，UI 应显示"未获取，点击更新"。
-pub fn nodes() -> Option<Nodes> {
-    nodes_cell().lock().unwrap_or_else(|p| p.into_inner()).clone()
+///
+/// 返回 `Arc<Nodes>`：调用方只读，取表是 O(1) 引用计数递增而非整表深拷贝
+/// （约 390 个 String）。需要自己可改的副本时用 `Arc::make_mut`。
+pub fn nodes() -> Option<Arc<Nodes>> {
+    nodes_cell()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
 }
 
 /// 上次刷新成功的时间（Unix 毫秒）；0 = 从未成功过。
@@ -279,12 +303,12 @@ pub fn node_title_of(host: &str) -> String {
 /// 反查 host 的完整标注：`上海·电信 01-01`。不在表中 / 表未加载返回 `None`。
 pub fn label_of(host: &str) -> Option<String> {
     let nodes = nodes()?;
-    for (region, hosts) in &nodes {
-        if hosts.iter().any(|h| h == host) {
-            return Some(format!("{region}·{}", node_title_of(host)));
-        }
-    }
-    None
+    nodes.iter().find_map(|(region, hosts)| {
+        hosts
+            .iter()
+            .any(|h| h == host)
+            .then(|| format!("{region}·{}", node_title_of(host)))
+    })
 }
 
 /// 反查 host 所属地区（打开选择器时用来预选）。不在表中返回 `None`。
@@ -309,7 +333,30 @@ pub fn all_hosts() -> Vec<String> {
 }
 
 /// 列表项供 UI 展示：`(地区, host, 短标签)`，按地区固定顺序 + 表内顺序展开。
-pub fn flat_items() -> Vec<(String, String, String)> {
+///
+/// **按表版本号记忆化**：设置页每次渲染都要展开这张表（362 条 × 3 个 String
+/// ≈ 1086 次堆分配），而节点表只在用户点「更新节点列表」时才变（`updated_ms`
+/// 前进）。缓存整份展开结果，版本号一变就重算。
+///
+/// 返回 `Arc<Vec<..>>`：调用方（`settings.rs` 的下拉）只读，且要把它同时喂给
+/// `node_labels` 的构造与 ComboBox 的 items——克隆 Arc 比克隆 362 组三元组便宜
+/// 两个数量级。
+pub fn flat_items() -> Arc<Vec<FlatItem>> {
+    let version = updated_ms();
+    let cache = FLAT_ITEMS.get_or_init(|| Mutex::new(None));
+    // 命中路径：一次全局锁 + 一次版本号比较，无分配。
+    if let Some((cached_version, items)) = cache.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+        && *cached_version == version
+    {
+        return items.clone();
+    }
+    let built: Arc<Vec<FlatItem>> = Arc::new(build_flat_items());
+    *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((version, built.clone()));
+    built
+}
+
+/// 真正展开节点表（`flat_items` 的未缓存实现）。
+fn build_flat_items() -> Vec<FlatItem> {
     let Some(nodes) = nodes() else {
         return Vec::new();
     };
@@ -385,13 +432,22 @@ pub fn refresh() -> Result<usize, String> {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         // 内存先行（本次刷新立即生效，与磁盘成败解耦——与 `cdn::select_multi`
-        // 同一策略：写盘失败不该让用户刚看到的数据失效）
-        *nodes_cell().lock().unwrap_or_else(|p| p.into_inner()) = Some(parsed.clone());
+        // 同一策略：写盘失败不该让用户刚看到的数据失效）。
+        // 表与 `flat_items` 记忆化共享同一个 `Arc`：这里建一次、展平一次，
+        // 渲染期两者都只克隆引用计数。
+        let shared = Arc::new(parsed);
+        *nodes_cell().lock().unwrap_or_else(|p| p.into_inner()) = Some(shared.clone());
         *updated_cell().lock().unwrap_or_else(|p| p.into_inner()) = now_ms;
-        save_to_disk(&parsed, now_ms);
+        // 版本号已前进 → 主动失效展开缓存（`flat_items` 的版本号判据也会
+        // 抓到，但这里显式清掉可以让下一帧直接重建，不必先算一遍再比）。
+        *FLAT_ITEMS
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((now_ms, Arc::new(build_flat_items())));
+        save_to_disk(&shared, now_ms);
         diag(format!(
             "[cdn-nodes] 节点表已更新：{count} 个节点 / {} 个地区（来源 {host}）",
-            parsed.len()
+            shared.len()
         ));
         return Ok(count);
     }

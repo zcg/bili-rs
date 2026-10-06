@@ -211,7 +211,7 @@
 //! 现在探测与 UI 线程彻底解耦：UI 只 `spawn`，一秒都不等。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1109,6 +1109,28 @@ pub fn route_stats(name: &str) -> Option<LinkStats> {
     lock().stats.get(name).cloned()
 }
 
+/// 测量表的**代际号**：每次有线路的测量被写入 / 清空就 +1。
+///
+/// 用途是给"按测量结果派生的渲染缓存"一个 O(1) 的失效判据：设置页要把 362 个
+/// 节点的实测值拼进下拉标签，旧实现每次渲染都重算（≈2000 次分配 + 362 次全局
+/// 锁），而表本身只在后台探测线程拿到新样本时才变——代际号没变就说明派生结果
+/// 一定还有效，**比逐个 String 比值便宜几个数量级**。
+///
+/// 语义边界：这是**单调计数器**，不回绕到 0 之前不会溢出（`u64`，每秒至多
+/// 一次探测 × 数十条线路）。它只判"变没变"，不参与任何播放决策。
+static STATS_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 当前测量表代际（见 [`STATS_GEN`]）。
+pub fn stats_generation() -> u64 {
+    STATS_GEN.load(Ordering::Relaxed)
+}
+
+/// 记一次"测量表变了"。**所有写 `stats` 的路径都必须过这里**，否则派生缓存
+/// 会读到过期的值。当前写入口只有两处（`seed_host` 与探测结果落库）。
+fn bump_stats_gen() {
+    STATS_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
 /// 设置页**排序**用的可比分数（`None` = 一点数据都没有，排最后）。
 ///
 /// 优先级：
@@ -1401,9 +1423,7 @@ fn step() {
             e.net_fp = fp;
             if changed {
                 e.reprobe_wanted = true;
-                diag(
-                    "[net] 网络环境变化（连接配置/SSID/连通级别）：排名作废，本轮重测",
-                );
+                diag("[net] 网络环境变化（连接配置/SSID/连通级别）：排名作废，本轮重测");
             }
             changed
         } else {
@@ -1502,6 +1522,8 @@ impl Engine {
             && let Some(name) = route_of_host(h)
         {
             self.stats.entry(name.clone()).or_default().seed_host(h);
+            // 派生缓存失效（见 `STATS_GEN`）：这条线路刚被写进测量表。
+            bump_stats_gen();
             if !self.pool.contains(&name) && self.pool.len() < POOL_MAX {
                 self.pool.push(name);
             }
@@ -1692,9 +1714,7 @@ fn probe_targets(plan: &ProbePlan, now: u64) {
     // 而不在线路）。这种情况老实跳过，等下次取到可用样本。
     let replaceable = sample.video.contains("/upgcxcode/");
     if !replaceable {
-        diag(
-            "[net] 样本直链不是 /upgcxcode/ 形态：本轮只测官方直链（跳过换 host 探测）",
-        );
+        diag("[net] 样本直链不是 /upgcxcode/ 形态：本轮只测官方直链（跳过换 host 探测）");
     }
     for name in &plan.targets {
         // `default` / `backup` 这类"不替换 host"的选路解析出 None → 探测实现
@@ -1726,6 +1746,8 @@ fn probe_targets(plan: &ProbePlan, now: u64) {
         // 探测目标里的 host 也要被记下（展示用）
         if let Some(h) = &probe_host {
             e.stats.entry(name.clone()).or_default().seed_host(h);
+            // 派生缓存失效（见 `STATS_GEN`）：本轮探测落库。
+            bump_stats_gen();
         }
     }
 }
@@ -2031,10 +2053,13 @@ fn seed_probe_body(targets: &[String], now: u64) -> bool {
                 ok_count += 1;
                 let mut e = lock();
                 let used = host.unwrap_or_else(|| sample.video_host.clone());
-                e.stats
-                    .entry(name)
-                    .or_default()
-                    .observe_ok(p.mbps, p.ttfb_ms, p.connect_ms, &used, now);
+                e.stats.entry(name).or_default().observe_ok(
+                    p.mbps,
+                    p.ttfb_ms,
+                    p.connect_ms,
+                    &used,
+                    now,
+                );
             }
         }
     });
@@ -2198,13 +2223,14 @@ pub fn panel_rows_for(
                 })
                 .collect::<Vec<_>>()
                 .join("　/　");
-            out.push((
-                "选路方式".to_string(),
-                "手动指定（不自动切换）".to_string(),
-            ));
+            out.push(("选路方式".to_string(), "手动指定（不自动切换）".to_string()));
             out.push((
                 "手动线路".to_string(),
-                if desc.is_empty() { "未指定".to_string() } else { desc },
+                if desc.is_empty() {
+                    "未指定".to_string()
+                } else {
+                    desc
+                },
             ));
             if let Some(best) = live.first()
                 && !manual.iter().any(|n| n == &best.name)
@@ -2819,7 +2845,17 @@ mod tests {
         assert_eq!(fmt_mbps(2048.0), "2.00 GB/s");
         assert_eq!(fmt_mbps(12.3), "12.3 MB/s");
         assert_eq!(fmt_mbps(0.5), "512 KB/s");
-        for v in [0.0, 1e-9, 0.5, 12.3, 1024.0, 12_500.0, 1e12, f64::NAN, f64::INFINITY] {
+        for v in [
+            0.0,
+            1e-9,
+            0.5,
+            12.3,
+            1024.0,
+            12_500.0,
+            1e12,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
             let text = fmt_mbps(v);
             assert!(
                 text.chars().count() <= 12,

@@ -23,6 +23,7 @@ use crate::ui::page::me::MeView;
 use crate::api::auth::is_logged_in;
 use crate::api::auth::logout;
 use crate::api::auth::my_mid_cached;
+use crate::api::auth::spawn_buvid_reseed;
 use crate::api::cdn::CDN_LIST;
 use crate::api::cdn::select_multi;
 use crate::core::diag::diag;
@@ -698,7 +699,27 @@ pub struct Root {
     /// 零命中），任何一条消息都会让组件重跑 `view()` 并全量 reconcile。要真正
     /// 降低渲染成本只有两条路：① 少发消息（事件驱动 / 定时器降频）；
     /// ② 少放元素（虚拟化 / 长列表拆子组件）。
+    ///
+    /// **回调本身不发消息**：它只把新尺寸写进 `inner_size` 共享槽 + 置
+    /// `resize_pending` 位。尺寸事件是**每帧**级（拖拽窗口时持续到达），而
+    /// 事件回调拿不到 `ComponentContext`、无法自己重启去抖定时器——旧实现
+    /// 只能在这里 `send(RootMsg::WindowResized)`，于是**每帧一条消息 → 每帧
+    /// 一次整树 `view()` 重建 + 全量 reconcile**，250ms 去抖只稳住了
+    /// `content_w`（尺寸参数不变），没稳住消息本身。
+    ///
+    /// 改成由去抖定时器自己续拍（见 `arm_resize_debounce`）：事件只置位，
+    /// 第一次置位时起链；链到期时若 `resize_pending` 已被清空（说明这 250ms 内
+    /// 没有新尺寸事件）就直接**不投递消息**（`set_timeout_checked` 返回
+    /// `None` = 组件不标脏、不重渲染），否则投递 `CommitContentW` 并续拍。
+    /// 于是拖拽期间每帧只有一次 `Cell::set`，整树重建 0 次；松手后 250ms 提交
+    /// 一次。UI 输出不变（尺寸本来就只在停顿后才生效）。
     window_size_cb: Callback<WindowSize>,
+    /// 尺寸事件已发生但尚未提交（事件侧置位、去抖到期清位）。用 `Cell<bool>`
+    /// 而非 `AtomicBool`：读写都在 UI 线程（事件回调与 timer 回调同线程）。
+    resize_pending: Rc<Cell<bool>>,
+    /// 去抖链是否在跑（事件侧用来判断"要不要起链"，`decide` 里清链）。
+    /// 与 `resize_pending` 分开：前者是"有新事件"，后者是"链还活着"。
+    resize_chained: Rc<Cell<bool>>,
 
     // ----- 后台任务"忙"槽（旧 `MutationState::Loading` 的等价物）-----
     // 旧 `cx.use_mutation::<()>()` 的 `MutationState` 已删除：忙标记改由共享槽
@@ -772,12 +793,25 @@ impl Component for Root {
         // "尺寸观察未变化"永久落空，整树 reconcile 白跑。
         let window_client_size = load_window_state().unwrap_or((1280.0, 800.0));
         let inner_size = Arc::new(Mutex::new(window_client_size));
+        let sender = cx.sender();
+        let (resize_pending, resize_chained) =
+            (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
         let window_size_cb = {
             let size = inner_size.clone();
-            let sender = cx.sender();
+            let pending = resize_pending.clone();
+            let chained = resize_chained.clone();
+            // **不发消息**（理由见 `window_size_cb` 字段注释）：事件回调拿不到
+            // `ComponentContext`，无法重启去抖定时器；发消息就得每帧付一次整树
+            // 重建。这里只置位并"起链一次"（`chained` 保证链不在时起链，
+            // 已在链上则什么都不做——链自己会续拍）。
             Callback::<WindowSize>::new(move |ev: WindowSize| {
                 *size.lock().unwrap() = (ev.width, ev.height);
+                pending.set(true);
+                if !chained.replace(true) {
+                    // 链不在 → 发一条把它拉起来。这条消息本身会标脏一次，
+                    // 但只在**每次拖拽开始时**发一条（不是每帧）。
                 let _ = sender.send(RootMsg::WindowResized);
+                }
             })
         };
         let mut this = Self {
@@ -858,6 +892,8 @@ impl Component for Root {
             window_client_size,
             last_saved_window_size: None,
             window_size_cb,
+            resize_pending,
+            resize_chained,
             feed_busy: Arc::new(Mutex::new(false)),
             search_busy: Arc::new(Mutex::new(false)),
             live_busy: Arc::new(Mutex::new(false)),
@@ -1163,32 +1199,27 @@ impl Component for Root {
             }
 
             // ===== 窗口尺寸：事件 → 去抖 → 提交 =====
-            RootMsg::WindowResized => {
-                // resize 去抖（旧 DispatcherTimer::new_one_shot(250ms) 重启同义）：
-                // 每次尺寸变化重启定时器，停顿 RESIZE_DEBOUNCE_MS 后一次性提交
-                // content_w，拖拽期间卡片尺寸/列宽参数不动（避免每帧给每张卡重设
-                // 宽高 + 全量重排），停顿后再一次性提交新尺寸。
-                let live_w = (self.inner_size.lock().unwrap().0 - 244.0).max(220.0);
-                self.pending_content_w = Some(live_w);
-                if let Some(t) = self.resize_timer.take() {
-                    t.cancel();
-                }
-                match cx.set_timeout(
-                    Duration::from_millis(RESIZE_DEBOUNCE_MS),
-                    RootMsg::CommitContentW,
-                ) {
-                    Ok(t) => self.resize_timer = Some(t),
-                    // 定时器不可用：直接把本次尺寸当"停顿后的最终值"提交，
-                    // 免得 resize 之后列宽永远停在旧值。
-                    Err(e) => {
-                        diag(format!("[resize] 去抖定时器创建失败，直接提交: {e}"));
-                        self.commit_content_w();
-                    }
-                }
-            }
-            RootMsg::CommitContentW => {
+            RootMsg::WindowResized | RootMsg::CommitContentW => {
+                // 自唤醒去抖链。事件侧（`window_size_cb`）只写 `inner_size` 共享槽
+                // + 置 `resize_pending`，**不发消息**；这条消息只在链启动时发一条。
+                //
+                // 拖拽期间每帧到达的尺寸事件现在只做一次 `Cell::set` —— 旧实现
+                // 每帧发一条消息，每条都让根组件标脏 → 整棵 `view()` 重建 + 全量
+                // reconcile（首页 240 卡全排一次）。250ms 去抖原本只稳住了
+                // `content_w`，没稳住消息本身。
                 self.resize_timer = None;
-                self.commit_content_w();
+                self.resize_chained.set(true);
+                match msg {
+                    // 链启动：**只武装，不提交**。提交必须等到去抖真的到期
+                    // （`CommitContentW`）——在起链这一拍就提交等于取消去抖。
+                    RootMsg::WindowResized => self.arm_resize_debounce(cx),
+                    // 去抖到期且期间确有新尺寸 → 提交，并武装下一拍（拖拽还在继续）。
+                    RootMsg::CommitContentW => {
+                        self.commit_content_w();
+                        self.arm_resize_debounce(cx);
+                    }
+                    _ => unreachable!("本分支只合并 WindowResized / CommitContentW"),
+                }
             }
 
             // ===== 周期 tick：开窗总线 + 后台唤醒 =====
@@ -1221,36 +1252,30 @@ impl Component for Root {
                                 cx.open_window(View::component::<player::PlayerWindow>(bvid))
                             }
                         }
-                        WindowRequest::Live { room_id } => cx.open_window(
-                            View::component::<LiveWindow>(room_id),
-                        ),
-                        WindowRequest::Up { mid } => cx.open_window(
-                            View::component::<UpWindow>(
-                                UpInput {
+                        WindowRequest::Live { room_id } => {
+                            cx.open_window(View::component::<LiveWindow>(room_id))
+                        }
+                        WindowRequest::Up { mid } => {
+                            cx.open_window(View::component::<UpWindow>(UpInput {
                                     mid,
                                     embedded: false,
                                     // 独立窗口自己订阅 `on_window_size`，用不到宿主槽。
                                     host_width_slot: None,
-                                },
-                            ),
-                        ),
+                            }))
+                        }
                         // 番剧 / 影视详情窗口（搜索页「番剧」「影视」结果点开）
-                        WindowRequest::Pgc { season_id } => cx
-                            .open_window(View::component::<PgcWindow>(
-                                season_id,
-                            )),
+                        WindowRequest::Pgc { season_id } => {
+                            cx.open_window(View::component::<PgcWindow>(season_id))
+                        }
                         // 专栏阅读窗口（搜索页「专栏」结果点开）
-                        WindowRequest::Article { cvid } => cx
-                            .open_window(View::component::<ArticleWindow>(
-                                cvid,
-                            )),
+                        WindowRequest::Article { cvid } => {
+                            cx.open_window(View::component::<ArticleWindow>(cvid))
+                        }
                         WindowRequest::DynamicComments {
                             ctype,
                             oid,
                             excerpt,
-                        } => cx.open_window(View::component::<
-                            DynamicCommentsWindow,
-                        >(
+                        } => cx.open_window(View::component::<DynamicCommentsWindow>(
                             DynamicCommentsInput {
                                 ctype,
                                 oid,
@@ -1258,19 +1283,15 @@ impl Component for Root {
                             },
                         )),
                         WindowRequest::ColorPicker { argb } => {
-                            cx.open_window(View::component::<
-                                ColorPickerWindow,
-                            >(argb))
+                            cx.open_window(View::component::<ColorPickerWindow>(argb))
                         }
-                        WindowRequest::Appearance => cx.open_window(
-                            View::component::<AppearanceWindow>(()),
-                        ),
+                        WindowRequest::Appearance => {
+                            cx.open_window(View::component::<AppearanceWindow>(()))
+                        }
                         // 风控验证窗：唯一会打扰用户的恢复路径。限流类风控一律
                         // 静默退避重放，不会走到这里。
                         WindowRequest::RiskVerify { challenge } => {
-                            cx.open_window(View::component::<
-                                RiskVerifyWindow,
-                            >(challenge))
+                            cx.open_window(View::component::<RiskVerifyWindow>(challenge))
                         }
                         // 登录弹窗不是独立窗口：它由主窗口 Root 持有（`login_open`
                         // state + `ui::page::login::login_dialog`），这里只翻状态位。
@@ -2432,12 +2453,15 @@ impl Component for Root {
                     let cache = live_handlers.clone();
                     let mut map = cache.lock().unwrap();
                     if map.len() > live_items.len() {
-                        let alive: HashSet<u64> =
-                            live_items.iter().map(|i| i.room_id).collect();
+                        let alive: HashSet<u64> = live_items.iter().map(|i| i.room_id).collect();
                         map.retain(|k, _| alive.contains(k));
                     }
                 }
-                let live_tabs_snapshot = live_tabs.lock().unwrap().clone();
+                // **持锁借用**（与上面 `live_items` 同款）：`live_list_ui` 的 `tabs` 形参本就是
+                // 切片签名，旧实现却每次渲染把整张分区表（13 条 × 2 个 String）
+                // 深拷贝一遍。虚拟化滚动每帧触发重渲染 ⇒ 每帧一次整表拷贝。
+                let live_tabs_guard = live_tabs.lock().unwrap();
+                let live_tabs_snapshot: &[LiveAreaTab] = &live_tabs_guard;
                 let live_error_snapshot = live_error.lock().unwrap().clone();
                 // 忙态 + "首屏请求是否已发起"快照（每帧读一次当前值即可）：
                 // `live_list_ui` 用它把"加载中 / 请求结束但没内容 / 失败"三态分开
@@ -2489,7 +2513,7 @@ impl Component for Root {
                         // 这两项决定"列表为空时"是加载中还是真没内容。
                         live_busy_now,
                         live_requested,
-                        &live_tabs_snapshot,
+                        live_tabs_snapshot,
                         live_cur,
                         {
                             // 切换分区：更新共享槽 + 重置页码/列表 → fire 重拉。
@@ -2596,6 +2620,9 @@ impl Component for Root {
                             let set_logged = set_logged_in.clone();
                             move || {
                                 let _ = logout();
+                                // buvid 补种走网络，放后台线程（见 `spawn_buvid_reseed`）：
+                                // 同步做会冻结整个 UI 线程一整个 RTT。
+                                spawn_buvid_reseed();
                                 let _ = set_logged.call(false);
                             }
                         },
@@ -2674,8 +2701,7 @@ impl Component for Root {
                                     // 槽是 `Arc<AtomicU64>`，不是 input 里的数值 ——
                                     // input 是一次性的，宽度是每帧变的连续量。
                                     host_width_slot: Some(self.up_host_width.clone()),
-                                },
-                            )
+                            })
                         }),
                     )
                 }
@@ -2704,11 +2730,7 @@ impl Component for Root {
                     {
                         // 打开「外观」设置窗口。材质 / 浓度 / 透明度 / 边框 / 圆角
                         // 都在那边改，改完由 `appearance::set` 广播回本窗口重绘。
-                        move || {
-                            request(
-                                WindowRequest::Appearance,
-                            )
-                        }
+                        move || request(WindowRequest::Appearance)
                     },
                     {
                         // 性能诊断浮层开关（默认关）：读改写 `appearance` 再 `set`。
@@ -3294,6 +3316,54 @@ impl Root {
         }
     }
 
+    /// 武装 resize 去抖自唤醒链的一拍（250ms）。
+    ///
+    /// **到点才决定要不要唤醒组件**（`set_timeout_checked`）：`decide` 在 UI
+    /// 线程上跑，返回 `None` = **不投递消息 = 组件不标脏 = 不重渲染**。
+    /// 判据是 `resize_pending` 是否已被事件侧清空：
+    ///
+    /// - 这 250ms 内又来了尺寸事件 → 事件侧已置位 → 投递 `CommitContentW`
+    ///   （真正提交新尺寸）并在处理时续拍下一拍；
+    /// - 这 250ms 内没有新事件 → 清位并返回 `None` → **链自然终止**，
+    ///   整树重建 0 次。这就是"拖拽期间每帧只置位、松手后提交一次"的实现。
+    ///
+    /// 语义与旧的"每次尺寸变化重启 250ms 定时器"完全一致（都是在最后一次
+    /// 尺寸变化后 250ms 提交），区别只在于**不再为中间每一次尺寸事件付一次
+    /// 整树重建**。定时器不可用时退化为立即提交（宁可多排一次也不能让列宽
+    /// 永远停在旧值）。
+    fn arm_resize_debounce(&mut self, cx: &ComponentContext<Self>) {
+        let live_w = (self.inner_size.lock().unwrap().0 - 244.0).max(220.0);
+        self.pending_content_w = Some(live_w);
+        let pending = self.resize_pending.clone();
+        let chained = self.resize_chained.clone();
+        // `move`：两个 `Rc` 句柄要进 `'static` 闭包（各克隆一次，O(1)）。
+        let result = cx.set_timeout_checked(Duration::from_millis(RESIZE_DEBOUNCE_MS), move || {
+            if pending.replace(false) {
+                Some(RootMsg::CommitContentW)
+            } else {
+                // 链到点且期间无新事件：停链，不惊动组件。`chained` 必须
+                // **在这里**清掉，否则下一次尺寸事件看到"链还在"就不再起链，
+                // 尺寸事件将永远传不到提交（列宽冻在旧值）。
+                chained.set(false);
+                None
+            }
+        });
+        match result {
+            Ok(t) => self.resize_timer = Some(t),
+            // 定时器不可用：直接把本次尺寸当"停顿后的最终值"提交，
+            // 免得 resize 之后列宽永远停在旧值。
+            Err(e) => {
+                diag(format!("[resize] 去抖定时器创建失败，直接提交: {e}"));
+                self.resize_pending.set(false);
+                // **必须放开 `chained`**：没有定时器就等于没有链，而事件侧看到
+                // `chained == true` 就不会再发消息 —— 尺寸事件将永远传不到提交
+                // （列宽冻在旧值，且再也起不来）。放开后下一个尺寸事件会重新起链。
+                self.resize_chained.set(false);
+                self.commit_content_w();
+            }
+        }
+    }
+
     /// 提交去抖后的 content_w（`CommitContentW` 与"定时器不可用"两条路径共用）。
     fn commit_content_w(&mut self) {
         if let Some(w) = self.pending_content_w.take() {
@@ -3621,10 +3691,7 @@ impl Root {
                         // local_uri 命中直接读本地文件，避免重复网络下载 + 每次渲染 stat）。
                         // on_done 在后台线程置 COVER_READY，由根 tick 触发一次重渲染。
                         let covers: Vec<String> = list.iter().map(|it| it.cover.clone()).collect();
-                        ensure_cached_with(
-                            covers,
-                            Some(Box::new(|| mark_cover_ready())),
-                        );
+                        ensure_cached_with(covers, Some(Box::new(|| mark_cover_ready())));
                         // 期间用户又发起新搜索/翻页（序号已递增）→ 丢弃本次过期结果
                         if SEARCH_REQ_SEQ.load(Ordering::Relaxed) != seq {
                             return RootMsg::SearchDone;
@@ -3723,11 +3790,21 @@ impl Root {
                         // 运行期重复 key 会让 reactor 直接 `exit_ui_thread()` **退出整个
                         // 应用**（不是丢一帧）。旧写法 `g.extend(list)` 无条件追加，
                         // 一旦某页与已加载页重叠就会踩中。
-                        let known: HashSet<String> =
-                            g.iter().map(|h: &HistoryItemModel| h.bvid.clone()).collect();
+                        // 索引借用已加载列表（零 String 克隆）：`ME_HISTORY_CAP = 3000`，
+                        // 旧写法每翻一页克隆全部已加载条目的 bvid（3000 次分配），
+                        // 总量随页数呈 O(n²) 增长。借用不能跨 `extend`，故先挑出
+                        // 本页新条目再 extend（与 `window/up.rs` 同款处理）。
                         let before = g.len();
                         if g.len() < ME_HISTORY_CAP {
-                            g.extend(list.into_iter().filter(|h| !known.contains(&h.bvid)));
+                            let known: HashSet<&str> = g
+                                .iter()
+                                .map(|h: &HistoryItemModel| h.bvid.as_str())
+                                .collect();
+                            let fresh: Vec<_> = list
+                                .into_iter()
+                                .filter(|h| !known.contains(h.bvid.as_str()))
+                                .collect();
+                            g.extend(fresh);
                         }
                         let added = g.len() - before;
                         drop(g);

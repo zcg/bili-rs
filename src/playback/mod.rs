@@ -653,15 +653,9 @@ const HISTORY_WEIGHT: f64 = 0.4;
 /// 传出来，把失败也记成 `None` 后，行为与旧实现一致（该候选记为 0 分、排末尾），
 /// 且不会为每个候选重试一次注定失败的构建。
 fn probe_client() -> Option<&'static Client> {
-    static CLIENT: OnceLock<Option<Client>> =
-        OnceLock::new();
+    static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .timeout(PROBE_TIMEOUT)
-                .build()
-                .ok()
-        })
+        .get_or_init(|| Client::builder().timeout(PROBE_TIMEOUT).build().ok())
         .as_ref()
 }
 
@@ -1576,6 +1570,13 @@ impl Player {
     /// 不保留的话，轮询兜底重设样式会把用户关闭的弹幕每 500ms 强制打开
     /// （视觉上"点了没反应"）。
     pub fn apply_danmaku_style(&mut self, style: &DanmakuStyle) {
+        // 刻意**不做**"样式没变就整份跳过"：本函数每 500ms 被轮询调一次，
+        // 而 `to_erika()` 每次确实要克隆一遍 `block_words`（上限 4096 条）。
+        // 看着像该加个 O(1) 早退，但那要求在宿主侧逐字段复刻内核 config 的
+        // 等价判定——漏一个字段就会让"用户改了某项样式没反应"，而内核的
+        // `set_danmaku_config` 本来就是增量的（相同 config → Unchanged 零开销），
+        // 真正浪费的只是这份 config 的**构造**，不是内核的处理。
+        // 真实配置里规则就是个位数到几十条，收益 ≪ 判定写错的风险。
         let mut config = style.to_erika();
         if let Some(cur) = self.runtime.danmaku_config() {
             config.enabled = cur.enabled;
@@ -1619,7 +1620,11 @@ impl Player {
         use erika::danmaku::{
             DanmakuColor, DanmakuItem, DanmakuMode, DanmakuTimeline, DanmakuTrackSource,
         };
-        let (r, g, b) = ((color_rgb >> 16) & 0xFF, (color_rgb >> 8) & 0xFF, color_rgb & 0xFF);
+        let (r, g, b) = (
+            (color_rgb >> 16) & 0xFF,
+            (color_rgb >> 8) & 0xFF,
+            color_rgb & 0xFF,
+        );
         let item = DanmakuItem {
             id: 0,
             pts: Duration::from_secs_f64(position_secs.max(0.0)),

@@ -53,6 +53,11 @@ use std::iter::once;
 /// 没有评论"，非常难查。
 const ARTICLE_COMMENT_TYPE: i64 = 12;
 
+/// 评论区常驻条数上限（续拉到顶即停）。与播放页 `COMMENTS_CAP`、UP 空间
+/// `UP_COMMENT_CAP` 同为 300：够翻完热门评论区，又不会让一篇文章的评论在
+/// 常驻内存里堆到几 MB。
+const ARTICLE_COMMENT_CAP: usize = 300;
+
 /// 打开专栏阅读窗口（cvid = `Article.id`）。
 pub fn open_article_window(cvid: i64) {
     diag(format!(
@@ -149,9 +154,7 @@ pub enum ArticleMsg {
 impl ArticleWindow {
     fn spawn_load(&self, cx: &ComponentContext<Self>) {
         let cvid = self.cvid;
-        cx.spawn_background(move |_cancel| {
-            ArticleMsg::Loaded(article_detail(cvid))
-        });
+        cx.spawn_background(move |_cancel| ArticleMsg::Loaded(article_detail(cvid)));
     }
 
     /// 拉评论。`offset = None` = 首拉（清空），否则续拉（追加）。
@@ -169,11 +172,9 @@ impl ArticleWindow {
         let req_gen = self.comment_gen;
         let cvid = self.cvid;
         let hot = self.comment_hot;
-        cx.spawn_background(move |_cancel| {
-            ArticleMsg::CommentsPage {
+        cx.spawn_background(move |_cancel| ArticleMsg::CommentsPage {
                 req_gen,
                 page: list_typed(ARTICLE_COMMENT_TYPE, cvid, hot, offset),
-            }
         });
     }
 }
@@ -249,22 +250,39 @@ impl Component for ArticleWindow {
                         self.comment_error = None;
                         self.comment_total = page.total;
                         let mut cur = self.comments.lock().unwrap();
-                        // 首拉会**清掉**上一份（排序切换、失败重试都走首拉）。
+                        // 首拉会**清掉**上一份（排序切换、失败重试都走首拉）：判据是"列表是否为空"，
+                        // 而不是"这是不是首拉"—— 后者需要额外的状态位，而列表为空
+                        // **恰好**等价（首拉前必然被清空，见 `SetCommentHot` 与建窗
+                        // 路径；续拉时列表非空）。唯一反例是"首拉返回 0 条"，那之后
+                        // 点「加载更多」也拿不到游标，不会走到这个分支。
                         //
-                        // 判据是"列表是否为空"，而不是"这是不是首拉"—— 后者需要
-                        // 额外的状态位，而列表为空**恰好**等价：首拉前必然被清空
-                        // （见 `SetCommentHot` 与建窗路径），续拉时列表非空。
-                        // 唯一反例是"首拉返回 0 条"，那之后点「加载更多」也拿不到
-                        // 游标，不会走到这个分支。
-                        if cur.is_empty() {
-                            *cur = Arc::new(page.items);
-                        } else {
-                            let mut merged: Vec<CommentItem> = cur.as_ref().clone();
+                        // 于是两条路径可以走同一段代码：`extend_from_slice` 对空切片
+                        // 是 no-op，首拉自然退化成"整表 = 本页"。
+                        //
+                        // **必须封顶**：本页是唯一的收敛点，唯一的服务端信号
+                        // （`next_offset`）在热门文章上可以一路翻到上万条，而
+                        // `CommentItem` 每条 4 个 String + 两个 Vec ≈ 250~500B，
+                        // 全量常驻到关窗。播放页（`player.rs` `COMMENTS_CAP=300`）
+                        // 与 UP 空间（`up.rs` `UP_COMMENT_CAP=300`）都早有这道闸门，
+                        // 只有专栏这条路径漏了 —— 到顶即停在这一页，与另两处的取舍一致。
+                        //
+                        // 一次性把整表构好、在**装进 Arc 之前**截断：这样续拉不必先
+                        // 深拷贝一份已加载的全表再截（旧写法在 3000 条时是 ~24k 次
+                        // 分配/页），到顶那一次的分配量也随上限一起封顶。
+                        let mut merged: Vec<CommentItem> =
+                            Vec::with_capacity(cur.len() + page.items.len());
+                        merged.extend_from_slice(cur.as_ref());
                             merged.extend(page.items);
-                            *cur = Arc::new(merged);
+                        let capped = merged.len() > ARTICLE_COMMENT_CAP;
+                        if capped {
+                            merged.truncate(ARTICLE_COMMENT_CAP);
                         }
+                        *cur = Arc::new(merged);
                         drop(cur);
-                        *self.comment_next.lock().unwrap() = page.next_offset;
+                        // 到顶就不再给"加载更多"发游标（与 `cap_truncate` 同款的收敛
+                        // 写法：保留已加载的前缀，超出部分丢弃）。
+                        *self.comment_next.lock().unwrap() =
+                            if capped { None } else { page.next_offset };
                     }
                     Err(e) => {
                         // 失败**不清列表**：已加载的评论要留着，否则用户会以为文章
@@ -321,9 +339,7 @@ impl Component for ArticleWindow {
                 // 与播放页同一出口、同一目录（`%USERPROFILE%\Pictures\Bili-rs`），
                 // 前缀用 cv 号 —— 专栏和视频的图在相册里分得开。
                 let stem = image_stem(&format!("cv{}", self.cvid));
-                cx.spawn_background(move |_| {
-                    ArticleMsg::ImageSaved(save_image(&url, &stem))
-                });
+                cx.spawn_background(move |_| ArticleMsg::ImageSaved(save_image(&url, &stem)));
             }
             ArticleMsg::ImageSaved(result) => {
                 let text = match result {
@@ -354,9 +370,7 @@ pub fn article_view(win: &ArticleWindow, cx: &mut ViewContext<ArticleWindow>) ->
         .map(|d| d.title.clone())
         .unwrap_or_else(|| format!("专栏 {}", win.cvid));
     cx.window_title(format!("{title} - Bili-rs"));
-    cx.window_visuals(
-        get().apply(WindowVisuals::new().client_size(900.0, 800.0)),
-    );
+    cx.window_visuals(get().apply(WindowVisuals::new().client_size(900.0, 800.0)));
     let sender = cx.sender();
     {
         let sender = sender.clone();
@@ -476,9 +490,9 @@ fn article_image_viewer_layer(win: &ArticleWindow, cx: &mut ViewContext<ArticleW
                     })
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .vertical_alignment(VerticalAlignment::Stretch)
-                    .on_pointer_released(cx.callback(|_: PointerEventInfo| {
-                        ArticleMsg::CloseImage
-                    })),
+                        .on_pointer_released(
+                            cx.callback(|_: PointerEventInfo| ArticleMsg::CloseImage),
+                        ),
                 Border::new()
                     .padding(48.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
@@ -515,7 +529,7 @@ fn article_image_viewer_layer(win: &ArticleWindow, cx: &mut ViewContext<ArticleW
                                     .horizontal_alignment(HorizontalAlignment::Center)
                                     .vertical_alignment(VerticalAlignment::Bottom)
                                     .content(saved_hint),
-                            ))
+                                )),
                     ),
             ))
         }
@@ -562,12 +576,7 @@ const MIN_COMMENT_COLS: usize = 8;
 
 /// 正文主体（滚动区）。`comments` 是底部评论区整块视图（由 [`article_view`] 构造，
 /// 因为它需要 `&mut ViewContext` 来排事件回调，而本函数只拿 `&ArticleDetailModel`）。
-fn article_body(
-    d: &ArticleDetailModel,
-    window_width: f64,
-    cvid: i64,
-    comments: View,
-) -> View {
+fn article_body(d: &ArticleDetailModel, window_width: f64, cvid: i64, comments: View) -> View {
     // 正文栏宽：窗口宽 - 左右内边距 - 滚动条余量。阅读页刻意限制最大宽度
     // （1200px）：正文行宽太宽时眼睛要横扫，读长文很累。
     let content_w = article_content_width(window_width);
@@ -845,9 +854,7 @@ fn article_comments(win: &ArticleWindow, cx: &mut ViewContext<ArticleWindow>) ->
                                 } else {
                                     ButtonStyle::Default
                                 })
-                                .on_click(cx.callback(move |()| {
-                                    ArticleMsg::SetCommentHot(true)
-                                }))
+                                .on_click(cx.callback(move |()| ArticleMsg::SetCommentHot(true)))
                                 .content("热度"),
                         ),
                         View::from(
@@ -857,9 +864,7 @@ fn article_comments(win: &ArticleWindow, cx: &mut ViewContext<ArticleWindow>) ->
                                 } else {
                                     ButtonStyle::Subtle
                                 })
-                                .on_click(cx.callback(move |()| {
-                                    ArticleMsg::SetCommentHot(false)
-                                }))
+                                .on_click(cx.callback(move |()| ArticleMsg::SetCommentHot(false)))
                                 .content("时间"),
                         ),
                     )),
@@ -871,15 +876,12 @@ fn article_comments(win: &ArticleWindow, cx: &mut ViewContext<ArticleWindow>) ->
     // `Option<String>` move 掉之后，后面就再也问不出"是不是失败"了。
     let has_error = error.is_some();
     if let Some(e) = &error {
-        rows.push(
-            View::from(
+        rows.push(View::from(
                 kit::caption(format!("评论加载失败：{e}")).foreground(kit::text_secondary()),
-            ),
-        );
+        ));
     }
     if items.is_empty() {
-        rows.push(
-            View::from(
+        rows.push(View::from(
                 // 失败时上面那行已经说了原因，这里**不重复**"还没有评论"——两句并列
                 // 会读成"这篇没评论"（和真实原因矛盾）。
                 kit::caption(if loading {
@@ -890,8 +892,7 @@ fn article_comments(win: &ArticleWindow, cx: &mut ViewContext<ArticleWindow>) ->
                     "还没有评论"
                 })
                 .foreground(kit::text_secondary()),
-            ),
-        );
+        ));
     } else {
         let list: Vec<View> = items
             .iter()
@@ -904,9 +905,11 @@ fn article_comments(win: &ArticleWindow, cx: &mut ViewContext<ArticleWindow>) ->
             StackPanel::new()
                 .spacing(14.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .keyed_children(list.into_iter().enumerate().map(|(i, v)| {
-                    (format!("c{}:{}", v_key(&items, i), i), v)
-                }))
+                .keyed_children(
+                    list.into_iter()
+                        .enumerate()
+                        .map(|(i, v)| (format!("c{}:{}", v_key(&items, i), i), v)),
+                )
                 .into(),
         );
     }
@@ -975,12 +978,11 @@ fn article_comment_row(
     cx: &mut ViewContext<ArticleWindow>,
 ) -> View {
     // 属地：与播放页同一出口（剥「IP属地：」前缀 + 判空 + 只写地名）。
-    let location = normalize_comment_location(&c.location)
-        .map(str::to_string);
+    let location = normalize_comment_location(&c.location).map(str::to_string);
     // 表情先剥：转义串不剥会在正文里留下 `[doge]` 这种占位符，旁边又挂一张图，
     // 看起来像没渲染成功。
     let text = strip_emote_tokens(&c.message, &c.emotes).unwrap_or_default();
-    let text = text.as_str();
+    let text: &str = text.as_ref();
     let mid = c.mid;
     let avatar: View = match Image::new().source(display_uri(&c.avatar)) {
         Ok(img) => img
@@ -1033,8 +1035,9 @@ fn article_comment_row(
                                             .font_weight(FontWeight::SEMI_BOLD)
                                             .foreground(kit::text_secondary()),
                                     ))
-                                    .chain(level_badge_view(c.level)
-                                        .map(|v| KeyedView::new("lv", v))),
+                                    .chain(
+                                        level_badge_view(c.level).map(|v| KeyedView::new("lv", v)),
+                                    ),
                                 ),)),
                             if text.is_empty() {
                                 View::empty()
@@ -1141,7 +1144,11 @@ fn render_block(block: &ArticleBlock, content_w: f64) -> Option<View> {
                 )
                 .into(),
         ),
-        ArticleBlock::ListItem { ordered, index, text } => Some(
+        ArticleBlock::ListItem {
+            ordered,
+            index,
+            text,
+        } => Some(
             Grid::new()
                 .columns([GridLength::Auto, GridLength::STAR])
                 .column_spacing(8.0)

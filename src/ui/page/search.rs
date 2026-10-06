@@ -107,7 +107,13 @@ pub fn search_ui(
     // 搜索栏（输入框 + 搜索按钮 + 分类 tab）常驻顶部：AutoSuggestBox（WinUI3
     // Gallery 同款）中文输入正常，提交（按钮）才触发网络搜索。输入过程只写
     // pending cell 不触发 mutation → 不会像早期版本每字符重渲染打断 IME 合成。
-    let bar = search_bar_ui(input, on_input.clone(), on_submit.clone(), kind, on_select_kind.clone());
+    let bar = search_bar_ui(
+        input,
+        on_input.clone(),
+        on_submit.clone(),
+        kind,
+        on_select_kind.clone(),
+    );
     // 空关键词 = 搜索首页：最近搜索（chips 可折叠/清除）+ 热搜榜。
     if keyword.is_empty() {
         return search_home_page(
@@ -620,15 +626,16 @@ fn tab_bar(kind: SearchKind, on_select: impl Fn(SearchKind) + Clone + 'static) -
 // 热搜条：[诊断] 暂从 search_home_page 移除（二分 submit 后首次呈现崩溃源候选），
 // 修复后重新接线——保留实现避免回退时重写。
 #[allow(dead_code)]
-fn hot_bar(
-    words: &[(String, u64)],
-    on_search: impl Fn(String) + Clone + 'static,
-) -> View {
+fn hot_bar(words: &[(String, u64)], on_search: impl Fn(String) + Clone + 'static) -> View {
     if words.is_empty() {
         return StackPanel::new().into();
     }
     let chips = words.iter().take(10).enumerate().map(|(i, (w, _heat))| {
-        let rank_color = if i < 3 { kit::accent() } else { kit::text_secondary() };
+        let rank_color = if i < 3 {
+            kit::accent()
+        } else {
+            kit::text_secondary()
+        };
         KeyedView::new(
             // ⚠️ key 必须唯一：之前直接用热搜词当 key，而热搜榜会返回**重复词**
             // （以及偶发的空串）→ reactor 抛 `DuplicateKey(Key(String("")))` 并
@@ -885,7 +892,12 @@ fn category_row(
 ) -> View {
     let (cover, info) = match item.kind {
         SearchKind::Video => (
-            cover_block(&item.cover, 168.0, 96.0, Some(fmt_duration(item.duration_secs))),
+            cover_block(
+                &item.cover,
+                168.0,
+                96.0,
+                Some(fmt_duration(item.duration_secs)),
+            ),
             video_info(item, hovered),
         ),
         SearchKind::Live => (
@@ -1144,12 +1156,17 @@ fn pgc_info(item: &CategorySearchItem, hovered: bool) -> View {
                 .border_thickness(Thickness::uniform(1.0))
                 .corner_radius(3.0)
                 .padding(2.0)
-                .content(kit::text_block(&item.badge).font_size(10.0).foreground(kit::accent())),
+                .content(
+                    kit::text_block(&item.badge)
+                        .font_size(10.0)
+                        .foreground(kit::accent()),
+                ),
         ));
     }
     let mut meta_parts: Vec<String> = Vec::new();
     if let Some(s) = item.score
-        && s > 0.0 {
+        && s > 0.0
+    {
             meta_parts.push(format!("★ {s:.1}"));
         }
     if !item.areas.is_empty() {
@@ -1250,7 +1267,11 @@ fn article_info(item: &CategorySearchItem, hovered: bool) -> View {
                 .border_thickness(Thickness::uniform(1.0))
                 .corner_radius(3.0)
                 .padding(2.0)
-                .content(kit::text_block(&item.badge).font_size(10.0).foreground(kit::accent())),
+                .content(
+                    kit::text_block(&item.badge)
+                        .font_size(10.0)
+                        .foreground(kit::accent()),
+                ),
         ));
     }
     let meta = format!(
@@ -1293,12 +1314,16 @@ fn article_info(item: &CategorySearchItem, hovered: bool) -> View {
 
 /// 截断到 `max_chars` 字符（UTF-8 安全），超出加省略号
 fn clip(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        s.to_string()
-    } else {
-        let head: String = chars[..max_chars].iter().collect();
-        format!("{head}…")
+    // **短路，不把整条文本收成 `Vec<char>`**：原实现先 `s.chars().collect()`
+    // （4 字节/字，一条 500 字简介 = 2KB 分配），再判断要不要截。这条函数在
+    // 分类结果列表里**每行每次渲染**都调（列表无虚拟化，条目可达几百），
+    // 于是"绝大多数根本不超长"的文本也被整条收一遍。
+    //
+    // `char_indices().nth(max_chars)` 直接给出第 `max_chars` 个字符的字节下标，
+    // 命中即说明超长；不命中（`None`）说明不足，逐字输出完全一致。
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => format!("{}…", &s[..byte_idx]),
+        None => s.to_string(),
     }
 }
 

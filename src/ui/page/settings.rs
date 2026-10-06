@@ -217,9 +217,12 @@ fn row(label: &str, desc: &str, control: impl Into<View>) -> View {
                 .grid_column(0)
                 .vertical_alignment(VerticalAlignment::Center)
                 .content(
-                    StackPanel::new()
-                        .spacing(2.0)
-                        .keyed_children(texts.into_iter().enumerate().map(|(i, v)| KeyedView::new(i as u64, v))),
+                    StackPanel::new().spacing(2.0).keyed_children(
+                        texts
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| KeyedView::new(i as u64, v)),
+                    ),
                 ),
             Border::new()
                 .grid_column(1)
@@ -467,13 +470,22 @@ fn group(title: &str, summary: &str, rows: Vec<View>) -> View {
         head.push(hint(summary));
     }
     // 一条 1px 分隔：高度靠 `height` 固定，宽度由 StackPanel 拉伸填满。
-    head.push(Border::new().height(1.0).background(kit::card_border()).into());
+    head.push(
+        Border::new()
+            .height(1.0)
+            .background(kit::card_border())
+            .into(),
+    );
 
     let mut items: Vec<View> = Vec::with_capacity(rows.len() + 1);
     items.push(
         StackPanel::new()
             .spacing(8.0)
-            .keyed_children(head.into_iter().enumerate().map(|(i, v)| KeyedView::new(i as u64, v)))
+            .keyed_children(
+                head.into_iter()
+                    .enumerate()
+                    .map(|(i, v)| KeyedView::new(i as u64, v)),
+            )
             .into(),
     );
     items.extend(rows);
@@ -485,9 +497,12 @@ fn group(title: &str, summary: &str, rows: Vec<View>) -> View {
         .padding(GROUP_PAD)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .content(
-            StackPanel::new()
-                .spacing(ROW_GAP)
-                .keyed_children(items.into_iter().enumerate().map(|(i, v)| KeyedView::new(i as u64, v))),
+            StackPanel::new().spacing(ROW_GAP).keyed_children(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| KeyedView::new(i as u64, v)),
+            ),
         )
 }
 
@@ -579,6 +594,74 @@ fn input_lock<'a, T>(cell: &'a Mutex<T>) -> MutexGuard<'a, T> {
 /// 整个文件只有这一处绕道，替换点唯一。
 fn request_redraw() {
     set(get());
+}
+
+// 节点下拉的 362 个标签的**记忆化结果**：
+// `(节点表版本, 实测统计代际, 标签列表)`。
+//
+// **`thread_local` 而非 `static`**：这份缓存只在设置页渲染路径被读写，而渲染
+// 全程在 UI 线程；标签本身是 `Rc<Vec<String>>`（非 `Send`/`Sync`）。用
+// `thread_local` 顺带免掉了全局锁，也就不必把标签换成 `Arc`——省一层原子操作。
+thread_local! {
+    static NODE_DDL_CACHE: std::cell::RefCell<Option<NodeDdlCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`NODE_DDL_CACHE`] 里的一项：`(节点表版本, 实测统计代际, 标签列表)`。
+type NodeDdlCache = (u64, u64, Rc<Vec<String>>);
+
+/// 节点下拉的展开标签（见 `NODE_DDL_CACHE` 的说明）。
+///
+/// **每次渲染重算是纯浪费**：节点表只在用户点「更新节点列表」时才变
+/// （版本号 = `cdn_nodes::updated_ms()`），而标签里嵌的实测值（`route_stats`）
+/// 也只在后台采样线程拿到新样本时才变（代际 = `net_adaptive::stats_generation()`）。
+/// 两者都没变就复用上次的 362 个 `String` —— 否则每次设置页渲染都要跑
+/// 362 ×（`node_name` 的 `format!` + `route_stats` 的全局锁 + `cloned()`
+/// + 两个 `format!`）≈ 2000 次分配 + 362 次全局锁。
+///
+/// 失效判据用**代际号**而不是"值相等"：值比较要对 362 个 String 逐个比，
+/// 比构造它们本身还贵。
+fn node_dropdown_labels(items: &[(String, String, String)], nodes_version: u64) -> Rc<Vec<String>> {
+    let net_gen = net_adaptive::stats_generation();
+    // 命中路径：一次 `thread_local` 读 + 两次整数比较 + 克隆一个 Rc。
+    if let Some(hit) = NODE_DDL_CACHE.with(|c| {
+        let b = c.borrow();
+        match &*b {
+            Some((v, g, labels)) if *v == nodes_version && *g == net_gen => Some(labels.clone()),
+            _ => None,
+        }
+    }) {
+        return hit;
+    }
+    // 最快节点也要一次全局锁 + 一次 `rank_all` 排序，留在缓存内部算。
+    let best_probed_node = net_adaptive::top_rows(1)
+        .first()
+        .and_then(|r| cdn::node_host_of(&r.name).map(str::to_string));
+    let labels: Rc<Vec<String>> = Rc::new(
+        items
+            .iter()
+            .map(|(region, host, title)| {
+                let metric = net_adaptive::route_stats(&cdn::node_name(host))
+                    .filter(|s| s.samples > 0 && s.mbps > 0.0)
+                    .map(|s| {
+                        format!(
+                            " · {} {}",
+                            net_adaptive::fmt_mbps(s.mbps),
+                            net_adaptive::fmt_ms(s.ttfb_ms)
+                        )
+                    })
+                    .unwrap_or_default();
+                let star = if best_probed_node.as_deref() == Some(host.as_str()) {
+                    "★ 实测最快 · "
+                } else {
+                    ""
+                };
+                format!("{star}{region} · {title}{metric}")
+            })
+            .collect(),
+    );
+    NODE_DDL_CACHE.with(|c| *c.borrow_mut() = Some((nodes_version, net_gen, labels.clone())));
+    labels
 }
 
 /// 节点表"更新于"的相对时间。`updated_ms()` 为 0（从未成功）由调用方另行处理。
@@ -700,9 +783,7 @@ fn apply_danmaku_rules() {
         // 覆盖真实配置"的兜底保护——正常路径上渲染期已经回填过，这里只在"首帧
         // 回填还没跑到、按钮已经被点"这种竞态下兜住。
         if was_empty && !RULES_SEEDED.load(Ordering::Relaxed) {
-            *input = block_words_to_text(
-                &load().block_words,
-            );
+            *input = block_words_to_text(&load().block_words);
         }
         input.clone()
     };
@@ -810,10 +891,7 @@ const ROUTE_MODE_OPTIONS: &[(cdn::Mode, &str)] = &[
 ///
 /// **自适应模式下返回空表**：列表只在手动模式渲染——自适应不参与测速/排序，
 /// 用户什么都不选（用户产品决定），列表的数据源为空就一行都不会渲染。
-fn ordered_cdn_entries(
-    speeds: &[(String, f64, f64)],
-    manual_mode: bool,
-) -> Vec<&'static cdn::Cdn> {
+fn ordered_cdn_entries(speeds: &[(String, f64, f64)], manual_mode: bool) -> Vec<&'static cdn::Cdn> {
     let mut rows: Vec<(Option<f64>, &'static cdn::Cdn)> = if manual_mode {
         cdn::CDN_LIST
             .iter()
@@ -1130,9 +1208,7 @@ pub fn settings_ui(
     if !RULES_SEEDED.load(Ordering::Relaxed) {
         let mut input = input_lock(&RULES_INPUT);
         if input.is_empty() {
-            *input = block_words_to_text(
-                &load().block_words,
-            );
+            *input = block_words_to_text(&load().block_words);
         }
         // 读到了内容就把标志置位（含"磁盘上本来就一条没有"的空表：那同样是
         // 真实配置，再回填还是空）。
@@ -1220,7 +1296,12 @@ pub fn settings_ui(
             }
         },
     ));
-    let min_options = [(0.0f64, "不限制"), (1.0, "1 秒"), (2.0, "2 秒"), (5.0, "5 秒")];
+    let min_options = [
+        (0.0f64, "不限制"),
+        (1.0, "1 秒"),
+        (2.0, "2 秒"),
+        (5.0, "5 秒"),
+    ];
     let min_idx = min_options
         .iter()
         .position(|(v, _)| (v - sb.min_duration).abs() < 0.01)
@@ -1230,7 +1311,12 @@ pub fn settings_ui(
         "短于所选时长的片段不跳过，避免频繁打断。",
         ComboBox::new()
             .corner_radius(CARD_RADIUS)
-            .items_source(min_options.iter().map(|(_, l)| l.to_string()).collect::<Vec<_>>())
+            .items_source(
+                min_options
+                    .iter()
+                    .map(|(_, l)| l.to_string())
+                    .collect::<Vec<_>>(),
+            )
             .selected_index(min_idx)
             .on_selection_changed({
                 // ⚠️ 防重入死循环（同画质/音质下拉）：`put_SelectedIndex`
@@ -1307,7 +1393,12 @@ pub fn settings_ui(
             }
         },
     ));
-    let action_labels = ["禁用（不跳过）", "总是跳过", "仅本次播放跳过一次", "显示手动跳过按钮"];
+    let action_labels = [
+        "禁用（不跳过）",
+        "总是跳过",
+        "仅本次播放跳过一次",
+        "显示手动跳过按钮",
+    ];
     let action_idx = |a: SegmentAction| -> usize {
         match a {
             SegmentAction::Disabled => 0,
@@ -1375,7 +1466,12 @@ pub fn settings_ui(
             .rows((0..row_count).map(|_| GridLength::Auto).collect::<Vec<_>>())
             .column_spacing(16.0)
             .row_spacing(12.0)
-            .keyed_children(cells.into_iter().enumerate().map(|(i, v)| KeyedView::new(i as u64, v)))
+            .keyed_children(
+                cells
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| KeyedView::new(i as u64, v)),
+            )
     };
     rows_assist.push(cat_grid);
 
@@ -1490,17 +1586,18 @@ pub fn settings_ui(
             .iter()
             .map(|motion| {
                 let motion = *motion;
-                kit::chip(motion.label(), motion == current_appearance.motion, move || {
+                kit::chip(
+                    motion.label(),
+                    motion == current_appearance.motion,
+                    move || {
                     // 值没变就不写：`set()` 会 bump 版本号并请一次落盘，点同档
                     // 不该产生一次无谓的广播 + 写盘。
                     let current = get();
                     if current.motion != motion {
-                        set(Appearance {
-                            motion,
-                            ..current
-                        });
+                            set(Appearance { motion, ..current });
                     }
-                })
+                    },
+                )
             })
             .collect();
         let mut motion_block: Vec<View> = Vec::with_capacity(3);
@@ -1614,9 +1711,11 @@ pub fn settings_ui(
                 .into(),
         );
         scale_block.push(
-            kit::caption("同时缩放全站文字（弹幕除外，弹幕有自己的样式设置）。\
+            kit::caption(
+                "同时缩放全站文字（弹幕除外，弹幕有自己的样式设置）。\
                           评论区、简介区这类按字号手算的固定布局会同步跟着变长，\
-                          所以放大后左列的视频区会相应变小。")
+                          所以放大后左列的视频区会相应变小。",
+            )
                 .font_size(ROW_DESC_SIZE)
                 .foreground(kit::text_secondary())
                 .text_wrapping(TextWrapping::Wrap)
@@ -1661,17 +1760,12 @@ pub fn settings_ui(
                                     // 比较的对象是"**换算回档位**后的当前值"，而不是裸的
                                     // `current`：滑块送来的是浮点（`110.00000000000001`
                                     // 这类），不换算就会判成"值变了" → 拖一次写一次盘。
-                                    let current =
-                                        step_from_scale(scale_now);
+                                let current = step_from_scale(scale_now);
                                     move |v: f64| {
                                         let step = step_from_pct(v);
-                                        let now = step_from_scale(
-                                            scale(),
-                                        );
+                                    let now = step_from_scale(scale());
                                         if step != current && step != now {
-                                            set_scale(
-                                                scale_from_step(step),
-                                            );
+                                        set_scale(scale_from_step(step));
                                             save();
                                             // 同换字体：`set_font_scale` 只改全局原子，
                                             // **不会**把新字号推给已经存在的控件（它们
@@ -1916,14 +2010,23 @@ pub fn settings_ui(
                 .on_click(on_test)
                 .corner_radius(CARD_RADIUS)
                 .padding(Thickness::new(12.0, 5.0, 12.0, 5.0))
-                .content(if testing { "测速中…" } else { "重新测速" })
+                .content(if testing {
+                    "测速中…"
+                } else {
+                    "重新测速"
+                })
                 .into(),
         );
         StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(8.0)
             .horizontal_alignment(HorizontalAlignment::Right)
-            .keyed_children(items.into_iter().enumerate().map(|(i, v)| KeyedView::new(i as u64, v)))
+            .keyed_children(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| KeyedView::new(i as u64, v)),
+            )
             .into()
     };
     // ---- 手动模式：线路测速 + 线路列表（自适应模式下整块不渲染）----
@@ -2062,41 +2165,20 @@ pub fn settings_ui(
     // 第一步的选择，而本页没有跨拍 state，见文件头），地区因此编进**每条标签的
     // 前缀**："上海 · 电信 01-01"。列表按地区定序（`flat_items` 已排序），滚动
     // 时按地区成段排列。
-    let node_items = cdn_nodes::flat_items(); // (地区, host, 短标签)，按地区定序
+    let node_items = cdn_nodes::flat_items(); // (地区, host, 短标签)，按地区定序（Arc，零拷贝）
+    let node_table_version = cdn_nodes::updated_ms();
     // 节点标签带上**实测值**（"看不懂技术也能看出哪个好"）：测过的节点显示
     // "· 12.3 MB/s 28ms"，其中实测最快的那条加 `★ 实测最快` 前缀。
     // 节点表有 362 条，**不按分数重排**（那会把"按地区成段"的可浏览性毁掉）；
     // 排序按实测分只用在上面 19 条内置线路上（那里条目少、可排序）。
-    let best_probed_node = net_adaptive::top_rows(1)
-        .first()
-        .and_then(|r| cdn::node_host_of(&r.name).map(str::to_string));
-    let node_labels: Vec<String> = node_items
-        .iter()
-        .map(|(region, host, title)| {
-            let metric = net_adaptive::route_stats(&cdn::node_name(host))
-                .filter(|s| s.samples > 0 && s.mbps > 0.0)
-                .map(|s| {
-                    format!(
-                        " · {} {}",
-                        net_adaptive::fmt_mbps(s.mbps),
-                        net_adaptive::fmt_ms(s.ttfb_ms)
-                    )
-                })
-                .unwrap_or_default();
-            let star = if best_probed_node.as_deref() == Some(host.as_str()) {
-                "★ 实测最快 · "
-            } else {
-                ""
-            };
-            format!("{star}{region} · {title}{metric}")
-        })
-        .collect();
+    // 构造本身见下方 `NODE_DDL_CACHE`（按表版本 + 实测代际记忆化）。
+    let node_labels: Rc<Vec<String>> = node_dropdown_labels(&node_items, node_table_version);
     // 地区数：`flat_items` 已按地区成组展开（同地区连续），数"相邻地区变化"即可——
     // 不必再 clone 一整份表去问 `sorted_regions()` 的长度。
     let region_count = {
         let mut count = 0usize;
         let mut last: Option<&str> = None;
-        for (region, _, _) in &node_items {
+        for (region, _, _) in node_items.iter() {
             if last != Some(region.as_str()) {
                 count += 1;
                 last = Some(region.as_str());
@@ -2105,12 +2187,8 @@ pub fn settings_ui(
         count
     };
     // 回调只按下标取 host，不 clone 整份列表（362 条）：Rc 共享一份。
-    let node_hosts: Rc<Vec<String>> = Rc::new(
-        node_items
-            .iter()
-            .map(|(_, host, _)| host.clone())
-            .collect(),
-    );
+    let node_hosts: Rc<Vec<String>> =
+        Rc::new(node_items.iter().map(|(_, host, _)| host.clone()).collect());
     // 当前是否正走区域节点（`node:<host>` 的名称里就是 host）——用来预选下拉项，
     // 表里没有这个 host 时返回 None（回落占位文案）。
     let sel_node_host: Option<String> = selected_names
@@ -2132,7 +2210,7 @@ pub fn settings_ui(
         &node_desc,
         ComboBox::new()
             .corner_radius(CARD_RADIUS)
-            .items_source(node_labels)
+            .items_source(node_labels.iter().cloned())
             .selected_index(sel_node_idx)
             .placeholder_text(if node_items.is_empty() {
                 "节点表未获取"
@@ -2239,8 +2317,9 @@ pub fn settings_ui(
         Some(reason) => format!("输入无效：{reason}"),
         None => match custom_now.as_deref() {
             Some(host) => format!("当前生效：{host}。改这里再点「应用」可换一个。"),
-            None => "填入 host 或完整 URL（带 http(s):// 时只取域名），点「应用」即生效。"
-                .to_string(),
+            None => {
+                "填入 host 或完整 URL（带 http(s):// 时只取域名），点「应用」即生效。".to_string()
+            }
         },
     };
     let manual_control = StackPanel::new()
@@ -2562,19 +2641,41 @@ pub fn about_ui(on_back: impl Fn() + Clone + 'static) -> View {
 
     // ---- 技术栈卡片（名称 / 角色 / 一句说明）----
     let stack_items: [(&str, &str, &str); 6] = [
-        ("Rust 2024", "核心语言", "内存安全 + 零成本抽象，全栈 Rust 实现"),
-        ("windows-reactor", "UI 框架", "React 风格声明式 WinUI 3（Fluent Design）"),
-        ("Erika", "播放内核", "wgpu/DXGI 渲染、FFmpeg 解码、弹幕 GPU 合成、libass 字幕"),
-        ("bpi-rs", "API 客户端", "B 站接口封装：WBI 签名、AppSigner、Cookie 会话"),
-        ("Tokio", "异步运行时", "服务层网络 IO（per-call runtime，UI 线程零阻塞）"),
-        ("Fluent Design", "视觉体系", "Mica/Acrylic 背景材质、深浅色主题跟随系统"),
+        (
+            "Rust 2024",
+            "核心语言",
+            "内存安全 + 零成本抽象，全栈 Rust 实现",
+        ),
+        (
+            "windows-reactor",
+            "UI 框架",
+            "React 风格声明式 WinUI 3（Fluent Design）",
+        ),
+        (
+            "Erika",
+            "播放内核",
+            "wgpu/DXGI 渲染、FFmpeg 解码、弹幕 GPU 合成、libass 字幕",
+        ),
+        (
+            "bpi-rs",
+            "API 客户端",
+            "B 站接口封装：WBI 签名、AppSigner、Cookie 会话",
+        ),
+        (
+            "Tokio",
+            "异步运行时",
+            "服务层网络 IO（per-call runtime，UI 线程零阻塞）",
+        ),
+        (
+            "Fluent Design",
+            "视觉体系",
+            "Mica/Acrylic 背景材质、深浅色主题跟随系统",
+        ),
     ];
     let mut cards: Vec<View> = Vec::new();
     for (name, role, desc) in stack_items {
         cards.push(about_card(
-            StackPanel::new()
-                .spacing(4.0)
-                .children((
+            StackPanel::new().spacing(4.0).children((
                     kit::body_strong(name).foreground(kit::text_primary()),
                     kit::caption(role).foreground(kit::accent()),
                     kit::caption(desc)
@@ -2613,12 +2714,10 @@ pub fn about_ui(on_back: impl Fn() + Clone + 'static) -> View {
                         .height(150.0)
                         .horizontal_alignment(HorizontalAlignment::Center)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .content(
-                            StackPanel::new().spacing(4.0).children((
+                        .content(StackPanel::new().spacing(4.0).children((
                                 kit::subtitle("＋").foreground(kit::text_secondary()),
                                 kit::caption(file_hint).foreground(kit::text_secondary()),
-                            )),
-                        ),
+                        ))),
                     kit::body(label).foreground(kit::text_primary()),
                 )),
         ));
@@ -2710,13 +2809,23 @@ fn wrap_panel(cards: Vec<View>) -> View {
             Grid::new()
                 .columns(columns.clone())
                 .column_spacing(12.0)
-                .keyed_children(cells.into_iter().enumerate().map(|(j, v)| KeyedView::new(j as u64, v)))
+                .keyed_children(
+                    cells
+                        .into_iter()
+                        .enumerate()
+                        .map(|(j, v)| KeyedView::new(j as u64, v)),
+                )
                 .into(),
         );
     }
     StackPanel::new()
         .spacing(12.0)
-        .keyed_children(grid_rows.into_iter().enumerate().map(|(i, v)| KeyedView::new(i as u64, v)))
+        .keyed_children(
+            grid_rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| KeyedView::new(i as u64, v)),
+        )
         .into()
 }
 

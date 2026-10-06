@@ -216,14 +216,7 @@ pub fn sms_send_code(tel: &str) -> Result<String, String> {
         let signer = AppSigner::android();
         let ts = AppSigner::now();
         let lsi = login_session_id(&buvid, now_millis());
-        let params = LoginAppSmsCodeParams::new_signed(
-            tel,
-            SMS_CID,
-            &buvid,
-            lsi,
-            &signer,
-            ts,
-        )
+        let params = LoginAppSmsCodeParams::new_signed(tel, SMS_CID, &buvid, lsi, &signer, ts)
         .map_err(|e| e.to_string())?;
         let data = service
             .client()
@@ -415,9 +408,13 @@ pub fn nav() -> Result<Option<LoginUser>, String> {
 /// 包含 `buvid3`，所以这次登出会连游客设备指纹一起过期。它不影响"已登出"这个
 /// 结论（`SESSDATA`/`bili_jct` 都没了，写接口不可能再以原账号成功），但**本次
 /// 进程内**后续匿名请求（推荐流/搜索）会少一个指纹，更容易被风控 `-352` 拦。
-/// 因此登出后立刻调 `ensure_buvid_cookies()` 重新种一次——登出是同步接口，
-/// 而 `Service::block_on` 正是给这种"同步上下文里跑一次网络请求"准备的。
-/// 补种失败**不**让登出失败（身份已经清干净了），只留诊断。
+/// 因此登出后要立刻调 `ensure_buvid_cookies()` 重新种一次。
+///
+/// **补种已改为后台线程**（[`spawn_buvid_reseed`]），调用方在 `logout()` 之后
+/// 调它即可。原先是在这里同步 `block_on` 的，而本函数的两个调用点都在
+/// **UI 线程**（设置页按钮回调 / UP 空间窗口的 `UpMsg::Logout`）——那会把
+/// 消息循环冻结一整个 RTT，被墙时可达数秒，表现为"点退出登录后整个窗口卡住"。
+/// 补种失败**不**影响登出结论（身份已经清干净了），只留诊断，所以放后台无损。
 pub fn logout() -> Result<(), String> {
     let path = cookie_path();
     if path.exists() {
@@ -431,18 +428,31 @@ pub fn logout() -> Result<(), String> {
     // "缓存说没登录、client 还能发评论"的错配会换个地方复现）
     clear_access_token_cache();
     Service::get().client().clear_account();
-    // 补种 buvid3（理由见文档注释）：失败只记诊断，不影响登出结论。
-    if let Err(e) = Service::get()
-        .block_on(async { Service::get().client().ensure_buvid_cookies().await })
+    set_logged_in(false);
+    // my_mid 缓存同步清空（退出后"我的空间"判定回到未登录态）
+    *MY_MID.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
+    Ok(())
+}
+
+/// 登出后**异步**补种 buvid3（理由见 [`logout`] 的文档注释）。
+///
+/// 为什么独立于 [`logout`]：它要走网络（DNS + TCP + TLS + 请求），而
+/// `logout()` 的两个调用点都在 **UI 线程**（设置页的按钮回调、UP 空间窗口的
+/// `UpMsg::Logout`）——同步 `block_on` 会把消息循环冻结一整个 RTT，被墙/
+/// 黑洞时可达数秒，表现为"点了退出登录之后整个窗口卡住"。
+///
+/// 补种本身**不影响登出结论**（失败只记诊断），所以放到后台线程正合适：
+/// 副作用仅限于"匿名请求的 buvid 种子"，晚几十毫秒拿到没有任何区别。
+pub fn spawn_buvid_reseed() {
+    std::thread::spawn(|| {
+        if let Err(e) =
+            Service::get().block_on(async { Service::get().client().ensure_buvid_cookies().await })
     {
         diag(format!(
             "[auth] 登出后补种 buvid 失败（本次进程内匿名请求可能更易被风控拦）：{e}"
         ));
     }
-    set_logged_in(false);
-    // my_mid 缓存同步清空（退出后"我的空间"判定回到未登录态）
-    *MY_MID.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
-    Ok(())
+    });
 }
 
 fn cookie_path() -> PathBuf {

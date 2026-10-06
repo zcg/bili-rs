@@ -18,6 +18,7 @@ use std::fs::create_dir_all;
 use std::fs::read_to_string;
 use std::fs::write;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -222,11 +223,44 @@ pub const SHADOW_RANGE: (i32, i32) = (0, 3);
 /// 在「应用」后会回填规范化结果，被截掉的行当场可见）。
 pub const RULE_MAX: usize = 4096;
 
+/// `danmaku_style.json` 的**读缓存**（样式本体，非规则表）。
+///
+/// 存在的理由：`load()` 的两个调用点都在**渲染路径**上——设置页每次渲染要
+/// 读一次（`settings.rs` 的规则摘要），根组件每次渲染要读一次（`app.rs` 传
+/// 给设置页的 `load_merge()` 同款）。每一次都是 `read_to_string` + JSON 解析 +
+/// `clamp_to_ui_range()`（后者还会建 `HashSet` 并对每条规则 `trim().to_string()`）。
+/// 而设置页任何一次重渲染（拖字号滑块每秒几十次、改任意设置项、`Tick`、resize）
+/// 都在 UI 线程上重复做这件事。
+///
+/// **失效靠写者**：本进程内这份文件只由 [`save`] 写（`save_with_ui_appearance`
+/// 与 `save_block_words` 都经它），写成功即更新缓存。因此"磁盘真值"与
+/// "缓存值"始终一致 —— 唯一能让两者分叉的是**用户或别的程序在进程运行时手改
+/// 这个文件**，而它是 `%LOCALAPPDATA%` 下的应用私有配置，不属于支持的操作。
+///
+/// 之所以不给规则表（`block_words`）也做缓存：`save_block_words` 与
+/// `save_with_ui_appearance` 是**两个各自只管一组字段**的写者（见该函数注释），
+/// 缓存必须覆盖合并后的整体，写者一多就容易漏更新；而规则表的规模有个位数到
+/// 几十条，解析成本远低于样式本体。样式本体这边是单一写者，可以安全缓存。
+static STYLE_CACHE: OnceLock<Mutex<Option<DanmakuStyle>>> = OnceLock::new();
+
 /// 读取已保存弹幕样式（文件缺失/损坏回退默认值）。
 ///
 /// **读出来就夹进 UI 域**（理由见上面各 RANGE 常量）：否则文件里的越界值会让
 /// 样式面板的 Slider 陷入"声明 → 被 clamp → 再声明"的高频循环。
+///
+/// 命中 [`STYLE_CACHE`] 时零磁盘 IO（见那里的失效约定）。
 pub fn load() -> DanmakuStyle {
+    let cache = STYLE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some(hit) = cache.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        return hit.clone();
+    }
+    let style = read_style_from_disk();
+    *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(style.clone());
+    style
+}
+
+/// [`load`] 的未缓存实现（真正的读盘 + 解析 + 夹取）。
+fn read_style_from_disk() -> DanmakuStyle {
     let mut style: DanmakuStyle = read_to_string(config_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -501,8 +535,30 @@ pub fn merge_rev() -> u64 {
     MERGE_REV.load(Ordering::Relaxed)
 }
 
+/// `danmaku_merge.json` 的**读缓存**（失效约定同 [`STYLE_CACHE`]，理由也同：
+/// `load_merge()` 的调用方在**渲染路径**上——设置页每次渲染传一次给
+/// `settings_ui`，而设置页的重渲染非常频繁（拖滑块、切换 Tab、`Tick`、resize）。
+/// 每次都是读盘 + JSON 解析 + `clamp_to_ui_range`。
+///
+/// 本文件在进程内**只由 [`save_merge`] 写**，所以"写者更新缓存"就足以保持
+/// 与磁盘一致。
+static MERGE_CACHE: OnceLock<Mutex<Option<DanmakuMergeSettings>>> = OnceLock::new();
+
 /// 读取已保存的合并设置（文件缺失/损坏回退默认值）。
+///
+/// 命中 [`MERGE_CACHE`] 时零磁盘 IO。
 pub fn load_merge() -> DanmakuMergeSettings {
+    let cache = MERGE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some(hit) = cache.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        return hit.clone();
+    }
+    let s = read_merge_from_disk();
+    *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(s.clone());
+    s
+}
+
+/// [`load_merge`] 的未缓存实现。
+fn read_merge_from_disk() -> DanmakuMergeSettings {
     let mut s: DanmakuMergeSettings = read_to_string(merge_config_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -515,6 +571,12 @@ pub fn load_merge() -> DanmakuMergeSettings {
 pub fn save_merge(settings: &DanmakuMergeSettings) {
     let mut s = settings.clone();
     s.clamp_to_ui_range();
+    // 读缓存与磁盘同步更新（内存先行，与 STYLE_CACHE 同一取舍：写盘失败不该
+    // 让用户刚改的合并设置在 UI 上弹回去）。
+    *MERGE_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(s.clone());
     if let Ok(json) = serde_json::to_string_pretty(&s) {
         let path = merge_config_path();
         let _ = create_dir_all(path.parent().unwrap());
@@ -611,6 +673,13 @@ pub fn save(style: &DanmakuStyle) {
     // 落盘前也夹一次（同 subtitle 侧的理由）
     let mut style = style.clone();
     style.clamp_to_ui_range();
+    // **先更新读缓存再落盘**：落盘失败时内存仍是用户刚设的值（与 `save_merge`
+    // 的"内存先行"策略一致：写盘失败不该让用户刚调好的样式在 UI 上弹回去）。
+    // 顺序反过来会出现"落盘失败 → 缓存仍持旧值 → 面板显示回退"的假象。
+    *STYLE_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(style.clone());
     if let Ok(json) = serde_json::to_string_pretty(&style) {
         let path = config_path();
         let _ = create_dir_all(path.parent().unwrap());

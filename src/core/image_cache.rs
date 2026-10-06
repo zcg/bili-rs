@@ -148,16 +148,24 @@ fn is_bitmap_url(url: &str) -> bool {
     let bytes = url.as_bytes();
     EXTS.iter().any(|e| {
         let eb = e.as_bytes();
-        bytes.len() >= eb.len()
-            && bytes.windows(eb.len()).any(|w| w.eq_ignore_ascii_case(eb))
+        bytes.len() >= eb.len() && bytes.windows(eb.len()).any(|w| w.eq_ignore_ascii_case(eb))
     })
 }
 
 /// 封面 URL 的本地 `file://` URI（缓存已存在时）；否则 None，回落网络 URL。
 /// 解析结果缓存（见 [`URI_CACHE`]）：运行期缓存文件只增不减，结果不会失效。
 pub fn local_uri(url: &str) -> Option<String> {
-    let key = thumbnail_url(url).into_owned();
     let cache = URI_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    // 热路径：所有卡片封面每渲染一次都调本函数（首页首屏 60 张、UP 空间
+    // 2000 张），所以「命中即返回」这条路上不能有任何分配。原实现先把入参
+    // 归一化成 owned key（`Cow::Owned` 时 1~2 次 String 分配），命中后再
+    // `hit.clone()` 又一次 —— 一次纯查表要走 3~4 次堆分配。
+    // 改成：入参原样先试一次（`thumbnail_url` 绝大多数时候是 `Cow::Borrowed`，
+    // 查表零分配），未命中再落到归一化 key 的慢路径。
+    if let Some(hit) = cache.lock().unwrap().get(url) {
+        return hit.clone();
+    }
+    let key = thumbnail_url(url).into_owned();
     if let Some(hit) = cache.lock().unwrap().get(&key) {
         return hit.clone();
     }
@@ -257,11 +265,13 @@ pub fn ensure_cached_with(urls: Vec<String>, on_done: Option<Box<dyn Fn() + Send
         scope(|scope| {
             for _ in 0..DOWNLOAD_CONCURRENCY {
                 let queue = queue.clone();
-                scope.spawn(move || loop {
+                scope.spawn(move || {
+                    loop {
                     let url = { queue.lock().unwrap().pop_front() };
                     match url {
                         Some(url) => download_one(svc, &url),
                         None => break,
+                    }
                     }
                 });
             }

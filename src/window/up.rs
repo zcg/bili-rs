@@ -38,6 +38,7 @@ use windows_reactor::*;
 use crate::api::auth::is_logged_in;
 use crate::api::auth::logout;
 use crate::api::auth::my_mid_cached;
+use crate::api::auth::spawn_buvid_reseed;
 use crate::api::comment::list_typed;
 use crate::api::fav::fav_folder_videos;
 use crate::api::fav::fav_folders;
@@ -710,8 +711,24 @@ impl Component for UpWindow {
                 // 按页偏移分页，UP 主在浏览期间发新投稿会让下一页与已加载页重叠；而卡片
                 // keyed key 用 bvid，运行期重复 key 会让 reactor 直接 `exit_ui_thread()`
                 // 退出整个应用（不是只关这个窗口）。
-                let known: HashSet<String> = list.iter().map(|v| v.bvid.clone()).collect();
-                list.extend(p.items.into_iter().filter(|v| !known.contains(&v.bvid)));
+                // 索引用 `HashSet<&str>` **借用**已加载列表：零 String 克隆。旧实现每翻一页
+                // 都把已加载的**全部** bvid 克隆一份建索引——`UP_VIDEO_CAP = 2000`
+                // 时每页 2000 次分配，滚到底 67 页累计约 13 万次（且随页数增长，
+                // 总量是 O(n²) 级别的字符串拷贝）。
+                //
+                // 借用不能跨 `extend`（元素要搬进列表，借用与可变借用冲突），
+                // 所以先把**本页**的新条目挑进一个页级小 Vec（几十条），借用随之
+                // 结束，再 extend。页内自重复的判定与旧实现一致（`known` 只在建表时
+                // 取一次快照）。
+                {
+                    let known: HashSet<&str> = list.iter().map(|v| v.bvid.as_str()).collect();
+                    let fresh: Vec<_> = p
+                        .items
+                        .into_iter()
+                        .filter(|v| !known.contains(v.bvid.as_str()))
+                        .collect();
+                    list.extend(fresh);
+                }
                 // 到上限就截尾（**不动已加载的前缀**，见 UP_VIDEO_CAP）
                 cap_truncate(&mut list, UP_VIDEO_CAP);
                 let mut page = self.page.lock().unwrap();
@@ -778,6 +795,9 @@ impl Component for UpWindow {
                     Ok(()) => diag("[up] 已退出登录"),
                     Err(e) => diag(format!("[up] 退出登录失败: {e}")),
                 }
+                // buvid 补种走网络 → 后台线程（见 `spawn_buvid_reseed`）：
+                // 本分支跑在 UI 线程上，同步补种会冻结整个窗口一整个 RTT。
+                spawn_buvid_reseed();
             }
             // 关注 / 取关（原 follow_req + follow_mutation 两个 effect 合并）
             UpMsg::ToggleFollow => {
@@ -890,9 +910,16 @@ impl Component for UpWindow {
                     // 追加前按 bvid 去重（照抄 `DynMoreLoaded`）：游标分页在"浏览期间
                     // 又看了视频"时会与已加载页重叠，而卡片 keyed key 用业务 id ——
                     // 运行期重复 key 会让 reactor 直接 `exit_ui_thread()` 退出整个应用。
-                    let known: HashSet<String> = hist.iter().map(|h| h.bvid.clone()).collect();
+                    // 借用作索引（零String 克隆，理由同投稿 Tab 的翻页处）
                     let before = hist.len();
-                    hist.extend(list.into_iter().filter(|h| !known.contains(&h.bvid)));
+                    {
+                        let known: HashSet<&str> = hist.iter().map(|h| h.bvid.as_str()).collect();
+                        let fresh: Vec<_> = list
+                            .into_iter()
+                            .filter(|h| !known.contains(h.bvid.as_str()))
+                            .collect();
+                        hist.extend(fresh);
+                    }
                     cap_truncate(&mut hist, ME_HISTORY_CAP);
                     (hist.len() - before, hist.len() >= ME_HISTORY_CAP)
                 };
@@ -1009,8 +1036,16 @@ impl Component for UpWindow {
                 let got = p.items.len();
                 let mut list = self.coll_videos.lock().unwrap();
                 // 同投稿 Tab：按 bvid 去重，避免重复 bvid 触发运行期重复 key 崩溃。
-                let known: HashSet<String> = list.iter().map(|v| v.bvid.clone()).collect();
-                list.extend(p.items.into_iter().filter(|v| !known.contains(&v.bvid)));
+                // 索引借用已加载列表（零 String 克隆，理由同投稿 Tab 的翻页处）。
+                {
+                    let known: HashSet<&str> = list.iter().map(|v| v.bvid.as_str()).collect();
+                    let fresh: Vec<_> = p
+                        .items
+                        .into_iter()
+                        .filter(|v| !known.contains(v.bvid.as_str()))
+                        .collect();
+                    list.extend(fresh);
+                }
                 cap_truncate(&mut list, UP_VIDEO_CAP);
                 let mut page = self.coll_page.lock().unwrap();
                 *page += 1;
@@ -1054,8 +1089,15 @@ impl Component for UpWindow {
             UpMsg::DynMoreLoaded(Ok((items, next, has_more))) => {
                 let capped = {
                     let mut list = self.dyn_items.lock().unwrap();
-                    let known: HashSet<String> = list.iter().map(|d| d.id.clone()).collect();
-                    list.extend(items.into_iter().filter(|d| !known.contains(&d.id)));
+                    // 索引借用已加载列表（零 String 克隆，理由同投稿 Tab 的翻页处）
+                    {
+                        let known: HashSet<&str> = list.iter().map(|d| d.id.as_str()).collect();
+                        let fresh: Vec<_> = items
+                            .into_iter()
+                            .filter(|d| !known.contains(d.id.as_str()))
+                            .collect();
+                        list.extend(fresh);
+                    }
                     cap_truncate(&mut list, UP_DYNAMIC_CAP);
                     list.len() >= UP_DYNAMIC_CAP
                 };
@@ -1995,7 +2037,13 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 let _ = s.send(UpMsg::ToggleFavFolder(id));
             }
         };
-        let tabs = private_tabs(
+        // 只构造**当前要显示的那一个** Tab（`private_tabs` 内部按下标 match）：
+        // 旧实现三个 Tab 全建、由这里 `.nth()` 取一个，另外两个的整棵元素树
+        // 建完直接丢弃——「收藏」Tab 上白建最多 3000 张历史卡（≈1.5 万次分配）。
+        // 越界/未来新 Tab 值由 `private_tabs` 自己兜底成 "暂无内容"（与旧
+        // `nth()` 落空时的文案逐字一致）。
+        private_tabs(
+            win.tab - TAB_HISTORY,
             &me_history_data,
             me_history_more,
             &me_folders_data,
@@ -2011,16 +2059,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             win.fav_open_id,
             &me_fav_videos,
             win.fav_loading,
-        );
-        // private_tabs 的返回顺序固定为 [历史, 收藏, 稍后]，按当前 tab 取对应项。
-        tabs.into_iter()
-            .nth((win.tab - TAB_HISTORY) as usize)
-            .map(|(_, v)| v)
-            .unwrap_or_else(|| {
-                kit::caption("暂无内容")
-                    .foreground(kit::text_secondary())
-                    .into()
-            })
+        )
     } else {
         View::empty()
     };

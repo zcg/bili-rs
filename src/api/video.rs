@@ -81,7 +81,11 @@ const SPEED_TEST_CID: u64 = 196_018_899;
 ///
 /// 分页约定（bpi-rs）：`fresh_idx` 每次 +12（与 page_size 相同），
 /// `fetch_row` 每次 +1。首页 fresh_idx=1, fetch_row=1。
-pub fn feed_page(fresh_idx: u32, fetch_row: u32, is_refresh: bool) -> Result<Vec<FeedItem>, String> {
+pub fn feed_page(
+    fresh_idx: u32,
+    fetch_row: u32,
+    is_refresh: bool,
+) -> Result<Vec<FeedItem>, String> {
     // 推荐模式：app 接口走独立通道
     if mode_u8() == 1 {
         // APP 接口：pull=true 拉新内容；idx 用时间戳（毫秒）保证每次不同
@@ -261,9 +265,7 @@ mod tests {
     /// 按 bili-rs 的 `subtitle_tracks` 回退分支同路径解码：bpi-rs 的
     /// `ApiEnvelope` → `data.subtitle.subtitles`。
     fn dmview_tracks(bytes: &[u8]) -> Vec<DanmakuViewSubtitleItem> {
-        let data = bpi_rs::response::ApiEnvelope::<DanmakuViewResponseData>::from_slice(
-            bytes,
-        )
+        let data = bpi_rs::response::ApiEnvelope::<DanmakuViewResponseData>::from_slice(bytes)
         .expect("fixture 应能解码")
         .into_payload()
         .expect("payload 应能解码");
@@ -387,7 +389,12 @@ mod tests {
         );
 
         let b: Vec<Danmaku> = (0..5000)
-            .map(|i| dm(i * 10, &format!("第{i}条完全不同的弹幕内容用于最坏情况测量")))
+            .map(|i| {
+                dm(
+                    i * 10,
+                    &format!("第{i}条完全不同的弹幕内容用于最坏情况测量"),
+                )
+            })
             .collect();
         let t = Instant::now();
         let (_, s) = danmaku_build(&b, Some(&MergeParams::default())).unwrap();
@@ -824,9 +831,8 @@ mod tests {
     #[test]
     fn pick_audio_url_avoids_pcdn() {
         // 全候选皆 PCDN：兜底强制替换镜像 host（绝不 PCDN）
-        let all_pcdn = vec![
-            "https://b-xxx.edge.mountaintoys.cn:4483/upgcxcode/00/xx/a.m4s?e=1".to_string(),
-        ];
+        let all_pcdn =
+            vec!["https://b-xxx.edge.mountaintoys.cn:4483/upgcxcode/00/xx/a.m4s?e=1".to_string()];
         let out = pick_audio_url(&all_pcdn).unwrap();
         assert!(out.starts_with(&format!("https://{PCDN_FALLBACK_MIRROR}/")));
         // 有官方 mirror 候选时优先 mirror，且原样保留（音频不走镜像替换）
@@ -1452,9 +1458,7 @@ async fn video_detail_inner(
                 .ok()?;
             data.list
                 .into_iter()
-                .find(|i| {
-                    i.history.bvid.as_deref() == Some(view.bvid.as_str()) && i.progress > 10
-                })
+            .find(|i| i.history.bvid.as_deref() == Some(view.bvid.as_str()) && i.progress > 10)
                 .map(|i| i.progress as u64)
         }
         .await;
@@ -1507,6 +1511,10 @@ async fn video_detail_inner(
             current_qn: play_stream.actual_qn,
             max_available_qn,
             play_error: play_stream.error,
+        // **权威时长必须一起搬**（2026-10-05 补）：这行当年漏了，而它正是
+        // 播放器唯一可靠的时长来源。漏掉的后果是首次加载/换片后时长恒为未知
+        // → `maximum = 0` → 进度条死在最左、拖不动、显示 `--:--`。
+        play_duration_secs: play_stream.duration_secs,
         })
 }
 
@@ -1956,17 +1964,18 @@ pub fn danmaku_build(
                 // 倍率 > 1），不是"开关开着就算 1 条"。没有簇过门槛时如实为
                 // 0 / 1.0——诊断浮窗会显示"无（本片没有弹幕达到放大门槛）"。
                 enlarged: merged.iter().filter(|m| m.enlarge_rate > 1.0).count(),
-                max_enlarge_rate: merged
-                    .iter()
-                    .map(|m| m.enlarge_rate)
-                    .fold(1.0f64, f64::max),
+                max_enlarge_rate: merged.iter().map(|m| m.enlarge_rate).fold(1.0f64, f64::max),
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                 enabled: true,
                 params: describe_params(params),
             };
+            // **`into_iter` 而非 `iter()`**：这一步把 `Merged`（每条含一份 `Danmaku`
+            // 克隆，~200B）转成内核的 `DanmakuItem`（又一份 ~200B）。用 `iter()`
+            // 时两份表在 collect 期间**同时完整存在**，10 万条 ≈ 多压 20MB 瞬时；
+            // `into_iter` 边转边释放，峰值只剩一份。
             let items: Vec<DanmakuItem> = merged
-                .iter()
-                .map(|m| merged_to_item(m, params))
+                .into_iter()
+                .map(|m| merged_to_item(&m, params))
                 .collect();
             (items, stats)
         }
@@ -1991,10 +2000,7 @@ pub fn danmaku_build(
     let timeline = DanmakuTimeline::new(items).map_err(|e| e.to_string())?;
     // 记下"本次加载开始时"的排布轮数：Erika 的排布读数要在这一轮跑完之后
     // 才算数（见 `placement_brief`），否则浮窗会把上一次视频的数字当成本次的。
-    PLACEMENT_ROUND_BASELINE.store(
-        placement_report().rounds,
-        Ordering::Relaxed,
-    );
+    PLACEMENT_ROUND_BASELINE.store(placement_report().rounds, Ordering::Relaxed);
     Ok((timeline, stats))
 }
 
@@ -2164,15 +2170,21 @@ async fn pgc_fallback_stream(
     let data = match service.client().bangumi().video_stream(params).await {
         Ok(d) => d.base,
         Err(e) => {
-            diag(format!(
-                "[play_url] PGC 兜底未成功 cid={}: {e}",
-                cid.get()
-            ));
+            diag(format!("[play_url] PGC 兜底未成功 cid={}: {e}", cid.get()));
             return None;
         }
     };
     let mut stream = PlayStream::default();
     stream.actual_qn = u64::from(data.quality);
+    // 权威时长：与 UGC 主路径同一道合理性闸门（毫秒 → 秒，0 与 >24h 视为"没有"）。
+    // 漏掉它会让**所有走 PGC 兜底的番剧/影视**时长恒为未知 → 进度条
+    // `maximum = 0` → 滑块死在最左、拖不动、显示 `--:--`（2026-10-05 补）。
+    //
+    // 类型与 UGC 那边不同：这里是 `Option<u64>`（bpi_rs 的 bangumi 模型把缺失
+    // 显式建模成 `None`），UGC 是裸 `u64`。所以写法是 `and_then` 而不是 `match`。
+    stream.duration_secs = data
+        .timelength
+        .and_then(|ms| (ms > 0 && ms <= 86_400_000).then(|| ms as f64 / 1000.0));
     let qualities: Vec<(u64, String)> = data
         .accept_quality
         .into_iter()
@@ -2411,20 +2423,15 @@ async fn fetch_play_stream(
                     // 同一死 host 作主源，Toast 宣称换源而实际没换（用户反馈
                     // "提示换了官方源还是播不出"的直接根源）。score 提前 → 本会话
                     // 死过的 host 在同类内沉到健康候选之后，主源真正避开它。
-                    ranked.sort_by_key(|(class, rank, _, u)| {
-                        (*class, host_error_score(u), *rank)
-                    });
+                    ranked.sort_by_key(|(class, rank, _, u)| (*class, host_error_score(u), *rank));
                     let (primary_class, _, primary_idx, primary_raw) = &ranked[0];
                     if *primary_class == SourceClass::Pcdn {
-                        diag(
-                            "[play_url] 全部候选均为 PCDN/MCDN → 主源强制替换镜像 host",
-                        );
+                        diag("[play_url] 全部候选均为 PCDN/MCDN → 主源强制替换镜像 host");
                     } else if *primary_idx != 0 {
-                        diag(
-                            "[play_url] base_url 为 PCDN/MCDN 节点 → 主源改用官方 backup 直链",
-                        );
+                        diag("[play_url] base_url 为 PCDN/MCDN 节点 → 主源改用官方 backup 直链");
                     }
-                    let primary = finish_video_url_with(primary_raw, mirror_override, force_official);
+                    let primary =
+                        finish_video_url_with(primary_raw, mirror_override, force_official);
                     stream.dash_video = Some(primary.clone());
                     // 落盘时**只留 host + 路径前缀，去掉 query**。
                     //
@@ -2973,9 +2980,9 @@ fn pick_audio_url(candidates: &[String]) -> Option<String> {
         last = Some(url.clone());
         let parsed = Url::parse(url).ok();
         let host = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("");
-        let is_mcdn_os = parsed.as_ref().is_some_and(|u| {
-            u.query_pairs().any(|(k, v)| k == "os" && v == "mcdn")
-        });
+        let is_mcdn_os = parsed
+            .as_ref()
+            .is_some_and(|u| u.query_pairs().any(|(k, v)| k == "os" && v == "mcdn"));
         let is_upgcxcode = url.contains("/upgcxcode/");
         // 正常 mirror：upos-*/tf-* + bilivideo/akamaized + /upgcxcode/ + 非 302
         //（PiliPlus `_mirrorRegex`：upos-\w+-(?!302)\w+|(?:upos|proxy)-tf-）
@@ -3334,7 +3341,10 @@ pub fn cdn_speed_test(cdn: &Cdn) -> Result<CdnSpeedTest, String> {
                 }
             },
         );
-        Ok(CdnSpeedTest { video_mbs, audio_mbs })
+        Ok(CdnSpeedTest {
+            video_mbs,
+            audio_mbs,
+        })
     })
 }
 
@@ -3376,7 +3386,11 @@ pub fn videoshot(bvid: &str, cid: u64) -> Result<VideoShot, String> {
         let shot = service
             .client()
             .video()
-            .videoshot(VideoShotParams::new(VideoId::Bvid(bvid)).cid(cid).with_index(true))
+            .videoshot(
+                VideoShotParams::new(VideoId::Bvid(bvid))
+                    .cid(cid)
+                    .with_index(true),
+            )
             .await
             .map_err(|e| e.to_string())?;
         // 空 image / 零网格 = 该稿件确实没有预览（上游会返回空表，不视为错误码）
@@ -3441,7 +3455,10 @@ mod videoshot_tests {
     #[test]
     fn probe_videoshot_index_live() {
         api::Service::init();
-        for (bvid, cid) in [("BV1NGZtBwELa", 36085892352u64), ("BV1RxDVYcEKZ", 26644776245u64)] {
+        for (bvid, cid) in [
+            ("BV1NGZtBwELa", 36085892352u64),
+            ("BV1RxDVYcEKZ", 26644776245u64),
+        ] {
             match videoshot(bvid, cid) {
                 Ok(shot) => println!(
                     "[probe] {bvid}/{cid} → image={} index={} first={:?}",

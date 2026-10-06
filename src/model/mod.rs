@@ -154,6 +154,23 @@ pub struct VideoDetailModel {
     pub current_cid: u64,
     /// 播放地址获取失败的具体原因（无地址时展示，区分网络/风控/权限/登录）
     pub play_error: Option<String>,
+    /// **权威时长（秒，来自 playurl 的 `timelength`）** —— 见 [`PlayStream::duration_secs`]
+    /// 的长文档（为什么内核 `Player::duration()` 不能当主源）。
+    ///
+    /// # 为什么详情模型要带这个字段
+    ///
+    /// 首次加载（以及每次换片）的 playurl 是**在详情聚合里**拉的，那里的
+    /// `play_stream.dash_video` / `qualities` / `current_qn` 全都搬进了本结构，
+    /// 唯独当年漏了 `duration_secs` —— 于是播放器侧 `PlayerWindow::api_duration`
+    /// 在**首次加载 / 换片**这两条最常见的路径上永远是 `None`，只有**换画质**和
+    /// **换分P**（那两条单独调 `play_stream_for_qn` 并派发 `StreamReady`）才会被填。
+    ///
+    /// 后果不是"少一个显示值"，而是**进度条彻底失效**：内核探针处于实测模式
+    /// A/C 时 `duration()` 全程报 0，两条来源同时为空 → `maximum = 0` → 滑块死在
+    /// 最左、拖拽被夹回 0、时长显示 `--:--`（用户 2026-10-05 实测）。
+    ///
+    /// `None` = 服务端没给（`timelength` 缺失或被合理性闸门挡掉），此时退回内核观测。
+    pub play_duration_secs: Option<f64>,
 }
 
 /// 分P
@@ -480,16 +497,23 @@ pub struct PgcDetailModel {
 impl PgcDetailModel {
     /// 正片 + 全部分组的剧集总数（界面"共 N 话"用真实计数，不是 ep_size 的估算）
     pub fn total_episodes(&self) -> usize {
-        self.episodes.len() + self.sections.iter().map(|s| s.episodes.len()).sum::<usize>()
+        self.episodes.len()
+            + self
+                .sections
+                .iter()
+                .map(|s| s.episodes.len())
+                .sum::<usize>()
     }
 
     /// 第一个可播放的话：优先正片第一话，正片没有可播的再退到分组
     /// （花絮/OVA 也常常是正片之外的唯一可播内容）。
     pub fn first_playable(&self) -> Option<&PgcEpisodeModel> {
-        self.episodes
+        self.episodes.iter().find(|e| e.playable()).or_else(|| {
+            self.sections
             .iter()
+                .flat_map(|s| s.episodes.iter())
             .find(|e| e.playable())
-            .or_else(|| self.sections.iter().flat_map(|s| s.episodes.iter()).find(|e| e.playable()))
+        })
     }
 
     /// 追番 / 追剧按钮文案（`season_type` 1/4 = 番剧系，其余按影视算）
@@ -543,7 +567,11 @@ pub enum ArticleBlock {
     /// 引用块
     Quote(String),
     /// 列表项（ordered = 有序列表，index 从 1 起；无序列表 index 恒为 0）
-    ListItem { ordered: bool, index: usize, text: String },
+    ListItem {
+        ordered: bool,
+        index: usize,
+        text: String,
+    },
     /// 代码块
     Code(String),
     /// 分隔线
@@ -621,10 +649,7 @@ pub(crate) fn parse_duration_clock(s: &str) -> u64 {
                 + parts[1].parse::<u64>().unwrap_or(0) * 60
                 + parts[2].parse::<u64>().unwrap_or(0)
         }
-        2 => {
-            parts[0].parse::<u64>().unwrap_or(0) * 60
-                + parts[1].parse::<u64>().unwrap_or(0)
-        }
+        2 => parts[0].parse::<u64>().unwrap_or(0) * 60 + parts[1].parse::<u64>().unwrap_or(0),
         _ => 0,
     }
 }

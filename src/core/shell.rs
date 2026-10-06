@@ -239,7 +239,11 @@ pub fn image_stem(prefix: &str) -> String {
     let days = (now / DAY_MS) as i64;
     let secs_of_day = (now % DAY_MS) / 1000;
     let (y, mo, d) = civil_from_days(days);
-    let (h, mi, s) = (secs_of_day / 3600, (secs_of_day % 3600) / 60, secs_of_day % 60);
+    let (h, mi, s) = (
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    );
     // Windows 文件名非法字符（`\ / : * ? " < > |`）+ 控制字符 → `-`。
     // 顺手截到 24 字符：整条路径有 260 字符的经典上限，提示词不截断就会顶爆。
     let clean: String = prefix
@@ -276,20 +280,26 @@ pub fn image_stem(prefix: &str) -> String {
 /// - 剥掉尾部常见的中文标点与英文标点（`。，）】` 等），否则会把标点带进 URL。
 pub fn extract_url(text: &str) -> Option<String> {
     for token in text.split_whitespace() {
-        let lower = token.to_ascii_lowercase();
+        // 零分配地找协议头。原实现对**每个空白 token** 调一次
+        // `to_ascii_lowercase()` 拷贝整段小写串——这条函数在评论列表里
+        // 每条评论调一次（正文平均 10 个 token ⇒ 10 次堆分配），评论列表
+        // 每次渲染对全部 300 条各调一遍 ⇒ **3000 次分配/渲染**只为找一条外链。
+        // `core/image_cache.rs::is_bitmap_url` 对同一个坑已有注释与零分配
+        // 实现，这里照抄那套字节窗口 `eq_ignore_ascii_case` 扫描。
+        //
         // 取**最早**出现的那个协议头（`https` 优先于 `http`，否则 `https://` 会被
         // 误判成以 `http` 开头、只抠出 `http` 剩下的 `s://…`）。
-        let start = ["https://", "http://"]
+        // 命中位置与协议头文本**一起带出来**：`start` 是协议头的末尾字节下标，
+        // 所以协议头的起点是 `start - scheme.len()`（**用它自己的长度**，不是
+        // `https://` 的长度——`http://` 是 7 字节，用 8 去回推会取错起点）。
+        let Some((start, scheme)) = ["https://", "http://"]
             .iter()
-            .filter_map(|p| lower.find(p).map(|i| (i, p.len())))
+            .filter_map(|p| find_ignore_ascii_case(token, p).map(|i| (i, *p)))
             .min_by_key(|(i, _)| *i)
-            .map(|(i, len)| i + len);
-        let Some(start) = start else {
+            .map(|(i, p)| (i + p.len(), p))
+        else {
             continue;
         };
-        // 协议头本身（保留原文大小写，实际都是小写）；`start` 指向它的**末尾**。
-        let is_https = lower[start - "https://".len()..].starts_with("https://");
-        let scheme = if is_https { "https://" } else { "http://" };
         // 协议头后面还得有内容，光一个 `https://` 不是链接。
         if token[start..].len() <= scheme.len() {
             continue;
@@ -331,6 +341,24 @@ pub fn extract_url(text: &str) -> Option<String> {
     None
 }
 
+/// `haystack.find(needle)`，但忽略 ASCII 大小写，**零分配**。
+///
+/// 与 `image_cache.rs::is_bitmap_url` 同一套写法（字节窗口
+/// `eq_ignore_ascii_case`）。注意两处都用 `eq_ignore_ascii_case` 而非
+/// Unicode 小写折叠：这里匹配的 needle 全是 ASCII 协议头，且 `windows` 是
+/// 逐字节对齐的——非 ASCII 字节在 UTF-8 里恒 ≥0x80，永远不会与 ASCII 匹配，
+/// 所以字节级比较与 `str` 级 `to_ascii_lowercase` + `find` 等价。
+fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() {
+        return Some(0);
+    }
+    if h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// 从 B 站链接里认出目标：视频（BV / AV）、合集、番剧。
 ///
 /// 用户要求（截图里给的例子全是 `bilibili.com/video/BV…`）：**B 站的视频链接要在
@@ -348,7 +376,10 @@ pub fn extract_url(text: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BilibiliTarget {
     /// 单个视频。`bvid` 有值时优先用它（BV 号是稳定主键，AV 号可能被转）。
-    Video { bvid: Option<String>, aid: Option<u64> },
+    Video {
+        bvid: Option<String>,
+        aid: Option<u64>,
+    },
     /// 合集 / 视频列表
     Collection(String),
     /// 番剧（`bilibili.com/bangumi/play/ep…`）
@@ -371,9 +402,9 @@ pub fn parse_bilibili(url: &str) -> Option<BilibiliTarget> {
     // **第二个斜杠**当成 host 的起点，路径里残留一段 host，后面匹配全落空。
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let rest = rest.strip_prefix("//").unwrap_or(rest);
-    let (host, path) = rest.find('/').map_or((rest, ""), |i| {
-        (&rest[..i], &rest[i..])
-    });
+    let (host, path) = rest
+        .find('/')
+        .map_or((rest, ""), |i| (&rest[..i], &rest[i..]));
     if !is_bilibili_host(host) {
         return None;
     }
@@ -459,11 +490,12 @@ mod save_tests {
     /// 只放行 http/https —— 与 `open_url` 同一条安全边界：URL 来自第三方评论内容。
     #[test]
     fn refuses_non_http_image_urls() {
-        for bad in ["file:///C:/Windows/win.ini", "ftp://x/y.png", "javascript:alert(1)"] {
-            assert!(
-                save_image(bad, "t").is_err(),
-                "{bad:?} 不该被保存"
-            );
+        for bad in [
+            "file:///C:/Windows/win.ini",
+            "ftp://x/y.png",
+            "javascript:alert(1)",
+        ] {
+            assert!(save_image(bad, "t").is_err(), "{bad:?} 不该被保存");
         }
     }
 
@@ -471,9 +503,7 @@ mod save_tests {
     #[test]
     fn absolutizes_protocol_relative_urls() {
         // 走不到网络也能验的只有"没有在 URL 校验处被拒"这一步。
-        let out = image_ext_from_url(&absolutize_image_url(
-            "//i0.hdslb.com/bfs/archive/x.jpg",
-        ));
+        let out = image_ext_from_url(&absolutize_image_url("//i0.hdslb.com/bfs/archive/x.jpg"));
         assert_eq!(out, Some("jpg"));
     }
 

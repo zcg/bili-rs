@@ -24,6 +24,13 @@ use std::iter::repeat_n;
 // 以持锁借用，避免每次重渲染把整表连同全部 String 深拷贝一遍（hover /
 // 每秒 FPS / resize 都会高频触发重渲染）。
 pub fn private_tabs(
+    // **只渲染要显示的那一个**（0=历史 1=收藏 2=稍后；调用方传
+    // `win.tab - TAB_HISTORY`，见 `window/up.rs`）。旧实现返回三个 Tab 的
+    // `Vec<(String, View)>` 让调用方 `.nth(i)` 取一个 —— 另外两个的整棵元素树
+    // （历史最多 `ME_HISTORY_CAP` = 3000 张卡，每卡 5~6 次堆分配）建完就
+    // **直接丢掉**：在「收藏」或「稍后」Tab 上，一次渲染白建最多 3000 张卡
+    // ≈ 1.5 万次分配，而 UI 一个像素都不会显示。改为只构造目标 Tab。
+    tab: u8,
     history: &[HistoryItemModel],
     // 历史是否还有下一页。**只用于状态文案**（"已到底"）——不再有手动翻页按钮
     // （2026-10-04 删），翻页走 `window/up.rs` 的触底自动加载。
@@ -46,7 +53,7 @@ pub fn private_tabs(
     fav_open_id: u64,
     fav_videos: &[FavVideoModel],
     fav_loading: bool,
-) -> Vec<(String, View)> {
+) -> View {
     let err_note = move || -> View {
         match error {
             Some(e) => kit::caption(format!("加载失败：{e}"))
@@ -383,11 +390,16 @@ pub fn private_tabs(
             .children((grid_of(cards), err_note(), loading_row()))
     };
 
-    vec![
-        ("历史".to_string(), history_tab),
-        ("收藏".to_string(), fav_tab),
-        ("稍后".to_string(), toview_tab),
-    ]
+    // **只交出被点中的那一个**（理由见 `tab` 参数的注释）。越界值走兜底文案，
+    // 与旧调用方 `nth()` 落空时的行为逐字一致（那处文案是 "暂无内容"）。
+    match tab {
+        0 => history_tab,
+        1 => fav_tab,
+        2 => toview_tab,
+        _ => kit::caption("暂无内容")
+            .foreground(kit::text_secondary())
+            .into(),
+    }
 }
 
 /// 细分隔线（收藏展开区与卡片网格之间）
