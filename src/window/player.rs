@@ -3445,7 +3445,19 @@ impl Component for PlayerWindow {
                         optimistic = Some(false);
                         true
                     } else if self.opened_once.get() {
-                        let saved = self.resume_pos.get();
+                        // 播完后重播：续播位必须归零。`p.play()` 会从当前位置起播，
+                        // 而 EOF 之后紧接着 `seek(结尾)` 就是"点一下直接结束" ——
+                        // 真机日志实测（判据与理由见 `replay_resume_target`）。
+                        let saved = replay_resume_target(
+                            p.state(),
+                            self.resume_pos.get(),
+                            self.play_state.duration,
+                        );
+                        if saved <= 1.0 {
+                            // 归零后要把宿主的显示位置一并拨回 0：进度条停在
+                            // 结尾会让"重播"看起来像没生效（内核在播、条不动）。
+                            self.play_state.position = 0.0;
+                        }
                         if play_dispatch(p.state(), saved) == PlayDispatch::DeferUntilReady {
                             deferred = Some(saved);
                             true // 已受理（欠账记下，由就绪探测链补 play）
@@ -6829,7 +6841,11 @@ impl PlayerWindow {
             if self.play_requested == 0 {
                 return;
             }
-            let saved = self.resume_pos.get();
+            let saved = replay_resume_target(
+                self.kernel_state().unwrap_or(PlayerState::Ready),
+                self.resume_pos.get(),
+                self.play_state.duration,
+            );
             // **内核还在拉流时不排队裸 play**：`pending_play` 会在 bg_open 完成后
             // 从 0 自动开播，抢在续播 seek 之前（真机实测"Ready 后先播 0.4s、
             // 宿主 0.45s 后才 seek 到 69s"）。判据收在 `play_dispatch`（纯函数，
@@ -6866,7 +6882,11 @@ impl PlayerWindow {
             if self.play_requested == 0 {
                 return;
             }
-            let saved = self.resume_pos.get();
+            let saved = replay_resume_target(
+                self.kernel_state().unwrap_or(PlayerState::Ready),
+                self.resume_pos.get(),
+                self.play_state.duration,
+            );
             // 同上：Opening + 有续播目标 → 交给就绪探测链（不要在 Opening 里
             // 排 pending_play 从 0 起跑）
             if play_dispatch(self.kernel_state().unwrap_or(PlayerState::Ready), saved)
@@ -7909,6 +7929,42 @@ fn resume_seek_action(target_ms: u64, already_sent: bool, force: bool) -> bool {
 /// 所以：`Opening` + 有续播目标 → 不能现在 play，改记欠账等就绪（见
 /// [`PlayerWindow::defer_play_until_ready`]）；其余情况（Ready/Paused/Playing/
 /// Error/Stopped，或没有续播目标）照旧立刻 play。
+/// **重开/续播的目标位置**：贴着结尾（或已 Stopped）一律归零。
+///
+/// # 为什么需要（真机实测症状）
+///
+/// 17 秒视频播完（`state=Stopped`、pos=17.11）后点播放，日志：
+///
+/// ```text
+/// [open-effect] 放行 → open
+/// [poll] pos=0.38 state=Playing          ← 内核确实从头播了
+/// [pos] 内核 pos=17.0s play_state.pos=17.0  ← 宿主显示/续播位还钉在结尾
+/// ```
+///
+/// 用户看到的是「从头播一下 → 啪跳到结尾」。根因是**把结尾位置当成了续播位**：
+/// 「继续上次播到哪」在 `pos == duration` 时语义上等于「从头播」，而旧实现
+/// 直接把 `pos` 当续播位传下去。
+///
+/// 两条归零条件都要：
+/// - `state` 是 `Stopped` —— 内核已经到 EOF，没有任何可续之处（Erika 的
+///   `PlayerState` 没有单独的 `Ended` 变体，播完就是 `Stopped`；`Idle`/`Closed`
+///   同样无位置可续，但它们走的是另一条 open 路径，不归这里管）；
+/// - `pos` 距时长不足 [`REPLAY_TAIL_SECS`] —— 即便内核还没报 Stopped，贴着
+///   结尾的 seek 也只会立刻再触发一次 EOF（用户看到「点一下就结束」）。
+fn replay_resume_target(state: PlayerState, pos: f64, duration: f64) -> f64 {
+    if state == PlayerState::Stopped {
+        return 0.0;
+    }
+    if duration > 0.0 && pos >= duration - REPLAY_TAIL_SECS {
+        return 0.0;
+    }
+    pos
+}
+
+/// 距结尾多少秒以内就算「贴着结尾」。1.5s：短于人对"播完了"的主观确认时间，
+/// 又宽于单帧（0.033s）与常规 seek 粒度。
+const REPLAY_TAIL_SECS: f64 = 1.5;
+
 fn play_dispatch(state: PlayerState, resume_target_secs: f64) -> PlayDispatch {
     if state == PlayerState::Opening && resume_target_secs > 1.0 {
         PlayDispatch::DeferUntilReady
@@ -19143,5 +19199,54 @@ mod comment_columns_tests {
         // 超长要显式说超了多少
         let over = comment_len_label(&"字".repeat(COMMENT_MAX_LEN + 1));
         assert!(over.contains("超出"), "超长时文案要说明：{over}");
+    }
+}
+
+#[cfg(test)]
+mod replay_resume_tests {
+    use super::{REPLAY_TAIL_SECS, PlayerState, replay_resume_target};
+
+    /// ★ 回归：17 秒视频播完（`Stopped`、pos=17.11）后点播放，旧实现把结尾位置
+    /// 当续播位传下去 → "从头播 0.38s 后啪跳到结尾"。真机日志见
+    /// `replay_resume_target` 的文档。
+    #[test]
+    fn finished_playback_resumes_from_zero() {
+        assert_eq!(
+            replay_resume_target(PlayerState::Stopped, 17.0, 17.1),
+            0.0,
+            "播完后重播必须从头开始"
+        );
+    }
+
+    /// **贴着结尾也归零**，即便内核还没报 Stopped：那种 seek 只会立刻再触发
+    /// 一次 EOF，用户看到的是"点一下就结束"。
+    #[test]
+    fn near_tail_resumes_from_zero_even_when_not_stopped() {
+        let d = 17.1;
+        // 差 1.4s（在尾窗内）
+        assert_eq!(replay_resume_target(PlayerState::Paused, 15.7, d), 0.0);
+        // 差 0.1s
+        assert_eq!(replay_resume_target(PlayerState::Paused, 17.0, d), 0.0);
+        // 正好在边界外一点点 → 保留（不能把正常拖到结尾附近也抹掉）
+        let just_outside = d - REPLAY_TAIL_SECS - 0.2;
+        assert_eq!(
+            replay_resume_target(PlayerState::Paused, just_outside, d),
+            just_outside,
+            "尾窗之外的位置必须原样保留，否则画质/分P 切换的续播会被吃掉"
+        );
+    }
+
+    /// **时长未知（0）时不能用尾窗判据**：否则任何 pos >= -1.5 都归零，
+    /// 正常的续播（时长还没拿到）会被误清。
+    #[test]
+    fn unknown_duration_keeps_position() {
+        assert_eq!(replay_resume_target(PlayerState::Paused, 42.0, 0.0), 42.0);
+    }
+
+    /// **暂停在中间必须原样续播** —— 这是绝大多数情况，不能被这条规则误伤。
+    #[test]
+    fn mid_playback_pause_resumes_unchanged() {
+        assert_eq!(replay_resume_target(PlayerState::Paused, 69.0, 2015.6), 69.0);
+        assert_eq!(replay_resume_target(PlayerState::Playing, 12.5, 300.0), 12.5);
     }
 }

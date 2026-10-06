@@ -527,6 +527,50 @@ mod tests {
         assert_eq!(pick(&s2, Codec::Avc), (80, "vp09.00.51.08".into()));
     }
 
+    // ---- playable_ceiling：必须以「请求的 qn」封顶 ----
+    //
+    // 回归背景（真机实测）：4K 限免视频里 B 站同时下发 126 杜比视界，于是
+    // 只取 `max` 的天花板恒为 126 → 画质按钮恒显示「杜比视界」，且用户点
+    // 4K / 1080P **毫无反应**。
+
+    /// `PlayUrlResponseData` 不好在单测里造（依赖 bpi-rs 全部字段），故把
+    /// 「可播 id 列表 + 请求 qn」的判据本身抽成纯函数来测。
+    fn ceiling_of(playable: &[u64], requested: u64, quality: u64) -> u64 {
+        super::ceiling_from_playable(playable, requested, quality)
+    }
+
+    #[test]
+    fn ceiling_respects_requested_qn() {
+        // 请求 4K(120)，服务端另附 126 杜比 → 天花板必须是 120，不能是 126。
+        assert_eq!(ceiling_of(&[126, 120, 80, 64], 120, 64), 120);
+        // 请求 1080P(80) → 80，杜比与 4K 都被挡在外面。
+        assert_eq!(ceiling_of(&[126, 120, 80, 64], 80, 64), 80);
+        // 显式请求杜比 → 126（想看杜比就能拿到）。
+        assert_eq!(ceiling_of(&[126, 120, 80], 126, 64), 126);
+    }
+
+    /// 这正是 2026-10-06 修掉的免登录 1080P bug：`data.quality` 报 64，
+    /// 但可播流里有 80 → 天花板取 **80**，不是 `quality` 的 64。
+    #[test]
+    fn ceiling_prefers_real_streams_over_reported_quality() {
+        assert_eq!(ceiling_of(&[80, 64, 32, 16], 120, 64), 80);
+    }
+
+    /// 请求档及以下一条可播流都没有（B 站只给了更高的）→ 取**最小**的可播流。
+    /// ⚠️ 绝不能退到 `quality`，更不能退 0：0 会被下游当成"画质未知"。
+    #[test]
+    fn ceiling_falls_back_to_min_playable_not_zero() {
+        assert_eq!(ceiling_of(&[126, 120], 80, 0), 120);
+        // quality 有值时也不采纳它 —— 它是"声称"，不是"可播"。
+        assert_eq!(ceiling_of(&[126, 120], 80, 64), 120);
+    }
+
+    /// 一条可播流都没有 → 才退回 `data.quality`（与旧行为一致）。
+    #[test]
+    fn ceiling_falls_back_to_quality_when_nothing_playable() {
+        assert_eq!(ceiling_of(&[], 120, 64), 64);
+    }
+
     use super::*;
     use bpi_rs::danmaku::DanmakuViewResponseData;
     use bpi_rs::danmaku::DanmakuViewSubtitleItem;
@@ -1758,11 +1802,6 @@ async fn video_detail_inner(
             aid: aid.get(),
             cid: cid.get(),
             current_cid: cid.get(),
-            // 实际编码 / 声明码率由**取流那一步**回填（`play_stream_for_qn` 写进
-            // detail 槽）。详情接口本身不返回这两项 —— 初始一律未知。
-            current_codec: None,
-            current_codec_name: String::new(),
-            current_bandwidth: None,
             title: view.title,
             cover: view.pic,
             desc,
@@ -1802,6 +1841,12 @@ async fn video_detail_inner(
             dash_audio_url: play_stream.dash_audio,
             alt_video_url: play_stream.alt_video_url,
             alt_audio_url: play_stream.alt_audio_url,
+            // ★ 初始取流就在这里（不是任何 `switch_*_request`），所以这三个字段
+            // **必须**在此回填。漏了的后果：首屏控制栏「编码」显示「编码 —」
+            // 且菜单禁用，直到用户切一次画质/编码才正常（那三条路径都回填）。
+            current_codec: play_stream.codec,
+            current_codec_name: play_stream.codec_name.clone(),
+            current_bandwidth: play_stream.video_bandwidth,
             qualities,
             current_qn: play_stream.actual_qn,
             max_available_qn,
@@ -2590,17 +2635,46 @@ async fn pgc_fallback_stream(
 ///
 /// 用「实际存在的流」而不是「服务端声称的档位」，理由是前者**可证伪**：它就是
 /// 我们能播的东西。
-fn playable_ceiling(data: &bpi_rs::video::videostream_url::PlayUrlResponseData) -> u64 {
-    data.dash
-        .as_ref()
-        .and_then(|d| {
-            d.video
-                .iter()
-                .filter(|s| !s.base_url.is_empty())
-                .map(|s| s.id)
-                .max()
-        })
-        .unwrap_or(data.quality)
+fn playable_ceiling(
+    data: &bpi_rs::video::videostream_url::PlayUrlResponseData,
+    requested_qn: u64,
+) -> u64 {
+    let Some(d) = data.dash.as_ref() else {
+        return data.quality;
+    };
+    // 「可播」= 有带地址的视频流。判据必须与下面选流逻辑一致，否则会出现
+    // "天花板说能放 X、选流却挑不到 X"的标签与事实脱节。
+    let playable: Vec<u64> = d
+        .video
+        .iter()
+        .filter(|s| !s.base_url.is_empty())
+        .map(|s| s.id)
+        .collect();
+    ceiling_from_playable(&playable, requested_qn, data.quality)
+}
+
+/// 天花板判据本体（纯函数，便于单测）。
+///
+/// ★ **必须以「请求的 qn」封顶**。
+///
+/// 只取 `max` 会让画质切换彻底失效（真机实测）：4K 限免视频里 B 站同时下发
+/// 126 杜比视界（`fnval=4048` 要来的），于是无论用户请求 4K 还是 1080P，
+/// `max` 都是 126 → `current_qn` 恒为 126 → 按钮恒显示「杜比视界」，且选流
+/// 也恒取 126（画质是第一排序键）。用户点 4K / 1080P **没有任何反应**。
+///
+/// 请求的 qn 是**用户明确要的**，B 站又不会下发高于其权限的流，所以
+/// "请求档及以下的可播流里最大的那个"才是他要的。
+fn ceiling_from_playable(playable: &[u64], requested_qn: u64, quality: u64) -> u64 {
+    if playable.is_empty() {
+        return quality;
+    }
+    if let Some(best) = playable.iter().copied().filter(|id| *id <= requested_qn).max() {
+        return best;
+    }
+    // 请求档及以下一条都没有（B 站只给了更高的）：取**最小**的可播流 —— 有总比
+    // 没有强。⚠️ 这里退回 `min` 而不是 `quality`，更不能退 0：0 会被下游当成
+    // "画质未知"，症状是进度条/按钮空档。
+    playable.iter().copied().min().unwrap_or(quality)
 }
 
 async fn fetch_play_stream(
@@ -2721,7 +2795,7 @@ async fn fetch_play_stream(
                     rows.join(" | ")
                 ));
             }
-            stream.actual_qn = playable_ceiling(&data);
+            stream.actual_qn = playable_ceiling(&data, qn);
             // 权威时长：服务端自己算的、跟着 cid 走的 `timelength`（毫秒）。
             //
             // 这一步不是"顺手多带一个字段"，而是播放器**唯一可依赖**的时长来源
@@ -2843,6 +2917,26 @@ async fn fetch_play_stream(
                     stream.codec = crate::model::Codec::from_codecs(&s.codecs);
                     stream.codec_name = s.codecs.clone();
                     stream.video_bandwidth = Some(s.bandwidth);
+                    // ★ 选流结果落地处打一条诊断（每次取流一条，不是每帧）。
+                    //
+                    // 为什么必须有：`actual_qn` 是**天花板**（`playable_ceiling`），
+                    // 而**真正选中的是哪一条流**由选流判据决定 —— 两者不是同一件事，
+                    // 而 B 站在别处都不会告诉你答案（URL 里没有 id、内核不回报）。
+                    // 少了这一行，"按钮显示杜比视界、实际在放 4K HEVC"这类
+                    // 标签与事实脱节只能靠用户猜（本轮就真发生过一次）。
+                    diag(format!(
+                        "[pick] 请求 qn={qn} → 选中 id={} codec={} bw={} | 天花板={} | 候选: [{}]",
+                        s.id,
+                        s.codecs,
+                        s.bandwidth,
+                        stream.actual_qn,
+                        dash.video
+                            .iter()
+                            .filter(|v| !v.base_url.is_empty())
+                            .map(|v| format!("{}:{}", v.id, v.codecs))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ));
                     // 稳定排序：同类内保持 base 在 backup 前（backup 模式反之），
                     // backup 之间保持 API 下发顺序（idx 仅用于诊断判定）
                     let mut ranked: Vec<(SourceClass, u8, usize, String)> = cands
@@ -4084,7 +4178,7 @@ mod ceiling_tests {
             serde_json::from_value(raw).expect("实测形状应能解析");
         assert_eq!(d.quality, 64, "服务端确实声称 64");
         assert_eq!(
-            playable_ceiling(&d),
+            playable_ceiling(&d, 120),
             80,
             "天花板必须是 dash 里真实存在的 80，而不是声称的 64"
         );
@@ -4102,7 +4196,7 @@ mod ceiling_tests {
         let d: bpi_rs::video::videostream_url::PlayUrlResponseData =
             serde_json::from_value(raw).expect("应能解析");
         assert_eq!(
-            playable_ceiling(&d),
+            playable_ceiling(&d, 120),
             64,
             "base_url 为空的 id=80 不能当天花板 —— 那条流播不了"
         );
@@ -4114,7 +4208,7 @@ mod ceiling_tests {
         let raw = serde_json::json!({ "from": "local", "result": "suc", "message": "", "format": "", "timelength": 100, "accept_format": "", "accept_description": [], "accept_quality": [], "video_codecid": 0, "seek_param": "start", "seek_type": "offset", "support_formats": [], "last_play_time": -1, "last_play_cid": 0, "quality": 720, "durl": [] });
         let d: bpi_rs::video::videostream_url::PlayUrlResponseData =
             serde_json::from_value(raw).expect("应能解析");
-        assert_eq!(playable_ceiling(&d), 720);
+        assert_eq!(playable_ceiling(&d, 120), 720);
     }
 
     /// dash 存在但一条可播地址都没有 → 退回 `quality`（而不是 0，
@@ -4128,7 +4222,7 @@ mod ceiling_tests {
         });
         let d: bpi_rs::video::videostream_url::PlayUrlResponseData =
             serde_json::from_value(raw).expect("应能解析");
-        assert_eq!(playable_ceiling(&d), 480);
+        assert_eq!(playable_ceiling(&d, 120), 480);
     }
 }
 
