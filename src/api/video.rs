@@ -431,8 +431,42 @@ fn aid_to_bvid(aid: u64) -> String {
 ///   `playable_ceiling` 的那段说明：编码当前置会让"能放 1080P 却放成 720P"。
 /// - 第 2 键：同画质里优先用户指定的编码。
 /// - 第 3 键：都没命中偏好（老视频常只有一条编码）时按兼容序 AVC > HEVC > AV1。
-fn stream_sort_key(id: u64, codecs: &str, prefer: crate::model::Codec) -> (u64, bool, u8) {
+///
+/// **选流排序键**：`(不超天花板, 画质, 命中编码偏好, 兼容序)`，`max_by_key` 取最大。
+///
+/// # 第一键 `id <= ceiling` 为什么必须有（2026-10-06 真机回归）
+///
+/// 只按画质取最大，会让**画质切换与选流各行其是**：天花板按"请求的 qn"封顶了，
+/// 选流却不管，于是请求 4K(120) 时仍会挑到 `id=126` 杜比视界。实测日志：
+///
+/// ```text
+/// [pick] 请求 qn=120 → 选中 id=126 codec=hvc1.2.4.H150.90 | 天花板=120
+/// ```
+///
+/// `hvc1.2.4.`**`H`**`150.90` 里的 `H` 是 **HDR** 标记（SDR 是 `hev1.1.6.L153.90`
+/// 没有 `H`）。也就是用户要 SDR 4K，实际在放 **HDR/杜比**流 —— 输出链仍按 SDR
+/// 合成，于是**整幅画面过曝、字幕与弹幕发白看不清**。
+///
+/// 加上这一键后，`ceiling` 与选流**共用同一把尺子**，标签、画面、编码三者一致。
+///
+/// # 退化行为
+///
+/// 一条流都不 ≤ ceiling 时（B 站只给了更高的），全部第一键为 `false`，退化成
+/// "取画质最高" —— 与旧行为一致，不会开天窗。
+///
+/// 语义（**画质优先于编码**）：
+/// - 第 2 键 `id`：先取能拿到的**最高画质**。这一键必须排在编码之前 —— 编码
+///   前置会让 `playable_ceiling` 白算（1080P 只给 HEVC 时退回 720P AVC）。
+/// - 第 3 键：同画质里优先用户指定的编码。
+/// - 第 4 键：都没命中偏好（老视频常只有一条编码）时按兼容序 AVC > HEVC > AV1。
+fn stream_sort_key(
+    id: u64,
+    codecs: &str,
+    prefer: crate::model::Codec,
+    ceiling: u64,
+) -> (bool, u64, bool, u8) {
     (
+        id <= ceiling,
         id,
         crate::model::Codec::rank_with(codecs, prefer),
         crate::model::Codec::fallback_rank(codecs),
@@ -453,12 +487,63 @@ mod tests {
     use crate::model::Codec;
 
     /// 在给定流列表里按 `stream_sort_key` 选一条，返回 `(id, codecs)`。
-    fn pick(streams: &[(u64, &str)], prefer: Codec) -> (u64, String) {
+    ///
+    /// `ceiling` 是天花板（`playable_ceiling` 的结果 = 请求档及以下可播流的最大 id）。
+    fn pick(streams: &[(u64, &str)], prefer: Codec, ceiling: u64) -> (u64, String) {
         streams
             .iter()
-            .max_by_key(|(id, codecs)| stream_sort_key(*id, codecs, prefer))
+            .max_by_key(|(id, codecs)| stream_sort_key(*id, codecs, prefer, ceiling))
             .map(|(id, c)| (*id, c.to_string()))
             .expect("流列表非空")
+    }
+
+    /// ★ **本轮过曝回归的直接钉子**：请求 4K(120) 时**绝不能**选到 126 杜比视界。
+    ///
+    /// 真机日志（修复前）：
+    /// ```text
+    /// [pick] 请求 qn=120 → 选中 id=126 codec=hvc1.2.4.H150.90 | 天花板=120
+    /// ```
+    /// `hvc1.2.4.H150.90` 的 `H` 是 HDR 标记 —— 用户要 SDR 4K，实际在放 HDR 流，
+    /// 输出链按 SDR 合成 → 整屏过曝、字幕与弹幕发白。
+    #[test]
+    fn never_picks_hdr_dolby_above_requested_quality() {
+        let s = [
+            (126u64, "hvc1.2.4.H150.90"), // 杜比视界 / HDR
+            (120, "avc1.640033"),        // 4K SDR
+            (120, "hev1.1.6.L153.90"),   // 4K SDR
+            (120, "av01.0.00M.10.0.110.01.01.01.0"),
+        ];
+        for prefer in [Codec::Avc, Codec::Hevc, Codec::Av01] {
+            let (id, codecs) = pick(&s, prefer, 120);
+            assert_eq!(id, 120, "请求 4K 却选到了 {id}（偏好 {prefer:?}）");
+            assert!(
+                !codecs.contains(".H1") && !codecs.contains("dvh1"),
+                "请求 4K(SDR) 却选到 HDR/杜比流 {codecs}"
+            );
+        }
+    }
+
+    /// **显式请求杜比/HDR 时要真给** —— 不能为了"安全"把特殊格式一律禁掉，
+    /// 那会让画质菜单里的「杜比视界」「HDR」点了没反应。
+    #[test]
+    fn picks_dolby_when_explicitly_requested() {
+        let s = [
+            (126u64, "hvc1.2.4.H150.90"),
+            (120, "hev1.1.6.L153.90"),
+        ];
+        assert_eq!(pick(&s, Codec::Hevc, 126).0, 126);
+        // 显式请求 8K(127) 而响应里只有 126 → 取 126（≤ 天花板里最大的）
+        assert_eq!(pick(&s, Codec::Hevc, 127).0, 126);
+    }
+
+    /// **天花板之外全被挡掉时退化**：B 站只给了比请求档更高的流，此时仍取其中
+    /// 画质最高的（`ceiling_from_playable` 的 `min` 分支已保证 ceiling 在其中，
+    /// 但这里额外钉住"ceiling=0 也不该把所有流筛空"）。
+    #[test]
+    fn degrades_gracefully_when_nothing_under_ceiling() {
+        let s = [(126u64, "hvc1.2.4.H150.90"), (120, "hev1.1.6.L153.90")];
+        // ceiling = 0（异常/未知）→ 第一键全 false → 退化成"取画质最高"
+        assert_eq!(pick(&s, Codec::Hevc, 0).0, 126);
     }
 
     /// **常规情形**：1080P 三条编码齐全 → 取 1080P 里用户偏好的那条。
@@ -472,9 +557,9 @@ mod tests {
             (80, "av01.0.08M.08"),
             (64, "avc1.640028"),
         ];
-        assert_eq!(pick(&s, Codec::Avc), (80, "avc1.640032".into()));
-        assert_eq!(pick(&s, Codec::Hevc), (80, "hvc1.1.6.L150.90".into()));
-        assert_eq!(pick(&s, Codec::Av01), (80, "av01.0.08M.08".into()));
+        assert_eq!(pick(&s, Codec::Avc, 80), (80, "avc1.640032".into()));
+        assert_eq!(pick(&s, Codec::Hevc, 80), (80, "hvc1.1.6.L150.90".into()));
+        assert_eq!(pick(&s, Codec::Av01, 80), (80, "av01.0.08M.08".into()));
     }
 
     /// ★ **画质优先于编码**（本次修复的核心）。
@@ -491,7 +576,7 @@ mod tests {
             (64, "avc1.640028"),
         ];
         // 偏好 AVC 也必须拿 80（HEVC），不能退到 64（AVC）。
-        assert_eq!(pick(&s, Codec::Avc), (80, "hvc1.1.6.L150.90".into()));
+        assert_eq!(pick(&s, Codec::Avc, 80), (80, "hvc1.1.6.L150.90".into()));
     }
 
     /// **最高画质只有一种编码且不是偏好时**：按兼容序兜底，不挑更低的画质。
@@ -503,7 +588,7 @@ mod tests {
             (64, "avc1.640028"),
         ];
         // 偏好 AVC，80 上没有 AVC → 同清晰度内 HEVC(2) > AV1(1) → 取 HEVC。
-        assert_eq!(pick(&s, Codec::Avc), (80, "hvc1.1.6.L150.90".into()));
+        assert_eq!(pick(&s, Codec::Avc, 80), (80, "hvc1.1.6.L150.90".into()));
     }
 
     /// **老视频只有 AVC 一条编码**：偏好什么都得放它 —— 偏好不是硬要求，
@@ -511,9 +596,9 @@ mod tests {
     #[test]
     fn single_codec_video_ignores_preference() {
         let s = [(80u64, "avc1.640032"), (64, "avc1.640028")];
-        assert_eq!(pick(&s, Codec::Avc), (80, "avc1.640032".into()));
-        assert_eq!(pick(&s, Codec::Hevc), (80, "avc1.640032".into()));
-        assert_eq!(pick(&s, Codec::Av01), (80, "avc1.640032".into()));
+        assert_eq!(pick(&s, Codec::Avc, 80), (80, "avc1.640032".into()));
+        assert_eq!(pick(&s, Codec::Hevc, 80), (80, "avc1.640032".into()));
+        assert_eq!(pick(&s, Codec::Av01, 80), (80, "avc1.640032".into()));
     }
 
     /// **无法识别的 codecs 字段**（B 站将来加新编码）：不能让它排到前面，
@@ -521,10 +606,10 @@ mod tests {
     #[test]
     fn unknown_codec_ranks_last_within_same_quality() {
         let s = [(80u64, "vp09.00.51.08"), (80, "avc1.640032")];
-        assert_eq!(pick(&s, Codec::Av01), (80, "avc1.640032".into()));
+        assert_eq!(pick(&s, Codec::Av01, 80), (80, "avc1.640032".into()));
         // 但画质仍然第一：80 的未知编码胜过 64 的 AVC。
         let s2 = [(80u64, "vp09.00.51.08"), (64, "avc1.640028")];
-        assert_eq!(pick(&s2, Codec::Avc), (80, "vp09.00.51.08".into()));
+        assert_eq!(pick(&s2, Codec::Avc, 80), (80, "vp09.00.51.08".into()));
     }
 
     // ---- playable_ceiling：必须以「请求的 qn」封顶 ----
@@ -2518,17 +2603,27 @@ async fn pgc_fallback_stream(
     };
     let mut stream = PlayStream::default();
     // PGC 兜底同样不能信 `quality`：同一套 B 站行为，用声称值当天花板会白丢一档。
-    stream.actual_qn = data
+    //
+    // ⚠️ 这里**必须用请求档封顶**，与 UGC 主路径同一把尺子（`ceiling_from_playable`）。
+    // 否则会出现"标签/天花板说 4K、实际在放 HDR 杜比"—— 用户看到的是过曝画面配
+    // 一个写着 4K 的按钮（2026-10-06 真机踩到）。
+    //
+    // 番剧路径的请求档 = 该番可用的最高档（调用方传的就是详情页给的那一档），
+    // 所以封顶后仍然是"能给的都给"，只是不再越界到 HDR/8K 那些特殊格式。
+    let requested_qn = u64::from(data.quality);
+    let playable: Vec<u64> = data
         .dash
         .as_ref()
-        .and_then(|d| {
+        .map(|d| {
             d.video
                 .iter()
                 .filter(|s| !s.base_url.is_empty())
                 .map(|s| u64::from(s.id))
-                .max()
+                .collect()
         })
-        .unwrap_or(u64::from(data.quality));
+        .unwrap_or_default();
+    stream.actual_qn = ceiling_from_playable(&playable, requested_qn, requested_qn);
+    let ceiling = stream.actual_qn;
     // 权威时长：与 UGC 主路径同一道合理性闸门（毫秒 → 秒，0 与 >24h 视为"没有"）。
     // 漏掉它会让**所有走 PGC 兜底的番剧/影视**时长恒为未知 → 进度条
     // `maximum = 0` → 滑块死在最左、拖不动、显示 `--:--`（2026-10-05 补）。
@@ -2551,7 +2646,7 @@ async fn pgc_fallback_stream(
         .iter()
         .filter(|s| !s.base_url.is_empty())
         // 同一套判据（`stream_sort_key`）。bangumi 的流 id 是 u32，提升到 u64。
-        .max_by_key(|s| stream_sort_key(u64::from(s.id), &s.codecs, prefer_codec))?;
+        .max_by_key(|s| stream_sort_key(u64::from(s.id), &s.codecs, prefer_codec, ceiling))?;
     stream.dash_video = Some(finish_video_url(&video_track.base_url));
     // ★ 记录**实际选中**的编码与码率（不是请求的那个）。诊断窗、控制栏按钮、
     // 「这条流到底是 HEVC 还是 AVC」都要靠它 —— 而 B 站不会在别处告诉你答案：
@@ -2907,10 +3002,12 @@ async fn fetch_play_stream(
                     })
                     .max_by_key(|(s, _)| {
                         // ★ 判据见 `stream_sort_key` 的文档。摘要：
-                        // **清晰度第一**，编码只在同清晰度内比胜负 —— 编码前置会
-                        // 让 `playable_ceiling` 白算（1080P 只给 HEVC 时退回 720P
-                        // AVC，正是本轮刚修掉的症状）。
-                        stream_sort_key(s.id, &s.codecs, prefer_codec)
+                        // **先看是否不超天花板**（否则请求 4K 会挑到 126 杜比 →
+                        // HDR 流按 SDR 合成 = 整屏过曝，2026-10-06 真机踩到），
+                        // 再**清晰度优先**，编码只在同清晰度内比胜负。
+                        // `ceiling` 就是上面 `playable_ceiling(&data, qn)` 的结果
+                        // （请求档及以下可播流的最大 id），与标签同源。
+                        stream_sort_key(s.id, &s.codecs, prefer_codec, stream.actual_qn)
                     });
                 if let Some((s, cands)) = video_pick {
                     // 记录实际选中的编码与码率（诊断窗 / 控制栏按钮要用）。
@@ -2937,6 +3034,20 @@ async fn fetch_play_stream(
                             .collect::<Vec<_>>()
                             .join(" ")
                     ));
+                    // ★ **标签/画面一致性自检**。用户要求"选 4K 就放 4K、选 HDR
+                    // 才放 HDR"，而这一条能**证明**它成立：实际选中的 id 必须
+                    // 等于天花板（= 按钮会显示的那一档）。
+                    //
+                    // 不一致意味着：按钮写着 4K、画面却是另一种格式 —— 实测症状
+                    // 是 HDR/杜比流被按 SDR 合成，整屏过曝、字幕弹幕发白。
+                    // 这里只**如实记一笔**，不改判据（判据问题由单测钉住）。
+                    if s.id != stream.actual_qn {
+                        diag(format!(
+                            "[pick] ⚠️ 选中 id={} 与天花板 {} 不一致 —— 按钮显示的档位 \
+                             与实际播放的流不是同一个（格式 {}）",
+                            s.id, stream.actual_qn, s.codecs
+                        ));
+                    }
                     // 稳定排序：同类内保持 base 在 backup 前（backup 模式反之），
                     // backup 之间保持 API 下发顺序（idx 仅用于诊断判定）
                     let mut ranked: Vec<(SourceClass, u8, usize, String)> = cands
