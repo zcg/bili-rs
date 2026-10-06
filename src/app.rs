@@ -3013,27 +3013,30 @@ impl Component for Root {
         // 判据直接走 `material_is_live()`（不再单独取一个 `transparent_content`：
         // 曾经有两个同名判据的变量分别存在，内容区改了而卡片没改，就是从这里分叉的）。
 
-        // ★ 覆写值**不是全透明**，而是 `0x4D`（30%）α + 中性色。
+        // ★ 覆写值是**全透明**，让材质原样透上来。
         //
-        // 为什么：全透明内容区 = 材质**原样**糊在所有文字后面，观感发飘、正文对比
-        // 也不稳。加一层 30% 的中性底之后，材质仍然透得上来（这是它仍然被看出来的
-        // 原因），但文字底下有一层稳定的基底。
+        // ## ⚠️ 这里曾经被改成 `0x4D` + 中性色，已回退（2026-10-06）
         //
-        // 取值对齐 BiliDesk 的 `ThemeService.ApplyAcrylicSurfaces`（`ThemeService.cs:499`）
-        // 的 `AppBackgroundBrush`：`深色 0x4D + #202020` / `浅色 0x4D + #ECEDEF`。
-        // 它是本轮唯一一处**照抄**而不是照推的地方——这两个值已经被真机 A/B 过
-        // （`docs/research/bilidesk-acrylic-delta.md` §F1）。
+        // 那次改动的理由是照抄 BiliDesk 的 `AppBackgroundBrush`（`0x4D` + `#202020`
+        // 深 / `0x4D` + `#ECEDEF` 浅，`ThemeService.cs:499`），想让内容区有一层稳定
+        // 基底、不至于"发飘"。**但它把播放器的材质全盖没了** —— 用户截图指出右侧
+        // 「相关视频 / 评论」栏与左下简介框变成不透明，而改动前是透的。
         //
-        // ⚠️ 改这一行**必须**同时看 `ui/kit.rs::card_bg`：卡片深色值已从 `a=0`
-        // 改成不透明 `#262626`，两层 alpha 相乘会让卡片边界塌掉。那一处在材质
-        // 生效时给的是实块，两者配套才有"卡片浮在内容底之上"的层次。
+        // 根因与 `kit::card_bg` 那次是同一个：那个推理只考虑了**主窗口**的布局，
+        // 忘了播放器是同一个窗口壳，`NavigationView` 的内容底会一路铺到播放器
+        // 侧栏底下。于是"给主窗口加一层基底"变成了"给所有面板加一层基底"。
+        //
+        // 教训：**全局半透明底色是可见度最高的一类改动** —— 它看起来只改了一个
+        // 资源键，实际影响窗口里每一个元素。要动它必须实机截图比对，不能只照抄
+        // 别的项目的取值。
         let content_bg_override = get().material_is_live().then(|| {
             ResourceOverrides::new().set(
                 "NavigationViewContentBackground",
-                if crate::prefs::appearance::system_is_dark() {
-                    Color { a: 0x4D, r: 0x20, g: 0x20, b: 0x20 }
-                } else {
-                    Color { a: 0x4D, r: 0xEC, g: 0xED, b: 0xEF }
+                Color {
+                    a: 0,
+                    r: 0,
+                    g: 0,
+                    b: 0,
                 },
             )
         });
