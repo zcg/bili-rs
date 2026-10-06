@@ -7974,6 +7974,19 @@ fn replay_resume_target(state: PlayerState, pos: f64, duration: f64) -> f64 {
 /// 又宽于单帧（0.033s）与常规 seek 粒度。
 const REPLAY_TAIL_SECS: f64 = 1.5;
 
+/// 停滞秒数的**展示**形态（仅日志用，不参与任何判据）。
+///
+/// `stalled_sec` = 距上次字节增长过了多少秒。整片缓冲完之后字节永远不再增长，
+/// 于是这个值 1:1 跟墙钟无界增长 —— 语义上像"停滞了很久"，实际完全正常。
+/// 这种情况打 `∞`，让"已下完"和"链路死了"在字面上就分得开。
+fn stall_label(side: &policy::StreamSide) -> String {
+    if side.whole_file_cached {
+        "∞".to_string()
+    } else {
+        format!("{:.0}s", side.stalled_sec)
+    }
+}
+
 fn play_dispatch(state: PlayerState, resume_target_secs: f64) -> PlayDispatch {
     if state == PlayerState::Opening && resume_target_secs > 1.0 {
         PlayDispatch::DeferUntilReady
@@ -9189,8 +9202,21 @@ impl PlayerWindow {
                         // 缓冲秒口径与判据一致：视频 demux 窗 / **视频档**需求
                         // （不能除含音频的总需求，见 policy::buffer_sec 注释）
                         policy::buffer_sec(&snap.video, policy::cur_video_demand_bps(&snap)),
-                        snap.video.stalled_sec,
-                        snap.audio.stalled_sec,
+                        // ★ 已完整缓冲的一侧，停滞秒数打 `∞` 而不是那个无界增长的
+                        // 数字（2026-10-06）。
+                        //
+                        // `stalled_sec` 的定义是"距上次字节增长过了多少秒"。整片
+                        // 下完之后字节**永远不再增长** → 这个值 1:1 跟墙钟涨
+                        // （实测 astal 14→19→24→29→34→39，每 5s 涨 5s），而同期
+                        // 缓冲在正常增长、播放 30fps 稳定。
+                        //
+                        // 那个数字**语义上像"停滞了 N 秒"、实际上完全正常**，而且
+                        // 它只用于展示（判据只看视频槽，见 `audio` 字段注释），所以
+                        // 不影响任何决策 —— 但它已经实实在在把排查带偏过一次
+                        // （我据此断言"音频管线一直报停滞"，用户也据此认为有卡顿）。
+                        // 一个会误导人的诊断字段比没有更糟，所以改成 `∞`。
+                        stall_label(&snap.video),
+                        stall_label(&snap.audio),
                         snap.frozen_ticks,
                         // 「本片已完整缓冲」是**正面事实**，不是"速度 0 的一种"。
                         // 它为真时 vstall 大、ratio 0、供给 0 全部是预期行为。
@@ -19293,5 +19319,37 @@ mod replay_resume_tests {
     fn mid_playback_pause_resumes_unchanged() {
         assert_eq!(replay_resume_target(PlayerState::Paused, 69.0, 2015.6), 69.0);
         assert_eq!(replay_resume_target(PlayerState::Playing, 12.5, 300.0), 12.5);
+    }
+}
+
+#[cfg(test)]
+mod stall_label_tests {
+    use super::stall_label;
+    use crate::window::player::policy::StreamSide;
+
+    fn side(stalled: f64, cached: bool) -> StreamSide {
+        StreamSide {
+            window_bytes: 0,
+            est_bps: 0.0,
+            stalled_sec: stalled,
+            in_flight: 0,
+            whole_file_cached: cached,
+        }
+    }
+
+    /// ★ 回归：`stalled_sec` 无界增长曾把排查带偏（2026-10-06）。音频整片下完
+    /// 后字节永不增长 → 该值 1:1 跟墙钟涨（实测 astal 14→19→24→29→34→39），
+    /// 而同期播放完全正常。展示层必须能把它和"真停滞"分开。
+    #[test]
+    fn whole_file_cached_shows_infinity_not_a_growing_number() {
+        assert_eq!(stall_label(&side(9999.0, true)), "∞");
+    }
+
+    /// **没下完时照常显示秒数** —— 这个字段在"真的没在下"时仍有诊断价值，
+    /// 不能为了修误导就把真信息一起抹掉。
+    #[test]
+    fn downloading_shows_seconds() {
+        assert_eq!(stall_label(&side(12.0, false)), "12s");
+        assert_eq!(stall_label(&side(0.0, false)), "0s");
     }
 }
