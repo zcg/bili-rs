@@ -249,6 +249,14 @@ fn main() -> windows_core::Result<()> {
     // 免登录 1080P 开关（默认开；文件缺失即默认，不覆写磁盘）
     prefs::playback::load_no_login_1080p_from_disk();
     prefs::audio::load_from_disk();
+    // ★ 背景材质：这台机器**到底能不能**渲染当前材质。材质不可用时五种材质会一起
+    // 退化成同一块纯色，此前这条路径完全静默，用户只能自己猜（见
+    // `appearance::diag_material_support`）。必须在任何窗口创建前问一次。
+    {
+        // 先 `get()` 触发 `load_from_disk()`（appearance 是惰性加载的）
+        let _ = prefs::appearance::get();
+        prefs::appearance::diag_material_support();
+    }
     // 空降助手（SponsorBlock）设置
     prefs::sponsorblock::load();
     // 首页推荐模式（web/APP）

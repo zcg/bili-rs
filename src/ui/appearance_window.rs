@@ -96,6 +96,25 @@ impl Component for AppearanceWindow {
         // 真值，点一下 → SetMaterial → `appearance::set` 广播 → 本窗口收到
         // `Changed` 重绘 → 高亮跟着 state 走。
         sections.push(("materials-title", section_title("背景材质")));
+        // ★ F2：这台机器渲染不了当前材质时**明说**。
+        //
+        // 此前这条路径完全静默：不支持 → 页面退回不透明 → 五种材质看起来一模一样，
+        // 用户既不知道原因、也没法判断"是我设置错了还是这台机器不支持"。
+        // 一句提示就能把"设置没生效"和"系统不支持"这两件事彻底分开。
+        if !current.material_is_live() && current.material != Material::None {
+            sections.push((
+                "material-unsupported",
+                kit::text_block(format!(
+                    "当前系统无法渲染「{}」，已退回不透明底色。\
+                     常见于远程桌面、部分虚拟机与较老的显卡驱动；\
+                     材质本身没有选错，可以照常切换，但在这台机器上不会有区别。",
+                    current.material.label()
+                ))
+                .font_size(12.0)
+                .foreground(kit::text_secondary())
+                .into(),
+            ));
+        }
         let chips: Vec<View> = Material::ALL
             .iter()
             .map(|material| {
@@ -238,14 +257,22 @@ fn section_title(text: &str) -> View {
 /// 等宽胶囊排布：每行 `per_row` 个，最后一行的空位补 `View::empty()` 占位，
 /// 否则最后一行的胶囊会被拉宽。
 fn chip_grid(chips: Vec<View>, per_row: usize) -> View {
-    // 行内用列下标当 key、末行靠 `View::empty()` 补齐，这套做法只有在"胶囊数
-    // 整除 per_row"时才成立。往 Material / Corner 这类枚举里加一项而忘了同步
-    // per_row，末行就会列下标复用、整格错位——那种 bug 只在某个具体材质下冒出来，
-    // 事后极难定位，所以在入口直接拦。
-    assert_eq!(
-        chips.len() % per_row,
-        0,
-        "chip_grid 要求 per_row 整除胶囊数，否则末行占位与列下标 key 都会失效"
+    // 曾经这里有一条 `assert_eq!(chips.len() % per_row, 0)`，理由是"末行列下标
+    // key 复用会整格错位"。**那条理由不成立**，本轮移除：
+    //
+    // 1. key 是**每个 Grid 内部**的列下标（`keyed_children` 挂在每行自己的
+    //    `Grid` 上），不是全局下标。所以第 1 行的 key {0,1,2} 与第 2 行的
+    //    {0,1,2} 处在**不同的父节点**下，不存在复用。
+    // 2. 末行的空位是**无条件**补的（下一段 `while cells.len() < per_row`），
+    //    所以末行照样占满 `per_row` 个 STAR 列，胶囊宽度与整行一致。
+    //
+    // 也就是说非整除是**正确**的：`Material::ALL` 少一档后（AcrylicThin 下线）
+    // 5 个胶囊 / 3 列的末行就是 2 真 + 1 空，那正是想要的样子。留着断言只会让
+    // "枚举减一项"变成一次运行时 panic —— 这类把布局约束写成运行期断言的守卫，
+    // 代价大于收益。回归由 `chip_grid_last_row_is_padded` 覆盖。
+    assert!(
+        per_row > 0,
+        "chip_grid 的 per_row 必须为正，否则 chunks(..) 会 panic"
     );
     let mut rows: Vec<View> = Vec::new();
     for chunk in chips.chunks(per_row) {

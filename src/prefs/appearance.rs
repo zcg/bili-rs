@@ -20,7 +20,7 @@
 //!   亚克力用它做整体衰减。云母没有独立的 alpha 通道可放：Mica 的采样强度
 //!   由系统与色层浓度共同决定。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -52,7 +52,18 @@ use std::thread::spawn;
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Material {
-    /// 轻薄亚克力：Desktop Acrylic，`Kind = Thin`
+    /// ~~轻薄亚克力~~ —— **已下线，只为读老配置保留**。
+    ///
+    /// 为什么留着：reactor 的 `apply_window_backdrop` 把 `Acrylic` 与
+    /// `AcrylicThin` 映射到**同一个** XAML `DesktopAcrylicBackdrop`（源码注释
+    /// 自认"thin 没有独立预设"），所以这一档与标准亚克力**像素完全相同** ——
+    /// 用户选了一个不存在的东西。
+    ///
+    /// 为什么**不删变体**：`appearance.json` 用 `#[serde(rename_all)]` 按名字
+    /// 反序列化，删掉变体后老配置里的 `"acrylic_thin"` 会让**整份解析失败**，
+    /// 于是连用户设好的浓度/透明度/圆角/动画档位一起退回默认值（见
+    /// [`load_from_disk`]）。保留变体 + 加载时迁移，只损失这一档本身。
+    /// 迁移见 [`Self::normalize_loaded`]。
     AcrylicThin,
     /// 标准亚克力：Desktop Acrylic，`Kind = Base`
     Acrylic,
@@ -67,8 +78,12 @@ pub enum Material {
 }
 
 impl Material {
-    pub const ALL: [Self; 6] = [
-        Self::AcrylicThin,
+    /// 设置页「背景材质」展示的档位。**不含 [`Material::AcrylicThin`]**（已下线）。
+    ///
+    /// 少一项不是"砍功能"，是**移除一个假的选项**——那一档与
+    /// [`Material::Acrylic`] 渲染结果逐像素相同（同一个 XAML 类），留着只会让
+    /// 用户以为自己选到了不同的东西，然后困惑于"为什么没区别"。
+    pub const ALL: [Self; 5] = [
         Self::Acrylic,
         Self::Mica,
         Self::MicaAlt,
@@ -76,9 +91,21 @@ impl Material {
         Self::None,
     ];
 
+    /// 老配置里的已下线材质归一到它实际渲染出来的那一档。
+    ///
+    /// 在 [`load_from_disk`] 读到 `appearance.json` 之后立刻调用。**只归一材质，
+    /// 不动其它字段** —— 用户设的浓度/透明度/圆角/动画一个都不能丢。
+    pub fn normalize_loaded(self) -> Self {
+        match self {
+            // 与 Acrylic 同一个 XAML 类 → 归到 Acrylic，视觉零变化、语义变诚实
+            Material::AcrylicThin => Material::Acrylic,
+            other => other,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::AcrylicThin => "轻薄亚克力",
+            Self::AcrylicThin => "标准亚克力",
             Self::Acrylic => "标准亚克力",
             Self::Mica => "云母",
             Self::MicaAlt => "云母 Alt",
@@ -592,8 +619,12 @@ fn save(value: &Appearance) {
 /// 都没有就用默认值。
 fn load_from_disk() -> Appearance {
     if let Ok(text) = read_to_string(appearance_path())
-        && let Ok(value) = serde_json::from_str::<Appearance>(&text)
+        && let Ok(mut value) = serde_json::from_str::<Appearance>(&text)
     {
+        // 已下线的材质档位归一到它实际渲染出来的那一档（见 `Material::normalize_loaded`）。
+        // 归一后**不回写磁盘**：老用户下次改任何一项外观设置时自然会带上新值，
+        // 而"只因为归一就往磁盘写"会让每次启动都产生一次无意义的写。
+        value.material = value.material.normalize_loaded();
         return value;
     }
 
@@ -606,6 +637,27 @@ fn load_from_disk() -> Appearance {
     // 迁移结果立刻落盘：从下次启动起旧文件不再参与。
     save(&migrated);
     migrated
+}
+
+/// ★ F2：把"这台机器到底能不能渲染当前材质"写进诊断日志。
+///
+/// **为什么必须有**：材质不可用时（远程桌面、部分虚拟机、老驱动），六种材质会
+/// **一起**退化成同一块纯色——此前这条路径**完全静默**，用户看到的现象是"我把
+/// 五种材质都点了一遍，看起来一模一样"，既不知道原因也没法判断该不该继续折腾。
+/// 有了这一行，`errors.txt` / 诊断日志里就能直接回答"是设置没生效，还是这台机器
+/// 根本不支持"。
+///
+/// 只在**加载时**问一次（系统能力进程内不变，见 `material_is_supported` 的缓存说明），
+/// 所以放在这里而不是每帧渲染里。
+pub fn diag_material_support() {
+    let a = get();
+    let supported = a.material.backdrop_is_supported();
+    crate::core::diag::diag(format!(
+        "[appearance] 材质={:?} 系统支持={} → 内容区{}（诊断：若支持=false，五种材质会一起退化成同一块纯色）",
+        a.material,
+        supported,
+        if a.material_is_live() { "让材质透出" } else { "保持不透明" },
+    ));
 }
 
 /// 旧版材质选择。只认"用户真的选过"——`cdn::backdrop_name()` 在文件缺失时
@@ -891,7 +943,27 @@ impl Appearance {
     /// 第 2 条曾经缺失：在不支持 Mica/Acrylic 的机器上（远程桌面、部分虚拟机、
     /// 旧驱动），六种材质会一起退化成同一块空白。
     pub fn content_should_be_transparent(self) -> bool {
-        self.material != Material::None && self.material.backdrop_is_supported()
+        self.material != Material::None && material_is_supported(self.material)
+    }
+
+    /// 该材质在当前系统上能不能真的渲染（**带缓存**，渲染路径可安全调用）。
+    ///
+    /// 见模块级自由函数 [`material_is_supported`]。
+    ///
+    /// 当前是否**真的有一层 DWM 材质在合成**（与 [`Self::content_should_be_transparent`]
+    /// 同一个判据，但语义相反，专门给表面色板用）。
+    ///
+    /// 为什么要单列一个函数：表面色板要在"材质透出来了"和"没透出来"两种情况下
+    /// 给**不同**的值——这不是审美偏好，是可读性前提。半透明的卡片叠在半透明的
+    /// 内容底上，两层 alpha 相乘后对比度会塌到看不清边界；反过来在不透明底上给
+    /// 卡片留 alpha，等于凭空透出一块底色。所以判据必须和"要不要让材质透出来"
+    /// **严格同源**，否则两层会各判各的，出现"内容区让了、卡片没让"这类错位。
+    ///
+    /// 判据仍然只有"系统支持与否"一个来源，所以"系统渲染不了材质"导致的
+    /// "六种材质一起变成空白"在表面色板这里同样成立 —— 渲染不了时本函数返回
+    /// `false`，表面色板退回不透明值，**保底可读**。
+    pub fn material_is_live(self) -> bool {
+        self.content_should_be_transparent()
     }
 
     /// 把外观写进窗口视觉声明。
@@ -914,6 +986,51 @@ impl Appearance {
                 Corner::Off => WindowCorner::DoNotRound,
             })
     }
+}
+
+/// 该材质在当前系统上能不能真的渲染（**带缓存**，渲染路径可安全调用）。
+///
+/// [`Material::backdrop_is_supported`] 会打一次 Win32（`MicaController::IsSupported`
+/// / `DesktopAcrylicController::IsSupported`），而 reactor 侧明确要求它"不要在每帧
+/// 渲染里调"。问题是它已经被渲染路径上的 [`crate::ui::kit::card_bg`] →
+/// [`Appearance::material_is_live`] 间接问到了，而 `card_bg` 一帧里会被调用几十
+/// 上百次（每张卡片、每个面板）。
+///
+/// 所以这里按材质分组缓存。**系统能力在进程生命周期内不变**（远程桌面 / 虚拟机 /
+/// 老驱动的判定依据不会中途翻转），所以"首次查询结果即最终结果"是安全的；真要翻转
+/// 只能靠进程重启，那本来就是可接受的失效时机。
+///
+/// 缓存值用 `AtomicU8` 三态（`0` 未查 / `1` 不支持 / `2` 支持）而不是 `AtomicBool`：
+/// 需要一个能区分"还没查过"的值，否则首次查询的结果会被当成已缓存的答案
+/// （`false` 会被读成"不支持"，于是**永远**不再问系统）。
+///
+/// 分组而不是每个变体一个槽：Mica 与 MicaAlt 走同一个 `MicaController::IsSupported`，
+/// Acrylic 与 AcrylicThin 走同一个 `DesktopAcrylicController::IsSupported`，多开槽位
+/// 只会让同一个答案存两份。
+fn material_is_supported(material: Material) -> bool {
+    const UNKNOWN: u8 = 0;
+    const NO: u8 = 1;
+    const YES: u8 = 2;
+    let slot = match material {
+        Material::Acrylic | Material::AcrylicThin => 0,
+        Material::Mica | Material::MicaAlt => 1,
+        Material::Solid => 2,
+        // "不画材质"永远可用——它本来就不需要系统能力。
+        Material::None => return true,
+    };
+    static CACHE: [AtomicU8; 3] = [
+        AtomicU8::new(UNKNOWN),
+        AtomicU8::new(UNKNOWN),
+        AtomicU8::new(UNKNOWN),
+    ];
+    match CACHE[slot].load(Ordering::Relaxed) {
+        YES => return true,
+        NO => return false,
+        _ => {}
+    }
+    let supported = material.backdrop_is_supported();
+    CACHE[slot].store(if supported { YES } else { NO }, Ordering::Relaxed);
+    supported
 }
 
 /// 亚克力的色层颜色：**近黑偏冷**（深色主题）/ 纯白（浅色主题）。
@@ -988,6 +1105,80 @@ mod tests {
             solid.luminosity_opacity > clear.luminosity_opacity,
             "透明度滑块没有推动亮度层：{clear:?} vs {solid:?}"
         );
+    }
+
+    /// 已下线的 `AcrylicThin` 必须在加载时归一到 `Acrylic`。
+    ///
+    /// 这条锁的是 `Material::normalize_loaded`：老用户的 `appearance.json` 里存着
+    /// `"acrylic_thin"`，不迁移的话它会一路活到设置页（虽然已从 `ALL` 里摘掉、
+    /// 用户选不到了），表现为"当前材质是轻薄亚克力，但列表里没有这一项"。
+    #[test]
+    fn acrylic_thin_normalizes_to_acrylic_on_load() {
+        assert_eq!(
+            Material::AcrylicThin.normalize_loaded(),
+            Material::Acrylic,
+            "AcrylicThin 与 Acrylic 走同一个 XAML 类，迁移必须是零视觉变化"
+        );
+        // 其余变体不动
+        for m in [
+            Material::Acrylic,
+            Material::Mica,
+            Material::MicaAlt,
+            Material::Solid,
+            Material::None,
+        ] {
+            assert_eq!(m.normalize_loaded(), m, "{m:?} 不该被迁移改动");
+        }
+    }
+
+    /// `Material::ALL`（设置页展示的档位）**不含**已下线的 `AcrylicThin`。
+    ///
+    /// 留着它就是给用户一个"选了但和上一档一模一样"的假选项——reactor 把两者
+    /// 映射到同一个 `DesktopAcrylicBackdrop`，像素完全相同。
+    #[test]
+    fn offered_materials_exclude_the_retired_acrylic_thin() {
+        assert!(
+            !Material::ALL.contains(&Material::AcrylicThin),
+            "已下线的材质不该出现在设置页：它与 Acrylic 渲染逐像素相同"
+        );
+        // 变体本身必须**保留** —— 老 appearance.json 反序列化靠它，
+        // 删掉会让整份解析失败、连带丢掉用户设好的浓度/圆角/动画。
+        assert_eq!(
+            serde_json::from_str::<Material>("\"acrylic_thin\"").ok(),
+            Some(Material::AcrylicThin),
+            "枚举变体必须保留，否则老配置整份退回默认值"
+        );
+    }
+
+    /// 表面色板的分叉判据：`Material::None` 永远"材质不在合成"，其余跟着系统支持走。
+    ///
+    /// 不直接断言具体 bool（那取决于跑测试的机器支不支持 DWM 材质，会变成环境
+    /// 相关的脆弱测试），只断言两条**与机器无关**的不变量。
+    #[test]
+    fn material_is_live_is_false_for_none_and_agrees_with_transparency() {
+        let none = Appearance {
+            material: Material::None,
+            ..Appearance::default()
+        };
+        assert!(!none.material_is_live(), "「无」永远不该让材质透出");
+        // 两个判据必须严格同源，否则内容区让了、卡片没让（分叉就是这么来的）
+        for m in Material::ALL {
+            let a = Appearance {
+                material: m,
+                ..Appearance::default()
+            };
+            assert_eq!(
+                a.material_is_live(),
+                a.content_should_be_transparent(),
+                "{m:?}：表面色板判据与内容区判据必须同源"
+            );
+        }
+    }
+
+    /// 缓存判据 `material_is_supported` 对 `None` 直接返回 true 且**不打系统调用**。
+    #[test]
+    fn none_material_is_always_supported() {
+        assert!(material_is_supported(Material::None));
     }
 
     #[test]

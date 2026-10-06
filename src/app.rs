@@ -2917,14 +2917,41 @@ impl Component for Root {
         // NavigationView 默认模板把 Content 底画成一层半透明的
         // `NavigationViewContentBackground`，它盖住整个客户区——材质就算生效也只在
         // 标题栏一条缝里看得见，这是"切换四种材质毫无区别"的直接原因。模板通过本
-        // 元素的资源查找链解析这个键，所以覆写成全透明画刷即可；选"无"材质时保持
-        // 原样，让系统主题底显示出来。
-        let transparent_content = get().content_should_be_transparent();
+        // 元素的资源查找链解析这个键，所以覆写它即可；材质不可用时保持原样，
+        // 让系统主题底显示出来。
+        //
+        // 判据直接走 `material_is_live()`（不再单独取一个 `transparent_content`：
+        // 曾经有两个同名判据的变量分别存在，内容区改了而卡片没改，就是从这里分叉的）。
+
+        // ★ 覆写值**不是全透明**，而是 `0x4D`（30%）α + 中性色。
+        //
+        // 为什么：全透明内容区 = 材质**原样**糊在所有文字后面，观感发飘、正文对比
+        // 也不稳。加一层 30% 的中性底之后，材质仍然透得上来（这是它仍然被看出来的
+        // 原因），但文字底下有一层稳定的基底。
+        //
+        // 取值对齐 BiliDesk 的 `ThemeService.ApplyAcrylicSurfaces`（`ThemeService.cs:499`）
+        // 的 `AppBackgroundBrush`：`深色 0x4D + #202020` / `浅色 0x4D + #ECEDEF`。
+        // 它是本轮唯一一处**照抄**而不是照推的地方——这两个值已经被真机 A/B 过
+        // （`docs/research/bilidesk-acrylic-delta.md` §F1）。
+        //
+        // ⚠️ 改这一行**必须**同时看 `ui/kit.rs::card_bg`：卡片深色值已从 `a=0`
+        // 改成不透明 `#262626`，两层 alpha 相乘会让卡片边界塌掉。那一处在材质
+        // 生效时给的是实块，两者配套才有"卡片浮在内容底之上"的层次。
+        let content_bg_override = get().material_is_live().then(|| {
+            ResourceOverrides::new().set(
+                "NavigationViewContentBackground",
+                if crate::prefs::appearance::system_is_dark() {
+                    Color { a: 0x4D, r: 0x20, g: 0x20, b: 0x20 }
+                } else {
+                    Color { a: 0x4D, r: 0xEC, g: 0xED, b: 0xEF }
+                },
+            )
+        });
 
         let main_content: View = Grid::new()
             .columns([GridLength::STAR])
             .rows([GridLength::Auto, GridLength::STAR])
-            // 内容区中性底色由上面的 `transparent_content` 决定（见那里的说明）。
+            // 内容区中性底色由上面的 `content_bg_override` 决定（见那里的说明）。
             .children((
                 TitleBar::new()
                     .title("Bili-rs")
@@ -2939,17 +2966,7 @@ impl Component for Root {
                     // 没有 Header 槽位时关掉常驻表头，否则内容区上方会留一块
                     // 空表头（官方 gallery shell.rs 同款设置）。
                     .always_show_header(false)
-                    .resource_overrides(transparent_content.then(|| {
-                        ResourceOverrides::new().set(
-                            "NavigationViewContentBackground",
-                            Color {
-                                a: 0,
-                                r: 0,
-                                g: 0,
-                                b: 0,
-                            },
-                        )
-                    }))
+                    .resource_overrides(content_bg_override)
                     // `IsPaneOpen` 是受控属性：必须每次渲染声明 + 用反馈事件回写
                     // state，否则汉堡按钮切换后 Pane 宽度与菜单项视觉会脱节
                     // （左侧空白、只剩图标）。见 `Root::pane_open` 的说明。
