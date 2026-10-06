@@ -826,8 +826,11 @@ pub enum PlayerMsg {
     /// `Ok(None)` = 成功；两种都重新走 `maybe_open`（此时 deadline/候选链
     /// 都按新 URL 重建）。`Err` = 失败，只记日志。
     HealReload(Res<Option<String>>),
-    /// 全屏
+    /// 全屏（窗口去边框 + 铺满显示器）
     SetFullscreen(bool),
+    /// 「铺满窗口」：只收起右侧信息栏/简介，**窗口本身保持普通窗口**
+    /// （`SetFullscreen(false)` 时的那个状态）。
+    SetPanelCollapsed(bool),
     /// 500ms 播放轮询（自唤醒链）
     Poll,
     /// 1s FPS/诊断采样（自唤醒链）
@@ -1646,6 +1649,32 @@ pub struct PlayerWindow {
 
     // ── 全屏 / 结束 / 已播 ──
     fullscreen: bool,
+    /// 「铺满窗口」：**收起右侧信息栏/简介，但窗口本身仍是普通窗口**
+    /// （不无边框、不铺显示器）。
+    ///
+    /// 为什么与 [`Self::fullscreen`] 分开而不是合用一个标志：那一个 bool 此前
+    /// 同时驱动**两件独立的事**——
+    /// ① `WindowPresenter::FullScreen`（去边框、铺满显示器）；
+    /// ② 窗口内布局收起侧栏与简介（`render_body` 的 `outer_cols`/`inner_rows`）。
+    /// 这两件事在产品上是**不同的姿态**：BiliDesk 就把它们拆成「铺满窗口」
+    /// （收侧栏，仍是窗口）与「全屏」（F / 双击）两个入口。
+    ///
+    /// 合并的代价是**中间档缺失**——用户想要"一边看视频一边瞄评论"时只能被迫
+    /// 全屏，而全屏下鼠标不在窗口上时连控制条都难以唤出。
+    ///
+    /// 四个状态的对应关系：
+    ///
+    /// | 状态 | presenter | 侧栏/简介 |
+    /// |---|---|---|
+    /// | 普通 | `Default` | 展开 |
+    /// | **铺满**（`panel_collapsed = true`） | `Default` | **收起** |
+    /// | 全屏（`fullscreen = true`） | `FullScreen` | 收起 |
+    /// | 全屏 + 铺满（两者都为 true） | `FullScreen` | 收起 |
+    ///
+    /// 布局侧一律读 [`Self::panel_is_hidden`]（= `fullscreen || panel_collapsed`），
+    /// presenter 侧只读 `fullscreen`。**任何新的布局分支都必须用前者**，
+    /// 否则会出现"全屏了但侧栏还在"或"铺满了却顺带把窗口也变无边框"。
+    panel_collapsed: bool,
     ended: bool,
     /// 视频是否已开始播放过（任一时刻 playing=true）：暂停时 overlay 需保留
     /// 视频最后一帧而不是显示封面——封面只在**从未播放**时显示。
@@ -2052,6 +2081,19 @@ impl PlayerWindow {
             .try_borrow()
             .ok()
             .and_then(|g| g.as_ref().map(|p| p.state()))
+    }
+
+    /// 侧栏/简介是否应当收起（"画面占满可用空间"这个姿态成立）。
+    ///
+    /// = [`Self::fullscreen`] **或** [`Self::panel_collapsed`]。
+    ///
+    /// ⚠️ **所有布局分支都必须读这个方法，不要直接读 `fullscreen`**。
+    /// 曾经只有一个 `fullscreen` 同时管"窗口无边框"和"布局收起"两件事，
+    /// 合并导致中间档（收侧栏但仍是窗口）无法表达。拆分后新增布局分支时
+    /// 若误读 `fullscreen`，就会出现"全屏了侧栏还在"或"只是铺满却把窗口
+    /// 也变无边框"这类错位。窗口 presenter 那**一处**才读 `fullscreen`。
+    fn panel_is_hidden(&self) -> bool {
+        self.fullscreen || self.panel_collapsed
     }
 
     /// （重）启动 50ms 内核就绪探测链（幂等：已有在飞的探测就只保留一个）。
@@ -2585,6 +2627,7 @@ impl Component for PlayerWindow {
             // 建的，与当前规则版本天然一致，不该在首个 tick 再重读一遍。
             danmaku_rule_rev: Rc::new(Cell::new(block_words_rev())),
             fullscreen: false,
+            panel_collapsed: false,
             ended: false,
             ever_played: false,
             ever_played_ref: Arc::new(AtomicBool::new(false)),
@@ -2875,6 +2918,15 @@ impl Component for PlayerWindow {
             PlayerMsg::SetFullscreen(on) => {
                 self.fullscreen = on;
                 apply_fullscreen(&self.player, on);
+            }
+            PlayerMsg::SetPanelCollapsed(on) => {
+                // 只改布局，不碰 presenter：铺满窗口是**窗口内**的姿态。
+                // 同时强制全屏 → 铺满（侧栏本来就收起，不必再记一个 true）。
+                self.panel_collapsed = on;
+                if on {
+                    self.fullscreen = false;
+                    apply_fullscreen(&self.player, false);
+                }
             }
             PlayerMsg::Poll => {
                 self.poll_tick(cx);
@@ -9679,7 +9731,10 @@ impl PlayerWindow {
             fav_loading: self.fav_state.is_loading(),
             sb_manual: self.sb_manual.lock().unwrap().clone(),
         };
-        let fullscreen = self.fullscreen;
+        // 布局侧统一走 `panel_is_hidden`（= fullscreen || panel_collapsed），而不是
+        // 直接读 `fullscreen` —— 拆分「铺满窗口」中间档后，布局关心的是"画面是否
+        // 占满可用空间"，与"窗口是否无边框"是两件事。
+        let fullscreen = self.panel_is_hidden();
         if data.detail.is_none() {
             // 失败反馈：detail_state 变 Error 即加载失败（bvid 无效/view 接口
             // 报错/12s 超时）。此前仅依赖 detail_error bool，但全工程没有置 true
@@ -12473,6 +12528,9 @@ impl PlayerWindow {
         };
         let duration = self.play_state.duration;
         let is_fullscreen = self.fullscreen;
+        // 铺满态的按钮态：全屏时侧栏本来就收起，所以按钮显示为"已收起"
+        //（`|| fullscreen`），否则会出现"侧栏明明收着、按钮却显示未按下"。
+        let is_panel_collapsed = self.panel_is_hidden();
         let buffered_secs = data.buffered_secs;
         let auto_qn = self.auto_qn.get();
         let detail = match data.detail.as_ref() {
@@ -13193,6 +13251,29 @@ impl PlayerWindow {
                 // 完全没反应（库没暴露这两个键，native 映射表里也没有）——
                 // 文案在向用户承诺一个不存在的功能。要真快捷键得改 windows-rs
                 // 的 AcceleratorKey，不在本仓库范围。此处只如实写动作名。
+                // 「铺满窗口」：只收起右侧信息栏/简介，**窗口仍是普通窗口**（不无边框）。
+                //
+                // 与右边那个全屏按钮是两个独立姿态，不是同一个开关的两档：
+                // 用户想"一边看视频一边瞄评论"时要的是这个，而全屏下鼠标不在
+                // 窗口上时连控制条都难以唤出。此前这两件事被同一个 bool 管着，
+                // 中间档根本无法表达。
+                //
+                // 图标用 `BackToWindow` 而不是文本：它是"还原成带窗口的形态"的
+                // 通用符号，而收起侧栏并不改变窗口形态，语义上略有出入——但
+                // WinUI 没有"收起侧栏"这一类图标，这已经是最贴近的选择。
+                Button::new()
+                    .on_click(cx.message(PlayerMsg::SetPanelCollapsed(!is_panel_collapsed)))
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    .resource_overrides(Self::control_corner())
+                    .width(40.0)
+                    .height(32.0)
+                    .padding(Thickness::uniform(0.0))
+                    .content(SymbolIcon::new().symbol(Symbol::BackToWindow))
+                    .tooltip(if is_panel_collapsed {
+                        "展开侧栏"
+                    } else {
+                        "铺满窗口（收起侧栏，仍是窗口）"
+                    }),
                 Button::new()
                     .on_click(cx.message(PlayerMsg::SetFullscreen(!is_fullscreen)))
                     .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
