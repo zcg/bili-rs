@@ -147,7 +147,8 @@ pub fn feed_index_app_raw(idx: u64, pull: bool) -> Result<serde_json::Value, Str
 }
 
 /// APP 推荐流卡片 → FeedItem。app 接口只给 aid（param），本地转 bvid；
-/// 播放量/弹幕是文本格式（"7.8万"/"545"），放 reason 展示。
+/// 播放量/弹幕只有文本（`cover_left_text_1`，形如 `"7.8万播放"`），由
+/// [`parse_cn_count`] 反解成数字填进 `view`。
 pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
     let mut out = Vec::new();
     let Some(items) = payload["items"].as_array() else {
@@ -163,6 +164,7 @@ pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
             continue;
         };
         let player_args = &it["player_args"];
+        let left_text = it["cover_left_text_1"].as_str().unwrap_or_default();
         out.push(FeedItem {
             bvid: aid_to_bvid(aid),
             title: player_args["title"]
@@ -181,9 +183,12 @@ pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
                 .or_else(|| it["desc"].as_str())
                 .unwrap_or_default()
                 .to_string(),
-            view: 0,
+            // ★ 必须真解出数字，不能留 0：首页卡片无条件渲染
+            // `fmt_count(item.view)`（`ui/page/home.rs:835`），留 0 就是给用户
+            // 显示"0播放"。此前把这段文本塞进 `reason`，但那条路径上 `reason`
+            // **根本没被读**——意图写在注释里，UI 侧从没接上。
+            view: parse_cn_count(left_text).unwrap_or(0),
             danmaku: 0,
-            // APP 接口字段名是 cover_left_text_1（播放量文本）
             reason: it["cover_left_text_1"]
                 .as_str()
                 .map(|s| format!("APP·{s}播放")),
@@ -191,6 +196,58 @@ pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
     }
     diag(format!("[sb-app] 解析出 {} 个视频卡片", out.len()));
     out
+}
+
+/// 中文计数文本 → 数字。`"7.8万"` → 78000，`"1.2亿"` → 120000000，`"545"` → 545。
+///
+/// 只处理 APP 推荐流封面左下角那一种格式（`cover_left_text_1`）：一个数量
+/// （整数或小数）+ 可选的 `万`/`亿` 量级后缀，尾部可能还跟着"播放""次观看"
+/// 之类的话。**不做更宽松的解析**——本函数只喂首页卡片的播放量，猜错的后果是
+/// 显示一个错的数字，而"猜不出来"（返回 `None` → 显示 0）至少是诚实的失败。
+///
+/// **精度取舍**：取**最长合法数字前缀**并按 f64 整体解析，上游给几位小数就留
+/// 几位（`7.85万` → 78500）。刻意不为了"和 `fmt_count` 的 `{:.1}` 对齐"而提前
+/// 四舍五入到一位小数——那会让 `7.85万` 变成 7.8万，**丢掉上游明确给出的信息**。
+/// 展示层 `fmt_count` 自己会按 `{:.1}` 渲染（78500 → "7.9万"），那是格式化口径，
+/// 与"我们存了 78500 还是 78000"是两件事。
+pub(crate) fn parse_cn_count(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // 扫描"最长合法数字前缀"：整数位 + **至多一个**小数点及其后连续数字。
+    // 刻意手工扫而不是 split/`parse`：这样 `"7.8万播放"` 与 `"545"` 走同一条
+    // 路径，不需要枚举后缀；遇到第一个非数字字符即停。
+    let b = t.as_bytes();
+    let mut int_end = 0usize;
+    while int_end < b.len() && b[int_end].is_ascii_digit() {
+        int_end += 1;
+    }
+    if int_end == 0 {
+        return None; // 开头不是数字（如 "播放"）
+    }
+    let mut num_end = int_end;
+    if int_end + 1 < b.len() && b[int_end] == b'.' && b[int_end + 1].is_ascii_digit() {
+        let mut d = int_end + 1;
+        while d < b.len() && b[d].is_ascii_digit() {
+            d += 1;
+        }
+        num_end = d;
+    }
+    let base: f64 = t[..num_end].parse().ok()?;
+
+    // 量级后缀：紧跟数字前缀之后的第一个非空白字符。
+    let rest = t[num_end..].trim_start();
+    let mult = if rest.starts_with('亿') {
+        1e8
+    } else if rest.starts_with('万') || rest.starts_with('w') || rest.starts_with('W') {
+        1e4
+    } else {
+        1.0
+    };
+    // 输入全是 ASCII 数字，非负且量级上限 1e8，无溢出/NaN 风险；
+    // `as u64` 是向零截断（`7.85` 这种两位小数最终取整）。
+    Some((base * mult) as u64)
 }
 
 /// aid → BV 号（PiliPlus `IdUtils.av2bv` 忠实移植）。
@@ -3131,18 +3188,22 @@ pub fn report_watch_progress(aid: u64, cid: u64, progress_secs: u64) {
 
 /// 收藏视频到指定收藏夹（账号联动；需登录）。
 /// `aid` 为视频 aid，`media_id` 为目标收藏夹 id。
+///
+/// ★ `11201`（已收藏）按**成功**处理：服务端对"重复收藏"回的是失败码，但用户
+/// 想要的状态早已成立，弹「收藏失败」是纯误导。判定集中在
+/// [`super::is_already_done`]，不要在这里散写。
 pub fn favorite_video(aid: u64, media_id: u64) -> Result<(), String> {
     let service = Service::get();
     service.block_on(async {
         let params = VideoFavoriteParams::new(aid, [media_id.to_string()], Vec::<String>::new())
             .map_err(|e| e.to_string())?;
-        service
+        let res = service
             .client()
             .video()
             .favorite(params)
             .await
-            .map_err(|e| super::friendly(&e, "收藏失败"))?;
-        Ok(())
+            .map(|_| ());
+        super::swallow_already_done(res, "收藏失败")
     })
 }
 
@@ -3155,6 +3216,8 @@ pub fn favorite_video(aid: u64, media_id: u64) -> Result<(), String> {
 /// （与收藏时 `VideoFavoriteParams` 内部使用的口径一致）。
 /// ⚠️ 格式写错服务端会**静默不删**（返回成功但不生效），所以这里集中拼，
 /// 不让调用方各拼各的。
+///
+/// ★ `11202`（已取消收藏）按**成功**处理，理由同 [`favorite_video`]。
 pub fn unfavorite_video(aid: u64, media_id: u64) -> Result<(), String> {
     let service = Service::get();
     service.block_on(async {
@@ -3163,13 +3226,13 @@ pub fn unfavorite_video(aid: u64, media_id: u64) -> Result<(), String> {
             format!("{aid}:2"),
         )
         .map_err(|e| e.to_string())?;
-        service
+        let res = service
             .client()
             .fav()
             .delete_resources(params)
             .await
-            .map_err(|e| super::friendly(&e, "取消收藏失败"))?;
-        Ok(())
+            .map(|_| ());
+        super::swallow_already_done(res, "取消收藏失败")
     })
 }
 
@@ -3491,5 +3554,81 @@ mod videoshot_tests {
             "http://example.com/a.jpg"
         );
         assert_eq!(absolutize_image_url(""), "");
+    }
+}
+
+/// `parse_cn_count` 的行为锁定。
+///
+/// 单独一个模块而不是并进上面那些：那些测的是 URL 规范化，这里测的是
+/// **中文计数文本 → 数字**，两者唯一的共同点是都在同一个源文件里。
+#[cfg(test)]
+mod cn_count_tests {
+    use super::parse_cn_count;
+
+    /// 纯整数（无量级后缀）。
+    #[test]
+    fn plain_integers() {
+        assert_eq!(parse_cn_count("545"), Some(545));
+        assert_eq!(parse_cn_count("0"), Some(0));
+        assert_eq!(parse_cn_count("9999"), Some(9999));
+    }
+
+    /// `万` 量级：这是首页推荐流最常见的形态（`7.8万播放`）。
+    #[test]
+    fn ten_thousands() {
+        assert_eq!(parse_cn_count("7.8万"), Some(78_000));
+        assert_eq!(parse_cn_count("7.8万播放"), Some(78_000));
+        assert_eq!(parse_cn_count("1万"), Some(10_000));
+        assert_eq!(parse_cn_count("20.4万"), Some(204_000));
+    }
+
+    /// `亿` 量级。
+    #[test]
+    fn hundred_millions() {
+        assert_eq!(parse_cn_count("1.2亿"), Some(120_000_000));
+        assert_eq!(parse_cn_count("1.2亿播放"), Some(120_000_000));
+    }
+
+    /// 上游给几位小数就留几位 —— **不做提前四舍五入**。
+    /// `7.85万` → 78500，而不是为了"和 `fmt_count` 的 `{:.1}` 对齐"降成 7.8万。
+    /// 锁定这条是因为它反直觉：改的人会觉得"对齐展示口径"是显然的改进，
+    /// 而那实际上是在丢上游明确给出的信息。
+    #[test]
+    fn extra_decimal_digits_are_kept_not_pre_rounded() {
+        assert_eq!(parse_cn_count("7.85万"), Some(78_500));
+        assert_eq!(parse_cn_count("7.85"), Some(7)); // 无量级时按 f64→u64 向零截断
+        assert_eq!(parse_cn_count("7.99万"), Some(79_900));
+    }
+
+    /// 开头不是数字 → 认不出来，返回 `None`（调用方落 `view = 0`）。
+    ///
+    /// 覆盖"诚实失败"这条设计意图：宁可显示 0，也不显示一个猜出来的错数字。
+    #[test]
+    fn non_numeric_input_is_rejected() {
+        assert_eq!(parse_cn_count(""), None);
+        assert_eq!(parse_cn_count("   "), None);
+        assert_eq!(parse_cn_count("播放"), None);
+        assert_eq!(parse_cn_count("已看过"), None);
+        assert_eq!(parse_cn_count("-5万"), None);
+        assert_eq!(parse_cn_count(".5万"), None);
+        // 小数点后没有数字 → 小数部分整体不成立，只取整数部分
+        assert_eq!(parse_cn_count("7."), Some(7));
+        // 多个小数点只认第一个：`7.8.9` 的数字前缀是 `7.8`，`万` 被第二个点挡住
+        assert_eq!(parse_cn_count("7.8.9万"), Some(7));
+    }
+
+    /// 尾部有别的词也不影响——只取**最长合法数字前缀**。
+    #[test]
+    fn trailing_words_after_the_number_are_ignored() {
+        assert_eq!(parse_cn_count("545次观看"), Some(545));
+        assert_eq!(parse_cn_count("3.2万次播放"), Some(32_000));
+        // 未知量级后缀按"无后缀"处理（B 站若新增单位，宁可少乘也不乘错）
+        assert_eq!(parse_cn_count("5千"), Some(5));
+    }
+
+    /// 前后空白要容忍（上游字段常带 padding）。
+    #[test]
+    fn surrounding_whitespace_is_tolerated() {
+        assert_eq!(parse_cn_count("  7.8万播放  "), Some(78_000));
     }
 }

@@ -151,14 +151,41 @@ impl Service {
                 shared_runtime().block_on(async {
                     // 已登录用户：启动即注入持久化 cookie（登录状态跨会话保持）
                     let mut builder = BpiClient::builder();
-                    if let Some(cookie) = auth::load_cookie() {
+                    // ★ 设备指纹先于账号 cookie 拼进来。
+                    //
+                    // 顺序有讲究：`ensure_buvid_cookies()` 的快路径要求 jar 里
+                    // buvid3/buvid4 **同时**非空，而 jar 是 `build()` 从 builder
+                    // cookie 种出来的（`add_cookie_pairs`）。所以只有在**建 client
+                    // 之前**注入落盘的那一对，这次启动才不必去 `/finger/spi` 领
+                    // 新的 —— 也就是"同一台设备"能跨冷启动保持稳定。
+                    //
+                    // 反过来做（先补齐再注入）是没用的：补齐已经领了新对，注入只会
+                    // 把它盖掉，等于白跑一次接口。
+                    let mut cookie = auth::load_cookie().unwrap_or_default();
+                    match auth::buvid_cookie_fragment() {
+                        Some(frag) => {
+                            cookie = if cookie.is_empty() {
+                                frag
+                            } else {
+                                format!("{cookie}; {frag}")
+                            };
+                        }
+                        None => diag("[service] 无落盘 buvid：本次启动将向 B 站申请一对"),
+                    }
+                    if !cookie.is_empty() {
                         builder = builder.cookie(cookie);
                     }
                     let client = builder.build().expect("bpi client");
                     // 补齐游客 buvid3/buvid4：登录 cookie 不含 buvid，写接口（点赞/投币/收藏）
                     // 缺它会被 B 站风控 -352 拒绝（见 memory: bili-buvid-352-fix）。
+                    // 上面已注入落盘对时这里是快路径，一个请求都不发。
                     if let Err(e) = client.ensure_buvid_cookies().await {
                         diag(format!("[service] buvid cookie 补齐失败: {e}"));
+                    }
+                    // 首次运行（无落盘对）才需要把这次领到的写下去；有落盘对时
+                    // 内容完全相同，重写只是无意义的 IO。
+                    if auth::load_buvid().is_none() {
+                        auth::persist_buvid(&client);
                     }
                     // APP 写接口（点赞/投币）的 access_key：TV 扫码/短信登录持久化。
                     match auth::load_access_token() {
@@ -242,6 +269,58 @@ impl Service {
 }
 
 // ===================== 统一错误转写 =====================
+
+/// 这个业务码是不是「**目标状态已经达成**」，即对用户而言**等同于成功**。
+///
+/// 为什么需要它：B 站有一族业务码，请求本身是失败的，但用户想要的状态已经成立。
+/// 最典型的是收藏夹：
+/// - `11201` = **已经收藏过**（`/x/v3/fav/resource/deal`）
+/// - `11202` = **已经取消收藏**（同一接口，`del_media_ids` 分支）
+///
+/// 不拦住的话，用户点「收藏」而视频已在该夹里 → UI 弹「收藏失败」，**而收藏状态
+/// 其实早就是用户想要的了**。这是纯误导，且极难自查（用户会以为自己没点上）。
+/// BiliDesk 早就按成功处理了（`Services/ApiClient.cs:2154` 与 `:3700`），本函数
+/// 是同一口径的移植。
+///
+/// 判据用 `e.code()` 而不是 `semantic_error()`：bpi-rs 不认识这两个码，
+/// `semantic_error()` 会落进 `business_error`，而那条分支的文案是接口原文
+/// （"已收藏"之类），拿不到"这算成功"的语义。
+///
+/// 扩展性：后续遇到同族码（关注已关注、追番已追番等）只在这里加一行，
+/// 不要散落到各调用点——散落就会出现"收藏按成功处理、关注却报错"的不一致。
+pub(crate) fn is_already_done(e: &bpi_rs::BpiError) -> bool {
+    matches!(e.code(), Some(11201) | Some(11202))
+}
+
+/// 把 [`is_already_done`] 命中的错误**降级成 `Ok(())`**。
+///
+/// 签名只收 `Result<(), _>`：需要"目标已达成即成功"的调用点全都返回 `()`
+/// （收藏、取消收藏），没有必要为它们泛化出一个造得出 `T` 的变换。
+///
+/// 写成一个 `Result` 变换而不是让每个调用点自己 `if is_already_done(&e)`，
+/// 是为了让"这算成功"这个决定**紧挨着判定函数**——调用点只写
+/// `swallow_already_done(res, "收藏失败")`，
+/// 一眼看得出这里把哪些码当成了成功，不容易漏掉或写错错误前缀。
+///
+/// 仍会落一行诊断（正常路径走 `log_and_format`，这里补一条）——
+/// 「服务端回了 11201」需要留痕：它意味着**客户端状态与 B 站不同步**
+/// （比如上次收藏成功了但本地没记住），排查"为什么按钮亮着却点不动"要看这条。
+pub(crate) fn swallow_already_done(
+    r: Result<(), bpi_rs::BpiError>,
+    prefix: &str,
+) -> Result<(), String> {
+    match r {
+        Ok(()) => Ok(()),
+        Err(e) if is_already_done(&e) => {
+            diag(format!(
+                "[api] {prefix} 服务端回 {}（目标状态已达成，按成功处理）",
+                e.code().unwrap_or_default()
+            ));
+            Ok(())
+        }
+        Err(e) => Err(friendly(&e, prefix)),
+    }
+}
 
 /// 把 `BpiError` 转成**给用户看的中文**，并按语义分级写入诊断日志。
 ///

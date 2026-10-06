@@ -445,18 +445,111 @@ pub fn logout() -> Result<(), String> {
 /// 副作用仅限于"匿名请求的 buvid 种子"，晚几十毫秒拿到没有任何区别。
 pub fn spawn_buvid_reseed() {
     std::thread::spawn(|| {
+        let client = Service::get().client();
+        // ★ 优先把**落盘的那一对**塞回 jar，而不是重新向 spi 领新的。
+        //
+        // `logout()` 走 `clear_account()`，它的 `AUTH_COOKIE_NAMES` 含 `buvid3`，
+        // 登出会把 jar 里的游客指纹一起清掉。这里若直接 `ensure_buvid_cookies()`，
+        // 拿到的是**全新一对** —— 语义上等于"退出登录就换一台设备"，而用户明明
+        // 还在同一台机器上。B 站侧看到的是同一用户反复以新设备出现，对风控不利。
+        //
+        // 补种失败不影响登出结论（身份已清干净），放后台无损。
+        if let Some((b3, b4)) = load_buvid() {
+            client.set_buvid_cookies(&b3, &b4);
+            diag("[auth] 登出后已还原落盘的 buvid 对（同设备复用，未重新申请）");
+            return;
+        }
         if let Err(e) =
             Service::get().block_on(async { Service::get().client().ensure_buvid_cookies().await })
-    {
-        diag(format!(
-            "[auth] 登出后补种 buvid 失败（本次进程内匿名请求可能更易被风控拦）：{e}"
-        ));
-    }
+        {
+            diag(format!(
+                "[auth] 登出后补种 buvid 失败（本次进程内匿名请求可能更易被风控拦）：{e}"
+            ));
+            return;
+        }
+        // 无落盘对（首次运行）→ 这次领到的就是"本机的那一对"，立刻存下来。
+        persist_buvid(client);
     });
 }
 
 fn cookie_path() -> PathBuf {
     data_dir().join("cookie.txt")
+}
+
+// ===================== buvid（设备指纹）持久化 =====================
+//
+// **为什么必须落盘**：buvid3/buvid4 是 B 站侧的设备指纹。写接口（点赞/投币/
+// 收藏/评论）缺它会被风控 `-352` 拒（见 `api/mod.rs` 的 `Service::init`）。
+// 此前它只活在 cookie jar 里，而 jar 是**进程内**的：
+//   ① 冷启动 → `ensure_buvid_cookies()` 向 `/x/frontend/finger/spi` 领全新一对；
+//   ② 登出 → `clear_account()` 把 jar 里的 buvid3 过期 → 补种时又领全新一对。
+// 两者叠加的结果是**每次开机、每次登出都换一台"设备"**。B 站的风险模型看的
+// 恰恰是"这个指纹是否稳定"，反复换新设备本身就是一个可疑信号。
+//
+// **为什么不写进 cookie.txt**：`cookie.txt` 是**账号凭据**，`logout()` 会删它。
+// buvid 是**设备属性、与账号无关**——登出换账号不该让机器"换脸"。两者生命周期
+// 不同，所以分开存（也因此 `logout()` 不会碰这个文件）。
+//
+// 顺带一个 BiliDesk 踩过的坑（`Services/ApiClient.cs:204-214`）：`spi` 每次
+// 都发全新对、**不做 round-trip 校验**。所以落盘的就是"spi 发了什么"，
+// 不要为了"验证一下有效性"多打一次接口——那只会多一次风控暴露面。
+
+/// 落盘的 buvid 对。字段名带 `v` 前缀是为了与将来的其它元数据共处一个文件。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BuvidFile {
+    v3: String,
+    v4: String,
+}
+
+fn buvid_path() -> PathBuf {
+    data_dir().join("buvid.json")
+}
+
+/// 读取落盘的 buvid 对。任一为空 / 解析失败都返回 `None`（视为没有，走首次申请）。
+pub fn load_buvid() -> Option<(String, String)> {
+    let raw = read_to_string(buvid_path()).ok()?;
+    let f: BuvidFile = serde_json::from_str(&raw).ok()?;
+    if f.v3.trim().is_empty() || f.v4.trim().is_empty() {
+        return None;
+    }
+    Some((f.v3, f.v4))
+}
+
+/// 落盘当前 client jar 里的 buvid 对。
+///
+/// 只在"确实拿到了新对"时调用（首次启动、或无落盘对时的补种）。
+/// 复用已有对时**不要**调用：同一份内容反复写盘是无意义的 IO，还平白开一个掉电窗口。
+pub(crate) fn persist_buvid(client: &bpi_rs::BpiClient) {
+    let Some((v3, v4)) = client.buvid_pair() else {
+        return;
+    };
+    let path = buvid_path();
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if create_dir_all(dir).is_err() {
+        return;
+    }
+    match serde_json::to_string(&BuvidFile { v3, v4 }) {
+        Ok(json) => {
+            if write(&path, json).is_err() {
+                diag("[auth] buvid 落盘失败（下次冷启动会重新申请一对设备指纹）");
+            }
+        }
+        Err(e) => diag(format!("[auth] buvid 序列化失败：{e}")),
+    }
+}
+
+/// 供 [`super::Service::init`] 注入 builder 的 cookie 片段。
+///
+/// 返回 `buvid3=…; buvid4=…`，没有落盘对时返回 `None`。
+///
+/// **安全性**：builder cookie 里混进 buvid 不会造成误判——`build()` 的
+/// `Account::from_cookie_pairs` 需要 SESSDATA + bili_jct + DedeUserID 才算完整
+/// 账号，而 `contains_login_cookie` 只认 SESSDATA，所以带 buvid 不会被当成已登录。
+pub(crate) fn buvid_cookie_fragment() -> Option<String> {
+    let (v3, v4) = load_buvid()?;
+    Some(format!("buvid3={v3}; buvid4={v4}"))
 }
 
 // ===================== access_token（APP 写接口凭据） =====================
