@@ -86,6 +86,17 @@ use std::time::UNIX_EPOCH;
 /// 每页约 12 条，5 页 = 60 条（4 列下约 15 行，远超窗口高度）。
 const HOME_FIRST_PAGES: u32 = 5;
 
+/// 分区流每页条数。
+///
+/// 取 30 而不是推荐流的 12：分区列表是"翻页浏览"而不是"无限推荐"，用户期望的
+/// 节奏是一页接一页翻过去。30 条在 4 列下是 7~8 行，一屏能看完一页，符合直觉；
+/// 而 12 条只有 3 行，会让人以为"怎么这么少"。
+///
+/// 上限不能太大：首屏会连拉 [`HOME_FIRST_PAGES`] 页，30×5 = 150 条，比推荐流首屏
+/// 多一倍半。这是可接受的——分区是**用户主动选中的**（推荐流是打开就有），
+/// 多付这一次往返换来"进分区就能滚起来"。
+const REGION_PAGE_SIZE: u32 = 30;
+
 /// 首页列表保留上限（滑动窗口）：滚动分页超过该数丢弃最旧，防止 FeedItem
 /// 无限堆积 + 瀑布流卡片全量常驻内存（用户反馈 240 条看不完、内存大）。
 /// 90 ≈ 3-4 屏（4 列约 24 行），"最新的一屏多"量级；想继续看新内容 → 回顶
@@ -470,6 +481,13 @@ pub enum RootMsg {
     // ===== 后台任务（旧 `trigger.fire(..)`）：启动 → 完成两条消息 =====
     /// 首页拉取（原 `feed_trigger.fire(..)`）
     FeedFire,
+    /// 切换首页分区浏览：写入 rid + 清空列表与游标 + 重新首屏加载。
+    ///
+    /// **必须清游标**：`feed_cursor` 是推荐流专用的 `(fresh_idx, fetch_row)`，
+    /// 分区流用的是 `pn` 页码，两者语义不同。不清的话切回推荐流时会接着上次的
+    /// 游标往后翻，而服务端早已换了数据源 —— 表现是"切了几次分区之后推荐流
+    /// 刷不出新内容"。
+    SetRegion(u32),
     /// 首页拉取完成：清忙槽 + 收起下拉刷新指示器（原 `feed_mutation` 的
     /// Success/Error + 那个 `d.complete()` 的 effect）
     FeedDone,
@@ -637,6 +655,23 @@ pub struct Root {
     // ----- 旧 use_ref（共享槽）-----
     feed: Arc<Mutex<Vec<FeedItem>>>,
     feed_error: Arc<Mutex<Option<String>>>,
+    /// 给自己的消息通道。`update()` 里要主动发消息（`SetRegion` 复位后要重新
+    /// 触发一次首屏加载）而那里拿不到 `cx.sender()`——`ComponentContext` 不提供
+    /// `message()`/`sender()`，只有 `view()` 里的 `ViewContext` 才有。所以在
+    /// `create()` 里取一次存下来。
+    ///
+    /// ⚠️ `LocalSender` **非 Send**（内部 `Rc`），所以这个字段只能待在 UI 线程的
+    /// 组件里，**不要**把它 clone 进任何后台任务或 `Arc`。要跨线程发消息用
+    /// `core::window_bus` 那套。
+    self_tx: LocalSender<RootMsg>,
+    /// 当前首页分区浏览的分区 id。`0` = 推荐流（默认）；其余是 [`api::video::REGIONS`]
+    /// 里的主分区 rid，走 `/x/web-interface/newlist`。
+    ///
+    /// 语义选择：`0` 同时是"推荐流"和"全部分区"在 B 站那边的 rid。为免歧义，
+    /// 本项目把 **`None` = 推荐流**、`Some(0)` = 全部分区。放在
+    /// `Arc<Mutex<>>` 里是因为后台加载任务要读它，而渲染路径要读它决定画哪个 chip
+    /// 高亮 —— 与 `feed_cursor` 同一套共享槽模式。
+    feed_region: Arc<Mutex<Option<u32>>>,
     feed_break: Arc<Mutex<Option<usize>>>,
     feed_cursor: Arc<Mutex<(u32, u32)>>,
     feed_refresh: Arc<Mutex<bool>>,
@@ -856,6 +891,8 @@ impl Component for Root {
             feed_mode_state: mode_u8(),
             feed: Arc::new(Mutex::new(Vec::new())),
             feed_error: Arc::new(Mutex::new(None)),
+            self_tx: cx.sender(),
+            feed_region: Arc::new(Mutex::new(None)),
             feed_break: Arc::new(Mutex::new(None)),
             feed_cursor: Arc::new(Mutex::new((1u32, 1u32))),
             feed_refresh: Arc::new(Mutex::new(false)),
@@ -931,6 +968,27 @@ impl Component for Root {
         match msg {
             // 共享槽由后台任务直接写入，这里只需让 reactor 重新 view 一次
             RootMsg::Refresh => {}
+            // 切分区：改数据源 + 清列表/游标/错误 + 重新首屏加载。
+            //
+            // 清 `feed_cursor` 是关键：它是推荐流专用的 `(fresh_idx, fetch_row)`，
+            // 而分区流用 `pn` 页码，两者语义不同。不清的话切回推荐流会接着上次的
+            // 游标往后翻，而服务端早已换成另一个数据源 —— 表现是"切几次分区之后
+            // 推荐流刷不出新内容"。
+            RootMsg::SetRegion(rid) => {
+                let cell = self.feed_region.clone();
+                if *cell.lock().unwrap() == Some(rid) {
+                    return; // 重复点同一个分区：不重置列表、不重拉
+                }
+                *cell.lock().unwrap() = Some(rid);
+                *self.feed_cursor.lock().unwrap() = (1, 1);
+                *self.feed_refresh.lock().unwrap() = false;
+                *self.feed_break_time.lock().unwrap() = None;
+                // 旧列表立刻清空：留着会让用户以为"点了没反应"，而新分区内容要等
+                // 一整个 RTT 才到。清空后走首屏加载态。
+                *self.feed.lock().unwrap() = Vec::new();
+                *self.feed_error.lock().unwrap() = None;
+                let _ = self.self_tx.send(RootMsg::FeedFire);
+            }
             // 只更新版本号：值变了 reactor 才会重绘，`view()` 自己重新读外观。
             RootMsg::AppearanceChanged => {
                 self.appearance_rev = revision();
@@ -3441,6 +3499,7 @@ impl Root {
         let break_ref = self.feed_break.clone();
         let cursor = self.feed_cursor.clone();
         let refresh_flag = self.feed_refresh.clone();
+        let region_cell = self.feed_region.clone();
         let break_time = self.feed_break_time.clone();
         cx.spawn_background_with_rejection(
             move |_cancel| {
@@ -3453,8 +3512,48 @@ impl Root {
                 let (fresh_idx, fetch_row) = *cursor.lock().unwrap();
                 // 首屏（游标 (1,1)）一次拉多页合并：瀑布流需要内容远超一屏，
                 // 否则 ScrollViewer scrollable=0 → 滚轮无效、分页永不触发。
+                // ⚠️ 推荐流与分区流**共用**这一个判据：两者都用 `fetch_row` 计数，
+                // 复位后都回到 (1,1)，所以"是不是首屏"的含义一致。
                 let is_first = !is_refresh && (fresh_idx, fetch_row) == (1, 1);
-                let fetched: Result<Vec<FeedItem>, String> = if is_first {
+
+                // ★ 分区浏览分流：`Some(rid)` 走 `/x/web-interface/newlist`，`None` 走推荐流。
+                //
+                // 为什么不把分区塞进下面推荐流那几条分支里：推荐流的分页是
+                // `(fresh_idx, fetch_row)` 游标 + 首屏多页合并 + 保留上限
+                // `FEED_PAGE_CAP`，分区流是朴素的 `pn` 页码。两条链的语义不同，
+                // 混着写会出现"分区也受 FEED_PAGE_CAP 限制"、"分区也算一遍
+                // HOME_FIRST_PAGES"这类串味。所以这里是**并列的第一条分支**，
+                // 各自产出 `fetched` 后共用后面那一整段去重/追加/游标推进。
+                let region = *region_cell.lock().unwrap();
+                let fetched: Result<Vec<FeedItem>, String> = if let Some(rid) = region {
+                    // 分区流的"页"直接复用 `fetch_row`：它是这条链上唯一单调递增
+                    // 的量（`fresh_idx` 对分区无意义）。首屏同样要多页合并——
+                    // 瀑布流需要内容远超一屏，否则滚轮无效、分页永不触发。
+                    let page = if is_first { 1 } else { fetch_row };
+                    let pages = if is_first { HOME_FIRST_PAGES } else { 1 };
+                    let mut acc: Vec<FeedItem> = Vec::new();
+                    let mut fatal = None;
+                    for i in 0..pages {
+                        match api::video::region_feed(rid, page + i, REGION_PAGE_SIZE) {
+                            Ok(l) => {
+                                // 取空 = 到末尾，后面几页不必再问（省 1~N 次往返）
+                                if l.is_empty() {
+                                    break;
+                                }
+                                acc.extend(l);
+                            }
+                            Err(e) => {
+                                fatal = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if acc.is_empty() {
+                        Err(fatal.unwrap_or_else(|| "该分区没有内容".to_string()))
+                    } else {
+                        Ok(acc)
+                    }
+                } else if is_first {
                     let mut acc = Vec::new();
                     let mut fatal = None;
                     if mode_u8() == 1 {

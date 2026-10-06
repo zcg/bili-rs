@@ -77,6 +77,131 @@ use url::form_urlencoded::Serializer;
 const SPEED_TEST_BVID: &str = "BV1fK4y1t7hj";
 const SPEED_TEST_CID: u64 = 196_018_899;
 
+// ===================== 分区浏览 =====================
+
+/// B 站**主**分区表（`newlist` 的 `rid` 只接受主分区）。
+///
+/// **为什么不放 bpi-rs**：接口本身 bpi-rs 早就有了（`video_ranking::region_newlist`
+/// → `GET /x/web-interface/newlist`），缺的是**这张表**。它是产品决策（展示哪些区、
+/// 什么顺序、叫什么），不是协议知识，所以放宿主。
+///
+/// **静态硬编码、不拉远端**：分区树几乎不变，而拉远端要多一次请求 + 一份缓存 +
+/// 失效逻辑，收益为零。要更新时改这张表即可 —— 这是有意的取舍，不是遗漏。
+pub const REGIONS: &[Region] = &[
+    Region { rid: 0, name: "全部分区" },
+    Region { rid: 1, name: "动画" },
+    Region { rid: 3, name: "音乐" },
+    Region { rid: 4, name: "游戏" },
+    Region { rid: 5, name: "娱乐" },
+    Region { rid: 36, name: "科技" },
+    Region { rid: 13, name: "番剧" },
+    Region { rid: 188, name: "国创相关" },
+    Region { rid: 167, name: "纪录片" },
+    Region { rid: 23, name: "电影" },
+    Region { rid: 11, name: "电视剧" },
+    Region { rid: 202, name: "资讯" },
+    Region { rid: 119, name: "鬼畜" },
+    Region { rid: 155, name: "时尚" },
+    Region { rid: 160, name: "日常" },
+    Region { rid: 211, name: "动物圈" },
+    Region { rid: 217, name: "养殖" },
+    Region { rid: 76, name: "运动" },
+    Region { rid: 75, name: "汽车" },
+    Region { rid: 224, name: "家居" },
+    Region { rid: 231, name: "DIY" },
+    Region { rid: 192, name: "绘画" },
+    Region { rid: 171, name: "摄影" },
+    Region { rid: 136, name: "影视" },
+    Region { rid: 19, name: "MUGEN" },
+];
+
+/// 一个分区。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    pub rid: u32,
+    pub name: &'static str,
+}
+
+/// 分区名（未知 rid 返回 `"分区"` 而**不是** `None`）。
+///
+/// 为什么给兜底而不是 `Option`：调用点全都是"显示一个标题"，那里再写一遍
+/// `unwrap_or("分区")` 只是把同一个默认值抄到多处。未知 rid 是真实可能的
+/// （老配置、用户手改 json、B 站新增分区），所以兜底必须存在且必须唯一。
+pub fn region_name(rid: u32) -> &'static str {
+    REGIONS
+        .iter()
+        .find(|r| r.rid == rid)
+        .map(|r| r.name)
+        .unwrap_or("分区")
+}
+
+/// 分区投稿一页。
+///
+/// 复用 bpi-rs 已有的 `video_ranking::region_newlist`（同一端点、同一 WBI 处理），
+/// 本函数只做两件那边没做的事：
+/// 1. 把 `archives: Vec<serde_json::Value>` 映射成 [`FeedItem`]（那边故意用
+///    `Value` 兜着，因为边栏条目字段杂）；
+/// 2. `rid == 0`（全部分区）放行 —— bpi-rs 的 `VideoRegionNewListParams::new`
+///    要求 rid 为正，会把 0 拒掉。
+pub fn region_feed(rid: u32, page: u32, page_size: u32) -> Result<Vec<FeedItem>, String> {
+    if page == 0 || page_size == 0 {
+        return Err("分页参数必须为正（B 站页码从 1 开始）".to_string());
+    }
+    let service = Service::get();
+    let params = {
+        use bpi_rs::video_ranking::VideoRegionNewListParams;
+        let p = VideoRegionNewListParams::new(rid.max(1))
+            .map_err(|e| e.to_string())?
+            .with_page(page)
+            .map_err(|e| e.to_string())?
+            .with_page_size(page_size)
+            .map_err(|e| e.to_string())?;
+        p
+    };
+    let data = service.block_on(async {
+        service
+            .client()
+            .video_ranking()
+            .region_newlist(params)
+            .await
+    });
+    match data {
+        Ok(d) => Ok(d.archives.iter().filter_map(feed_item_from_newlist).collect()),
+        Err(e) => {
+            // rid=0 被我们换成了 1，所以要在这里把文案改回"全部分区"，
+            // 否则用户看到的是"动画分区加载失败"而他根本没选动画。
+            let prefix = if rid == 0 {
+                "全部分区加载失败"
+            } else {
+                "分区加载失败"
+            };
+            Err(super::friendly(&e, prefix))
+        }
+    }
+}
+
+/// `newlist` 的一条 `archives[]` → [`FeedItem`]。
+///
+/// **字段取名与首页推荐不同**（这里的 `owner.name` 是昵称、`stat.view` 是数字、
+/// 没有 `reason`），所以不能复用 `From<RcmdItem>` —— 那是首页推荐专用的，
+/// 两个映射混用会让"改推荐流解析"顺手弄坏分区页，反之亦然。
+fn feed_item_from_newlist(v: &serde_json::Value) -> Option<FeedItem> {
+    let bvid = v["bvid"].as_str().filter(|s| !s.is_empty())?;
+    Some(FeedItem {
+        bvid: bvid.to_string(),
+        title: v["title"].as_str().unwrap_or_default().to_string(),
+        cover: v["pic"]
+            .as_str()
+            .unwrap_or_default()
+            .replacen("http://", "https://", 1),
+        duration_secs: v["duration"].as_u64().unwrap_or(0),
+        up_name: v["owner"]["name"].as_str().unwrap_or_default().to_string(),
+        view: v["stat"]["view"].as_u64().unwrap_or(0),
+        danmaku: v["stat"]["danmaku"].as_u64().unwrap_or(0),
+        reason: None,
+    })
+}
+
 /// 拉取首页推荐流一页。
 ///
 /// 分页约定（bpi-rs）：`fresh_idx` 每次 +12（与 page_size 相同），
@@ -3589,6 +3714,103 @@ mod videoshot_tests {
             "http://example.com/a.jpg"
         );
         assert_eq!(absolutize_image_url(""), "");
+    }
+}
+
+/// 分区表的行为锁定。
+#[cfg(test)]
+mod region_tests {
+    use super::{feed_item_from_newlist, region_feed, region_name, REGIONS};
+
+    /// 分区表**不允许重复 rid 或重复名字**。
+    ///
+    /// 这条测试是真的抓到过 bug 的：在 bpi-rs 侧先写过一版分区表，rid 5 出现了
+    /// 两次（"娱乐"与"生活"）、rid 167 与 177 都是"纪录片"。这类错在一次演示里
+    /// 肉眼几乎发现不了（下拉框里有两个"纪录片"，要真去点才能看出来），所以立此为据。
+    #[test]
+    fn regions_are_unique() {
+        let mut rids = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for r in REGIONS {
+            assert!(rids.insert(r.rid), "rid {} 重复（{:?}）", r.rid, r.name);
+            assert!(
+                names.insert(r.name),
+                "分区名 {:?} 重复（rid {}）",
+                r.name,
+                r.rid
+            );
+            assert!(!r.name.trim().is_empty(), "rid {} 名字为空", r.rid);
+        }
+    }
+
+    /// 「全部分区」（rid 0）必须在表里且排第一 —— 分区入口的默认项靠它。
+    #[test]
+    fn all_regions_is_first() {
+        assert_eq!(REGIONS.first().map(|r| r.rid), Some(0));
+        assert_eq!(region_name(0), "全部分区");
+    }
+
+    /// 未知 rid 兜底成 `"分区"`，**不是** None。
+    ///
+    /// 未知 rid 是真实可能的（老配置 / 用户手改 json / B 站新增分区），而调用点
+    /// 全都是"显示一个标题"，返回 Option 只会在每个调用点各抄一遍兜底。
+    #[test]
+    fn unknown_rid_falls_back_not_none() {
+        assert_eq!(region_name(99999), "分区");
+    }
+
+    /// 分页参数为 0 必须被拒（B 站页码从 1 开始）。
+    #[test]
+    fn zero_page_is_rejected_before_any_request() {
+        assert!(region_feed(1, 0, 20).is_err());
+        assert!(region_feed(1, 1, 0).is_err());
+    }
+
+    /// `newlist` 的条目 → `FeedItem`。覆盖"字段缺失"与"http 封面升级 https"。
+    #[test]
+    fn newlist_archive_maps_to_feed_item() {
+        let v = serde_json::json!({
+            "bvid": "BV1xx411c7mD",
+            "title": "标题",
+            "pic": "http://i0.hdslb.com/bfs/archive/1.jpg",
+            "duration": 754,
+            "owner": { "name": "UP" },
+            "stat": { "view": 12345, "danmaku": 67 }
+        });
+        let f = feed_item_from_newlist(&v).expect("字段齐全应解出");
+        assert_eq!(f.bvid, "BV1xx411c7mD");
+        assert_eq!(f.up_name, "UP");
+        assert_eq!(f.view, 12345);
+        assert_eq!(f.danmaku, 67);
+        assert_eq!(f.duration_secs, 754);
+        assert_eq!(
+            f.cover, "https://i0.hdslb.com/bfs/archive/1.jpg",
+            "http 封面必须升 https（混合内容会被拦）"
+        );
+    }
+
+    /// 缺 `bvid` 的条目要被丢掉（不是造一个空 bvid 的卡片）。
+    #[test]
+    fn archive_without_bvid_is_dropped() {
+        assert!(feed_item_from_newlist(&serde_json::json!({"title": "x"})).is_none());
+        assert!(
+            feed_item_from_newlist(&serde_json::json!({"bvid": ""})).is_none(),
+            "空字符串 bvid 等同于没有"
+        );
+    }
+
+    /// 缺 `stat` / `owner` 的边栏条目仍要能出卡片（数值落 0、UP 名落空串），
+    /// 而不是整条被丢 —— 否则列表里会出现莫名其妙的空洞。
+    #[test]
+    fn archive_missing_optional_fields_still_yields_a_card() {
+        let f = feed_item_from_newlist(&serde_json::json!({
+            "bvid": "BV1yy", "title": "t"
+        }))
+        .expect("只有 bvid 也该出卡片");
+        assert_eq!(f.view, 0);
+        assert_eq!(f.danmaku, 0);
+        assert_eq!(f.up_name, "");
+        assert_eq!(f.reason, None);
     }
 }
 

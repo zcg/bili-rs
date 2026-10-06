@@ -20,15 +20,13 @@ use crate::core::diag::diag;
 /// 当前用户创建的收藏夹列表（未登录报错）
 pub fn fav_folders(mid: u64) -> Result<Vec<FavFolderModel>, String> {
     let service = Service::get();
-    service.block_on(async {
-        let mid = Mid::new(mid).map_err(|e| super::friendly(&e, "收藏夹列表加载失败"))?;
+    // 包 `guarded`：本模块注释承诺"未登录 → 页面提示需要登录"，而这条承诺正是靠
+    // `guarded_block_on` 结尾那次 `friendly(&e, operation)` 兑现的（裸调时错误前缀
+    // 各写各的，漏一个就少一处可操作提示）。
+    service.guarded_block_on("收藏夹列表加载失败", || async {
+        let mid = Mid::new(mid)?;
         let params = FavCreatedListParams::new(mid);
-        let data = service
-            .client()
-            .fav()
-            .created_list(params)
-            .await
-            .map_err(|e| super::friendly(&e, "收藏夹列表加载失败"))?;
+        let data = service.client().fav().created_list(params).await?;
         Ok(data
             .list
             .into_iter()
@@ -57,6 +55,11 @@ pub fn fav_folders(mid: u64) -> Result<Vec<FavFolderModel>, String> {
 /// 让"这个视频在哪些夹里"整个查不出来。
 pub fn folders_containing_aid(aid: u64, folder_ids: &[u64]) -> FavProbe {
     let service = Service::get();
+    // 刻意保留裸 `block_on`：返回类型是 `FavProbe` 而不是 `Result`，单个收藏夹的
+    // 失败按设计只累加 `failed` 计数、**不**往错误通道走（见 [`FavProbe`] 的说明：
+    // 提前返回 Err 会让"没命中"和"全查失败"这两种局面在调用方那里长得一样）。
+    // 没有 `BpiError` 能逃出闭包，包 `guarded` 只会让它恒定走 Ok 分支——既拿不到
+    // 任何风控恢复，又要为改造而改掉这个函数的返回形状。
     service.block_on(async {
         let mut hits = Vec::new();
         let mut failed = 0usize;
@@ -127,16 +130,12 @@ impl FavProbe {
 /// 每次丢弃都写一行 diag（见下面的 dropped 计数）。
 pub fn fav_folder_videos(media_id: u64) -> Result<Vec<FavVideoModel>, String> {
     let service = Service::get();
-    service.block_on(async {
-        let media_id = MediaId::new(media_id)
-            .map_err(|e| super::friendly(&e, "收藏夹内容加载失败"))?;
+    // 包 `guarded`：收藏夹内容页是本模块最容易被风控拦的读接口（一个夹一个请求，
+    // 翻页连发），静默退避与极验弹窗都该在这里生效。
+    service.guarded_block_on("收藏夹内容加载失败", || async {
+        let media_id = MediaId::new(media_id)?;
         let params = FavListDetailParams::new(media_id);
-        let data = service
-            .client()
-            .fav()
-            .list_detail(params)
-            .await
-            .map_err(|e| super::friendly(&e, "收藏夹内容加载失败"))?;
+        let data = service.client().fav().list_detail(params).await?;
         let raw_len = data.medias.len();
         let items: Vec<FavVideoModel> = data
             .medias
@@ -218,12 +217,14 @@ const BUSINESS_ARCHIVE: &str = "archive";
 /// 表示已到末尾。接口是游标分页（非页码），请求页大小 [`HISTORY_PAGE_SIZE`]。
 pub fn history_list(cursor: Option<HistoryCursor>) -> Result<(Vec<HistoryItemModel>, Option<HistoryCursor>), String> {
     let service = Service::get();
-    service.block_on(async {
+    // 包 `guarded`：历史是本模块里翻页最频繁的接口（"加载更多"每点一次一发），
+    // 也是最容易被 -352/87008 拦的读接口之一。
+    service.guarded_block_on("历史记录加载失败", || async {
         let mut params = HistoryListParams::new();
         // 游标按值取字段（`with_max` 收 `u64` 不是引用），所以先把"请求时的游标"
         // 留一份副本，供下面的"是否推进"比较用。
         let requested = cursor.as_ref().map(|c| (c.max, c.view_at, c.business.clone()));
-        if let Some(c) = cursor {
+        if let Some(c) = &cursor {
             params = params.with_max(c.max).with_view_at(c.view_at);
             // `business` 在协议里是**过滤参数**（`bpi-rs` 的
             // `HistoryListParams::query_pairs` 把它拼成 `&business=`），而游标里
@@ -238,20 +239,15 @@ pub fn history_list(cursor: Option<HistoryCursor>) -> Result<(Vec<HistoryItemMod
             // 且不会把请求拐到别的业务类型上。非 archive 一律不带，让服务端继续
             // 返回混合页，游标才能跨类型推进。
             if c.business.trim() == BUSINESS_ARCHIVE {
-                params = params
-                    .with_raw_business(c.business.clone())
-                    .map_err(|e| super::friendly(&e, "历史记录加载失败"))?;
+                params = params.with_raw_business(c.business.clone())?;
             }
         }
-        params = params
-            .with_page_size(HISTORY_PAGE_SIZE)
-            .map_err(|e| super::friendly(&e, "历史记录加载失败"))?;
+        params = params.with_page_size(HISTORY_PAGE_SIZE)?;
         let data = service
             .client()
             .historytoview()
             .history_list(params)
-            .await
-            .map_err(|e| super::friendly(&e, "历史记录加载失败"))?;
+            .await?;
         // 先取原始列表长度再消费：下一页判断必须基于**原始页**是否满页，
         // 而非 archive 过滤后的 items——某页全是直播/番剧历史时过滤结果为空，
         // 按 items 判空会把后续真正的视频历史误判成"已到末尾"。
@@ -338,13 +334,9 @@ pub fn history_list(cursor: Option<HistoryCursor>) -> Result<(Vec<HistoryItemMod
 /// 稍后再看列表
 pub fn toview_list() -> Result<Vec<ToViewItemModel>, String> {
     let service = Service::get();
-    service.block_on(async {
-        let data = service
-            .client()
-            .historytoview()
-            .toview_list()
-            .await
-            .map_err(|e| super::friendly(&e, "稍后再看加载失败"))?;
+    // 包 `guarded`：与历史列表同属高频读接口，共享同一套风控恢复策略。
+    service.guarded_block_on("稍后再看加载失败", || async {
+        let data = service.client().historytoview().toview_list().await?;
         Ok(data
             .list
             .into_iter()
@@ -364,18 +356,12 @@ pub fn toview_list() -> Result<Vec<ToViewItemModel>, String> {
 /// 添加视频到稍后再看（播放页控制栏入口）
 pub fn add_toview(bvid: &str) -> Result<(), String> {
     let service = Service::get();
-    service.block_on(async {
-        let bvid: Bvid = bvid
-            .parse()
-            .map_err(|e: bpi_rs::BpiError| super::friendly(&e, "稍后再看添加失败"))?;
-        let params = ToViewAddParams::new(None, Some(bvid.as_str().to_string()))
-            .map_err(|e| super::friendly(&e, "稍后再看添加失败"))?;
-        service
-            .client()
-            .historytoview()
-            .add_toview(params)
-            .await
-            .map_err(|e| super::friendly(&e, "稍后再看添加失败"))?;
+    // 包 `guarded`：写接口但**幂等**——稍后再看是集合语义，同一个 bvid 加两次
+    // 仍是一条，重放安全（对照 `comment::add` 那类不幂等的写接口为什么必须裸调）。
+    service.guarded_block_on("稍后再看添加失败", || async {
+        let bvid: Bvid = bvid.parse()?;
+        let params = ToViewAddParams::new(None, Some(bvid.as_str().to_string()))?;
+        service.client().historytoview().add_toview(params).await?;
         Ok(())
     })
 }

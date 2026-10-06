@@ -154,8 +154,11 @@ fn to_item(c: types::Comment) -> CommentItem {
     }
 }
 
-fn target(aid: u64) -> Result<CommentTarget, String> {
-    CommentTarget::new(1, aid as i64).map_err(|e| e.to_string())
+/// 视频评论 target。错误类型保持 `BpiError`（不转字符串）：调用点在
+/// [`replies_page`] 的 `guarded` 闭包里，`guarded_block_on` 统一按 operation
+/// 转写文案，这里再 `to_string()` 就转不回来了。
+fn target(aid: u64) -> Result<CommentTarget, BpiError> {
+    CommentTarget::new(1, aid as i64)
 }
 
 /// 评论列表页（游标式）
@@ -185,9 +188,11 @@ pub fn list_typed(
     offset: Option<String>,
 ) -> Result<CommentPage, String> {
     let service = Service::get();
-    service.block_on(async {
-        let mut params =
-            CommentMainParams::new(comment_type as u32, oid as u64).map_err(|e| e.to_string())?;
+    // 包 `guarded`：主接口（wbi/main）与它的老接口回退打的是同一份数据的两种形态，
+    // 风控命中任意一条都该走同一套静默退避/极验流程；包在**外层**（含回退分支），
+    // 否则漏掉的那条链会静默失效而用户完全看不出差别。
+    service.guarded_block_on("评论加载失败", || async {
+        let mut params = CommentMainParams::new(comment_type as u32, oid as u64)?;
         params = params.mode(if hot {
             CommentMainMode::HotOnly
         } else {
@@ -212,20 +217,20 @@ pub fn list_typed(
                         "[comment] wbi/main 失败，回退老接口 x/v2/reply: {main_err}"
                     ));
                     let lp = CommentListParams::new(
-                        CommentTarget::new(comment_type as i32, oid).map_err(|e| e.to_string())?,
+                        CommentTarget::new(comment_type as i32, oid)?,
                     );
                     let legacy = service
                         .client()
                         .comment()
                         .list(lp)
                         .await
-                        // 两条链都失败：主链错误按 friendly 转写（保留"是不是
-                        // 该登录"这类可操作信息），老链错误附在后面供排查
+                        // 老链的原始错误**只落 diag、不再拼进用户文案**：外层
+                        // `guarded_block_on` 已按"评论加载失败"统一转写（拼进去等于
+                        // 同一个错误转写两遍，套上两层前缀）。主链错误上方已有 diag，
+                        // 两条都留痕了，可排查性不变。
                         .map_err(|e| {
-                            format!(
-                                "{}；老接口也失败: {e}",
-                                super::friendly(&main_err, "评论加载失败")
-                            )
+                            diag(format!("[comment] 老接口 x/v2/reply 也失败: {e}"));
+                            e
                         })?;
                     let items: Vec<CommentItem> = legacy
                         .replies
@@ -292,19 +297,14 @@ pub struct ReplyPage {
 /// 一次全量拉取。
 pub fn replies_page(aid: u64, root: i64, page: u32) -> Result<ReplyPage, String> {
     let service = Service::get();
-    service.block_on(async move {
-        let params = CommentRepliesParams::new(target(aid)?, root)
-            .map_err(|e| e.to_string())?
-            .with_page(page.max(1))
-            .map_err(|e| e.to_string())?
-            .with_page_size(20)
-            .map_err(|e| e.to_string())?;
-        let data = service
-            .client()
-            .comment()
-            .replies(params)
-            .await
-            .map_err(|e| super::friendly(&e, "回复加载失败"))?;
+    // 包 `guarded`：楼中楼列表和主评论同属风控接口，且这个数据源同时喂给
+    // "回复是否上屏"检测——它静默失效时用户看到的是"检测不出"，无从归因。
+    // （闭包用 `async` 而非 `async move`：`guarded` 要能多次重新调用它造新 future。）
+    service.guarded_block_on("回复加载失败", || async {
+        let params = CommentRepliesParams::new(target(aid)?, root)?
+            .with_page(page.max(1))?
+            .with_page_size(20)?;
+        let data = service.client().comment().replies(params).await?;
         let items = data
             .replies
             .unwrap_or_default()
@@ -322,9 +322,18 @@ pub fn replies_page(aid: u64, root: i64, page: u32) -> Result<ReplyPage, String>
 /// rpid=0 表示被吞/进审核）。
 pub fn add(aid: u64, message: &str, root: i64, parent: i64) -> Result<u64, String> {
     let service = Service::get();
-    service.block_on(async {
-        let mut params = CommentAddParams::new(CommentType::Video, aid, message.to_string())
-            .map_err(|e| e.to_string())?;
+    // ★ 刻意**不**包 `guarded`：`guarded` 的契约是"闭包可被多次调用"（静默退避 +
+    // 验证后重放），而发评论不是幂等的——B 站风控最阴的形态恰恰是
+    // `BpiError::RiskControl`：接口**回 code=0 的成功响应**、只在 data 里塞一个
+    // `v_voucher`。那一刻评论已经上屏了，重放就会发第二条，用户凭空多一条评论。
+    // 漏一次静默退避只是少一次自动恢复；重放则是不可撤回的用户可见数据损坏。
+    service.raw_block_on(async {
+        let mut params = CommentAddParams::new(
+            CommentType::Video,
+            aid,
+            message.to_string(),
+        )
+        .map_err(|e| e.to_string())?;
         if root > 0 {
             params = params.root(root as u64).map_err(|e| e.to_string())?;
         }
@@ -353,20 +362,16 @@ pub fn set_like(aid: u64, rpid: i64, like: bool) -> Result<(), String> {
         return Err("评论 rpid 非法".to_string());
     }
     let service = Service::get();
-    service.block_on(async {
+    // 包 `guarded`：`action` 是二值（1=赞 / 0=取消赞），重放只是把同一个目标状态
+    // 再设一遍，**幂等**——满足 `guarded` 对闭包的要求（对照 `add` 的例外说明）。
+    service.guarded_block_on("点赞失败", || async {
         let params = CommentActionParams::new(
             CommentType::Video,
             aid,
             rpid as u64,
             u8::from(like),
-        )
-        .map_err(|e| e.to_string())?;
-        service
-            .client()
-            .comment()
-            .like(params)
-            .await
-            .map_err(|e| super::friendly(&e, "点赞失败"))?;
+        )?;
+        service.client().comment().like(params).await?;
         Ok(())
     })
 }
@@ -383,6 +388,10 @@ fn guest_client() -> &'static bpi_rs::BpiClient {
 fn guest_find_in_list(aid: u64, rpid: u64) -> Result<bool, String> {
     let client = guest_client();
     let service = Service::get();
+    // 刻意保留裸 `block_on`：这是 `check_comment` 的**诊断**链路（发完评论后查自己
+    // 有没有上屏），它的产出是给用户看的结论而不是页面数据。为一次"检测"弹极验窗
+    // 会把"发评论"变成"发评论 → 被追问是不是人"，代价大于收益。要改的话应连同
+    // `check_comment` 的调用侧一起评估（那里还牵着 shadow ban 的判定分支）。
     let mut params =
         CommentMainParams::new(1, aid).map_err(|e| e.to_string())?;
     params = params.mode(CommentMainMode::TimeOnly);
@@ -445,6 +454,9 @@ fn find_in_replies(
     // 走 Service 统一 runtime：此前此处自建 current-thread runtime，每调用
     // 新建/销毁一个 runtime（含 IO 驱动与线程栈），且脱离共享连接池——
     // 风控检测连翻多页时开销被放大。client 与 runtime 无关，可自由搭配。
+    //
+    // 刻意保留裸 `block_on`：返回值是 `Err(12022)` 这样的**裸业务码**，shadow ban
+    // 判定分支直接读它；`guarded` 的错误通道会把错误统一转成中文 String，码就丢了。
     match Service::get().block_on(client.comment().replies(params)) {
         Ok(data) => Ok(data
             .replies
@@ -494,7 +506,9 @@ pub fn check_comment(
             .and_then(|p| p.with_page(page))
             .and_then(|p| p.with_page_size(20))
             .expect("valid replies params");
-            // 同上：统一走 Service runtime，避免每页新建 runtime。
+            // 同上：统一走 Service runtime，避免每页新建 runtime。也刻意不包
+            // `guarded`——这一层的错误被 `.unwrap_or(false)` 吃掉成"没找到"，
+            // 没有 BpiError 能逃出去，包了等于没包，还要为它重排重试预算。
             let found = Service::get()
                 .block_on(client.comment().replies(params))
                 .map(|d| {
@@ -603,6 +617,11 @@ mod live_probes {
             let aid = detail.aid;
             println!("\n {bvid} → aid={aid}");
             let service = Service::get();
+            // 刻意保留裸 `block_on`：这里返回的是 `(rows, err)` 元组而不是
+            // `Result`——错误在闭包内部就已被转成 `err` 字符串收走，没有
+            // `BpiError` 能逃到 `guarded` 的错误通道里去（包了等于没包，
+            // 还得改掉整个探针的返回形状）。且这是 `#[ignore]` 的活体探针，
+            // 不在产品路径上。
             let (rows, err) = service.block_on(async {
                 let params = match CommentMainParams::new(1, aid) {
                     Ok(p) => p.mode(CommentMainMode::HotOnly),

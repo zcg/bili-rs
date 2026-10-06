@@ -32,7 +32,10 @@ const LIVE_RECOMMEND_PAGES: i32 = 5;
 
 pub fn live_recommend() -> Result<Vec<LiveRoomItem>, String> {
     let service = Service::get();
-    service.block_on(async {
+    // 包 `guarded`：推荐列表连拉 5 页（`LIVE_RECOMMEND_PAGES`），任何一页撞风控都
+    // 该整体退避重放 —— 包在**外层**的循环上，而不是每页各包一次：包内层的话第 3 页
+    // 命中只会重放第 3 页，而前两页的结果已经在 `seen`/`out` 里，重放逻辑要跟着改。
+    service.guarded_block_on("直播推荐加载失败", || async {
         let mut seen = HashSet::new();
         let mut out: Vec<LiveRoomItem> = Vec::new();
         for page in 0..LIVE_RECOMMEND_PAGES {
@@ -40,8 +43,7 @@ pub fn live_recommend() -> Result<Vec<LiveRoomItem>, String> {
                 .client()
                 .live()
                 .recommend(Some(page))
-                .await
-                .map_err(|e| super::friendly(&e, "直播推荐加载失败"))?;
+                .await?;
             for r in data.recommend_room_list {
                 let room_id = r.roomid.max(0) as u64;
                 if !seen.insert(room_id) {
@@ -72,13 +74,9 @@ pub fn live_recommend() -> Result<Vec<LiveRoomItem>, String> {
 /// 赛事/互动玩法/购物），供直播页顶部 tab 栏使用。UI 侧缓存一次。
 pub fn live_area_list() -> Result<Vec<LiveAreaTab>, String> {
     let service = Service::get();
-    service.block_on(async {
-        let data = service
-            .client()
-            .live()
-            .area_list()
-            .await
-            .map_err(|e| super::friendly(&e, "直播分区加载失败"))?;
+    // 包 `guarded`：分区表是登录门槛之后的第一发，请求量小但失败会让整页 tab 空掉。
+    service.guarded_block_on("直播分区加载失败", || async {
+        let data = service.client().live().area_list().await?;
         Ok(data
             .into_iter()
             .map(|p| LiveAreaTab { id: p.id, name: p.name })
@@ -92,140 +90,141 @@ pub fn live_area_list() -> Result<Vec<LiveAreaTab>, String> {
 /// 未登录时返回 Err（UI 展示"需登录"提示）。`page` 从 1 起。
 /// 卡片 `area` 字段取子分区名（`area_v2_name`，父分区混排时标注具体分区）。
 pub fn live_room_by_area(parent_area_id: i32, page: u32) -> Result<Vec<LiveRoomItem>, String> {
+    // 走内存缓存（`auth::load_access_token`）而不是每次读文件：直播页无限
+    // 滚动每翻一页都会到这里，一次 `fs::read_to_string` 看着便宜，但它把
+    // 磁盘 IO 放进了翻页的关键路径上；而 `auth::LOGGED_IN` 早就确立了
+    // "高频路径不读文件"的口径，token 这条路径当时漏了。
+    //
+    // ★ 刻意留在 `guarded_block_on` **外面**：这是本地前置条件检查、不是 B 站接口
+    // 错误，提示文案（"分区直播需登录…"）也不该被 `friendly` 套上场景名前缀。
+    let token = load_access_token()
+        .ok_or_else(|| "分区直播需登录（TV 扫码或短信登录）".to_string())?;
     let service = Service::get();
-    service.block_on(async {
-        // 走内存缓存（`auth::load_access_token`）而不是每次读文件：直播页无限
-        // 滚动每翻一页都会到这里，一次 `fs::read_to_string` 看着便宜，但它把
-        // 磁盘 IO 放进了翻页的关键路径上；而 `auth::LOGGED_IN` 早就确立了
-        // "高频路径不读文件"的口径，token 这条路径当时漏了。
-        let token = load_access_token()
-            .ok_or_else(|| "分区直播需登录（TV 扫码或短信登录）".to_string())?;
-        diag(format!(
-            "[live] live_room_by_area area={parent_area_id} page={page} token_len={}",
-            token.len()
-        ));
+    diag(format!(
+        "[live] live_room_by_area area={parent_area_id} page={page} token_len={}",
+        token.len()
+    ));
+    // `guarded` 闭包只包"发请求 → 拿原始响应"这一段，响应解析（含 `code≠0` 那条
+    // **手写的中文业务错误**）留在外面保住原文案：`second_list` 回的是裸 `Value`，
+    // bpi-rs 不会把 `code≠0` 变成 `BpiError`，硬塞进闭包就只能让 `friendly` 把它
+    // 改写成"分区直播加载失败：…"，那是行为变更。
+    let data = service.guarded_block_on("分区直播加载失败", || async {
         let signer = AppSigner::android();
-        let params = LiveSecondListParams::new_signed(&signer, AppSigner::now())
-            .map_err(|e| super::friendly(&e, "分区直播请求构造失败"))?
+        let params = LiveSecondListParams::new_signed(&signer, AppSigner::now())?
             .parent_area(parent_area_id as u64)
-            .access_key(token)
-            .page(page)
-            .map_err(|e| super::friendly(&e, "分区直播请求构造失败"))?;
-        let data = service
-            .client()
-            .live()
-            .second_list(params)
-            .await
-            .map_err(|e| super::friendly(&e, "分区直播加载失败"))?;
-        let code = data.get("code").and_then(|v| v.as_i64());
-        let msg = data.get("message").and_then(|v| v.as_str()).unwrap_or("");
-        diag(format!(
-            "[live] second_list area={parent_area_id} page={page} code={code:?} msg={msg}"
-        ));
-        // 解析房间列表。B 站此接口有两种响应形态：
-        // 1. 早期/错误：`{"code":N,"message":"...","data":{...}}`（code≠0 时
-        //    data 可能为 null）——业务错误要显式返回 Err（让 UI 显示失败，
-        //    而非"静默空列表 → UI 卡转圈"）。
-        // 2. 当前正常：**直接返回裸数据对象**（`{"activity_banner":[],
-        //    "banner":[...],"list":[...]}`，顶层无 code 也无 data 包装）——
-        //    旧代码 `data.data.list` 解析出 0 条 → 分区一直转圈（根因）。
-        let rooms = if let Some(c) = code {
-            if c != 0 {
-                // **按字符截断，不能按字节**：body 是含房间标题/主播名的 JSON，
-                // 出现中文是常态。`&body[..300]` 是字节索引，第 300 字节只要
-                // 落在一个多字节字符中间就会 `panic: byte index 300 is not a
-                // char boundary` —— 而这一行恰恰只在**业务错误路径**执行，
-                // 也就是用户最容易撞上的那条路（一次日志埋点把整个进程带走）。
-                let body = serde_json::to_string(&data).unwrap_or_default();
-                let preview: String = body.chars().take(300).collect();
-                diag(format!(
-                    "[live] second_list 业务错误 code={c} body={preview}"
-                ));
-                return Err(format!("分区直播接口返回错误 code={c}（{msg}）"));
-            }
-            // code=0 的包装响应：取 data.list
-            data.get("data")
-                .and_then(|d| d.get("list"))
-                .and_then(|l| l.as_array())
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            // 无 code 字段的裸数据响应：顶层即 list
-            data.get("list")
-                .and_then(|l| l.as_array())
-                .cloned()
-                .unwrap_or_default()
-        };
-        diag(format!(
-            "[live] second_list area={parent_area_id} 解析出 {} 条房间",
-            rooms.len()
-        ));
-        let mut out = Vec::with_capacity(rooms.len());
-        for r in rooms {
-            let Some(room_id) = r.get("roomid").and_then(|v| v.as_i64()) else {
-                continue;
-            };
-            if room_id <= 0 {
-                continue;
-            }
-            out.push(LiveRoomItem {
-                room_id: room_id as u64,
-                title: r.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                cover: r
-                    .get("user_cover")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        r.get("system_cover").and_then(|v| v.as_str())
-                    })
-                    .unwrap_or("")
-                    .to_string(),
-                up_name: r.get("uname").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                face: String::new(), // APP 接口无主播头像字段
-                online: r.get("online").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64,
-                area: r
-                    .get("area_v2_name")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        r.get("area_v2_parent_name").and_then(|v| v.as_str())
-                    })
-                    .unwrap_or("")
-                    .to_string(),
-            });
+            // clone：闭包必须是 `Fn`（guarded 要能多次重放造新 future），把
+            // `token` 直接 move 进去会让它退化成 `FnOnce`。
+            .access_key(token.clone())
+            .page(page)?;
+        service.client().live().second_list(params).await
+    })?;
+    let code = data.get("code").and_then(|v| v.as_i64());
+    let msg = data.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    diag(format!(
+        "[live] second_list area={parent_area_id} page={page} code={code:?} msg={msg}"
+    ));
+    // 解析房间列表。B 站此接口有两种响应形态：
+    // 1. 早期/错误：`{"code":N,"message":"...","data":{...}}`（code≠0 时
+    //    data 可能为 null）——业务错误要显式返回 Err（让 UI 显示失败，
+    //    而非"静默空列表 → UI 卡转圈"）。
+    // 2. 当前正常：**直接返回裸数据对象**（`{"activity_banner":[],
+    //    "banner":[...],"list":[...]}`，顶层无 code 也无 data 包装）——
+    //    旧代码 `data.data.list` 解析出 0 条 → 分区一直转圈（根因）。
+    let rooms = if let Some(c) = code {
+        if c != 0 {
+            // **按字符截断，不能按字节**：body 是含房间标题/主播名的 JSON，
+            // 出现中文是常态。`&body[..300]` 是字节索引，第 300 字节只要
+            // 落在一个多字节字符中间就会 `panic: byte index 300 is not a
+            // char boundary` —— 而这一行恰恰只在**业务错误路径**执行，
+            // 也就是用户最容易撞上的那条路（一次日志埋点把整个进程带走）。
+            let body = serde_json::to_string(&data).unwrap_or_default();
+            let preview: String = body.chars().take(300).collect();
+            diag(format!(
+                "[live] second_list 业务错误 code={c} body={preview}"
+            ));
+            return Err(format!("分区直播接口返回错误 code={c}（{msg}）"));
         }
-        Ok(out)
-    })
+        // code=0 的包装响应：取 data.list
+        data.get("data")
+            .and_then(|d| d.get("list"))
+            .and_then(|l| l.as_array())
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        // 无 code 字段的裸数据响应：顶层即 list
+        data.get("list")
+            .and_then(|l| l.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    diag(format!(
+        "[live] second_list area={parent_area_id} 解析出 {} 条房间",
+        rooms.len()
+    ));
+    let mut out = Vec::with_capacity(rooms.len());
+    for r in rooms {
+        let Some(room_id) = r.get("roomid").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        if room_id <= 0 {
+            continue;
+        }
+        out.push(LiveRoomItem {
+            room_id: room_id as u64,
+            title: r.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            cover: r
+                .get("user_cover")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    r.get("system_cover").and_then(|v| v.as_str())
+                })
+                .unwrap_or("")
+                .to_string(),
+            up_name: r.get("uname").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            face: String::new(), // APP 接口无主播头像字段
+            online: r.get("online").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64,
+            area: r
+                .get("area_v2_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    r.get("area_v2_parent_name").and_then(|v| v.as_str())
+                })
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    Ok(out)
 }
 
 /// 直播间详情：房间公开信息 + 主播信息 + 直播流地址 + 最近历史弹幕。
 /// 任一子接口失败即返回 Err（整页加载失败，由 UI 展示重试）。
 pub fn live_room_detail(room_id: u64) -> Result<LiveRoomDetail, String> {
     let service = Service::get();
-    service.block_on(async {
-        let rid = RoomId::new(room_id)
-            .map_err(|e| super::friendly(&e, "直播间信息加载失败"))?;
+    // 包 `guarded`：房间详情是 4 个子接口的聚合，任一撞风控都该整体退避重放。
+    // 放在 `try_join!` **外面**（而不是每个 future 各包一层）：三发并发里弹一次极验
+    // 窗就够了，逐个包会出现"第一个 future 在弹窗、另两个还在飞"的错位。
+    service.guarded_block_on("直播间信息加载失败", || async {
+        let rid = RoomId::new(room_id)?;
         // 1. 房间公开信息（标题/封面/在线/关注/分区/状态/简介）
         let info = service
             .client()
             .live()
             .room_info(room_id.max(1) as i64)
-            .await
-            .map_err(|e| super::friendly(&e, "直播间信息加载失败"))?;
+            .await?;
         // 2-4. 主播信息 + 直播流地址 + 历史弹幕：三者彼此独立，**并发**拉取。
         // 原串行 4 连等（每接口一次 RTT）→ 关键路径降到 room_info + 一次并发，
         // 显著缩短"正在加载直播"等待。current-thread runtime 下 IO 多路复用
         // 同样并发（各 future 持有对同一 client 的不可变借用，安全）。
-        let uid = Mid::new(info.uid.max(0) as u64)
-            .map_err(|e| super::friendly(&e, "直播间信息加载失败"))?;
+        let uid = Mid::new(info.uid.max(0) as u64)?;
         // 绑定一次 LiveClient，三个 future 共享同一借用（避免临时值存活不足）
         let live = service.client().live();
         let (master, play, history) = tokio::try_join!(
             live.master_info(LiveMasterParams::new(uid)),
             live.room_play_info(LiveRoomPlayInfoParams::new(rid)),
             live.danmaku_history(LiveDanmakuHistoryParams::new(rid)),
-        )
-        .map_err(|e| super::friendly(&e, "直播间信息加载失败"))?;
+        )?;
         let stream_url = if play.live_status == 1 {
             play.first_stream_url()
         } else {
@@ -272,7 +271,11 @@ pub fn live_room_detail(room_id: u64) -> Result<LiveRoomDetail, String> {
 /// B 站接口直接拒绝）。发送成功后弹幕会经实时弹幕 WS 回显到弹幕列表。
 pub fn send_live_danmaku(room_id: u64, msg: &str) -> Result<(), String> {
     let service = Service::get();
-    service.block_on(async {
+    // 刻意**不**包 `guarded`（改用窄口 `raw_block_on`）：发弹幕不是幂等的——
+    // 一次发送 = 一条独立消息，而 `guarded` 会重放闭包。B 站风控最阴的形态是
+    // `BpiError::RiskControl`：接口回 `code=0` 的**成功**响应、只在 data 里塞
+    // `v_voucher`，那一刻弹幕已经发出，重放会让用户凭空多发一条。
+    service.raw_block_on(async {
         service
             .client()
             .live()
@@ -406,6 +409,9 @@ pub fn start_danmaku_stream(room_id: u64) -> LiveDanmakuStream {
     let r = ready.clone();
     let s = stop.clone();
     spawn(move || {
+        // 刻意**不**包 `guarded`：这里是长连接（WS 弹幕流），"退避后重放闭包"对一条
+        // 要维持数分钟的连接没有意义（重放只会多开一条）。单次握手失败走下面自己
+        // 的"提示 + DANMAKU_RECONNECT_DELAY 后重连"。
         // 连接故障提示按"故障轮"节流：连续失败（3 秒一次自动重连）只提示一次，
         // 重新连上时再提示一次。不节流的话断网期间弹幕面板会被"连接失败"刷满，
         // 反而把真正的弹幕挤走。

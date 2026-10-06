@@ -11,14 +11,14 @@
 //! 2. 映射：bpi-rs 的 `BangumiDetailResult` → [`PgcDetailModel`]（纯函数，
 //!    见 [`map_detail`]，单测直接喂 JSON 反序列化出来的结构体）。
 //!
-//! ⚠️ 调用纪律：`Service::block_on` 是同步阻塞，调用点必须在后台线程
-//! （窗口组件里走 `cx.spawn_background`）。
+//! ⚠️ 调用纪律：`Service::block_on` / `Service::guarded_block_on` 都是同步阻塞，
+//! 调用点必须在后台线程（窗口组件里走 `cx.spawn_background`）。
 
 use bpi_rs::bangumi::BangumiFollowParams;
 use bpi_rs::bangumi::info::{BangumiDetailResult, BangumiEpisode, BangumiSectionEpisode};
 use bpi_rs::ids::SeasonId;
 
-use super::{Service, friendly};
+use super::Service;
 use crate::model::{PgcDetailModel, PgcEpisodeModel, PgcSeasonBrief, PgcSectionModel};
 use crate::core::diag::diag;
 use std::collections::HashSet;
@@ -36,15 +36,15 @@ pub fn pgc_detail(season_id: u64) -> Result<PgcDetailModel, String> {
     diag(format!(
         "[pgc] 拉取详情 season_id={season_id}（/pgc/view/web/season）"
     ));
-    let out = service.block_on(async {
-        let season = SeasonId::new(season_id).map_err(|e| e.to_string())?;
+    // 包 `guarded`：与主链共用同一套风控恢复（剧集表 + 评分 + 简介一次拉全）。
+    let out = service.guarded_block_on("番剧详情加载失败", || async {
+        let season = SeasonId::new(season_id)?;
         let data = service
             .client()
             .bangumi()
             .detail_by_season_id(season)
-            .await
-            .map_err(|e| friendly(&e, "番剧详情加载失败"))?;
-        Ok::<PgcDetailModel, String>(map_detail(&data))
+            .await?;
+        Ok(map_detail(&data))
     });
     match &out {
         Ok(m) => diag(format!(
@@ -75,18 +75,22 @@ pub fn set_pgc_follow(season_id: u64, follow: bool) -> Result<bool, String> {
         "[pgc] {} season_id={season_id}",
         if follow { "追番" } else { "取消追番" }
     ));
-    let out = service.block_on(async {
-        let season = SeasonId::new(season_id).map_err(|e| e.to_string())?;
-        let params = BangumiFollowParams::new(season);
-        let client = service.client().bangumi();
-        let result = if follow {
-            client.follow(params).await
-        } else {
-            client.unfollow(params).await
-        }
-        .map_err(|e| friendly(&e, if follow { "追番失败" } else { "取消追番失败" }))?;
-        Ok::<bool, String>(result.relation)
-    });
+    // 包 `guarded`：追番/取消追番是**幂等**的设置语义（同一个 season 重复 follow
+    // 仍是"已追"），重放安全——对照 `comment::add` 那类不幂等的写接口为什么必须裸调。
+    let out = service.guarded_block_on(
+        if follow { "追番失败" } else { "取消追番失败" },
+        || async {
+            let season = SeasonId::new(season_id)?;
+            let params = BangumiFollowParams::new(season);
+            let client = service.client().bangumi();
+            let result = if follow {
+                client.follow(params).await
+            } else {
+                client.unfollow(params).await
+            }?;
+            Ok(result.relation)
+        },
+    );
     match &out {
         Ok(rel) => diag(format!(
             "[pgc] 追番请求完成 season_id={season_id} relation={rel}"

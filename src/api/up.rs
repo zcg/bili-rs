@@ -9,9 +9,10 @@
 //! 账号会返回 -404/-403 之类业务码——`friendly` 能把它们说成"需要登录后重试"
 //! "无权访问该内容"，比透传 `API错误 [-404]: ...` 有用得多。
 //!
-//! 注意：**参数构造**失败（`Mid::new`、`with_page` 越界）走的是
-//! `e.to_string()`——那是本地校验错，属于编程错误而非网络/业务错误，
-//! 转写层没有更贴切的说法，保持原样便于定位。
+//! 注意：**参数构造**失败（`Mid::new`、`with_page` 越界）仍是本地校验错，
+//! 但不再单独 `to_string()`——它们留在 `guarded` 闭包里由 `?` 直接冒泡成
+//! `BpiError`，与网络错误走同一条通道，最后由 `guarded_block_on` 统一按场景名
+//! 转写（`friendly` 对 `InvalidParameter` 会带上参数名，比裸 `Display` 更好定位）。
 
 use bpi_rs::ids::Mid;
 
@@ -128,14 +129,16 @@ pub struct UpVideoPage {
 /// 两个接口顺序拉取（各自短超时；任一失败整体报错——头部缺数据不如报错重试）。
 pub fn up_space(mid: u64) -> Result<UpSpaceModel, String> {
     let service = Service::get();
-    service.block_on(async {
-        let mid = Mid::new(mid).map_err(|e| e.to_string())?;
+    // 包 `guarded`：空间页是**未登录也会打开**的页面，而 `x/space/*` 对未登录 /
+    // 被隐私设置的账号会返回 -404/-403 —— 静默退避与极验弹窗都该在这里生效，
+    // 错误文案统一由 `guarded_block_on` 收口转写。
+    service.guarded_block_on("UP 主空间加载失败", || async {
+        let mid = Mid::new(mid)?;
         let info = service
             .client()
             .user()
             .space_info(UserSpaceParams::new(mid))
-            .await
-            .map_err(|e| super::friendly(&e, "UP 主空间加载失败"))?;
+            .await?;
         // 关系数独立请求：失败不致命（粉丝数显示 0，头部照常渲染）
         let (following, follower) = match service
             .client()
@@ -175,18 +178,15 @@ pub fn up_videos_ordered(mid: u64, page: u32, order: u8) -> Result<UpVideoPage, 
         _ => UserUploadedVideoOrder::Pubdate,
     };
     let service = Service::get();
-    service.block_on(async {
-        let mid = Mid::new(mid).map_err(|e| e.to_string())?;
-        let params = UserUploadedVideosParams::new(mid)
-            .with_order(order)
-            .with_page(page.max(1))
-            .map_err(|e| e.to_string())?;
-        let data = service
-            .client()
-            .user()
-            .uploaded_videos(params)
-            .await
-            .map_err(|e| super::friendly(&e, "UP 主投稿加载失败"))?;
+    // 包 `guarded`：投稿列表是空间页的无限滚动数据源，每页一发，是本模块里
+    // 风控命中率最高的一条。
+    service.guarded_block_on("UP 主投稿加载失败", || async {
+        let mid = Mid::new(mid)?;
+        let params =
+            UserUploadedVideosParams::new(mid)
+                .with_order(order)
+                .with_page(page.max(1))?;
+        let data = service.client().user().uploaded_videos(params).await?;
         let items = data
             .list
             .videos
@@ -216,16 +216,16 @@ pub fn up_videos(mid: u64, page: u32) -> Result<UpVideoPage, String> {
 /// UP 主的合集/系列列表（home/seasons_series 一次拉全，含每个合集的封面与数量）。
 pub fn up_collections(mid: u64) -> Result<Vec<UpCollection>, String> {
     let service = Service::get();
-    service.block_on(async {
-        let mid = Mid::new(mid).map_err(|e| e.to_string())?;
+    // 包 `guarded`：合集/系列一次拉全，空间页的分组 tab 数据源。
+    service.guarded_block_on("合集列表加载失败", || async {
+        let mid = Mid::new(mid)?;
         let data = service
             .client()
             .video()
             .home_seasons_series(VideoCollectionHomeSeasonsSeriesParams::new(
                 mid,
             ))
-            .await
-            .map_err(|e| super::friendly(&e, "合集列表加载失败"))?;
+            .await?;
         let lists = data.items_lists;
         let mut out: Vec<UpCollection> = lists
             .seasons_list
@@ -256,8 +256,10 @@ pub fn up_collection_videos(
     page: u32,
 ) -> Result<UpVideoPage, String> {
     let service = Service::get();
-    service.block_on(async {
-        let mid = Mid::new(mid).map_err(|e| e.to_string())?;
+    // 包 `guarded`：合集/系列内部翻页与主投稿列表同级，两个分支共用同一场景名，
+    // 免得"合集能退避、系列不能"这种不一致。
+    service.guarded_block_on("合集内容加载失败", || async {
+        let mid = Mid::new(mid)?;
         let (items, total) = if coll.is_season {
             let data = service
                 .client()
@@ -265,15 +267,12 @@ pub fn up_collection_videos(
                 .seasons_archives_list(
                     VideoCollectionSeasonsArchivesParams::new(
                         mid,
-                        SeasonId::new(coll.id).map_err(|e| e.to_string())?,
+                        SeasonId::new(coll.id)?,
                     )
-                    .with_page_num(page.max(1) as u64)
-                    .map_err(|e| e.to_string())?
-                    .with_page_size(30)
-                    .map_err(|e| e.to_string())?,
+                    .with_page_num(page.max(1) as u64)?
+                    .with_page_size(30)?,
                 )
-                .await
-                .map_err(|e| super::friendly(&e, "合集内容加载失败"))?;
+                .await?;
             let total = data.page.total;
             (archives_to_items(data.archives), total)
         } else {
@@ -281,15 +280,11 @@ pub fn up_collection_videos(
                 .client()
                 .video()
                 .series_archives(
-                    VideoCollectionSeriesArchivesParams::new(mid, coll.id)
-                        .map_err(|e| e.to_string())?
-                        .with_page_num(page.max(1) as u64)
-                        .map_err(|e| e.to_string())?
-                        .with_page_size(30)
-                        .map_err(|e| e.to_string())?,
+                    VideoCollectionSeriesArchivesParams::new(mid, coll.id)?
+                        .with_page_num(page.max(1) as u64)?
+                        .with_page_size(30)?,
                 )
-                .await
-                .map_err(|e| super::friendly(&e, "合集内容加载失败"))?;
+                .await?;
             let total = data.page.total;
             (archives_to_items(data.archives), total)
         };
@@ -319,18 +314,14 @@ pub fn up_dynamics(
     offset: Option<String>,
 ) -> Result<(Vec<UpDynamic>, Option<String>, bool), String> {
     let service = Service::get();
-    service.block_on(async {
-        let mid = Mid::new(mid).map_err(|e| e.to_string())?;
+    // 包 `guarded`：动态流是空间页另一个无限滚动数据源，风控命中率高。
+    service.guarded_block_on("UP 主动态加载失败", || async {
+        let mid = Mid::new(mid)?;
         let mut params = DynamicSpaceFeedParams::new(mid);
         if let Some(o) = &offset {
             params = params.offset(o.clone());
         }
-        let data = service
-            .client()
-            .dynamic()
-            .space_feed(params)
-            .await
-            .map_err(|e| super::friendly(&e, "UP 主动态加载失败"))?;
+        let data = service.client().dynamic().space_feed(params).await?;
         let items = data.items.into_iter().map(parse_dynamic).collect();
         let next = if data.offset.is_empty() {
             None

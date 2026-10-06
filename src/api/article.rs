@@ -12,12 +12,13 @@
 //! * `type == 0`：`content` 是 HTML；
 //! * `type == 3`：`content` 是 JSON（`opus.ops`），富文本操作序列。
 //!
-//! ⚠️ 调用纪律：`Service::block_on` 是同步阻塞，调用点必须在后台线程。
+//! ⚠️ 调用纪律：`Service::block_on` / `Service::guarded_block_on` 都是同步阻塞，
+//! 调用点必须在后台线程。
 
 use bpi_rs::article::ArticleViewParams;
 use bpi_rs::article::view::{ArticleViewData, OpusInsert, OpusOperation};
 
-use super::{Service, friendly};
+use super::Service;
 use crate::model::{ArticleBlock, ArticleDetailModel};
 use crate::core::diag::diag;
 use serde_json::Value;
@@ -33,15 +34,12 @@ pub fn article_detail(cvid: i64) -> Result<ArticleDetailModel, String> {
     diag(format!(
         "[article] 拉取详情 cvid={cvid}（/x/article/view）"
     ));
-    let out = service.block_on(async {
-        let params = ArticleViewParams::new(cvid).map_err(|e| e.to_string())?;
-        let data = service
-            .client()
-            .article()
-            .view(params)
-            .await
-            .map_err(|e| friendly(&e, "专栏加载失败"))?;
-        Ok::<ArticleDetailModel, String>(map_view(&data))
+    // 包 `guarded`：专栏正文一次拉全（正文可能几百 KB），命中风控时静默退避 +
+    // 极验弹窗，比让用户对着空白阅读窗手动重试好得多。
+    let out = service.guarded_block_on("专栏加载失败", || async {
+        let params = ArticleViewParams::new(cvid)?;
+        let data = service.client().article().view(params).await?;
+        Ok(map_view(&data))
     });
     match &out {
         Ok(m) => diag(format!(
