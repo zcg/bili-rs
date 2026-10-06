@@ -2812,6 +2812,25 @@ fn is_pcdn_host(parsed: Option<&url::Url>, host: &str) -> bool {
 
 /// 候选 URL 是否为原始 PCDN/MCDN（未被镜像重写）。pub：播放窗口构建自愈
 /// 候选链时据此把原始 PCDN 候选排到末位垫底。
+///
+/// ✅ **BiliDesk 的「PCDN 双判」要求本项目已经满足**（2026-10-06 核对）：
+/// BiliDesk 的实测结论是"只看域名会漏掉伪装 PCDN"——它拿到过
+/// `mv0bz14m.edge.mountaintoys.cn`，域名完全看不出 PCDN 特征，但 query 里带
+/// `os=mcdn`，所以必须同时查域名与 query。
+///
+/// 本函数的 `is_pcdn_host` 第 6 条就是查 `os=mcdn`（见那里的注释），
+/// **且**覆盖得比 BiliDesk 更宽（另有 `p2p` / `302` / 裸 IP / 非标端口）。
+/// 即 BiliDesk 那条吸收项在本项目**无需改动**，记在这里是为了让下一次对照
+/// 不要重复怀疑。
+///
+/// ⚠️ **仍未验证的是另一件事**：可换 host 的**模板**边界。BiliDesk 实测
+/// `*.mcdn.bilivideo.cn` 模板换 9 家镜像 **36/36 全 403**（签名与该 host 绑死），
+/// 而本项目的 `replace_mirror_host` 只按 `/upgcxcode/` 路径判断、不看模板 host，
+/// 代码注释还断言"mirror 域名对 mcdn 同样 200"（无探针记录）。
+/// **在 256KB 分段模型下这个结论必须重新实测**（BiliDesk 的数字来自
+/// 256KB/3s/连续 GET，本项目是 64KB/2s/含建连），实测矩阵出结果前
+/// **不要**直接删掉 `PCDN_FALLBACK_MIRROR` 这条兜底替换。
+/// 详见 `docs/research/bilidesk-cdn-playurl-delta.md`。
 /// 会话级 host 失败计分：自愈换源跳过某源（state=Error）时记一次。
 /// 用途有二：① 候选链排序——错误多的 host 垫底（用户镜像死了 → 自动先试
 /// 官方/兜底镜像，不再每个视频都先撞一次死源）；② 镜像熔断——用户所选
