@@ -2451,21 +2451,55 @@ async fn fetch_play_stream(
     let mut qualities = Vec::new();
     let mut params = VideoPlayUrlParams::from_bvid(bvid.clone(), cid)
         .quality(qn)
-        .format_flags(16)
+        // ★ `fnval` 用 **4048** 而不是 16 —— 逐字对齐 PiliPlus
+        // （`lib/http/video.dart:238`，注释「获取所有格式的视频」）。
+        //   4048 = DASH(16) | 2K/4K/HDR/杜比/8K 等标志位。带 16 时服务端
+        //   只把 360P/480P/720P 当作"可支持"，1080P 虽出现在 `accept_quality`
+        //   列表里却**没有可播放地址** —— 这正是实测到的症状（画质菜单里有
+        //   1080P，但实际只给 720P，点 1080P 切换会失败并回落）。
+        //   ⚠️ 这会让 1080P+ / 4K / HDR 进入响应；`PlayStream` 侧本就按
+        //   `accept_quality` 列档位（用户可见），播放仍按 `qn` 选流，所以
+        //   拉得到 ≠ 会自动升上去。
+        .format_flags(4048)
+        .format_version(0)
         .fourk(true);
-    // ★ 免登录 1080P：`try_look` + 四个 `dm_img_*` 必须**成组**发，缺一即退回
-    //   360P/480P（必要性矩阵见 `bpi_rs::video::params::VideoPlayUrlParams::dm_img`）。
+    // ★ 免登录提档：**逐字复刻** PiliPlus 的整套请求参数
+    // （`lib/http/video.dart:228-249`）。
     //
-    //   只在「未登录 + 用户开着开关」时发：已登录时 B 站按账号等级给流，多发
-    //   无意义且可能干扰（`ApiClient.cs:1330-1331` 的口径）。
+    // 只在「未登录 + 用户开着开关」时加这一组。已登录时 B 站按账号等级给流，
+    // 多发无意义且可能干扰。
     //
-    //   静默失败是设计好的：这套是启发式校验，B 站改判据时最坏退回现在这样，
-    //   不会让播放出错。所以这里不做任何错误处理。
+    // 逐项对应（← PiliPlus 原行）:
+    //   voice_balance     ← :240  'voice_balance': voiceBalance ? 1 : 0
+    //   gaia_source       ← :241  'gaia_source': 'pre-load'
+    //   isGaiaAvoided     ← :242  'isGaiaAvoided': true
+    //   web_location      ← :243  'web_location': 1315873
+    //   try_look          ← :246  if (tryLook) 'try_look': 1
+    //   dm_img_list       ← :247
+    //   dm_img_str        ← :248  ← base64EncodeRandomString(16, 64)
+    //   dm_cover_img_str  ← :249  ← base64EncodeRandomString(32, 128)
+    //   dm_img_inter      ← :250
+    //
+    // **`isGaiaAvoided` 是这一组里最关键的**：它字面意思是「本次请求已经走过
+    // gaia 风控，请勿重复执行」。不带它，服务端会把匿名请求**重新丢进风控**，
+    // 而风控对匿名的处置通常是**降档** —— 实测症状正是「列表里有 1080P、
+    // 可播放流却是 720P」。
+    //
+    // ⚠️ 它是**声明"本次已过风控"**。在这里成立，是因为本请求外层套了
+    // `risk_control::guarded`：真撞上风控会先走分级恢复（退避 / 弹极验 /
+    // gaia 换票），通过了才轮到这次 playurl。**不要**把这几个参数挪到
+    // 未经 `guarded` 的调用点上。
     if super::auth::is_logged_in() {
         diag("[playurl] 已登录：不发 try_look/dm_img（按账号等级给流）");
     } else if crate::prefs::playback::no_login_1080p() {
-        params = params.try_look(true).dm_img(true);
-        diag("[playurl] 未登录：已带 try_look + dm_img_* 四件套（目标 1080P）");
+        params = params
+            .voice_balance(false)
+            .gaia_source("pre-load")
+            .is_gaia_avoided(true)
+            .web_location(1315873)
+            .try_look(true)
+            .dm_img(true);
+        diag("[playurl] 未登录：已按PiliPlus 全套参数请求（try_look + dm_img_* + gaia 声明, fnval=4048）");
     } else {
         diag("[playurl] 未登录：免登录 1080P 开关关闭，仅按匿名默认档取流");
     }
