@@ -106,7 +106,7 @@
 |---|---|---|---|---|---|
 | 1 | **B1** `11201`/`11202` 按成功处理 | `api\mod.rs::is_already_done` + `swallow_already_done`；`api\video.rs` 两条收藏链路接入 | XS | ✅ | `b5854db` |
 | 2 | **PCDN 双判**（域名 + `os=mcdn`） | `api\video.rs::is_pcdn_host` 第 6 条 | — | ✅ **本已满足**，补了交叉验证文档 | `076f747` |
-| 3 | **免登录提档四件套** | bpi-rs 加 `VideoPlayUrlParams::dm_img()`；`prefs\playback.rs::no_login_1080p`；`api\video.rs` 未登录时才发；设置页开关 | S | ✅ | `1156a56` |
+| 3 | **免登录 1080P** | `bpi-rs` 加 `VideoPlayUrlParams::dm_img()` + 六个 PiliPlus 参数；`prefs\playback.rs::no_login_1080p`；`api\video.rs::playable_ceiling` | S | ✅ **已真机验证** | `1156a56` → 真凶在 `ebea6be` |
 | 4 | **F1/F2/F3 亚克力宿主侧** | `app.rs` 内容底 `0x4D`+中性色；`ui\kit.rs::card_bg` 按材质分叉；`appearance.rs::diag_material_support` + 外观页提示；`AcrylicThin` 下线 + 加载时迁移 | S | ✅ | `0aa5756` |
 | 5 | **补「铺满窗口」中间态** | `player.rs` 新增 `panel_collapsed` + `panel_is_hidden()`；控制栏加按钮 | S | ✅ | `62390cf` |
 | 6 | **B2** buvid 落盘持久化 | bpi-rs 加 `buvid_pair()`/`set_buvid_cookies()`；`api\auth.rs::buvid.json`；`api\mod.rs` builder 前注入；登出复用同一对 | M | ✅ | `b5854db` |
@@ -135,3 +135,51 @@
 - 该结论在 256KB 分段模型下**必须重新实测**（BiliDesk 数字来自 256KB/3s/连续 GET，本项目 64KB/2s/含建连）
 - 矩阵未出结果前**不要**删掉 `PCDN_FALLBACK_MIRROR` 兜底替换
 - 已记在 `api\video.rs::is_pcdn_url` 的文档注释里
+
+### 5.2 免登录 1080P：真凶不在参数侧（2026-10-06 已实机验证）
+
+**结论**：这一项最终生效靠的是 `ebea6be`，而真凶既不在 `try_look`/`dm_img_*`，
+也不在 `gaia`/`fnval`，而在**客户端自己的选流天花板**。
+
+#### `data.quality` / `accept_quality` / `dash.video[]` 三者不可混用
+
+同一个坑的两面。实测（免登录、请求 `qn=120`）：
+
+```text
+data.quality    = 64                                ← 声称"本次生效 720P"
+accept_quality  = [112, 80, 64, 32, 16]            ← 声称"支持到 1080P+"
+dash.video[]    = id 80 / 64 / 32 / 16 各三条        ← 实际最高只到 80
+```
+
+| 字段 | 语义 | 能否当作可用档位 |
+|---|---|---|
+| `data.quality` | 声称本次实际生效档 | ❌ 会**报低**（64，而实际给了 80） |
+| `accept_quality` | 声称该视频支持哪些档 | ❌ 会**列高**（112，而实际没给流） |
+| `dash.video[]` 中 `base_url` 非空的 `id` | 实际给了带地址的流 | ✅ **唯一可信** |
+
+`api::video::playable_ceiling()` 用的就是第三行。**后果**：
+- 1080P+（`qn=112`）匿名**拿不到** —— 它只在 `accept_quality` 里，`dash.video[]` 里没有带地址的 112 流。
+- 服务端哪天真给匿名下发 1080P+，客户端**自动会用**，不需要改代码。
+- **不要**改成读 `accept_quality` —— 那会重犯"菜单显示 1080P+、点了失败回落"。
+
+BiliDesk 侧独立记录过 `data.quality` 那一面（`docs/技术-B站API清单.md` §4：
+「判断清晰度必须看 `dash.video[].id`，不能看它」），但没提 `accept_quality` 那一面。
+
+#### 三轮修法为什么全错
+
+| 轮次 | 做法 | 结果 |
+|---|---|---|
+| 1 | 读 BiliDesk 的「2×2 必要性矩阵」→ 改 `dm_img` 值形状 | ❌ |
+| 2 | 读 PiliPlus 源码 → 补 `gaia_source` / `isGaiaAvoided` | ❌ |
+| 3 | 读 PiliPlus 源码 → 改 `fnval` 16→4048 | ❌ |
+
+真正解决问题的是**加一条诊断把服务端响应结构打出来**（`17d7cbf`），一次运行就切开了
+两种可能：响应里有 `id=80` 但 `base_url` 空（服务端压档 → 改参数）vs `base_url` 满
+（参数已够 → 改选流逻辑）。
+
+**教训**：排查"服务端返回了什么"类问题时，**先测量再改代码**。别的项目的实现只能当
+"这个方向有人试过"的线索，不能当答案 —— 尤其当那份实现也只测了参数组合、没测完整
+请求集时。
+
+> 副作用提示：`fnval` 已全局改为 4048（对齐 PiliPlus），所以 1080P+/4K/HDR 会进入
+> `accept_quality`。**播放仍按请求的 `qn` 选流**，拉得到 ≠ 会自动升上去。
