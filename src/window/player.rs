@@ -808,9 +808,15 @@ pub enum PlayerMsg {
     SetQn(u64),
     /// **视频编码切换**（AVC / HEVC / AV1）。
     ///
-    /// 与 [`Self::SetQn`] 是**同一类操作**、走同一条实现：重拉 playurl → 记位置
-    /// → 重建流 → Ready 后 seek 回位。区别只是重拉时从同一个 `dash.video[]` 里
-    /// 选另一条流（B 站对同一清晰度同时下发三条）。
+    /// 与 [`Self::SetQn`] 是**同一类操作**：重拉 playurl → 记位置 → 重建流 →
+    /// Ready 后 seek 回位。区别只是重拉时从同一个 `dash.video[]` 里选另一条流
+    /// （B 站对同一清晰度同时下发三条），且画质沿用当前实际档。
+    ///
+    /// ⚠️ 实现上是**照着 `switch_qn_request` 抄的一份**（约 70 行），不是共用
+    /// 同一条（2026-10-06 审查指出）。这正是 `api::video::stream_sort_key` 的
+    /// 文档所批评的"内联写两份 → 上一次就不一致"。两份目前逐行一致，但**没有
+    /// 任何机制保证它们继续一致**；要合并时应把「取续播位 / 记 `switch_playing`
+    /// / `opened_once` / 后台取流」抽成一个共用函数，而不是继续抄。
     ///
     /// 为什么**不需要内核新能力**：内核那个「零缓存丢失换源」只适用于**换 CDN
     /// host**（同一条 URL、字节完全相同）。换编码是**不同 URL、不同字节**，物理上
@@ -4779,14 +4785,26 @@ impl PlayerWindow {
             return;
         };
         let actual = d.current_codec;
+        // ★ **先落偏好，再判断要不要重拉流**（2026-10-06 审查）。
+        //
+        // 原顺序（早退在前、`set_codec` 在后）让菜单里的「· 偏好」标记成为死路：
+        // 偏好是 HEVC 而该视频只给 AVC 时，菜单显示「AVC · 当前 / HEVC · 偏好」，
+        // 用户点 AVC 想"就固定用 AVC" —— 早退发生，`set_codec` **根本没被调用**，
+        // 偏好仍是 HEVC，标记纹丝不动，下一个视频又跳回 HEVC。
+        //
+        // 控制栏按钮与设置页写的是**同一份**偏好（这是有意的，见
+        // `docs/research/README.md` §5.3），所以"点当前这条"也是一次有效的
+        // 偏好变更，必须落盘。
+        let changed = crate::prefs::playback::set_codec(codec);
         if actual == Some(codec) {
-            // 已经在放这条流：早退，但**必须清提示**（同 `switch_qn_request` 的
-            // 理由：早退不清 → "正在切换…"浮层永久挂屏）。
+            // 已经在放这条流：不必重拉流。但**必须清提示**（同 `switch_qn_request`
+            // 的理由：早退不清 → "正在切换…"浮层永久挂屏）。
             self.switch_notice = None;
+            if changed {
+                diag(format!("[codec] 已是当前编码，把默认偏好改为 {codec:?}"));
+            }
             return;
         }
-        // 先落偏好，再发请求 —— 后台线程读的就是这个值（与取流路径读同一份）。
-        let changed = crate::prefs::playback::set_codec(codec);
         self.switch_notice = Some(format!("正在切换到 {}…", codec.short_label()));
         let live_position = self
             .player
@@ -7164,10 +7182,15 @@ impl PlayerWindow {
             // 无画面，但那是**切换中**，不是**已暂停** —— 按钮翻成 ▶ 会被读成
             // "视频自己停了又自己开始"，观感像故障。
             //
-            // 改为保留"用户意图"：`switch_playing` 记的是切换前是否在播。是就
-            // 继续显示「暂停」，配合 `switch_notice`（"正在切换画质…"）表达进度。
+            // ⚠️⚠️ **必须用局部量 `switch_now`，不能用 `self.switch_playing.get()`**
+            // （2026-10-06 审查抓出：上一版就是这么写的，等于空操作）。
+            // 上一行 `let switch_now = self.switch_playing.take();` 已经把槽
+            // 取走并置成 `None`，此后再 `get()` **恒为 `None`** → `unwrap_or(false)`
+            // 恒 false → 修复从未生效，而那段注释会让后来人以为已经修好。
+            //
+            // 正确来源就是 `switch_now`（take 的返回值，即"切换前是否在播"）。
             // 失败路径（`StreamFailed`）会自己纠正，不用这里兜。
-            self.play_state.is_playing = self.switch_playing.get().unwrap_or(false);
+            self.play_state.is_playing = switch_now.unwrap_or(false);
             self.play_state.buffering = true;
         } else if switch_now == Some(true) {
             // 切画质/分P 前在播放 → 恢复播放（seek 在下文恢复）
@@ -9193,7 +9216,7 @@ impl PlayerWindow {
                         // 两者在 vstall / ratio / 采用供给上完全同形（真机事故：
                         // `vstall=606s` + `采用供给0.00Mbps`，而同一条日志的 perf 行
                         // 写着 `缓冲 前沿18.9/19MB`——其实已经下完了）。
-                        "[policy] ratio={:.2} buf={:.1}s vstall={:.0}s astal={:.0}s frozen={} 片={} 前向窗口{} 链路吞吐{} 自适应估计{} 采用供给{} -> {:?}",
+                        "[policy] ratio={:.2} buf={:.1}s vstall={} astal={} frozen={} 片={} 前向窗口{} 链路吞吐{} 自适应估计{} 采用供给{} -> {:?}",
                         if snap.demand_bps > 0.0 {
                             snap.supply_bps / snap.demand_bps
                         } else {
@@ -19351,5 +19374,29 @@ mod stall_label_tests {
     fn downloading_shows_seconds() {
         assert_eq!(stall_label(&side(12.0, false)), "12s");
         assert_eq!(stall_label(&side(0.0, false)), "0s");
+    }
+
+    /// ★ **必须穿过 `[policy]` 那一层格式化**（2026-10-06 审查抓出）。
+    ///
+    /// 上一版只测函数返回值，于是漏掉了真正的 bug：格式串写的是 `vstall={:.0}s`，
+    /// 而 `format!` 的 `{:.N}` 对 `String` 是**按字符精度截断** —— 实测
+    /// `format!("vstall={:.0}s", stall_label(..))` 恒等于 `"vstall=s"`，
+    /// 秒数和新设计的 `∞` **双双消失**。只测返回值的单测给出的是虚假信心。
+    ///
+    /// 下面这个 `"vstall={}"` 必须与 `player.rs` 里 `[policy]` 那一行的
+    /// **对应片段逐字一致**（单位 `s` 由 `stall_label` 自己带，格式串里
+    /// **不能**再写一遍，否则会渲染成 `12ss`）。改格式串时本测试必须一起改。
+    #[test]
+    fn survives_the_policy_log_format_string() {
+        for (side, want) in [
+            (side(12.0, false), "vstall=12s"),
+            (side(0.0, false), "vstall=0s"),
+            (side(9999.0, true), "vstall=∞"),
+            // 曾经出现过的真实形状：整片下完后无界增长
+            (side(606.0, true), "vstall=∞"),
+        ] {
+            let rendered = format!("vstall={}", stall_label(&side));
+            assert_eq!(rendered, want, "经格式串渲染后应保留完整内容");
+        }
     }
 }

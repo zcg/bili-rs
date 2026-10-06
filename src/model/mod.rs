@@ -695,7 +695,6 @@ fn fmt_duration_parts(ms: u64) -> String {
     }
 }
 
-/// 秒数 → "12:34" / "1:02:03"
 /// 视频编码（同一清晰度下 B 站通常同时下发三条流）。
 ///
 /// # 三者怎么选
@@ -713,7 +712,7 @@ fn fmt_duration_parts(ms: u64) -> String {
 /// 一半数据**，在带宽受限或被 CDN 限速时直接换成流畅度。
 ///
 /// ⚠️ 早期这里写的理由是「Erika 每 256KB 一个 Range 请求，省码率 = 请求数等比
-/// 减少，收益被放���数倍」—— **那是旧状态，写错了**。Erika 现在是**顺序长读**
+/// 减少，收益被放大数倍」—— **那是旧状态，写错了**。Erika 现在是**顺序长读**
 /// （单条持续读的长连接，生产默认，见 `erika/src/source.rs` 的 `n stream`），
 /// 旧的分段路径只作兜底（`ERIKA_HTTP_*=0` 才走）。所以现在的收益就是朴素的
 /// 「省一半带宽」，不再有请求数放大这层。
@@ -796,6 +795,7 @@ impl Codec {
     }
 }
 
+/// 秒数 → "12:34" / "1:02:03"
 pub fn fmt_duration(secs: u64) -> String {
     fmt_duration_parts(secs.saturating_mul(1000))
 }

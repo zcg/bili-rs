@@ -229,12 +229,21 @@ pub fn load_codec_from_disk() {
 }
 
 /// 设置并落盘。返回是否**真的改了**（用于决定要不要重拉流）。
+///
+/// **两段式**：先写内存并释放 guard，再落盘。与同文件 `save()` /
+/// `set_no_login_1080p()` 同款。
+///
+/// ⚠️ 别把 `write()` 挪进 guard 作用域（2026-10-06 审查）：`codec()` 标注了
+/// "渲染路径可安全调用"，而渲染路径要拿同一把锁 —— 一次同步写盘期间整条渲染
+/// 路径会阻塞在这里。原先就是这个写法，属于本文件自己的约定被破例。
 pub fn set_codec(c: crate::model::Codec) -> bool {
-    let mut cell = codec_cell().lock().unwrap();
-    if *cell == c {
-        return false;
-    }
-    *cell = c;
+    {
+        let mut cell = codec_cell().lock().unwrap();
+        if *cell == c {
+            return false;
+        }
+        *cell = c;
+    } // guard 在此释放 —— 下面的阻塞 I/O 不再占着渲染路径要抢的锁
     if let Ok(json) = serde_json::to_string(&c.label()) {
         let _ = write(codec_path(), json);
     }

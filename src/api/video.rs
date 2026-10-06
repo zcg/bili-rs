@@ -2640,7 +2640,9 @@ async fn pgc_fallback_stream(
         .map(|(q, d)| (u64::from(q), d))
         .collect();
     let dash = data.dash?;
-    // 视频：avc1 优先、且不高于服务端实际生效档位（与 UGC 主路径同一判据）
+    // 视频：判据与 UGC 主路径**完全同一套**（`stream_sort_key`：先不超天花板、
+    // 再画质优先、编码只在同清晰度内按用户偏好比）。⚠️ 旧注释写"avc1 优先"是
+    // 改用共用判据之前的残留，与代码相反 —— 实际取哪条编码取决于用户偏好。
     let video_track = dash
         .video
         .iter()
@@ -3132,6 +3134,28 @@ async fn fetch_play_stream(
                     && let Some(s) = dash.video.iter().find(|s| !s.base_url.is_empty())
                 {
                     stream.dash_video = Some(finish_video_url(&s.base_url));
+                    // ★★★ 这条兜底路径**绕过了 `video_pick`**，所以它必须自己
+                    // 回填同一组字段，否则本轮建立的不变量在这里是破的
+                    // （2026-10-06 审查抓出：这是全文件唯一一处设了 `dash_video`
+                    // 却没设 `actual_qn` / `codec` / `codec_name` / `bandwidth`
+                    // 的地方）。
+                    //
+                    // 漏掉的后果不是"少几个显示字段"，而是**下游按 0 当未知**：
+                    //   · `current_qn = 0` → 画质按钮显示"自动"、诊断窗显示"未知"，
+                    //     分P 切换的 `.max(16)` 会**请求 360P**、自愈重拉 `qn = 0`、
+                    //     编码切换也用 `qn = 0`
+                    //   · `current_codec = None` → 编码按钮永久禁用显示"编码 —"，
+                    //     而画面正在播
+                    //   · ABR 用 `qn_demand_bps(0)` 落进兜底档，**严重低估需求**、
+                    //     不会降档
+                    stream.actual_qn = s.id;
+                    stream.codec = crate::model::Codec::from_codecs(&s.codecs);
+                    stream.codec_name = s.codecs.clone();
+                    stream.video_bandwidth = Some(s.bandwidth);
+                    diag(format!(
+                        "[pick] TF 兜底（全候选被剔除）→ id={} codec={} bw={}（未经 stream_sort_key）",
+                        s.id, s.codecs, s.bandwidth
+                    ));
                 }
             // 音频流：音质最高优先。URL 选择移植 PiliPlus `VideoUtils.getCdnUrl`：
             // 候选 = base_url + 全部 backup_url，按"正常 mirror > 官方直链 >
