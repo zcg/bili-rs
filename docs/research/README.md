@@ -96,24 +96,42 @@
 6. **系统集成（SMTC）**：Windows 媒体键 / 系统播放浮层，PiliNara 已有，bili-rs 完全缺失。
 7. **需 Erika 配合的 5 项**：色彩滤镜、音频延迟、音量 >100%、副字幕轨、缓冲滞后阈值可配。
 
-### 5.1 BiliDesk 对照轮新增的"下一步"（按投入产出比排序）
+### 5.1 BiliDesk 对照轮新增的"下一步"
 
 > 全部来自 §三点七的 4 份报告。**每条都带可复核的落地位置**，不是"建议调研"而是"照做"。
+>
+> **进度**：✅ 7 项已完成 · ⬜ 7 项未做 · 🚫 1 项明确不做
 
-| 序 | 项 | 落地位置 | 量 | 备注 |
-|---|---|---|---|---|
-| 1 | **B1** `11201`/`11202` 按成功处理 | `api\mod.rs:267` 旁加 `is_already_done()`；`api\video.rs:3139`/`:3166` 改判定 | **XS** | 纯 bug 修复，改动最小收益最直接 |
-| 2 | **PCDN 双判**（域名 + `os=mcdn` query） | `api\video.rs::is_pcdn_url:2837` | **S** | BiliDesk 实测过伪装域名（`edge.mountaintoys.cn`），只看域名会静默失效 |
-| 3 | **免登录提档四件套** | `api\video.rs:2270` 的 `VideoPlayUrlParams`；复用 bpi-rs `dm_img_query_pairs()` | **S** | 现在匿名只有 360P/480P，四件套成组才生效（BiliDesk 有 2×2 必要性矩阵） |
-| 4 | **F1/F2 亚克力宿主侧** | `app.rs:2931-2941` 内容底 `a:0`→`0x4D`；`diag!` 打 `backdrop_is_supported()` | **S** | F1 是"不改库就能看到效果"的那条；⚠️ 与 `kit.rs::card_bg` 深色 `a:0` 的有意设计**冲突，必须一起改**（否则底色变实、卡片更看不见） |
-| 5 | **补「铺满窗口」中间态** | `player.rs:3400`（`WindowPresenter::FullScreen`）与 `:9901`（侧栏缩到 0）拆成两个状态 | **S** | BiliDesk 的「铺满窗口」= 收起侧栏但仍是窗口；bili-rs 把两件事绑在 `fullscreen` 一个变量上 |
-| 6 | **B2** buvid 落盘持久化 | `api\auth.rs` 加 `buvid_path()`/`save_buvid()`；`api\mod.rs:154` builder 前注入 | **M** | 登出后补种同一对 buvid，别每次开机都是新设备 |
-| 7 | **F3/F6 材质参数真正下发** | 宿主侧 F3（`AcrylicThin` 降级/隐藏）；库侧 F6（`apply_window_backdrop` 改用 composition controller） | S / **L** | ⚠️ F6 需**推翻 `mod.rs:1289-1299` 的既有决策**（那段注释明说手搓 controller 曾导致"深色下平板一块、浅色下亮板"，并列举了主题传播 / input-activation 状态 / 材质自身 opacity 默认值三处要自己扛）。**不是"接上死代码"那么简单**，方案必须先回答"那三处怎么解决" |
-| 8 | **托盘常驻 + 自动检查更新** | 新增（`rg 'Shell_NotifyIcon\|NOTIFYICONDATA'` 与 `check_?update` 均**零命中**） | **M** | BiliDesk 有但无文档，需自己设计；纯宿主侧、**无接口不确定性**，投入产出比最高的一块 |
-| 9 | **B3** APP 卡片播放数/弹幕数恒 0 | `api\video.rs:184-185` | **S** | ⚠️ 先核对卡片是否在 `view==0` 时隐藏该字段；`:149` 注释记载这是有意设计（播放量以文本进 `reason`），若 UI 已兼容则不是 bug |
-| 10 | **`guarded` 覆盖面** | `api\risk_control.rs` 只有 2 个调用点，fav/up/comment/live/article/pgc/auth 全裸调 | **M** | 与 §5.1 之外的独立项；补齐后风控文案才会统一 |
-| 11 | **三态主题 + 表面色深浅两套 α** | `prefs\appearance.rs` 加 `ThemeMode`；`kit.rs` 的 `card_bg`/`content_should_be_transparent` 跟着分叉 | **M** | 与 F1/F4 绑定做。也是"亚克力看起来不一样"的候选成因之一 |
-| 12 | **弹幕 protobuf 分段** | `api\video.rs::danmaku_raw:1883`；需先给 bpi-rs 的 `danmaku/web.rs` 接上解码 | **L** | 这是 §五.4 那条屏蔽规则问题的**根因**，一并解决；但会动 `danmaku_merge.rs`（100KB）的输入假设 |
-| 13 | **分区浏览** | `ui\page\home.rs` + `api\video.rs` 加 `region_feed(rid, page)` | **S** | 接口简单，风险低 |
-| 14 | **私信消息** | 新增 `api\message.rs` | **L** | ⚠️ **排最后**：`gaia-vgate` voucher 与现有 `risk_control.rs` 的 `grisk_id` 不是一回事，第三方客户端获取链路无稳定公开方案 |
-| 15 | **短视频本地合流** | — | **L** | **不建议做**：动机在 Erika 双流合成下不成立（那是 LibVLC 的开销），且纯手写 MP4 muxer 工程量远超收益 |
+| 序 | 项 | 落地位置 | 量 | 状态 | commit |
+|---|---|---|---|---|---|
+| 1 | **B1** `11201`/`11202` 按成功处理 | `api\mod.rs::is_already_done` + `swallow_already_done`；`api\video.rs` 两条收藏链路接入 | XS | ✅ | `b5854db` |
+| 2 | **PCDN 双判**（域名 + `os=mcdn`） | `api\video.rs::is_pcdn_host` 第 6 条 | — | ✅ **本已满足**，补了交叉验证文档 | `076f747` |
+| 3 | **免登录提档四件套** | bpi-rs 加 `VideoPlayUrlParams::dm_img()`；`prefs\playback.rs::no_login_1080p`；`api\video.rs` 未登录时才发；设置页开关 | S | ✅ | `1156a56` |
+| 4 | **F1/F2/F3 亚克力宿主侧** | `app.rs` 内容底 `0x4D`+中性色；`ui\kit.rs::card_bg` 按材质分叉；`appearance.rs::diag_material_support` + 外观页提示；`AcrylicThin` 下线 + 加载时迁移 | S | ✅ | `0aa5756` |
+| 5 | **补「铺满窗口」中间态** | `player.rs` 新增 `panel_collapsed` + `panel_is_hidden()`；控制栏加按钮 | S | ✅ | `62390cf` |
+| 6 | **B2** buvid 落盘持久化 | bpi-rs 加 `buvid_pair()`/`set_buvid_cookies()`；`api\auth.rs::buvid.json`；`api\mod.rs` builder 前注入；登出复用同一对 | M | ✅ | `b5854db` |
+| 7 | **B3** APP 卡片播放数恒 0 | `api\video.rs::parse_cn_count`（+7 个单测） | S | ✅ | `b5854db` |
+| 8 | **`guarded` 覆盖面** | `api\risk_control.rs` 只有 2 个调用点，fav/up/comment/live/article/pgc/auth 全裸调 | M | ⬜ | — |
+| 9 | **三态主题 + 表面色深浅两套 α** | `prefs\appearance.rs` 加 `ThemeMode`；`kit.rs` 跟着分叉 | M | ⬜ | — |
+| 10 | **托盘常驻 + 自动检查更新** | 新增（`rg 'Shell_NotifyIcon\|NOTIFYICONDATA'` 与 `check_?update` 均**零命中**） | M | ⬜ | — |
+| 11 | **分区浏览** | `ui\page\home.rs` + `api\video.rs` 加 `region_feed(rid, page)` | S | ⬜ | — |
+| 12 | **F6 材质参数真正下发** | `windows-rs` 的 `apply_window_backdrop` 改用 composition controller | **L** | ⬜ ⚠️ | — |
+| 13 | **弹幕 protobuf 分段** | `api\video.rs::danmaku_raw`；需先给 bpi-rs 的 `danmaku/web.rs` 接解码 | **L** | ⬜ ⚠️ | — |
+| 14 | **私信消息** | 新增 `api\message.rs` | **L** | ⬜ ⚠️ | — |
+| 15 | **短视频本地合流** | — | L | 🚫 **不做** | — |
+
+#### 三个 ⚠️ 的共同前提（做之前必须先解决）
+
+| 项 | 卡在哪 |
+|---|---|
+| **F6** | 需**推翻 `windows-rs/.../winui/mod.rs:1289-1299` 的既有决策**——那段注释明说手搓 composition controller 曾导致"深色下平板一块、浅色下亮板"，并列举了要自己扛的三处（主题传播 / input-activation 状态 / 材质自身 opacity 默认值）。**不是"接上死代码"那么简单**，方案必须先回答那三处 |
+| **弹幕 protobuf** | 会动 `core\danmaku_merge.rs`（100KB）的输入假设。**但它顺带能解决 §五.4**（`[用户名]`/`level:` 屏蔽规则恒不命中）—— 那是 XML 通道的字段天花板，不是规则引擎的 bug |
+| **私信** | `gaia-vgate` voucher 与 `risk_control.rs` 已有的 `grisk_id` **不是一回事**，不能复用。第三方客户端获取链路无稳定公开方案；BiliDesk 能跑通但没在文档里写清细节 |
+
+#### 仍未实测、会推翻现有结论的一件事
+
+**可换 host 的模板边界**。BiliDesk 实测 `*.mcdn.bilivideo.cn` 换 9 家镜像 **36/36 全 403**（签名与该 host 绑死）；本项目 `replace_mirror_host` 只看 `/upgcxcode/` 路径、**不看模板 host**，代码注释还断言"mirror 对 mcdn 同样 200"（无探针记录）。
+
+- 该结论在 256KB 分段模型下**必须重新实测**（BiliDesk 数字来自 256KB/3s/连续 GET，本项目 64KB/2s/含建连）
+- 矩阵未出结果前**不要**删掉 `PCDN_FALLBACK_MIRROR` 兜底替换
+- 已记在 `api\video.rs::is_pcdn_url` 的文档注释里
