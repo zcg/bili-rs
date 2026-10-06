@@ -2622,8 +2622,8 @@ async fn pgc_fallback_stream(
                 .collect()
         })
         .unwrap_or_default();
-    stream.actual_qn = ceiling_from_playable(&playable, requested_qn, requested_qn);
-    let ceiling = stream.actual_qn;
+    // `ceiling` 是**选流约束**（局部量）；`actual_qn` 稍后由真正选中的流 id 决定。
+    let ceiling = ceiling_from_playable(&playable, requested_qn, requested_qn);
     // 权威时长：与 UGC 主路径同一道合理性闸门（毫秒 → 秒，0 与 >24h 视为"没有"）。
     // 漏掉它会让**所有走 PGC 兜底的番剧/影视**时长恒为未知 → 进度条
     // `maximum = 0` → 滑块死在最左、拖不动、显示 `--:--`（2026-10-05 补）。
@@ -2653,6 +2653,8 @@ async fn pgc_fallback_stream(
     // 请求 `qn` 只说明要了哪一档，返回流可以是任意 codec。
     stream.codec = crate::model::Codec::from_codecs(&video_track.codecs);
     stream.codec_name = video_track.codecs.clone();
+    // 与 UGC 主路径同一条不变量：**标签 = 实际播放的流的 id**（唯一真源）。
+    stream.actual_qn = u64::from(video_track.id);
     stream.video_bandwidth = Some(u64::from(video_track.bandwidth));
     stream.alt_video_url = video_track
         .backup_url
@@ -2890,7 +2892,16 @@ async fn fetch_play_stream(
                     rows.join(" | ")
                 ));
             }
-            stream.actual_qn = playable_ceiling(&data, qn);
+            // ★ `ceiling` 是**选流约束**（局部量），不是"实际生效画质"。
+            // 后者必须等选流完成后由**真正选中那条流的 id** 决定 —— 见下方
+            // `video_pick` 里的回填。
+            //
+            // 为什么不能像之前那样先写进 `actual_qn`：那样标签（按 actual_qn
+            // 反查 `accept_description`）与实际播放的流仍是**两个数据源靠 id
+            // 拼接**，只要哪天择优与天花板不一致就再次脱节 —— 用户看到"按钮写
+            // 4K、画面是 HDR"这种隐性但极伤体验的问题（2026-10-06 真实发生过）。
+            // 让 `actual_qn` 直接等于选中流的 id，两者就**结构上不可能不一致**。
+            let ceiling = playable_ceiling(&data, qn);
             // 权威时长：服务端自己算的、跟着 cid 走的 `timelength`（毫秒）。
             //
             // 这一步不是"顺手多带一个字段"，而是播放器**唯一可依赖**的时长来源
@@ -3007,26 +3018,35 @@ async fn fetch_play_stream(
                         // 再**清晰度优先**，编码只在同清晰度内比胜负。
                         // `ceiling` 就是上面 `playable_ceiling(&data, qn)` 的结果
                         // （请求档及以下可播流的最大 id），与标签同源。
-                        stream_sort_key(s.id, &s.codecs, prefer_codec, stream.actual_qn)
+                        stream_sort_key(s.id, &s.codecs, prefer_codec, ceiling)
                     });
                 if let Some((s, cands)) = video_pick {
+                    // ★★★ **实际生效画质 = 真正选中这条流的 id**（唯一真源）。
+                    //
+                    // 用户要求「标签、后端码、实际流三者必须一致」，而这三者里
+                    // 只有"实际流"是不可推导的（`accept_quality` 只是**声称**的
+                    // 清单，`dash.video` 才是真给地址的流）。所以真相只能取自
+                    // 选流结果，不能取自天花板、也不能取自请求的 qn：
+                    //
+                    //   · 取天花板 → 上一版的过曝 bug（标签 4K / 实际 HDR 杜比）
+                    //   · 取请求 qn → 服务端降档时标签会说谎（老 bug）
+                    //   · 取选中 id → 标签、编码、码率、画面**同源**，必然一致
+                    stream.actual_qn = s.id;
                     // 记录实际选中的编码与码率（诊断窗 / 控制栏按钮要用）。
                     stream.codec = crate::model::Codec::from_codecs(&s.codecs);
                     stream.codec_name = s.codecs.clone();
                     stream.video_bandwidth = Some(s.bandwidth);
                     // ★ 选流结果落地处打一条诊断（每次取流一条，不是每帧）。
                     //
-                    // 为什么必须有：`actual_qn` 是**天花板**（`playable_ceiling`），
-                    // 而**真正选中的是哪一条流**由选流判据决定 —— 两者不是同一件事，
-                    // 而 B 站在别处都不会告诉你答案（URL 里没有 id、内核不回报）。
-                    // 少了这一行，"按钮显示杜比视界、实际在放 4K HEVC"这类
-                    // 标签与事实脱节只能靠用户猜（本轮就真发生过一次）。
+                    // 一行把**四个必须一致的量**摆在一起，任何一个对不上都一眼可见：
+                    //   请求 qn（用户点的）· 天花板（选流约束）· 选中 id（= 标签/画面）
+                    //   codecs（= 编码按钮文案）· bandwidth（= 声明码率行）
                     diag(format!(
                         "[pick] 请求 qn={qn} → 选中 id={} codec={} bw={} | 天花板={} | 候选: [{}]",
                         s.id,
                         s.codecs,
                         s.bandwidth,
-                        stream.actual_qn,
+                        ceiling,
                         dash.video
                             .iter()
                             .filter(|v| !v.base_url.is_empty())
@@ -3034,18 +3054,14 @@ async fn fetch_play_stream(
                             .collect::<Vec<_>>()
                             .join(" ")
                     ));
-                    // ★ **标签/画面一致性自检**。用户要求"选 4K 就放 4K、选 HDR
-                    // 才放 HDR"，而这一条能**证明**它成立：实际选中的 id 必须
-                    // 等于天花板（= 按钮会显示的那一档）。
-                    //
-                    // 不一致意味着：按钮写着 4K、画面却是另一种格式 —— 实测症状
-                    // 是 HDR/杜比流被按 SDR 合成，整屏过曝、字幕弹幕发白。
-                    // 这里只**如实记一笔**，不改判据（判据问题由单测钉住）。
-                    if s.id != stream.actual_qn {
+                    // 自检：选中 id 必须**不超**天花板。不超即可（退化分支下可能
+                    // 高于天花板 —— 那时 B 站只给了更高的流，没有更低的可选）。
+                    // 超了才是 bug：说明选流判据与天花板脱节，标签会和画面对不上。
+                    if s.id > ceiling {
                         diag(format!(
-                            "[pick] ⚠️ 选中 id={} 与天花板 {} 不一致 —— 按钮显示的档位 \
-                             与实际播放的流不是同一个（格式 {}）",
-                            s.id, stream.actual_qn, s.codecs
+                            "[pick] ⚠️ 选中 id={} **超过**天花板 {ceiling} —— 标签显示的\
+                             档位与实际播放的流不是同一个（格式 {}）",
+                            s.id, s.codecs
                         ));
                     }
                     // 稳定排序：同类内保持 base 在 backup 前（backup 模式反之），
