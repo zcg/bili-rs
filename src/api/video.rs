@@ -2513,6 +2513,45 @@ async fn fetch_play_stream(
     .await;
     match play {
         Ok(data) => {
+            // ★ 免登录提档诊断：把服务端**实际返回**的流结构打出来。
+            //
+            // 为什么必须打：这个 bug 已经猜了三轮（dm_img 值形状 → gaia 声明 →
+            // fnval），每一轮都靠读别的项目代码推测 B站行为，全猜错了。日志能
+            // 证明「请求发出去了」，证明不了「响应里 1080P 那条有没有可播放地址」
+            // ——而这两种情况的修法**完全相反**：
+            //   · 响应里有 id=80 但 base_url 空 → 服务端在压档，要改参数；
+            //   · 响应里 id=80 且 base_url 满 → 参数已够，是我们的**选流逻辑**
+            //     挑错了，要改 `fetch_play_stream` 的 max_by_key 判据。
+            //
+            // 只在匿名 + 开关打开时打（这条路径本来就有 diag 上下文），避免
+            // 刷屏。
+            if !super::auth::is_logged_in()
+                && crate::prefs::playback::no_login_1080p()
+                && let Some(d) = data.dash.as_ref()
+            {
+                let rows: Vec<String> = d
+                    .video
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "id={} codec={} w={:?}x{:?} base={} backup={}",
+                            s.id,
+                            s.codecs,
+                            s.width,
+                            s.height,
+                            if s.base_url.is_empty() { "空" } else { "有" },
+                            s.backup_url.len()
+                        )
+                    })
+                    .collect();
+                diag(format!(
+                    "[playurl:resp] 请求 qn={qn} → data.quality={} accept_quality={:?} dash.video={} 条: [{}]",
+                    data.quality,
+                    data.accept_quality,
+                    d.video.len(),
+                    rows.join(" | ")
+                ));
+            }
             stream.actual_qn = data.quality;
             // 权威时长：服务端自己算的、跟着 cid 走的 `timelength`（毫秒）。
             //
