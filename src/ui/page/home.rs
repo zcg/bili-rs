@@ -126,7 +126,22 @@ pub fn home_ui(
     pull_start: &Rc<Cell<Option<f64>>>,
     hover: Option<String>,
     handlers: impl Fn(&str) -> CardHandlers + Clone + 'static,
+    // 分区浏览：当前选中的 rid（`None` = 推荐流）+ 切换回调。
+    //
+    // `on_pick` 收 `Option<u32>` 而不是裸 `u32`：**推荐流本身也是一种"选择"**
+    // （对应 `None` 而非某个 rid），所以"点回推荐"和"点某个区"必须能用同一个
+    // 回调表达，否则调用点要准备两个回调、还要各自判断何时用哪个。
+    current_region: Option<u32>,
+    on_pick_region: impl Fn(Option<u32>) + Clone + 'static,
 ) -> View {
+
+    // ★ 分区浏览 chip 行。
+    //
+    // 必须在下面那两段"列表为空"的 early-return **之前**画出来：切分区时列表会被
+    // 立刻清空 → 走进"正在加载"分支 → 若 chip 行画在后面，用户在加载期间就
+    // 看不到自己刚点的那个区还选着，也无法在加载中改主意。那种"点了之后入口整个
+    // 消失"的反馈比慢更糟。
+    let region_bar = region_chip_row(current_region, on_pick_region);
 
     // 首屏加载中：请求进行中，或**首屏请求还没发起**。
     // 后半句不能省：组件首帧跑在启动 effect（`feed-first-load` 发 FeedFire）之前，
@@ -134,15 +149,20 @@ pub fn home_ui(
     if items.is_empty() && error.is_none() && (busy || !requested) {
         return StackPanel::new()
             .spacing(12.0)
-            .horizontal_alignment(HorizontalAlignment::Center)
-            .vertical_alignment(VerticalAlignment::Center)
             .children((
-                ProgressRing::new()
-                    .is_active(true)
-                    .is_indeterminate(true)
-                    .width(48.0)
-                    .height(48.0),
-                kit::text_block("正在加载推荐…").foreground(kit::text_secondary()),
+                region_bar,
+                StackPanel::new()
+                    .spacing(12.0)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        ProgressRing::new()
+                            .is_active(true)
+                            .is_indeterminate(true)
+                            .width(48.0)
+                            .height(48.0),
+                        kit::text_block("正在加载…").foreground(kit::text_secondary()),
+                    )),
             ));
     }
 
@@ -525,6 +545,57 @@ pub fn home_ui(
 /// 可见窗口内卡片真实 vstack 堆叠（无错位）。
 /// `handlers` 按 bvid 取稳定卡片回调（app.rs 缓存）；`hover` 是当前 hover 的
 /// bvid——比较用 bvid 而非全局索引（索引随刷新/滑窗变化会失效）。
+/// 分区浏览 chip 行：「推荐」+ [`crate::api::video::REGIONS`] 里除"全部分区"
+/// 以外的各分区，横向可滚动（与 `ui/page/live.rs` 那条横滚胶囊条同款写法）。
+///
+/// **为什么把 `rid == 0`（全部分区）藏起来**：它和"推荐"是两个不同的东西 ——
+/// 推荐是按个人口味排的个性化流，全部分区是按投稿时间排的**全部**内容。给它们
+/// 并排两个胶囊会让用户以为"全部分区"是推荐的某种筛选，而它其实是另一个数据源。
+/// 但 `rid == 0` 仍然是合法 API 入参（`region_feed(0, ..)` 能用），这里只是
+/// **不在 UI 上给这个入口**。
+///
+/// 选中态完全由 `current` 决定、每拍重新声明（`kit::chip` 的胶囊本体是无状态
+/// `Button`，没有"控件自己记住的选中态"可以跟 state 脱节）。
+fn region_chip_row(
+    current: Option<u32>,
+    on_pick: impl Fn(Option<u32>) + Clone + 'static,
+) -> View {
+    // key 用**分区名**而不是下标：横滚容器里元素会随滚动被回收再用、位置会变，
+    // 所以 key 必须是稳定身份。名字的唯一性由 `api::video::region_tests::
+    // regions_are_unique` 保证，所以它既唯一又稳定，且出问题时能直接从 key 看出
+    // 是哪个区（下标 key 只能让人去数）。
+    let mut children: Vec<KeyedView> = Vec::with_capacity(crate::api::video::REGIONS.len());
+    children.push(KeyedView::new(
+        "feed-recommend",
+        kit::chip("推荐", current.is_none(), {
+            let cb = on_pick.clone();
+            move || cb(None)
+        }),
+    ));
+    for r in crate::api::video::REGIONS.iter().filter(|r| r.rid != 0) {
+        let rid = r.rid;
+        children.push(KeyedView::new(
+            r.name,
+            kit::chip(r.name, current == Some(rid), {
+                let cb = on_pick.clone();
+                move || cb(Some(rid))
+            }),
+        ));
+    }
+    ScrollViewer::new()
+        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Hidden)
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+        .height(46.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .padding(Thickness::new(16.0, 6.0, 16.0, 6.0))
+                .keyed_children(children),
+        )
+}
+
 fn virtual_masonry<F>(
     cols: usize,
     cover_height: f64,

@@ -481,13 +481,18 @@ pub enum RootMsg {
     // ===== 后台任务（旧 `trigger.fire(..)`）：启动 → 完成两条消息 =====
     /// 首页拉取（原 `feed_trigger.fire(..)`）
     FeedFire,
-    /// 切换首页分区浏览：写入 rid + 清空列表与游标 + 重新首屏加载。
+    /// 切换首页分区浏览：**切到某个分区（`Some(rid)`）或切回推荐流（`None`）**。
     ///
-    /// **必须清游标**：`feed_cursor` 是推荐流专用的 `(fresh_idx, fetch_row)`，
-    /// 分区流用的是 `pn` 页码，两者语义不同。不清的话切回推荐流时会接着上次的
-    /// 游标往后翻，而服务端早已换了数据源 —— 表现是"切了几次分区之后推荐流
+    /// 载荷是 `Option` 而不是裸 `u32`，因为「推荐流」也是一种"选择"（它对应
+    /// `None` 而非某个 rid）。分成两条消息 `SetRegion(u32)` + `SetRegionBack`
+    /// 看着也行，但那样"当前选中什么"这个判断就要写两遍——而 `rid == 0`（全部分区）
+    /// 的存在恰好让"用 0 表示推荐"这种简化不成立，所以必须靠 `Option` 消歧。
+    ///
+    /// **必须清游标**：`feed_cursor` 里的 `fetch_row` 是两条流**共用**的页码计数，
+    /// 而 `fresh_idx` 只对推荐流有意义。切分区时不清游标的话，切回来会接着上次的
+    /// 页码往后翻，而服务端早已换了数据源 —— 表现是"切了几次分区之后推荐流
     /// 刷不出新内容"。
-    SetRegion(u32),
+    SetRegion(Option<u32>),
     /// 首页拉取完成：清忙槽 + 收起下拉刷新指示器（原 `feed_mutation` 的
     /// Success/Error + 那个 `d.complete()` 的 effect）
     FeedDone,
@@ -976,10 +981,10 @@ impl Component for Root {
             // 推荐流刷不出新内容"。
             RootMsg::SetRegion(rid) => {
                 let cell = self.feed_region.clone();
-                if *cell.lock().unwrap() == Some(rid) {
-                    return; // 重复点同一个分区：不重置列表、不重拉
+                if *cell.lock().unwrap() == rid {
+                    return; // 重复点同一个：不重置列表、不重拉
                 }
-                *cell.lock().unwrap() = Some(rid);
+                *cell.lock().unwrap() = rid;
                 *self.feed_cursor.lock().unwrap() = (1, 1);
                 *self.feed_refresh.lock().unwrap() = false;
                 *self.feed_break_time.lock().unwrap() = None;
@@ -2261,6 +2266,14 @@ impl Component for Root {
                         &self.pull_start,
                         home_hover,
                         home_card_handlers,
+                        // 分区浏览：当前选中 rid（渲染期读共享槽快照）+ 切换回调。
+                        *self.feed_region.lock().unwrap(),
+                        {
+                            let pick = cx.callback(|rid: Option<u32>| RootMsg::SetRegion(rid));
+                            move |rid: Option<u32>| {
+                                let _ = pick.call(rid);
+                            }
+                        },
                     ),))
                     .into();
                 // 首页 = 纯推荐流（用户要求回归：顶部不再常驻搜索栏，搜索入口走
