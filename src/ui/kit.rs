@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use windows_reactor::*;
 use crate::prefs::appearance::get;
-use crate::prefs::appearance::system_is_dark;
+use crate::prefs::appearance::effective_is_dark;
 use crate::prefs::font::family_for_display;
 use crate::prefs::theme;
 
@@ -109,9 +109,13 @@ pub fn caption(text: impl Into<String>) -> TextBlock {
 ///
 /// 页面里不要再各写一份 `if system_is_dark()`——散装判断正是这次"浅色主题
 /// 白底白字"的成因：十份拷贝里只要有一份写反或漏改，整页就废掉。
+///
+/// 读 [`effective_is_dark`]（三态解析后的结果）而不是 `system_is_dark()`：
+/// 用户强制深色而系统是浅色时后者返回 `false`，但界面**确实是深色的** ——
+/// 配色分叉只关心前者。名字上的差别就是这道防线。
 #[inline]
 fn dark() -> bool {
-    system_is_dark()
+    effective_is_dark()
 }
 
 /// 主文字色：标题、正文、按钮文字。

@@ -74,7 +74,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_reactor::*;
 
-use crate::prefs::appearance::{Appearance, Motion};
+use crate::prefs::appearance::{Appearance, Motion, ThemeMode};
 use crate::api::cdn;
 use crate::api::cdn_nodes;
 use crate::prefs::net_adaptive;
@@ -325,6 +325,14 @@ enum MarkOption {
 }
 
 /// 下拉选项表（值与文案）。括号里的数字是**示例**：真实条数按实际簇大小渲染。
+/// 明暗主题三态的下拉项。**必须与 `ThemeMode::ALL` 同序同长** ——
+/// `combo_row` 靠 `position()` 按值反查下标，两边不一致会静默选错档。
+const THEME_MODE_OPTIONS: &[(ThemeMode, &str)] = &[
+    (ThemeMode::System, "跟随系统"),
+    (ThemeMode::Light, "浅色"),
+    (ThemeMode::Dark, "深色"),
+];
+
 const MARK_OPTIONS: &[(MarkOption, &str)] = &[
     (MarkOption::SubscriptPrefix, "₍23₎弹幕（默认，pakku 原版）"),
     (MarkOption::SubscriptSuffix, "弹幕₍23₎"),
@@ -962,6 +970,9 @@ pub fn settings_ui(
     // 与上面同款：传值 + 回调，本页不直接写盘。
     no_login_1080p: bool,
     on_no_login_1080p: impl Fn(bool) + Clone + 'static,
+    // 明暗主题三态（跟随系统 / 浅色 / 深色）
+    theme_mode: ThemeMode,
+    on_theme_mode: impl Fn(ThemeMode) + Clone + 'static,
     // 字体（系统枚举下拉）/ 主题色（预设 + 选色盘）/ 音质偏好
     // 字体下拉框保留（持久化仍有效），但新库删了 set_default_font_family，运行时不再应用
     accent_argb: u32,
@@ -1494,6 +1505,17 @@ pub fn settings_ui(
 
     // ===================== 4. 外观与个性化 =====================
     let mut rows_look: Vec<View> = Vec::new();
+    // 明暗主题三态（跟随系统 / 浅色 / 深色）。放这一组的**第一个** —— 它决定
+    // 其余所有外观项（主题色、材质、圆角、诊断浮层）的呈现前提，放后面会被
+    // 埋在列表中段，而改明暗是"看一眼就想改"的那类操作。
+    rows_look.push(combo_row(
+        "明暗主题",
+        "跟随系统会随 Windows 的深浅色设置自动切换；强制浅色/深色后系统怎么变都不影响本应用。\n\
+         切换后立即生效，无需重启。",
+        &THEME_MODE_OPTIONS,
+        theme_mode,
+        on_theme_mode,
+    ));
     let preset_swatch = |(name, argb): &(&str, u32)| -> View {
         let selected = *argb == accent_argb;
         // 真 `Button`（不是 `Border + on_tapped`）：色块是一组单选，用户要能先"扫一眼

@@ -2774,6 +2774,25 @@ impl Component for Root {
                             let _ = set_version.call(cdn_version + 1);
                         }
                     },
+                    // 明暗主题三态：写进 `appearance` 再 `set`。
+                    //
+                    // `set` 内部会广播给**所有**窗口（订阅者列表），所以播放/直播/
+                    // UP 窗口会立刻跟着换配色，不必重开。而配色真源
+                    // `ui::kit::*` 是每次调用现算的，缺的只是"已渲染的元素不会
+                    // 自己重新声明颜色"——那正是这次广播要解决的。
+                    //
+                    // 这里还额外 bump 一次本窗口版本号：本拍传下去的 `theme_mode`
+                    // 是渲染时读的旧值，立刻重绘才能让 ComboBox 的受控选中值跟上。
+                    get().theme,
+                    {
+                        let set_version = set_cdn_version.clone();
+                        move |mode: crate::prefs::appearance::ThemeMode| {
+                            let mut next = get();
+                            next.theme = mode;
+                            set(next);
+                            let _ = set_version.call(cdn_version + 1);
+                        }
+                    },
                     // ===== 主题色 / 音质偏好 =====
                     accent_argb(),
                     {

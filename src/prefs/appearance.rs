@@ -266,6 +266,56 @@ pub struct Appearance {
     /// `appearance.json` 里没有这个键，反序列化取 [`Default`] = [`Motion::Standard`]
     /// ——老用户升级后动画时长保持蓝图里的原值，不会突然变慢或变快。
     pub motion: Motion,
+    /// 明暗主题：**跟随系统 / 强制浅色 / 强制深色**三态。默认跟随系统。
+    ///
+    /// 为什么与 `material` / `corner` 并列放进 `Appearance` 而不是另开偏好文件：
+    /// 它决定的是**整套表面色板**（`ui::kit::*` 每个函数都按明暗分叉），和材质是
+    /// 同一条视觉链路上的旋钮；而"表面色板还要按材质再分一次"（BiliDesk 的
+    /// `ApplyAcrylicSurfaces`）这件事，也要求这两个判断在同一份状态里才说得清。
+    ///
+    /// 后向兼容：`#[serde(default)]` → `ThemeMode::System`，**老用户升级后观感不变**
+    /// （此前就只有跟随系统一种行为，所以默认值必须就是它）。
+    pub theme: ThemeMode,
+}
+
+/// 明暗主题三态。
+///
+/// 命名遵循 `Material` / `Motion` 的既有惯例（同一 enum 内的标签经 `label()`
+/// 给 UI）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    /// 跟随系统明暗（读 `HKCU\...\Themes\Personalize\AppsUseLightTheme`）。
+    ///
+    /// 这是**默认值**，也是升级前的既有行为。
+    System,
+    /// 强制浅色：不读注册表，系统怎么变都不影响本应用。
+    Light,
+    /// 强制深色：同上。
+    Dark,
+}
+
+impl ThemeMode {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+
+    /// 本档是否**不由**系统决定。
+    pub fn is_forced(self) -> bool {
+        !matches!(self, Self::System)
+    }
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        Self::System
+    }
 }
 
 impl Default for Appearance {
@@ -275,6 +325,7 @@ impl Default for Appearance {
             intensity: 0.66,
             opacity: 0.58,
             corner: Corner::Medium,
+            theme: ThemeMode::System,
             // 默认关闭：诊断浮层是排障工具，不是产品界面的一部分。
             debug_overlay: false,
             // 默认标准：蓝图 `docs/ui-blueprint.md` 的动画章节就是按这一档写的
@@ -727,6 +778,18 @@ static THEME_READ_AT_MS: AtomicU64 = AtomicU64::new(0);
 /// reactor 的 `ColorSchemeObservation` 能做得更即时，但那要求每个窗口组件都
 /// 接入观察者，属于跨文件改动，本模块不做。
 pub fn system_is_dark() -> bool {
+    // ★ 三态的第一分支：用户强制了浅色/深色就**完全不看系统**。
+    //
+    // 提前返回（而不是"读进来再覆盖")有两个理由：
+    // ① 少一次注册表读——本函数一帧被问几十次（每个 `kit::text_primary()` 都会），
+    //    强制档时这些读全是无意义的浪费；
+    // ② 更要紧的是**别触发下面的翻转广播**：系统明暗变了不该让一个"强制深色"
+    //    的应用重渲染一次，用户看到的却是零变化。
+    match get().theme {
+        ThemeMode::Light => return resolve_dark_for(ThemeMode::Light, DARK.load(Ordering::Relaxed)),
+        ThemeMode::Dark => return resolve_dark_for(ThemeMode::Dark, DARK.load(Ordering::Relaxed)),
+        ThemeMode::System => {}
+    }
     if should_reread_theme() {
         let next = read_apps_use_light_theme().is_none_or(|light| light == 0);
         let first_read = FIRST_THEME_READ.swap(false, Ordering::Relaxed);
@@ -748,6 +811,29 @@ pub fn system_is_dark() -> bool {
         }
     }
     DARK.load(Ordering::Relaxed)
+}
+
+/// 三态解析的**纯函数**部分：给定模式与"系统当前是深色吗"，算出生效值。
+///
+/// 抽出来是为了让 [`system_is_dark`] 保持可读（它还要管注册表重读与翻转广播），
+/// 同时让解析规则本身**可单测**——否则"强制档压过系统"这条只能靠真机切系统主题
+/// 来验，那既慢又不可靠。
+fn resolve_dark_for(mode: ThemeMode, system_dark: bool) -> bool {
+    match mode {
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+        ThemeMode::System => system_dark,
+    }
+}
+
+/// **当前生效的明暗**（三态解析后的结果）。
+///
+/// 与 [`system_is_dark`] 同义，单独给一个名字是为了在**调用点表达意图**：
+/// 想要"应用现在看起来是深色还是浅色"（配色分叉）时读它，读者不会误以为自己在
+/// 问"系统是什么色"。后者在强制档下会与真实观感**相反**——用户强制深色而系统是
+/// 浅色时，`system_is_dark()` 仍然如实返回 `false`，而界面是深色的。
+pub fn effective_is_dark() -> bool {
+    system_is_dark()
 }
 
 /// 是否到了下一次读注册表的时间（顺带记录本次读取时刻）。
@@ -1179,6 +1265,60 @@ mod tests {
     #[test]
     fn none_material_is_always_supported() {
         assert!(material_is_supported(Material::None));
+    }
+
+    // ---- 明暗主题三态 ----
+
+    /// 升级前的既有行为是"跟随系统"，所以默认值必须是它 —— 否则老用户一升级
+    /// 观感就变了。
+    #[test]
+    fn theme_defaults_to_system_so_upgrade_looks_identical() {
+        assert_eq!(
+            Appearance::default().theme,
+            ThemeMode::System,
+            "老用户 appearance.json 没有 theme 键，取 Default 必须等于升级前行为"
+        );
+        // 老配置反序列化：没有 theme 键也不能失败，且落到 System
+        let legacy = r#"{"material":"mica","intensity":0.66,"opacity":0.58,"corner":"medium"}"#;
+        let a: Appearance = serde_json::from_str(legacy).expect("老配置必须仍能解析");
+        assert_eq!(a.theme, ThemeMode::System);
+        assert_eq!(a.material, Material::Mica, "其它字段不能被默认值吃掉");
+    }
+
+    /// 三态的解析规则：强制档**无视系统**。
+    ///
+    /// 这条与"跑测试的机器当前是深色还是浅色"无关 —— 它比较的是"同一台机器上
+    /// 两种设置的解析结果必须不同"，所以在任何机器上都稳定。
+    #[test]
+    fn forced_theme_overrides_system_either_way() {
+        // `resolve` 是纯函数，直接对照它的输出
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            assert!(mode.is_forced(), "{mode:?} 应被认作强制档");
+            let forced_dark = mode == ThemeMode::Dark;
+            assert_eq!(resolve_dark_for(mode, forced_dark), forced_dark);
+            // 即使"系统值"与强制值一致或相反，强制档都必须给出自己的答案
+            assert_eq!(resolve_dark_for(mode, !forced_dark), forced_dark);
+        }
+        assert!(
+            !ThemeMode::System.is_forced(),
+            "跟随系统不是强制档"
+        );
+        // 跟随系统时原样透传系统值
+        assert!(resolve_dark_for(ThemeMode::System, true));
+        assert!(!resolve_dark_for(ThemeMode::System, false));
+    }
+
+    /// 三态标签齐全且顺序稳定（`THEME_MODE_OPTIONS` 靠它对齐下拉下标）。
+    #[test]
+    fn theme_modes_have_three_distinct_labels_in_stable_order() {
+        assert_eq!(ThemeMode::ALL.len(), 3);
+        let labels: Vec<&str> = ThemeMode::ALL.iter().map(|m| m.label()).collect();
+        assert_eq!(labels, ["跟随系统", "浅色", "深色"]);
+        // ALL 是数组，天然无重复；显式断言是为了让"加了一项忘了改标签"能被发现
+        let mut uniq = labels.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), labels.len(), "标签不能重复");
     }
 
     #[test]

@@ -249,6 +249,48 @@ impl Service {
         }
     }
 
+    /// ★ **所有打 B 站接口的同步调用点的唯一收口**：`block_on` + `guarded` 一步到位。
+    ///
+    /// 为什么不直接用 `block_on(guarded(...))`：那个写法要写两遍，而**漏掉
+    /// `guarded` 是静默的** —— 请求照发、结果照返，只是用户撞上 `-352` / `87008`
+    /// 时得不到静默退避与极验弹窗，错误文案也退回未经分级的 `Display`。
+    /// 2026-10-06 核对时全仓只有 2 个调用点（search / play_url）经 `guarded`，
+    /// 而 `risk_control` 模块注释自己写着"所有调用点都应经 guarded"—— 规范与
+    /// 现状差了一整个数量级，且没有任何机制拦得住继续漏。
+    ///
+    /// 本函数把两件事绑在一起之后，"漏包"必须表现为**不写这个函数**，
+    /// 而不是"少写一个包装"。配合 [`Self::raw_block_on`]（给明确不需要风控
+    /// 恢复的场景留的窄口），收口才是完整的。
+    ///
+    /// `operation` 是诊断里显示的场景名（"搜索" / "发评论" / …），
+    /// 用中文短词，见各调用点。
+    pub fn guarded_block_on<T, F, Fut>(
+        &self,
+        operation: &str,
+        request: F,
+    ) -> Result<T, String>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<T, bpi_rs::BpiError>>,
+    {
+        self.block_on(risk_control::guarded(operation, request))
+            .map_err(|e| friendly(&e, operation))
+    }
+
+    /// 明确**不**走风控恢复的窄口。
+    ///
+    /// 只给两类调用使用：
+    /// 1. **登录链路本身**（`qr_poll` / `sms_send_code` / `sms_login`）：风控协调器
+    ///    要弹极验窗，而极验需要一个已登录的会话才有意义；让登录接口触发验证会
+    ///    变成"还没登录就要你验证登录"。
+    /// 2. **本地/无网络的纯计算**。
+    ///
+    /// 新增调用点时**不要**图省事用这个 —— 「这个接口不会触发风控」几乎总是
+    /// 事后才成立。默认走 [`Self::guarded_block_on`]。
+    pub fn raw_block_on<F: Future>(&self, f: F) -> F::Output {
+        self.block_on(f)
+    }
+
     /// 带超时的 [`Self::block_on`]：超时返回 `None`，正常完成返回 `Some(输出)`。
     ///
     /// 为什么必须有：`block_on` 只是把 future 同步化，**本身没有任何超时**。
