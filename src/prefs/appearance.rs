@@ -52,18 +52,20 @@ use std::thread::spawn;
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Material {
-    /// ~~轻薄亚克力~~ —— **已下线，只为读老配置保留**。
+    /// 轻薄亚克力：Desktop Acrylic，`Kind = Thin`。
     ///
-    /// 为什么留着：reactor 的 `apply_window_backdrop` 把 `Acrylic` 与
-    /// `AcrylicThin` 映射到**同一个** XAML `DesktopAcrylicBackdrop`（源码注释
-    /// 自认"thin 没有独立预设"），所以这一档与标准亚克力**像素完全相同** ——
-    /// 用户选了一个不存在的东西。
+    /// 【2026-10-06 恢复】这一档曾被下线过，原因是当时 reactor 把 `Acrylic` 与
+    /// `AcrylicThin` 映射到**同一个** XAML `DesktopAcrylicBackdrop`（源码注释自认
+    /// "thin 没有独立预设"），两者**像素完全相同** —— 那是个不存在的档位，给用户
+    /// 看一个选了没区别的选项是虚假能力。
     ///
-    /// 为什么**不删变体**：`appearance.json` 用 `#[serde(rename_all)]` 按名字
-    /// 反序列化，删掉变体后老配置里的 `"acrylic_thin"` 会让**整份解析失败**，
-    /// 于是连用户设好的浓度/透明度/圆角/动画档位一起退回默认值（见
-    /// [`load_from_disk`]）。保留变体 + 加载时迁移，只损失这一档本身。
-    /// 迁移见 [`Self::normalize_loaded`]。
+    /// windows-reactor 的 F6 改造（`apply_window_backdrop` 改走 composition
+    /// controller）之后已接上 `SetKind(Thin)`，**它与标准亚克力是真的有差别的**，
+    /// 所以这一档重新变得有意义，加回 [`Material::ALL`]。
+    ///
+    /// 为什么当初**没删枚举变体**（现在仍然如此）：`appearance.json` 按名字反
+    /// 序列化，删掉变体后老配置里的 `"acrylic_thin"` 会让**整份解析失败**，连
+    /// 用户设好的浓度/透明度/圆角/动画档位一起退回默认值。
     AcrylicThin,
     /// 标准亚克力：Desktop Acrylic，`Kind = Base`
     Acrylic,
@@ -78,12 +80,12 @@ pub enum Material {
 }
 
 impl Material {
-    /// 设置页「背景材质」展示的档位。**不含 [`Material::AcrylicThin`]**（已下线）。
+    /// 设置页「背景材质」展示的档位。
     ///
-    /// 少一项不是"砍功能"，是**移除一个假的选项**——那一档与
-    /// [`Material::Acrylic`] 渲染结果逐像素相同（同一个 XAML 类），留着只会让
-    /// 用户以为自己选到了不同的东西，然后困惑于"为什么没区别"。
-    pub const ALL: [Self; 5] = [
+    /// `AcrylicThin` 在【2026-10-06】被加回：F6 之后它与 [`Material::Acrylic`]
+    /// 真的有差别（`SetKind(Thin)`），不再是那个"选了没区别"的假选项。
+    pub const ALL: [Self; 6] = [
+        Self::AcrylicThin,
         Self::Acrylic,
         Self::Mica,
         Self::MicaAlt,
@@ -91,21 +93,20 @@ impl Material {
         Self::None,
     ];
 
-    /// 老配置里的已下线材质归一到它实际渲染出来的那一档。
+    /// 老配置里可能出现的、**当前已下线**的材质，归一到它该去的档位。
     ///
-    /// 在 [`load_from_disk`] 读到 `appearance.json` 之后立刻调用。**只归一材质，
-    /// 不动其它字段** —— 用户设的浓度/透明度/圆角/动画一个都不能丢。
+    /// 现在是**恒等函数**——`AcrylicThin` 已重新上架，不再需要迁移。
+    /// 保留这个函数而不是删掉：下一次真要下线某档时，加一行 match 即可，
+    /// 而调用点（[`load_from_disk`]）不必再改一遍。
     pub fn normalize_loaded(self) -> Self {
         match self {
-            // 与 Acrylic 同一个 XAML 类 → 归到 Acrylic，视觉零变化、语义变诚实
-            Material::AcrylicThin => Material::Acrylic,
             other => other,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::AcrylicThin => "标准亚克力",
+            Self::AcrylicThin => "轻薄亚克力",
             Self::Acrylic => "标准亚克力",
             Self::Mica => "云母",
             Self::MicaAlt => "云母 Alt",
@@ -1218,19 +1219,16 @@ mod tests {
     /// 用户选不到了），表现为"当前材质是轻薄亚克力，但列表里没有这一项"。
     #[test]
     fn acrylic_thin_normalizes_to_acrylic_on_load() {
+        assert!(
+            Material::ALL.contains(&Material::AcrylicThin),
+            "F6 接上 SetKind(Thin) 之后它与标准亚克力真的有差别，应该在架"
+        );
         assert_eq!(
             Material::AcrylicThin.normalize_loaded(),
-            Material::Acrylic,
-            "AcrylicThin 与 Acrylic 走同一个 XAML 类，迁移必须是零视觉变化"
+            Material::AcrylicThin,
+            "在架的档位不该被迁移改写"
         );
-        // 其余变体不动
-        for m in [
-            Material::Acrylic,
-            Material::Mica,
-            Material::MicaAlt,
-            Material::Solid,
-            Material::None,
-        ] {
+        for m in Material::ALL {
             assert_eq!(m.normalize_loaded(), m, "{m:?} 不该被迁移改动");
         }
     }
@@ -1242,9 +1240,15 @@ mod tests {
     #[test]
     fn offered_materials_exclude_the_retired_acrylic_thin() {
         assert!(
-            !Material::ALL.contains(&Material::AcrylicThin),
-            "已下线的材质不该出现在设置页：它与 Acrylic 渲染逐像素相同"
+            Material::ALL.contains(&Material::AcrylicThin),
+            "F6 接上 SetKind(Thin) 之后它与标准亚克力真的有差别，应该在架"
         );
+        // 在架档位的标签必须互不相同（设置页下拉里不能出现两个同名项）
+        let labels: Vec<&str> = Material::ALL.iter().map(|m| m.label()).collect();
+        let mut uniq = labels.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), labels.len(), "在架档位的标签重复了：{labels:?}");
         // 变体本身必须**保留** —— 老 appearance.json 反序列化靠它，
         // 删掉会让整份解析失败、连带丢掉用户设好的浓度/圆角/动画。
         assert_eq!(
