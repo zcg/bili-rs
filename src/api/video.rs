@@ -2357,7 +2357,18 @@ async fn pgc_fallback_stream(
         }
     };
     let mut stream = PlayStream::default();
-    stream.actual_qn = u64::from(data.quality);
+    // PGC 兜底同样不能信 `quality`：同一套 B 站行为，用声称值当天花板会白丢一档。
+    stream.actual_qn = data
+        .dash
+        .as_ref()
+        .and_then(|d| {
+            d.video
+                .iter()
+                .filter(|s| !s.base_url.is_empty())
+                .map(|s| u64::from(s.id))
+                .max()
+        })
+        .unwrap_or(u64::from(data.quality));
     // 权威时长：与 UGC 主路径同一道合理性闸门（毫秒 → 秒，0 与 >24h 视为"没有"）。
     // 漏掉它会让**所有走 PGC 兜底的番剧/影视**时长恒为未知 → 进度条
     // `maximum = 0` → 滑块死在最左、拖不动、显示 `--:--`（2026-10-05 补）。
@@ -2436,6 +2447,48 @@ async fn pgc_fallback_stream(
 /// （4K/1080P60/1080P/720P/480P/360P），MP4 模式永远只给两档。
 /// `cdn_override`：镜像自动降级用——Some("default") 时忽略用户镜像偏好按
 /// B站自动分配选路，仅影响本次拉取（None = 用户设置）。
+/// 本次响应里**真正可播**的最高档位（= 选流的天花板）。
+///
+/// # 为什么不能用 `data.quality`
+///
+/// 实测（2026-10-06，免登录提档）：请求 `qn=80`（1080P）时服务端返回
+///
+/// ```text
+/// data.quality = 64
+/// dash.video   = [id=80 avc1 1920x1080 base=有 backup=2, id=80 hvc1 …,
+///                id=80 av01 …, id=64 …, id=32 …, id=16 …]
+/// ```
+///
+/// —— **1080P 的流就在响应里、而且带可播放地址**，但 `data.quality` 报的是
+/// 64（720P）。这是 B 站的老毛病，BiliDesk 侧也独立记录过同一现象
+/// （`docs/技术-B站API清单.md` §4：「`data.quality` 在 qn=80 时会返回 64，
+/// 看起来像只给了 720P，但 `dash.video` 里确实有 id=80 的 1920x1080 流。
+/// 判断清晰度必须看 `dash.video[].id`，不能看它」）。
+///
+/// 之前选流判据是 `s.id <= stream.actual_qn`，而 `actual_qn` 来自
+/// `data.quality` —— 于是 `80 <= 64` 为假，**1080P 被我们自己过滤掉了**，
+/// 表现为「画质菜单里有 1080P，但实际只给 720P，点 1080P 切换会失败并回落」。
+///
+/// # 判据
+///
+/// 天花板 = `dash.video[]` 里所有 `base_url` 非空的流中的最大 `id`；没有
+/// `dash`（durl 单文件模式）时退回 `data.quality`。
+///
+/// 用「实际存在的流」而不是「服务端声称的档位」，理由是前者**可证伪**：它就是
+/// 我们能播的东西。
+fn playable_ceiling(data: &bpi_rs::video::videostream_url::PlayUrlResponseData) -> u64 {
+    data.dash
+        .as_ref()
+        .and_then(|d| {
+            d.video
+                .iter()
+                .filter(|s| !s.base_url.is_empty())
+                .map(|s| s.id)
+                .max()
+        })
+        .unwrap_or(data.quality)
+}
+
 async fn fetch_play_stream(
     service: &Service,
     bvid: &Bvid,
@@ -2552,7 +2605,7 @@ async fn fetch_play_stream(
                     rows.join(" | ")
                 ));
             }
-            stream.actual_qn = data.quality;
+            stream.actual_qn = playable_ceiling(&data);
             // 权威时长：服务端自己算的、跟着 cid 走的 `timelength`（毫秒）。
             //
             // 这一步不是"顺手多带一个字段"，而是播放器**唯一可依赖**的时长来源
@@ -3884,6 +3937,78 @@ mod region_tests {
         assert_eq!(f.danmaku, 0);
         assert_eq!(f.up_name, "");
         assert_eq!(f.reason, None);
+    }
+}
+
+/// `playable_ceiling` 的行为锁定 —— **本 bug 的核心**。
+///
+/// 现象（2026-10-06 实测）：请求 `qn=80` 时服务端返回 `data.quality = 64`
+/// （像"只给了 720P"），但 `dash.video[]` 里 **id=80 的 1920x1080 流确实存在
+/// 且带可播放地址**。用 `data.quality` 当选流天花板会把 1080P 过滤掉。
+#[cfg(test)]
+mod ceiling_tests {
+    use super::playable_ceiling;
+
+    /// 复刻那次实测的响应形状：`quality` 报 64，但 dash 里有 id=80。
+    #[test]
+    fn ceiling_uses_dash_streams_not_reported_quality() {
+        let raw = serde_json::json!({ "from": "local", "result": "suc", "message": "", "format": "", "timelength": 100, "accept_format": "", "accept_description": [], "accept_quality": [], "video_codecid": 0, "seek_param": "start", "seek_type": "offset", "support_formats": [], "last_play_time": -1, "last_play_cid": 0, "quality": 64,
+            "dash": { "audio": [], "duration": 100, "video": [
+                { "id": 80, "codecs": "avc1.x", "bandwidth": 1000, "mimeType": "video/mp4", "baseUrl": "https://x/80.m4s", "backupUrl": [] },
+                { "id": 64, "codecs": "avc1.x", "bandwidth": 1000, "mimeType": "video/mp4", "baseUrl": "https://x/64.m4s", "backupUrl": [] },
+                { "id": 32, "codecs": "avc1.x", "bandwidth": 1000, "mimeType": "video/mp4", "baseUrl": "https://x/32.m4s", "backupUrl": [] },
+                { "id": 16, "codecs": "avc1.x", "bandwidth": 1000, "mimeType": "video/mp4", "baseUrl": "https://x/16.m4s", "backupUrl": [] }
+            ]}
+        });
+        let d: bpi_rs::video::videostream_url::PlayUrlResponseData =
+            serde_json::from_value(raw).expect("实测形状应能解析");
+        assert_eq!(d.quality, 64, "服务端确实声称 64");
+        assert_eq!(
+            playable_ceiling(&d),
+            80,
+            "天花板必须是 dash 里真实存在的 80，而不是声称的 64"
+        );
+    }
+
+    /// 没有可播地址的流**不参与**天花板（否则会选到一个空地址的流）。
+    #[test]
+    fn streams_without_base_url_do_not_raise_the_ceiling() {
+        let raw = serde_json::json!({ "from": "local", "result": "suc", "message": "", "format": "", "timelength": 100, "accept_format": "", "accept_description": [], "accept_quality": [], "video_codecid": 0, "seek_param": "start", "seek_type": "offset", "support_formats": [], "last_play_time": -1, "last_play_cid": 0, "quality": 64,
+            "dash": { "audio": [], "duration": 100, "video": [
+                { "id": 80, "codecs": "avc1.x", "bandwidth": 1000, "mimeType": "video/mp4", "baseUrl": "", "backupUrl": [] },
+                { "id": 64, "codecs": "avc1.x", "bandwidth": 1000, "mimeType": "video/mp4", "baseUrl": "https://x/64.m4s", "backupUrl": [] }
+            ]}
+        });
+        let d: bpi_rs::video::videostream_url::PlayUrlResponseData =
+            serde_json::from_value(raw).expect("应能解析");
+        assert_eq!(
+            playable_ceiling(&d),
+            64,
+            "base_url 为空的 id=80 不能当天花板 —— 那条流播不了"
+        );
+    }
+
+    /// 没有 dash（durl 单文件模式）时退回 `quality`，不能返回 0。
+    #[test]
+    fn falls_back_to_quality_when_no_dash() {
+        let raw = serde_json::json!({ "from": "local", "result": "suc", "message": "", "format": "", "timelength": 100, "accept_format": "", "accept_description": [], "accept_quality": [], "video_codecid": 0, "seek_param": "start", "seek_type": "offset", "support_formats": [], "last_play_time": -1, "last_play_cid": 0, "quality": 720, "durl": [] });
+        let d: bpi_rs::video::videostream_url::PlayUrlResponseData =
+            serde_json::from_value(raw).expect("应能解析");
+        assert_eq!(playable_ceiling(&d), 720);
+    }
+
+    /// dash 存在但一条可播地址都没有 → 退回 `quality`（而不是 0，
+    /// 0 会让 `id <= 0` 把所有流都过滤掉）。
+    #[test]
+    fn falls_back_when_dash_has_no_playable_stream() {
+        let raw = serde_json::json!({ "from": "local", "result": "suc", "message": "", "format": "", "timelength": 100, "accept_format": "", "accept_description": [], "accept_quality": [], "video_codecid": 0, "seek_param": "start", "seek_type": "offset", "support_formats": [], "last_play_time": -1, "last_play_cid": 0, "quality": 480,
+            "dash": { "audio": [], "duration": 100, "video": [
+                { "id": 80, "codecs": "avc1.x", "bandwidth": 1000, "mimeType": "video/mp4", "baseUrl": "", "backupUrl": [] }
+            ]}
+        });
+        let d: bpi_rs::video::videostream_url::PlayUrlResponseData =
+            serde_json::from_value(raw).expect("应能解析");
+        assert_eq!(playable_ceiling(&d), 480);
     }
 }
 
