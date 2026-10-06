@@ -1022,8 +1022,8 @@ impl Appearance {
     ///
     /// 1. 用户没选"无" —— 材质画在窗口最底层，任何不透明的页面底色都会把它整块
     ///    盖住，这是旧版"切换四种材质毫无区别"的直接原因；
-    /// 2. 当前系统真的能渲染这种材质 —— 渲染不了时窗口底层只剩 `fallback_color`
-    ///    那一层纯色（reactor 的 `apply_backdrop_fallback`），页面再把底色调透明，
+    /// 2. 当前系统真的能渲染这种材质 —— 渲染不了时窗口底层只剩
+    ///    `WindowBackdropTuning::fallback_color` 那一层纯色，页面再把底色调透明，
     ///    看到的就不是"材质退化成纯色"而是"什么都没画"。
     ///
     /// 第 2 条曾经缺失：在不支持 Mica/Acrylic 的机器上（远程桌面、部分虚拟机、
@@ -1033,8 +1033,6 @@ impl Appearance {
     }
 
     /// 该材质在当前系统上能不能真的渲染（**带缓存**，渲染路径可安全调用）。
-    ///
-    /// 见模块级自由函数 [`material_is_supported`]。
     ///
     /// 当前是否**真的有一层 DWM 材质在合成**（与 [`Self::content_should_be_transparent`]
     /// 同一个判据，但语义相反，专门给表面色板用）。
@@ -1050,6 +1048,22 @@ impl Appearance {
     /// `false`，表面色板退回不透明值，**保底可读**。
     pub fn material_is_live(self) -> bool {
         self.content_should_be_transparent()
+    }
+
+    /// 该材质当前**是否可调**（材质参数真的会下发到 DWM）。
+    ///
+    /// 【F6 之后的真相】此前 `AcrylicThin` 与 `Acrylic` 映射到同一个 XAML 类、
+    /// 且 tint/luminosity 无人读取，所以整套装填参数的滑块**对渲染零影响**。
+    /// windows-reactor 侧已改为走 composition controller
+    /// （`SetTintColor` / `SetTintOpacity` / `SetLuminosityOpacity` /
+    /// `SetFallbackColor` / `SetKind`），四项参数在 Acrylic 与 Mica 上都已真正
+    /// 生效，`AcrylicThin` 也通过 `SetKind(Thin)` 与标准亚克力区分开了。
+    ///
+    /// 本函数只回答"这个滑块**该不该出现**"，因此把 `AcrylicThin` 算作可调 ——
+    /// 它现在确实有一层更轻的模糊，与标准亚克力**不再逐像素相同**。
+    /// `Material::None` 不可调：它不画材质，没有任何参数可下发。
+    pub fn material_is_tunable(self) -> bool {
+        self.material != Material::None
     }
 
     /// 把外观写进窗口视觉声明。
@@ -1119,7 +1133,11 @@ fn material_is_supported(material: Material) -> bool {
     supported
 }
 
-/// 亚克力的色层颜色：**近黑偏冷**（深色主题）/ 纯白（浅色主题）。
+/// 该材质在当前系统上能不能真的渲染（**带缓存**，渲染路径可安全调用）。
+///
+/// 见模块级自由函数 [`material_is_supported`]。
+///
+/// 当前是否**真的有一层 DWM 材质在合成**（与 [`Self::content_should_be_transparent`]
 ///
 /// 关键在"不是纯黑"：`#212327` 这种带一丝冷调、又比纯黑亮一档的近黑，才是毛玻璃
 /// 该有的底盘质感。纯黑会把背景的模糊影像整个吃掉，看着就是一块黑板；近白则会让
