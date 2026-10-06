@@ -417,8 +417,116 @@ fn aid_to_bvid(aid: u64) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// **选流排序键**：`(画质, 命中编码偏好, 兼容序)`，`max_by_key` 取最大。
+///
+/// 抽成函数（而不是把元组内联在两处 `max_by_key` 里）有两个理由：
+/// 1. UGC 主路径与 bangumi 兜底路径**必须同一套判据**。内联写两份时，两者
+///    上一次就不一致（见调用点注释里那段历史），抽出来才能一处改一处生效。
+/// 2. 这个顺序**极易回归**：`id` 放第一还是放最后，行为完全不同，而两者在
+///    "1080P 三条编码齐全"的常见视频上**结果一致** —— 只有老视频 / 单编码
+///    视频才暴露差别。所以必须有单测钉住，不能只靠注释。
+///
+/// 语义（**画质优先于编码**）：
+/// - 第 1 键 `id`：先取能拿到的**最高画质**。这一键必须第一 —— 见调用点关于
+///   `playable_ceiling` 的那段说明：编码当前置会让"能放 1080P 却放成 720P"。
+/// - 第 2 键：同画质里优先用户指定的编码。
+/// - 第 3 键：都没命中偏好（老视频常只有一条编码）时按兼容序 AVC > HEVC > AV1。
+fn stream_sort_key(id: u64, codecs: &str, prefer: crate::model::Codec) -> (u64, bool, u8) {
+    (
+        id,
+        crate::model::Codec::rank_with(codecs, prefer),
+        crate::model::Codec::fallback_rank(codecs),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    // ---- 选流排序：清晰度优先于编码（离线，不依赖联网）----
+    //
+    // 这组测试盯的是 `stream_sort_key` 的**键序**，不是识别。识别见
+    // `model::Codec::from_codecs` 自己的单测。
+    //
+    // 为什么值得钉：B 站对"1080P × 三条编码齐全"的常见视频下，**键序换一下
+    // 结果完全一样** —— 只有老视频 / 单编码视频才暴露差别。而单编码视频正是
+    // 用户最容易遇到"怎么画质反而低了"的一类。
+
+    use crate::model::Codec;
+
+    /// 在给定流列表里按 `stream_sort_key` 选一条，返回 `(id, codecs)`。
+    fn pick(streams: &[(u64, &str)], prefer: Codec) -> (u64, String) {
+        streams
+            .iter()
+            .max_by_key(|(id, codecs)| stream_sort_key(*id, codecs, prefer))
+            .map(|(id, c)| (*id, c.to_string()))
+            .expect("流列表非空")
+    }
+
+    /// **常规情形**：1080P 三条编码齐全 → 取 1080P 里用户偏好的那条。
+    ///
+    /// 这是最常见的情况，也是键序**看不出差别**的情况（所以下面两条才是关键）。
+    #[test]
+    fn picks_preferred_codec_at_top_quality() {
+        let s = [
+            (80u64, "avc1.640032"),
+            (80, "hvc1.1.6.L150.90"),
+            (80, "av01.0.08M.08"),
+            (64, "avc1.640028"),
+        ];
+        assert_eq!(pick(&s, Codec::Avc), (80, "avc1.640032".into()));
+        assert_eq!(pick(&s, Codec::Hevc), (80, "hvc1.1.6.L150.90".into()));
+        assert_eq!(pick(&s, Codec::Av01), (80, "av01.0.08M.08".into()));
+    }
+
+    /// ★ **画质优先于编码**（本次修复的核心）。
+    ///
+    /// 1080P 只有 HEVC/AV1、720P 才有 AVC，而用户偏好是 AVC。若编码排在画质
+    /// 前面，会挑 720P 的 AVC —— `playable_ceiling` 明明算出"能放 1080P"，
+    /// 却被选流逻辑自己丢掉，**症状与本轮修复的免登录 1080P bug 一模一样**
+    /// （菜单写着 1080P，实际放 720P）。
+    #[test]
+    fn quality_outranks_codec_preference() {
+        let s = [
+            (80u64, "hvc1.1.6.L150.90"),
+            (80, "av01.0.08M.08"),
+            (64, "avc1.640028"),
+        ];
+        // 偏好 AVC 也必须拿 80（HEVC），不能退到 64（AVC）。
+        assert_eq!(pick(&s, Codec::Avc), (80, "hvc1.1.6.L150.90".into()));
+    }
+
+    /// **最高画质只有一种编码且不是偏好时**：按兼容序兜底，不挑更低的画质。
+    #[test]
+    fn falls_back_to_compat_order_within_top_quality() {
+        let s = [
+            (80u64, "av01.0.08M.08"),
+            (80, "hvc1.1.6.L150.90"),
+            (64, "avc1.640028"),
+        ];
+        // 偏好 AVC，80 上没有 AVC → 同清晰度内 HEVC(2) > AV1(1) → 取 HEVC。
+        assert_eq!(pick(&s, Codec::Avc), (80, "hvc1.1.6.L150.90".into()));
+    }
+
+    /// **老视频只有 AVC 一条编码**：偏好什么都得放它 —— 偏好不是硬要求，
+    /// 拿不到就按实际有的放，绝不因为"没命中偏好"就退到更低画质。
+    #[test]
+    fn single_codec_video_ignores_preference() {
+        let s = [(80u64, "avc1.640032"), (64, "avc1.640028")];
+        assert_eq!(pick(&s, Codec::Avc), (80, "avc1.640032".into()));
+        assert_eq!(pick(&s, Codec::Hevc), (80, "avc1.640032".into()));
+        assert_eq!(pick(&s, Codec::Av01), (80, "avc1.640032".into()));
+    }
+
+    /// **无法识别的 codecs 字段**（B 站将来加新编码）：不能让它排到前面，
+    /// 也不能让它把同清晰度的已知编码挤掉 —— 兜底序为 0，即最低。
+    #[test]
+    fn unknown_codec_ranks_last_within_same_quality() {
+        let s = [(80u64, "vp09.00.51.08"), (80, "avc1.640032")];
+        assert_eq!(pick(&s, Codec::Av01), (80, "avc1.640032".into()));
+        // 但画质仍然第一：80 的未知编码胜过 64 的 AVC。
+        let s2 = [(80u64, "vp09.00.51.08"), (64, "avc1.640028")];
+        assert_eq!(pick(&s2, Codec::Avc), (80, "vp09.00.51.08".into()));
+    }
+
     use super::*;
     use bpi_rs::danmaku::DanmakuViewResponseData;
     use bpi_rs::danmaku::DanmakuViewSubtitleItem;
@@ -1650,6 +1758,11 @@ async fn video_detail_inner(
             aid: aid.get(),
             cid: cid.get(),
             current_cid: cid.get(),
+            // 实际编码 / 声明码率由**取流那一步**回填（`play_stream_for_qn` 写进
+            // detail 槽）。详情接口本身不返回这两项 —— 初始一律未知。
+            current_codec: None,
+            current_codec_name: String::new(),
+            current_bandwidth: None,
             title: view.title,
             cover: view.pic,
             desc,
@@ -2345,6 +2458,8 @@ async fn pgc_fallback_stream(
     qn: u64,
 ) -> Option<(PlayStream, Vec<(u64, String)>)> {
     let cid = Cid::new(cid).ok()?;
+    // 编码偏好：与 UGC 主路径同源（设置页 / 控制栏写同一份）
+    let prefer_codec = crate::prefs::playback::codec();
     let mut params = BangumiVideoStreamParams::from_cid(cid).with_fnval(Fnval::DASH | Fnval::FOURK);
     if let Some(q) = video_quality_from_qn(qn) {
         params = params.with_quality(q);
@@ -2390,16 +2505,15 @@ async fn pgc_fallback_stream(
         .video
         .iter()
         .filter(|s| !s.base_url.is_empty())
-        .max_by_key(|s| {
-            (
-                // bpi_rs 的 bangumi DASH 流 id 是 u32（UGC 模型里是 u64），
-                // 提升到 u64 与 actual_qn 同型比较，判据与 UGC 主路径一致
-                s.codecs.starts_with("avc1") && u64::from(s.id) <= stream.actual_qn,
-                s.codecs.starts_with("avc1"),
-                u64::from(s.id),
-            )
-        })?;
+        // 同一套判据（`stream_sort_key`）。bangumi 的流 id 是 u32，提升到 u64。
+        .max_by_key(|s| stream_sort_key(u64::from(s.id), &s.codecs, prefer_codec))?;
     stream.dash_video = Some(finish_video_url(&video_track.base_url));
+    // ★ 记录**实际选中**的编码与码率（不是请求的那个）。诊断窗、控制栏按钮、
+    // 「这条流到底是 HEVC 还是 AVC」都要靠它 —— 而 B 站不会在别处告诉你答案：
+    // 请求 `qn` 只说明要了哪一档，返回流可以是任意 codec。
+    stream.codec = crate::model::Codec::from_codecs(&video_track.codecs);
+    stream.codec_name = video_track.codecs.clone();
+    stream.video_bandwidth = Some(u64::from(video_track.bandwidth));
     stream.alt_video_url = video_track
         .backup_url
         .iter()
@@ -2500,6 +2614,8 @@ async fn fetch_play_stream(
         Ok(c) => c,
         Err(_) => return Default::default(),
     };
+    // 编码偏好（设置页默认 / 控制栏临时切换都写这里）。**渲染路径可读**。
+    let prefer_codec = crate::prefs::playback::codec();
     let mut stream = PlayStream::default();
     let mut qualities = Vec::new();
     let mut params = VideoPlayUrlParams::from_bvid(bvid.clone(), cid)
@@ -2716,13 +2832,17 @@ async fn fetch_play_stream(
                         (!cands.is_empty()).then_some((s, cands))
                     })
                     .max_by_key(|(s, _)| {
-                        (
-                            s.codecs.starts_with("avc1") && s.id <= stream.actual_qn,
-                            s.codecs.starts_with("avc1"),
-                            s.id,
-                        )
+                        // ★ 判据见 `stream_sort_key` 的文档。摘要：
+                        // **清晰度第一**，编码只在同清晰度内比胜负 —— 编码前置会
+                        // 让 `playable_ceiling` 白算（1080P 只给 HEVC 时退回 720P
+                        // AVC，正是本轮刚修掉的症状）。
+                        stream_sort_key(s.id, &s.codecs, prefer_codec)
                     });
-                if let Some((_, cands)) = video_pick {
+                if let Some((s, cands)) = video_pick {
+                    // 记录实际选中的编码与码率（诊断窗 / 控制栏按钮要用）。
+                    stream.codec = crate::model::Codec::from_codecs(&s.codecs);
+                    stream.codec_name = s.codecs.clone();
+                    stream.video_bandwidth = Some(s.bandwidth);
                     // 稳定排序：同类内保持 base 在 backup 前（backup 模式反之），
                     // backup 之间保持 API 下发顺序（idx 仅用于诊断判定）
                     let mut ranked: Vec<(SourceClass, u8, usize, String)> = cands

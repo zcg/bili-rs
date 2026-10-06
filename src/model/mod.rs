@@ -54,6 +54,21 @@ pub struct PlayStream {
     pub alt_audio_url: Option<String>,
     /// 服务端实际生效画质
     pub actual_qn: u64,
+    /// **实际选中的视频编码**（`None` = 服务端没给可识别的 codec）。
+    ///
+    /// 为什么必须记：请求的 `qn` 只说明"要了哪一档画质"，**完全不能推出拿到的是
+    /// 哪种编码** —— 同一档位下 AVC / HEVC / AV1 三条流都由服务端下发，选哪条
+    /// 是**客户端**决定的（见 [`Codec`]）。而"这条流到底是 HEVC 还是 AVC"除了
+    /// 这个字段之外无处可查：URL 里没有、内核也不回报。
+    pub codec: Option<Codec>,
+    /// 服务端下发的 `codecs` 原文（如 `"avc1.640032"`）——诊断窗显示用，
+    /// 比 [`Self::codec`] 的三档枚举信息量大（能看出 profile / level）。
+    pub codec_name: String,
+    /// 该流声明的码率（bps，取自 `dash.video[].bandwidth`）。
+    ///
+    /// **这是"声明值"不是实测值** —— 同一档位下 HEVC 的声明码率通常只有 AVC 的
+    /// 一半。实测吞吐看诊断窗的 `net` 行（内核 `est_bps`），两者别混。
+    pub video_bandwidth: Option<u64>,
     /// **视频时长（秒，来自 playurl 的 `timelength`）**。
     ///
     /// 为什么必须从 API 拿、而不能用内核的 `Player::duration()`：内核那个探针
@@ -145,6 +160,15 @@ pub struct VideoDetailModel {
     pub qualities: Vec<(u64, String)>,
     /// 当前生效画质 qn
     pub current_qn: u64,
+    /// **当前实际选中的视频编码**（`None` = 服务端没给可识别的 codec）。
+    ///
+    /// 与 [`PlayStream::codec`] 同源，装到详情模型上是为了让 UI（控制栏编码
+    /// 按钮、诊断窗）能在**渲染期**只读 `self.detail` 就拿到答案，不必另存一份。
+    pub current_codec: Option<Codec>,
+    /// 服务端下发的 `codecs` 原文（如 `"avc1.640032"`）——诊断窗显示用。
+    pub current_codec_name: String,
+    /// 当前流的**声明**码率（bps）。注意是声明值，不是实测吞吐（见诊断窗）。
+    pub current_bandwidth: Option<u64>,
     /// 当前账号对该视频（当前分P）的最高可用画质。详情页首次拉流请求最高档
     /// （qn=120+fourk），服务端按账号权限降级 → actual_qn 即本账号上限：
     /// 会员 4K 视频非会员=80，免费 4K 视频=120。`qn > max_available_qn` 的档位
@@ -672,6 +696,106 @@ fn fmt_duration_parts(ms: u64) -> String {
 }
 
 /// 秒数 → "12:34" / "1:02:03"
+/// 视频编码（同一清晰度下 B 站通常同时下发三条流）。
+///
+/// # 三者怎么选
+///
+/// | 编码 | 兼容性 | 同画质码率 | 硬解 |
+/// |---|---|---|---|
+/// | [`Codec::Avc`]（H.264 / avc1） | **最好**，老设备/老解码器都能播 | **最高** | 普遍支持 |
+/// | [`Codec::Hevc`]（H.265 / hvc1·hev1） | 一般，近十年的设备都行 | **最低**（BiliDesk 实测同档省 37~50%） | Win11 核显基本都支持 |
+/// | [`Codec::Av01`]（AV1 / av01） | **最差**，需要较新的硬解 | 低 | 覆盖最窄 |
+///
+/// 参考：BiliDesk `Services/ApiClient.cs:1083-1093` 的实测表（4K 上 hevc 比
+/// avc 省 44% 码率，1080P 省 50%）。
+///
+/// **选 HEVC 的收益在本项目里比通用场景更实在**：省码率 = 同样的画质下**少传
+/// 一半数据**，在带宽受限或被 CDN 限速时直接换成流畅度。
+///
+/// ⚠️ 早期这里写的理由是「Erika 每 256KB 一个 Range 请求，省码率 = 请求数等比
+/// 减少，收益被放���数倍」—— **那是旧状态，写错了**。Erika 现在是**顺序长读**
+/// （单条持续读的长连接，生产默认，见 `erika/src/source.rs` 的 `n stream`），
+/// 旧的分段路径只作兜底（`ERIKA_HTTP_*=0` 才走）。所以现在的收益就是朴素的
+/// 「省一半带宽」，不再有请求数放大这层。
+///
+/// 代价：Hevc/Av01 的硬解覆盖面窄一些。所以默认给 [`Codec::Avc`]（稳），
+/// 想省码率的用户自己切。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Codec {
+    /// H.264（`avc1`）—— 兼容性最好，默认选它。
+    #[default]
+    Avc,
+    /// H.265（`hvc1` / `hev1`）—— 同画质码率最低。
+    Hevc,
+    /// AV1（`av01`）—— 码率低但硬解覆盖最窄。
+    Av01,
+}
+
+impl Codec {
+    pub const ALL: [Self; 3] = [Self::Avc, Self::Hevc, Self::Av01];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Avc => "AVC (H.264)",
+            Self::Hevc => "HEVC (H.265)",
+            Self::Av01 => "AV1",
+        }
+    }
+
+    /// 设置页下拉里的短标签（控制栏按钮与诊断窗用这个，太长会挤）。
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Avc => "AVC",
+            Self::Hevc => "HEVC",
+            Self::Av01 => "AV1",
+        }
+    }
+
+    /// 从 B 站 `codecs` 字段（如 `"avc1.640032"` / `"hvc1.1.6.L150.90"` /
+    /// `"av01.0.08M.08"`）识别编码。识别不出返回 `None`（调用方跳过该流）。
+    pub fn from_codecs(codecs: &str) -> Option<Self> {
+        let c = codecs.trim();
+        if c.starts_with("avc1") {
+            Some(Self::Avc)
+        } else if c.starts_with("hvc1") || c.starts_with("hev1") {
+            Some(Self::Hevc)
+        } else if c.starts_with("av01") {
+            Some(Self::Av01)
+        } else {
+            None
+        }
+    }
+
+    /// 该编码在**同清晰度**下的偏好序（数值大者优先）。
+    ///
+    /// 默认偏好 [`Codec::Avc`] 时，这个序只在**同 id 的多条流之间**起作用；
+    /// 用户显式选了别的编码，则该编码优先（见 [`Self::rank_with`]）。
+    fn base_rank(self) -> u8 {
+        match self {
+            // AVC 兼容最好 → 默认排第一
+            Self::Avc => 3,
+            Self::Hevc => 2,
+            Self::Av01 => 1,
+        }
+    }
+
+    /// 选流排序键：`true` 表示命中用户偏好。
+    ///
+    /// `prefer` 是用户的编码偏好。**只有同清晰度的流之间才由编码决定胜负**
+    /// ——清晰度永远优先于编码（用户要的是"先要 1080P 再要省码率"，不是反过来）。
+    pub fn rank_with(codecs: &str, prefer: Self) -> bool {
+        match Codec::from_codecs(codecs) {
+            Some(c) => c == prefer,
+            None => false,
+        }
+    }
+
+    /// 兜底排序（用户偏好不命中时用）：兼容优先。
+    pub fn fallback_rank(codecs: &str) -> u8 {
+        Codec::from_codecs(codecs).map(|c| c.base_rank()).unwrap_or(0)
+    }
+}
+
 pub fn fmt_duration(secs: u64) -> String {
     fmt_duration_parts(secs.saturating_mul(1000))
 }
@@ -813,4 +937,89 @@ pub struct LiveDanmakuLine {
     pub message: String,
     /// 发送时间文本（"HH:MM:SS"）
     pub time: String,
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use super::Codec;
+
+    /// B 站 `codecs` 字段的**真实形态**（取自实测响应）都要认出来。
+    ///
+    /// 认错的后果不是"选错流"而是**语义错**：`av01` 被当成未知编码会让它在
+    /// 同清晰度里排到最后（这还对）；但 `hev1` 被当成未知就会让 HEVC 在
+    /// 用户偏好 HEVC 时仍然排最后 —— 用户选了 HEVC 却拿到 AVC，且**按钮上
+    /// 显示 AVC**（因为显示的是实际选中的），看起来像"切换没生效"。
+    #[test]
+    fn recognizes_real_world_codecs_strings() {
+        for (raw, want) in [
+            ("avc1.640032", Codec::Avc),
+            ("avc1.640028", Codec::Avc),
+            ("avc1", Codec::Avc),
+            // `hev1` 与 `hvc1` 是同一编码的两种 sample entry type，B 站都用
+            ("hvc1.1.6.L150.90", Codec::Hevc),
+            ("hev1.1.6.L120.90", Codec::Hevc),
+            ("av01.0.08M.08", Codec::Av01),
+            // 前后空白（B 站不下发，但字段是自由文本）
+            ("  avc1.640032  ", Codec::Avc),
+        ] {
+            assert_eq!(Codec::from_codecs(raw), Some(want), "「{raw}」识别错");
+        }
+    }
+
+    /// 认不出的编码返回 `None`，**不猜**。
+    ///
+    /// 宁可当"未知"（兜底序最低）也不要猜错 —— 猜错会让用户选的编码被静默
+    /// 忽略，而 `None` 时取流逻辑仍能按兼容序给出确定结果。
+    #[test]
+    fn unknown_codecs_return_none() {
+        for raw in ["vp09.00.51.08", "", "   ", "avc", "hvc", "theora"] {
+            assert_eq!(Codec::from_codecs(raw), None, "「{raw}」不该被认出来");
+        }
+    }
+
+    /// 兼容序：AVC > HEVC > AV1。**默认偏好不是这个序**（默认偏好是 AVC，
+    /// 这个序只在同清晰度内用户偏好没命中时兜底）。
+    #[test]
+    fn fallback_rank_orders_by_compatibility() {
+        let avc = Codec::fallback_rank("avc1.640032");
+        let hevc = Codec::fallback_rank("hvc1.1.6.L150.90");
+        let av01 = Codec::fallback_rank("av01.0.08M.08");
+        assert!(avc > hevc && hevc > av01, "{avc} / {hevc} / {av01}");
+        assert_eq!(Codec::fallback_rank("vp09.00.51.08"), 0, "未知编码最低");
+    }
+
+    /// `rank_with` 只认**精确匹配**的那个编码，不会"近似命中"。
+    #[test]
+    fn rank_with_matches_exactly_one_codec() {
+        assert!(Codec::rank_with("avc1.640032", Codec::Avc));
+        assert!(!Codec::rank_with("avc1.640032", Codec::Hevc));
+        assert!(Codec::rank_with("hvc1.1.6.L150.90", Codec::Hevc));
+        assert!(!Codec::rank_with("hvc1.1.6.L150.90", Codec::Av01));
+        assert!(Codec::rank_with("av01.0.08M.08", Codec::Av01));
+        // 未知编码对任何偏好都不命中
+        assert!(!Codec::rank_with("vp09.00.51.08", Codec::Avc));
+    }
+
+    /// 默认就是 AVC（兼容最好）—— 这是产品决定，改它要有意识地改这里。
+    #[test]
+    fn default_preference_is_avc() {
+        assert_eq!(Codec::default(), Codec::Avc);
+    }
+
+    /// 短标签互不为前缀（菜单回调靠 `starts_with` 反查编码，前缀关系会歧义）。
+    #[test]
+    fn short_labels_are_not_prefixes_of_each_other() {
+        for a in Codec::ALL {
+            for b in Codec::ALL {
+                if a != b {
+                    assert!(
+                        !b.short_label().starts_with(a.short_label()),
+                        "「{}」是「{}」的前缀，菜单反查会歧义",
+                        a.short_label(),
+                        b.short_label()
+                    );
+                }
+            }
+        }
+    }
 }

@@ -248,6 +248,8 @@ fn main() -> windows_core::Result<()> {
     prefs::playback::load_from_disk();
     // 免登录 1080P 开关（默认开；文件缺失即默认，不覆写磁盘）
     prefs::playback::load_no_login_1080p_from_disk();
+    // 默认视频编码（默认 AVC；文件缺失即默认，不覆写磁盘）
+    prefs::playback::load_codec_from_disk();
     prefs::audio::load_from_disk();
     // ★ 背景材质：这台机器**到底能不能**渲染当前材质。材质不可用时五种材质会一起
     // 退化成同一块纯色，此前这条路径完全静默，用户只能自己猜（见

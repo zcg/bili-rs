@@ -2845,6 +2845,16 @@ impl Component for Root {
                             let _ = set_version.call(cdn_version + 1);
                         }
                     },
+                    // 默认视频编码：落盘 + bump 版本号让下拉即时回显。同上，
+                    // 只影响**之后**的取流；正在播的视频用控制栏按钮切。
+                    playback::codec(),
+                    {
+                        let set_version = set_cdn_version.clone();
+                        move |c: crate::model::Codec| {
+                            playback::set_codec(c);
+                            let _ = set_version.call(cdn_version + 1);
+                        }
+                    },
                     // 明暗主题三态：写进 `appearance` 再 `set`。
                     //
                     // `set` 内部会广播给**所有**窗口（订阅者列表），所以播放/直播/

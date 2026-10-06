@@ -806,6 +806,16 @@ pub enum PlayerMsg {
     SetDanmakuOn(bool),
     /// 画质切换（AUTO_QN = 进自动模式）
     SetQn(u64),
+    /// **视频编码切换**（AVC / HEVC / AV1）。
+    ///
+    /// 与 [`Self::SetQn`] 是**同一类操作**、走同一条实现：重拉 playurl → 记位置
+    /// → 重建流 → Ready 后 seek 回位。区别只是重拉时从同一个 `dash.video[]` 里
+    /// 选另一条流（B 站对同一清晰度同时下发三条）。
+    ///
+    /// 为什么**不需要内核新能力**：内核那个「零缓存丢失换源」只适用于**换 CDN
+    /// host**（同一条 URL、字节完全相同）。换编码是**不同 URL、不同字节**，物理上
+    /// 必须重建解码器与缓冲 —— 与画质切换同一性质，所以复用它就够。
+    SetCodec(crate::model::Codec),
     /// 分P 切换
     SetPage(u64),
     /// 弹幕时间线后台拉取完成（数据已写进 Arc 槽，UI 线程消费）
@@ -1587,6 +1597,14 @@ pub struct PlayerWindow {
     ///（无诊断）→ 用户"点了没反应"。播放页每 500ms 轮询重渲染，必然踩中。
     /// 缓存同一个 `Rc`（clone 出来的）→ `ptr_eq` 成立 → 帧间相等 → 不再重建。
     quality_pick_cb: Callback<String>,
+    /// 编码菜单回调。**不需要快照槽**：`Codec::ALL` 是编译期固定三项、label
+    /// 唯一，回调自己反查即可（同 `quality_pick_cb` 之所以要槽，是因为 qn 表由
+    /// B 站按视频下发、每帧不同）。
+    ///
+    /// 同样必须缓存成实例字段：菜单回调每帧重建会让 reactor 认定控件变了而重建
+    /// flyout，配合播放页 500ms 轮询重渲染 → 点击被静默丢弃（理由见
+    /// [`PlayerWindow::quality_pick_cb`]）。
+    codec_pick_cb: Callback<String>,
     /// 字幕（CC）菜单项快照 = **有序 label 表**，下标即 `SubtitleSelect` 的索引
     /// 语义（`0` = 关闭字幕，`1..=` 轨道第 `idx-1` 项）。与
     /// [`PlayerWindow::quality_menu_state`] 同款：菜单回调不捕获快照，而是每帧
@@ -2443,6 +2461,30 @@ impl Component for PlayerWindow {
                 }
             })
         };
+        // 编码菜单回调：载荷是 **label**（显示文本），反查回 `Codec`（同
+        // `quality_pick_cb`）。
+        //
+        // 用**前缀**匹配而不是全等：`codec_combo` 的菜单项会带 ` · 当前` /
+        // ` · 偏好` 后缀（标出实际在播与下次默认），全等必然失配。三个短名
+        // "AVC" / "HEVC" / "AV1" 互不为彼此的前缀，所以 `starts_with` 无歧义。
+        //
+        // 匹配不中时什么都不做并记诊断 —— 绝不 `unwrap_or(默认)`，那会把"没解析
+        // 出来"伪装成"用户选了 AVC"。
+        let codec_pick_cb = {
+            let sender = cx.sender();
+            sender.callback(move |label: String| {
+                let picked = crate::model::Codec::ALL
+                    .into_iter()
+                    .find(|c| label.starts_with(c.short_label()));
+                match picked {
+                    Some(c) => PlayerMsg::SetCodec(c),
+                    None => {
+                        diag(format!("[codec] 菜单回调 label 未匹配到编码（{label:?}），保持当前编码"));
+                        PlayerMsg::Noop
+                    }
+                }
+            })
+        };
         // 字幕（CC）菜单 + 预设色块回调（同款缓存；色块必须捕获自己的色值，
         // 是"捕获型闭包"的典型样本，只能靠实例字段拿稳定 identity）。
         let subtitle_menu_state = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -2613,6 +2655,7 @@ impl Component for PlayerWindow {
             open_error: None,
             quality_menu_state,
             quality_pick_cb,
+            codec_pick_cb,
             subtitle_menu_state,
             subtitle_pick_cb,
             subtitle_color_cbs,
@@ -2867,6 +2910,7 @@ impl Component for PlayerWindow {
             // 画质菜单（用户手动选具体档位 / 切回"自动"）：`QnSource::Manual`
             // —— 这是**唯一**允许改写 `auto_qn` 的来源。
             PlayerMsg::SetQn(qn) => self.switch_qn_request(qn, QnSource::Manual, cx),
+            PlayerMsg::SetCodec(c) => self.switch_codec_request(c, cx),
             PlayerMsg::SetPage(cid) => self.switch_page_request(cid, cx),
             PlayerMsg::StreamReady(api_dur) => {
             self.seed_api_duration(api_dur);
@@ -4681,12 +4725,104 @@ impl PlayerWindow {
                         model.alt_video_url = stream.alt_video_url;
                         model.alt_audio_url = stream.alt_audio_url;
                         model.current_qn = stream.actual_qn;
+                        // 控制栏编码按钮 / 诊断窗要读"这次实际拿到的是哪条流"。
+                        // 必须写**实际选中的** codec，不是用户偏好 —— 两者可能
+                        // 不同（B 站没给 HEVC 流时会退回 AVC）。
+                        model.current_codec = stream.codec;
+                        model.current_codec_name = stream.codec_name.clone();
+                        model.current_bandwidth = stream.video_bandwidth;
                     });
                     // 画质记忆（手动切换与自动降档都走这里）：持久化实际生效
                     // 画质，下次打开视频默认应用。服务端可能降级（actual_qn <
                     // qn），存生效值而非请求值。
                     if stream.actual_qn > 0 {
                         save_last_qn(stream.actual_qn);
+                    }
+                    PlayerMsg::StreamReady(stream.duration_secs)
+                }
+                Err(e) => PlayerMsg::StreamFailed(e),
+            }
+        });
+    }
+
+    /// **编码切换**（控制栏按钮 / 设置页默认都落到这里）。
+    ///
+    /// 与 [`Self::switch_qn_request`] 是同一条流程：重拉 playurl → 记位置 →
+    /// 重建流 → Ready 后 seek 回位。区别只在重拉时写进偏好的是编码而非画质，
+    /// 而请求的 `qn` 沿用**当前实际画质**（换编码不该顺带把画质也改了）。
+    ///
+    /// 三条要点：
+    /// 1. **写全局偏好**：设页开关的语义是"下次打开默认用哪个编码"，控制栏是
+    ///    "这一次也换成它" —— 两者写同一份，用户不需要维护两套状态。
+    /// 2. **可能拿不到想要的编码**：B 站不是每支视频都同时给三条流（老视频常常
+    ///    只有 AVC）。这时选流逻辑会退回兼容序的第一条，**实际拿到的不是用户
+    ///    要的那条**。所以回填后要核对一次，不一致就记诊断 —— 否则按钮文案显示
+    ///    "HEVC" 而实际在播 AVC，用户无从察觉（这与画质菜单"显示 1080P+、点了
+    ///    回落"的症状同类，绝不能静默）。
+    /// 3. **画质不动**：`qn` 用 `detail.current_qn`（实际生效档），不是用户偏好档。
+    fn switch_codec_request(&mut self, codec: crate::model::Codec, cx: &ComponentContext<Self>) {
+        let Some(d) = self.detail.lock().unwrap().clone() else {
+            diag("[codec] 详情未就绪，编码切换已取消（避免残留过渡提示）");
+            self.switch_notice = None;
+            return;
+        };
+        let actual = d.current_codec;
+        if actual == Some(codec) {
+            // 已经在放这条流：早退，但**必须清提示**（同 `switch_qn_request` 的
+            // 理由：早退不清 → "正在切换…"浮层永久挂屏）。
+            self.switch_notice = None;
+            return;
+        }
+        // 先落偏好，再发请求 —— 后台线程读的就是这个值（与取流路径读同一份）。
+        let changed = crate::prefs::playback::set_codec(codec);
+        self.switch_notice = Some(format!("正在切换到 {}…", codec.short_label()));
+        let live_position = self
+            .player
+            .try_borrow()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|p| p.position()));
+        let resume = match live_position {
+            Some(pos) if pos > 1.0 => pos,
+            _ if self.play_state.position > 1.0 => self.play_state.position,
+            _ => 0.0,
+        };
+        self.resume_pos.set(resume);
+        self.switch_playing.set(Some(self.play_state.is_playing));
+        self.opened_once.set(false);
+        let detail = self.detail.clone();
+        let bvid = self.bvid.clone();
+        let cid = if self.switch_page != 0 {
+            self.switch_page
+        } else {
+            d.current_cid
+        };
+        // 画质沿用当前**实际生效**档，换编码不该顺带改画质。
+        let qn = d.current_qn;
+        diag(format!(
+            "[codec] {actual:?} → {codec:?}（续播位={resume:.1}s，画质沿用 qn={qn}）"
+        ));
+        cx.spawn_background(move |_| {
+            match api::video::play_stream_for_qn(&bvid, cid, qn) {
+                Ok(stream) => {
+                    update_detail_slot(&detail, |model| {
+                        model.dash_video_url = stream.dash_video;
+                        model.dash_audio_url = stream.dash_audio;
+                        model.alt_video_url = stream.alt_video_url;
+                        model.alt_audio_url = stream.alt_audio_url;
+                        model.current_qn = stream.actual_qn;
+                        model.current_codec = stream.codec;
+                        model.current_codec_name = stream.codec_name.clone();
+                        model.current_bandwidth = stream.video_bandwidth;
+                    });
+                    // 用户要的编码没下发 → 退回兼容序第一条。如实记一笔，别让
+                    // 按钮显示 HEVC 而实际在播 AVC 却无人知晓。
+                    if stream.codec != Some(codec) {
+                        diag(format!(
+                            "[codec] 请求 {codec:?}，服务端没给该编码，实际取到 {:?}（{}）",
+                            stream.codec, stream.codec_name
+                        ));
+                    } else if changed {
+                        diag(format!("[codec] 已切换到 {codec:?}"));
                     }
                     PlayerMsg::StreamReady(stream.duration_secs)
                 }
@@ -4745,6 +4881,10 @@ impl PlayerWindow {
                         model.alt_audio_url = stream.alt_audio_url;
                         model.current_qn = stream.actual_qn;
                         model.current_cid = cid;
+                        // 同上：记录实际选中的编码与声明码率。
+                        model.current_codec = stream.codec;
+                        model.current_codec_name = stream.codec_name.clone();
+                        model.current_bandwidth = stream.video_bandwidth;
                     });
                     *probe.lock().unwrap() = None; // 重新探测
                     PlayerMsg::StreamReady(stream.duration_secs)
@@ -6638,6 +6778,11 @@ impl PlayerWindow {
                                 model.alt_video_url = stream.alt_video_url;
                                 model.alt_audio_url = stream.alt_audio_url;
                                 model.current_qn = stream.actual_qn;
+                                // 自愈重拉换了流，编码/码率要跟着更新，否则控制栏
+                                // 与诊断窗会一直显示上一批流的旧值。
+                                model.current_codec = stream.codec;
+                                model.current_codec_name = stream.codec_name.clone();
+                                model.current_bandwidth = stream.video_bandwidth;
                             });
                             PlayerMsg::HealReload(Ok(notice))
                         }
@@ -11265,6 +11410,50 @@ impl PlayerWindow {
             ),
             diag_row("状态", status_text),
             diag_row("画质", qn_text),
+            // ★ 编码 + 声明码率。三个数必须**分开摆**，不能合并成一个"码率"：
+            //
+            // | 显示项 | 来源 | 会不会变 | 含义 |
+            // |---|---|---|---|
+            // | 编码 | `dash.video[].codecs` | 一个视频固定 | 这条流是 AVC/HEVC/AV1 哪条 |
+            // | **声明码率** | `dash.video[].bandwidth` | 一个视频固定 | 服务端说"这档**应该**多少码率" |
+            // | **实测吞吐** | 内核 `est_bps`（见下方「下载速度」） | 实时波动 | 你**实际**能收到多少 |
+            //
+            // 前两个是**声明**、第三个是**测量**，混在一起就是"数字骗人"。
+            //
+            // 而播放时的实测吞吐**天然低于**下载速度 —— 播放器只按需拉、不跑满
+            // 带宽，多出来的部分进缓冲。所以判据不是"实测 < 下载速度 = 有问题"，
+            // 而是「实测 ≥ 声明码率 = 够播」。这一行直接把这个结论算出来，否则用户
+            // 要自己拿两行数字做除法。
+            diag_row("编码", {
+                match detail.current_codec {
+                    Some(c) => format!("{}（{}）", c.label(), detail.current_codec_name),
+                    None => "未取流".to_string(),
+                }
+            }),
+            diag_row("声明码率", match detail.current_bandwidth {
+                None => "未取流".to_string(),
+                Some(bw) => {
+                    let declared_mb = bw as f64 / 1_048_576.0;
+                    // 复用本作用域已算好的 `est_v_mb`（内核 `est_bps`，2s EMA =
+                    // 策略判定的真值），不另算一遍 —— 两处各算一次迟早单位会漂。
+                    // 不用突发行：突发行采样粒度是 1s、抖动大，拿它算余量会频繁
+                    // 误报"不够播"。
+                    let verdict = if v.whole_file_cached {
+                        // 整片已下完 → 吞吐必然 0，说成"不够播"是纯误导。
+                        "已完整缓冲".to_string()
+                    } else if est_v_mb <= 0.0 {
+                        "（暂无实测值）".to_string()
+                    } else if est_v_mb >= declared_mb {
+                        format!("够播，余量 {:.0}%", (est_v_mb / declared_mb - 1.0) * 100.0)
+                    } else {
+                        format!(
+                            "实测只有 {:.0}% —— 不够播，该换编码或降档",
+                            est_v_mb / declared_mb * 100.0
+                        )
+                    };
+                    format!("{declared_mb:.2} MB/s · {verdict}")
+                }
+            }),
             diag_row("流类型", stream_type),
             diag_row("倍速", format!("×{:.2}", play.rate)),
             diag_row("本轮换源", format!("{} 次", v.host_epoch)),
@@ -13204,6 +13393,9 @@ impl PlayerWindow {
                     .on_value_changed(cx.callback(|v: f64| PlayerMsg::SetVolume(v))),
                 // 画质（菜单式下拉，"自动"档 + 会员档置灰）
                 self.quality_combo(detail, auto_qn, cx),
+                // 编码（AVC / HEVC / AV1）：换的是同清晰度下的**哪一条流**，
+                // 内部走与画质切换同一条重拉流程。按实际在播的编码显示。
+                self.codec_combo(detail, cx),
                 // 字幕「CC」按钮（PiliPlus `BottomControlType.subtitle` 形态：
                 // 纯图标按钮 + 弹出"关闭字幕 / 轨道列表"菜单；人工与 AI 字幕
                 // 同在列表里，AI 已标（AI））。
@@ -13467,6 +13659,61 @@ impl PlayerWindow {
             // `.menu()` 来自 `MenuExt`（`Into<View>` 的扩展 trait）；新版本返回
             // `AttachedView<Self>`，必须**最后**调用（`.content()` 消费 builder 并
             // 返回 `View`），再用 `.into()` 解回 `View`（`From<AttachedView<T>>`）。
+            .menu(Menu::new(items, cb))
+            .into()
+    }
+
+    /// **编码按钮**（AVC / HEVC / AV1）—— 用户手动换解码格式的地方。
+    ///
+    /// 按钮文案显示**实际正在播**的编码（`detail.current_codec`），不是用户偏好。
+    /// 两者可能不同：老视频只给 AVC 流，用户选了 HEVC 也会退回 AVC。此时按钮显示
+    /// 真实值（AVC），用户至少能从"我选了 HEVC 但按钮还是 AVC"看出没生效，而不会
+    /// 被一个撒谎的标签误导。菜单里则把**偏好**那一项标出来。
+    ///
+    /// 样式与 `quality_combo` 完全同款（同圆角 / 同内边距 / 同 resource override），
+    /// 免得控制条上并排两个按钮一个圆一个直角。
+    fn codec_combo(&self, detail: &VideoDetailModel, cx: &mut ViewContext<Self>) -> View {
+        let _ = cx;
+        let actual = detail.current_codec;
+        let prefer = crate::prefs::playback::codec();
+        let items: Vec<MenuItem> = crate::model::Codec::ALL
+            .into_iter()
+            .map(|c| {
+                // 菜单 label 带 `· 当前` 标记的是**实际正在播**的那条；带 `· 偏好`
+                // 的是下次打开会用的那条。两者不同就都标出来（切失败的场景）。
+                let mut label = c.short_label().to_string();
+                if actual == Some(c) {
+                    label.push_str(" · 当前");
+                }
+                if prefer == c && actual != Some(c) {
+                    label.push_str(" · 偏好");
+                }
+                MenuItem::item(format!("codec:{}", c.label()), label)
+            })
+            .collect();
+        let cb = self.codec_pick_cb.clone();
+        Button::new()
+            .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+            .resource_overrides(Self::control_corner())
+            .padding(Thickness::xy(12.0, 6.0))
+            // 流还没拿到（详情未就绪 / 无 DASH 流）时显示"—"，禁用态比假装知道
+            // 强：此时点菜单切了也没有任何流可换。
+            //
+            // ⚠️ `is_enabled` 必须在 `tooltip` **之前**：`tooltip` 把 builder 转成
+            // `AttachedView`（`MenuExt` 同款机制），之后就没有 `is_enabled` 了。
+            .is_enabled(actual.is_some())
+            .content(match actual {
+                Some(c) => c.short_label().to_string(),
+                None => "编码 —".to_string(),
+            })
+            .tooltip(match actual {
+                Some(c) => format!(
+                    "当前编码：{}（{}）\n同一清晰度下 B 站会同时给 AVC/HEVC/AV1 三条流。\nHEVC 同画质码率约为 AVC 的一半，但老设备可能硬解不了。",
+                    c.label(),
+                    detail.current_codec_name
+                ),
+                None => "编码信息未就绪".to_string(),
+            })
             .menu(Menu::new(items, cb))
             .into()
     }

@@ -183,3 +183,60 @@ pub fn set_no_login_1080p(on: bool) {
         let _ = write(no_login_1080p_path(), json);
     }
 }
+
+// ===================== 视频编码偏好 =====================
+//
+// B 站对**同一清晰度**通常同时下发三条流：AVC(H.264) / HEVC(H.265) / AV1。
+// 兼容性递减、同画质码率也递减（见 [`crate::model::Codec`] 的表）。
+//
+// **默认 AVC**：兼容最好。老设备/老解码器/远程播放场景下选 HEVC/AV1 可能直接
+// 黑屏或走软解卡成幻灯片。愿意为了省码率的用户自己在设置页或控制栏切。
+//
+// 为什么值得做成开关而不写死：同画质下 HEVC 的码率只有 AVC 的一半左右
+// （BiliDesk 实测省 37~50%）。带宽受限或被 CDN 限速时，这一半直接换成流畅度。
+//
+// ⚠️ 早期这里写的理由是「Erika 每 256KB 一个 Range 请求，省码率 = 请求数等比
+// 减少，收益被放大数倍」—— **那是旧状态**。Erika 现在是**顺序长读**（单条
+// 持续读的长连接，生产默认），旧分段路径只作兜底。所以收益就是朴素的省带宽。
+
+fn codec_path() -> PathBuf {
+    data_dir().join("video_codec.json")
+}
+
+static CODEC: OnceLock<Mutex<crate::model::Codec>> = OnceLock::new();
+
+fn codec_cell() -> &'static Mutex<crate::model::Codec> {
+    CODEC.get_or_init(|| Mutex::new(crate::model::Codec::default()))
+}
+
+/// 当前编码偏好（渲染路径可安全调用，只读内存）。
+pub fn codec() -> crate::model::Codec {
+    *codec_cell().lock().unwrap()
+}
+
+/// 启动时从磁盘加载。文件缺失 / 认不出 → 保持默认 AVC（**不**覆写磁盘）。
+pub fn load_codec_from_disk() {
+    if let Some(s) = read_to_string(codec_path()).ok() {
+        if let Ok(name) = serde_json::from_str::<String>(&s) {
+            let picked = crate::model::Codec::ALL
+                .into_iter()
+                .find(|c| c.label() == name);
+            if let Some(c) = picked {
+                *codec_cell().lock().unwrap() = c;
+            }
+        }
+    }
+}
+
+/// 设置并落盘。返回是否**真的改了**（用于决定要不要重拉流）。
+pub fn set_codec(c: crate::model::Codec) -> bool {
+    let mut cell = codec_cell().lock().unwrap();
+    if *cell == c {
+        return false;
+    }
+    *cell = c;
+    if let Ok(json) = serde_json::to_string(&c.label()) {
+        let _ = write(codec_path(), json);
+    }
+    true
+}

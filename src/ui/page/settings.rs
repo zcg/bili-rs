@@ -970,6 +970,10 @@ pub fn settings_ui(
     // 与上面同款：传值 + 回调，本页不直接写盘。
     no_login_1080p: bool,
     on_no_login_1080p: impl Fn(bool) + Clone + 'static,
+    // 默认视频编码（AVC / HEVC / AV1）。取流时用它选 `dash.video[]` 里同清晰度
+    // 的哪一条流。与上面同款：传值 + 回调。
+    codec: crate::model::Codec,
+    on_codec: impl Fn(crate::model::Codec) + Clone + 'static,
     // 明暗主题三态（跟随系统 / 浅色 / 深色）
     theme_mode: ThemeMode,
     on_theme_mode: impl Fn(ThemeMode) + Clone + 'static,
@@ -1069,6 +1073,49 @@ pub fn settings_ui(
                         if let Some((v, _)) = audio::OPTIONS.get(i) {
                             if *v != current {
                                 cb(*v);
+                            }
+                        }
+                    }
+                }
+            })
+            .horizontal_alignment(HorizontalAlignment::Stretch),
+    ));
+
+    // 默认视频编码。B 站对**同一清晰度**通常同时下发 AVC/HEVC/AV1 三条流，
+    // 选哪条是客户端的事（见 `model::Codec` 的对照表）。
+    //
+    // 为什么默认 AVC 而不是"省码率的 HEVC"：兼容性优先。老设备 / 老解码器 /
+    // 远程播放下 HEVC 可能直接黑屏或走软解卡成幻灯片。想要省带宽的用户自己切。
+    let codec_labels: Vec<String> = crate::model::Codec::ALL
+        .iter()
+        .map(|c| c.label().to_string())
+        .collect();
+    let codec_idx = crate::model::Codec::ALL
+        .iter()
+        .position(|c| *c == codec)
+        .unwrap_or(0);
+    rows_play.push(row(
+        "默认编码",
+        "同一清晰度下 B 站会给三条流，这里决定优先用哪条。\n\n\
+         AVC (H.264)：兼容性最好，任何设备都能播，但同画质码率最高。\n\
+         HEVC (H.265)：同画质码率约为 AVC 的一半（实测省 37~50%），省流量，\
+         但老设备可能硬解不了。\n\
+         AV1：码率也低，但硬解覆盖面最窄。\n\n\
+         播放中也可以用控制栏的编码按钮临时切换，只影响这一次播放。",
+        ComboBox::new()
+            .corner_radius(CARD_RADIUS)
+            .items_source(codec_labels)
+            .selected_index(codec_idx)
+            .on_selection_changed({
+                // ⚠️ 同「默认音质」：创建时 selected_index 会触发回调，靠
+                // "值相同则忽略"断开重渲染→再触发的死循环。
+                let cb = on_codec.clone();
+                let current = codec;
+                move |i: Option<usize>| {
+                    if let Some(i) = i {
+                        if let Some(c) = crate::model::Codec::ALL.get(i) {
+                            if *c != current {
+                                cb(*c);
                             }
                         }
                     }
