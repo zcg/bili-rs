@@ -2763,6 +2763,17 @@ impl Component for Root {
                             let _ = set_version.call(cdn_version + 1);
                         }
                     },
+                    // 免登录 1080P：落盘 + bump 版本号让开关即时回显。
+                    // 只影响**之后**的取流（已打开的视频不变），所以不需要通知
+                    // 播放窗口。
+                    playback::no_login_1080p(),
+                    {
+                        let set_version = set_cdn_version.clone();
+                        move |on: bool| {
+                            playback::set_no_login_1080p(on);
+                            let _ = set_version.call(cdn_version + 1);
+                        }
+                    },
                     // ===== 主题色 / 音质偏好 =====
                     accent_argb(),
                     {

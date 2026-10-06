@@ -246,6 +246,8 @@ fn main() -> windows_core::Result<()> {
     prefs::font::load_from_disk();
     // 偏好画质/音质（OnceLock 内存缓存，渲染路径零 I/O）
     prefs::playback::load_from_disk();
+    // 免登录 1080P 开关（默认开；文件缺失即默认，不覆写磁盘）
+    prefs::playback::load_no_login_1080p_from_disk();
     prefs::audio::load_from_disk();
     // 空降助手（SponsorBlock）设置
     prefs::sponsorblock::load();

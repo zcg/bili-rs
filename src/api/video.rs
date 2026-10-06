@@ -2324,10 +2324,26 @@ async fn fetch_play_stream(
     };
     let mut stream = PlayStream::default();
     let mut qualities = Vec::new();
-    let params = VideoPlayUrlParams::from_bvid(bvid.clone(), cid)
+    let mut params = VideoPlayUrlParams::from_bvid(bvid.clone(), cid)
         .quality(qn)
         .format_flags(16)
         .fourk(true);
+    // ★ 免登录 1080P：`try_look` + 四个 `dm_img_*` 必须**成组**发，缺一即退回
+    //   360P/480P（必要性矩阵见 `bpi_rs::video::params::VideoPlayUrlParams::dm_img`）。
+    //
+    //   只在「未登录 + 用户开着开关」时发：已登录时 B 站按账号等级给流，多发
+    //   无意义且可能干扰（`ApiClient.cs:1330-1331` 的口径）。
+    //
+    //   静默失败是设计好的：这套是启发式校验，B 站改判据时最坏退回现在这样，
+    //   不会让播放出错。所以这里不做任何错误处理。
+    if super::auth::is_logged_in() {
+        diag("[playurl] 已登录：不发 try_look/dm_img（按账号等级给流）");
+    } else if crate::prefs::playback::no_login_1080p() {
+        params = params.try_look(true).dm_img(true);
+        diag("[playurl] 未登录：已带 try_look + dm_img_* 四件套（目标 1080P）");
+    } else {
+        diag("[playurl] 未登录：免登录 1080P 开关关闭，仅按匿名默认档取流");
+    }
     // play_url 是 87008 的重灾区（用户实际撞到的 `code=87008` 就出自这里）。
     // 经 `guarded` 走一遍：限流静默退避重放，真需要人机验证才弹窗，验证通过后
     // **自动重放本请求**——否则用户只能对着"无法播放"点重试，而重试大概率还是

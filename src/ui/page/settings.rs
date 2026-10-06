@@ -958,6 +958,10 @@ pub fn settings_ui(
     on_debug_overlay: impl Fn(bool) + Clone + 'static,
     prefer_qn: u64,
     on_prefer_qn: impl Fn(u64) + Clone + 'static,
+    // 免登录 1080P（匿名请求 playurl 时带 try_look + dm_img_* 四件套）。
+    // 与上面同款：传值 + 回调，本页不直接写盘。
+    no_login_1080p: bool,
+    on_no_login_1080p: impl Fn(bool) + Clone + 'static,
     // 字体（系统枚举下拉）/ 主题色（预设 + 选色盘）/ 音质偏好
     // 字体下拉框保留（持久化仍有效），但新库删了 set_default_font_family，运行时不再应用
     accent_argb: u32,
@@ -1011,6 +1015,19 @@ pub fn settings_ui(
                 }
             })
             .horizontal_alignment(HorizontalAlignment::Stretch),
+    ));
+    // 免登录 1080P：匿名用户默认只能拿到 360P/480P，这一条把它拉到 720P+1080P。
+    //
+    // 放在「播放与画质」分组而不是「网络」是因为它作用在 **playurl 请求参数**上，
+    // 用户心智是"我能看多清晰"，不是"我走哪条线路"。
+    rows_play.push(row_switch(
+        "免登录 1080P",
+        "未登录时也请求 1080P。匿名默认只能拿到 360P/480P，这里会额外带上 B 站\
+         的试看与设备指纹参数把它们抬到 720P+1080P。\n\
+         上限就是 1080P —— 1080P 高码率 / 60 帧 / 4K / HDR 需要账号等级，匿名拿不到。\
+         登录后本项不生效（B 站会按账号等级直接给流）。",
+        no_login_1080p,
+        on_no_login_1080p,
     ));
     // 解码策略：默认硬解（D3D11VA），打开失败自动回退软解（Erika 内建回退，
     // 无手动选项——用户要求策略自动化）

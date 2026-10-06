@@ -125,3 +125,61 @@ pub fn save(qn: u64) {
         let _ = write(config_path(), json);
     }
 }
+
+// ===================== 免登录 1080P =====================
+//
+// 匿名请求 `/x/player/wbi/playurl` 时，B 站默认只下发 360P/480P
+// （`dash.video[].id = [16,32]`）。带上 `try_look=1` **加**四个 `dm_img_*`
+// 设备指纹参数后能解锁到 `[16,32,64,80]`（720P + 1080P）。
+//
+// 参数组合的实测必要性矩阵、为什么"只发 try_look"无效、以及"四个一个都不能少"
+// 的证据，见 `bpi_rs::video::params::VideoPlayUrlParams::dm_img` 的文档。
+//
+// 能力上限：**只到 1080P(id=80)**。1080P+(112) / 60帧(116) / 4K(120) / HDR
+// 匿名拿不到——那是账号等级限制，不是参数问题。别指望这里能白拿 4K。
+//
+// **为什么单独一个文件**而不是并进 `playback_pref.json`：那份文件存的是一个
+// **裸 u64**（见 `load_from_disk` 的 `from_str::<u64>`），改成对象就要写迁移，
+// 为一个独立开关付这个代价不值得。本仓库的惯例本来就是"一concern 一文件"
+// （`feed_mode.json` / `buvid.json` / `appearance.json`…）。
+//
+// **默认开**：这不改变任何已有能力（开着最多拿到 1080P，拿不到就退回 360P/480P），
+// 而默认关的话新用户会一直卡在 480P 却不知道为什么。关掉它只对"想确认
+// 匿名到底能拿多少档"这种排查场景有意义。
+
+fn no_login_1080p_path() -> PathBuf {
+    data_dir().join("no_login_1080p.json")
+}
+
+static NO_LOGIN_1080P: OnceLock<Mutex<bool>> = OnceLock::new();
+
+fn no_login_1080p_cell() -> &'static Mutex<bool> {
+    NO_LOGIN_1080P.get_or_init(|| Mutex::new(true))
+}
+
+/// 未登录时是否请求免登录 1080P（`try_look` + `dm_img_*` 四件套）。默认 `true`。
+///
+/// 渲染路径可安全调用（只读内存）。
+pub fn no_login_1080p() -> bool {
+    *no_login_1080p_cell().lock().unwrap()
+}
+
+/// 启动时从磁盘加载。**文件缺失时保持默认 `true`**——与 `load_from_disk` 对画质
+/// 的处理相反：那里"文件缺失"意味着"用默认值覆盖"，而这里"文件缺失"就该是
+/// 默认开启，所以不需要写盘。
+pub fn load_no_login_1080p_from_disk() {
+    if let Some(v) = read_to_string(no_login_1080p_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<bool>(&s).ok())
+    {
+        *no_login_1080p_cell().lock().unwrap() = v;
+    }
+}
+
+/// 设置并落盘（设置页开关）。
+pub fn set_no_login_1080p(on: bool) {
+    *no_login_1080p_cell().lock().unwrap() = on;
+    if let Ok(json) = serde_json::to_string(&on) {
+        let _ = write(no_login_1080p_path(), json);
+    }
+}
