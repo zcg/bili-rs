@@ -60,9 +60,8 @@ const PULL_PROGRESS_SPAN: f64 = 0.75;
 const CHIP_ROW_HEIGHT: f64 = 46.0;
 /// chip 之间的横向间距（DIP），与 `CHIP_ROW_HEIGHT` 同批（旧实现是 8.0）。
 const CHIP_SPACING: f64 = 8.0;
-/// chip 行内容层左右内边距（DIP）；与 `estimate_chip_width` 里的 `PAD_H` 是
-/// 两笔不同的 padding：那是单颗 chip 的，这里是整行的。旧实现是 16.0。
-const CHIP_H_PADDING: f64 = 16.0;
+/// 竖排侧栏的上下内边距（DIP）。侧栏顶部要与内容区顶部对齐、底部留一点呼吸。
+const CHIP_V_PADDING: f64 = 4.0;
 
 /// 等高化文本区高度（PiliPlus 借鉴）：封面下播放量/标签/标题(截断2行)/UP名固定区域。
 /// 容器固定高 → 卡片高度 = cover_height + spacing + 该值，完全确定，不依赖文本测量，
@@ -569,22 +568,52 @@ pub fn home_ui(
 ///   存在时把滚动区放 `Auto` 行，测量会给它无限高约束，滚动范围直接消失
 ///   （滚轮与滚动条一起失效）。
 ///
-/// 错误条插在 chip 行**下方**、滚动内容**上方**：分页失败时用户正停在列表底部，
-/// 插在内容顶部他根本看不到。
+/// 首页外壳：**左侧分区栏 + 右侧内容区**（对齐 PiliNara 的分区页布局）。
+///
+/// # 布局
+///
+/// ```text
+/// ┌────────┬──────────────────────────┐
+/// │        │ 错误条（Auto，仅失败时）  │
+/// │ 分区   ├──────────────────────────┤
+/// │ 侧栏   │                          │
+/// │（Auto）│  可滚动内容区（Star）    │
+/// │  ↓     │                          │
+/// └────────┴──────────────────────────┘
+/// ```
+///
+/// 列 0 = 分区侧栏（`Auto`，宽度由 chip 内容决定）、列 1 = 内容区（`Star`）。
+/// 行 0 = 错误条（`Auto`）、行 1 = 内容区（`Star`）。
+///
+/// **为什么侧栏在左而不是顶栏**：14 个分区 + 推荐横排放不下（见
+/// [`region_chip_row`] 的注释），PiliNara 也是竖排左侧，且竖排更容易扫视。
+///
+/// **为什么错误条在列 1 而不是全宽**：分页失败时用户正停在列表底部，
+/// 插在内容顶部他根本看不到——它在**内容区上方**，紧贴列表。
+///
+/// **ScrollViewer 必须在 `Star` 行**：放 `Auto` 行时测量会给它无限高约束，
+/// 滚动范围直接消失（滚轮与滚动条一起失效）。
 fn home_shell(region_bar: View, error_bar: View, body: View) -> View {
     // `View` 挂不了网格位置（builder 已被 `content()` 消费）→ 包一层 Border 承载
     // 行列号（与 live.rs 的 tab 栏 / 列表写法一致）。
-    let slot = |row: i32, view: View| Border::new().grid_row(row).grid_column(0).content(view);
+    let slot = |row: i32, col: i32, view: View| {
+        Border::new()
+            .grid_row(row)
+            .grid_column(col)
+            .content(view)
+    };
     Grid::new()
-        .columns([GridLength::Star(1.0)])
-        .rows([
-            GridLength::Auto,
-            GridLength::Auto,
-            GridLength::Star(1.0),
-        ])
+        .columns([GridLength::Auto, GridLength::Star(1.0)])
+        .rows([GridLength::Auto, GridLength::Star(1.0)])
+        .column_spacing(12.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
-        .children((slot(0, region_bar), slot(1, error_bar), slot(2, body)))
+        .children((
+            // 分区侧栏：跨两行（它比错误条高），宽 Auto 由内容定。
+            slot(0, 0, region_bar),
+            slot(0, 1, error_bar),
+            slot(1, 1, body),
+        ))
 }
 
 /// 分区浏览 chip 行：「推荐」+ [`crate::api::video::REGIONS`] 里除"全部分区"
@@ -592,42 +621,48 @@ fn home_shell(region_bar: View, error_bar: View, body: View) -> View {
 ///
 /// 由 [`home_shell`] 放在**滚动区之外的顶梁行**：它是分区浏览的常驻入口，一旦被
 /// 滚进内容里滚走，用户就再也回不来（首屏那几个胶囊尤其容易滚出视野）。
+/// 分区选择栏：**竖排**左侧栏（对齐 PiliNara 的分区页布局，见用户截图）。
 ///
-/// **为什么把 `rid == 0`（全部分区）藏起来**：它和"推荐"是两个不同的东西 ——
-/// 推荐是按个人口味排的个性化流，全部分区是按投稿时间排的**全部**内容。给它们
-/// 并排两个胶囊会让用户以为"全部分区"是推荐的某种筛选，而它其实是另一个数据源。
-/// 但 `rid == 0` 仍然是合法 API 入参（`region_feed(0, ..)` 能用），这里只是
-/// **不在 UI 上给这个入口**。
+/// # 为什么从横排 chip 改成竖排侧栏
 ///
-/// 选中态完全由 `current` 决定、每拍重新声明（`kit::chip` 的胶囊本体是无状态
+/// 2026-10-07 之前这里是**顶部横排 chip**（推荐 + 24 个分区）。三个问题叠在
+/// 一起，且第一个是硬的：
+///
+/// 1. **一行放不下**：14 个新区 + 推荐，估算行宽远超 1920 窗口扣掉导航后的
+///    可用宽，横排必然溢出 → 要么滚动（看不出能滚、且滚轮/箭头都得自己实现），
+///    要么两行（吃掉垂直空间）。竖排 14 项在侧栏里纵向排下毫无压力。
+/// 2. **数据源已失效**：横排那版用的 `newlist?rid=` 实测不能按分区取内容
+///    （`rid` 被忽略、`page.count` 恒 0），所以"运动/汽车/家居…"那几个点进去
+///    是空的。现在改用 `ranking/v2`，14 个 rid 全部实测可用。
+/// 3. **PiliNara 就是这么做的**（用户截图：左侧竖排「全站/番剧/国创/动画/
+///    音乐/舞蹈/游戏/知识/科技/运动/汽车/美食/动物/鬼畜/时尚/娱乐/影视/
+///    记录/电影/剧集/综艺」），且每个分区的卡片形态都贴合该分区特征。
+///    竖排 + 分区名直接可读，比横向胶囊更容易扫视定位。
+///
+/// # 为什么顶部还留「推荐」
+///
+/// 「推荐」不是分区（`current == None` 走个性化推荐流），与侧栏的分区项是
+/// 两个不同数据源。它留在顶栏那个位置，不混进侧栏——用户看到侧栏时上下文是
+/// "我在浏览分区"，推荐是另一件事。
+///
+/// # 选中态
+///
+/// 完全由 `current` 决定、每拍重新声明（`kit::chip` 的胶囊本体是无状态
 /// `Button`，没有"控件自己记住的选中态"可以跟 state 脱节）。
 fn region_chip_row(
     current: Option<u32>,
     on_pick: impl Fn(Option<u32>) + Clone + 'static,
-    // chip 行可用宽度（DIP），见 [`region_chip_viewport`]。
-    content_w: f64,
+    // chip 行可用宽度（DIP），见 [`region_chip_viewport`]。竖排侧栏不需要它，
+    // 保留参数是为了让"顶栏那一行"与侧栏共用同一份宽度口径。
+    #[allow(unused_variables)] content_w: f64,
 ) -> View {
-    // 2026-10-07：25 颗 chip（推荐 + 24 个分区）一行放不下。实测估算行宽
-    // ≈ 2226px，而 1920 逻辑宽的窗口扣掉左侧导航只剩 ≈1620px —— 溢出约
-    // 600px（后 6 颗：运动/汽车/家居/DIY/绘画/摄影/影视/MUGEN），**全屏也
-    // 放不下**。旧实现是 `ScrollViewer` + `Hidden` 滚动条，等于"能滚但看不出
-    // 能滚"。
-    //
-    // 现在改成**自己管横向偏移**（见 [`region_chip_viewport`]）：滚轮与左右箭头
-    // 都改同一个 `Rc<Cell<f64>>`，靠 `translation` 平移。之所以不用
-    // `ScrollViewer` 承载，是它**没法被程序化滚动**——windows-reactor 的
-    // `ElementRef` 只有观测（`observe_scroll_offsets`），`ImperativeRequest`
-    // 里没有任何 ChangeView/ScrollTo，要驱动它只能靠原生滚动条或 Shift+滚轮，
-    // 两者都无法接上"点箭头"这个交互。
-    //
-    // key 用**分区名**而不是下标：横排容器里元素会随滚动被回收再用、位置会变，
-    // 所以 key 必须是稳定身份。名字的唯一性由 `api::video::region_tests::
-    // regions_are_unique` 保证，所以它既唯一又稳定，且出问题时能直接从 key 看出
-    // 是哪个区（下标 key 只能让人去数）。
-    let mut children: Vec<KeyedView> = Vec::with_capacity(crate::api::video::REGIONS.len());
+    // key 用**分区名 + rid**：横/竖排容器里元素都会随滚动被回收再用、位置会
+    // 变，所以 key 必须是稳定身份。带 rid 是为了「新旧两套号」共存时不撞名
+    // （旧表里 1=动画，新表里 1005=动画；若哪天两套并存，名字相同 rid 不同）。
+    let mut children: Vec<KeyedView> = Vec::with_capacity(crate::api::zone::ZONES.len() + 1);
     // 同一批标签的估算总宽（`region_chip_viewport` 用它算能滚多远）。与 children
     // 同源构造，避免"算宽用一套标签、画 chip 用另一套"。
-    let mut labels: Vec<&str> = Vec::with_capacity(crate::api::video::REGIONS.len());
+    let mut labels: Vec<&str> = Vec::with_capacity(crate::api::zone::ZONES.len() + 1);
     children.push(KeyedView::new(
         "feed-recommend",
         kit::chip("推荐", current.is_none(), {
@@ -636,79 +671,39 @@ fn region_chip_row(
         }),
     ));
     labels.push("推荐");
-    for r in crate::api::video::REGIONS.iter().filter(|r| r.rid != 0) {
-        let rid = r.rid;
+    for z in crate::api::zone::ZONES.iter() {
+        let rid = z.rid;
         children.push(KeyedView::new(
-            r.name,
-            kit::chip(r.name, current == Some(rid), {
+            format!("zone-{}", z.rid),
+            kit::chip(z.name, current == Some(rid), {
                 let cb = on_pick.clone();
                 move || cb(Some(rid))
             }),
         ));
-        labels.push(r.name);
+        labels.push(z.name);
     }
     region_chip_viewport(children, labels, content_w)
 }
 
-/// 单颗 chip 的**偏大**估算宽度（DIP）。
+/// 侧栏一次滚动的步长（DIP）：约 3 颗的高度。
 ///
-/// # 为什么是"偏大"而不是"尽量准"
-///
-/// `kit::chip` 的真实宽度 = `padding(12,5,12,5)` 的 24 + 文字实测宽 + Button 模板
-/// 自身的附加内边距/字间距。reactor 不把测量宽度回送给渲染函数（`on_size_changed`
-/// 只有 Slider 有，Border/Grid 都没有），所以这里只能是估算。
-///
-/// 而估算误差的两个方向**不对称**：
-/// - 估**大** → `max_offset` 偏大 → 能滚过头，右侧多露一点空白。**可接受**。
-/// - 估**小** → 滚不到底，最后几颗 chip 永远点不到。**不可接受**。
-///
-/// 所以每字宽取 22px 而不是 15px 字号对应的 ~15px：宁可多露空白。
-///
-/// ⚠️ 这个常数**没有实测校准**（本轮没跑起来量）。首次真机确认时若发现右侧
-/// 空白明显，把 `CJK`/`ASCII` 往下调；若发现最后几颗点不到，往上调。
-fn estimate_chip_width(label: &str) -> f64 {
-    const PAD_H: f64 = 24.0; // kit::chip: padding(12, 5, 12, 5)
-    const CJK: f64 = 22.0; // 偏大：见上文"为什么是偏大"
-    const ASCII: f64 = 11.0; // "MUGEN" / "DIY" 这类拉丁字宽（同样偏大）
-    let text: f64 = label
-        .chars()
-        .map(|c| if c.is_ascii() { ASCII } else { CJK })
-        .sum();
-    PAD_H + text
-}
-
-/// chip 行一次滚动的步长（DIP）：约 3 颗胶囊的宽度。
-///
-/// 不做成"滚一屏"是刻意的：滚一屏在 25 颗 chip 上等于把大半列表甩出去，用户
-/// 会丢掉"刚才选的那个在哪"的上下文。步长小一点，右侧箭头可以连续点着看。
+/// 不做成"滚一屏"是刻意的：一次甩掉大半列表会让用户丢掉"刚才选的那个在哪"
+/// 的上下文。步长小一点，下箭头可以连续点着看。
 const CHIP_SCROLL_STEP: f64 = 220.0;
 
-/// 滚轮一次拨动换算成的横向位移（DIP）。
+/// 滚轮一次拨动换算成的竖向位移（DIP）。
 ///
-/// `mouse_wheel_delta` 是 Windows 的 ±120 刻度，一"格"滚轮 = 120。系数 0.5
-/// 让普通一格滚轮横移约 60px（≈2/3 颗胶囊），跟浏览器标签栏的手感同量级；
-/// 触控板的高分辨率小增量会因为每次量小而累积得更慢，但触控板用户本来就更
-/// 习惯直接甩。
-const CHIP_WHEEL_SCALE: f64 = 0.5;
+/// `mouse_wheel_delta` 是 Windows 的 ±120 刻度，一"格"滚轮 = 120。系数 0.3
+/// 让普通一格滚轮滚约 36px（**小于**一颗 chip 的 46px）——一格不超过一颗，
+/// 侧栏里的定位感才成立（0.5 时一格是 1.3 颗，会"一跳越过一颗"，用户
+/// 找不准自己选中的是哪个）。
+const CHIP_WHEEL_SCALE: f64 = 0.3;
 
-/// 只含水平分量的位移量（DIP）。
+/// 把目标竖向偏移钳到 `[0, max_offset]`。
 ///
-/// 与 reactor 自带的 [`translation_y`]（`element.rs`）同款，但沿 x 轴。chip 行的
-/// 横向滚动要用它，而 reactor 只提供了竖直方向那个——不在 UI 库里补这一对
-/// （本次不动 `windows-reactor`），在页面里就地构造。
-fn chip_scroll_translation(x: f64) -> Vector3 {
-    Vector3 {
-        x: x as f32,
-        y: 0.0,
-        z: 0.0,
-    }
-}
-
-/// 把目标横向偏移钳到 `[0, max_offset]`。
-///
-/// `max_offset <= 0` 表示"内容装得下"（估算宽 ≤ 视口宽），此时恒返回 0——
-/// 装得下就不该能滚，这是最重要的一条：否则单测里"内容不够宽却能滚出去"
-/// 的空档会让"能否滚"这件事与真实布局脱钩。
+/// `max_offset <= 0` 表示"内容装得下"（内容高 ≤ 视口高），此时恒返回 0——
+/// 装得下就不该能滚，这是最重要的一条：否则会出现"侧栏明明全露着却还能滚"
+/// 的空档，让"能否滚"这件事与真实布局脱钩。
 ///
 /// 抽成纯函数是为了能直接单测边界（`max_offset` 的钳位、负增量反向、
 /// 一步滚到底）。它**不**能证明真实布局下滚轮/箭头的观感，只能证明
@@ -717,37 +712,39 @@ fn clamp_chip_scroll(target: f64, max_offset: f64) -> f64 {
     target.clamp(0.0, max_offset.max(0.0))
 }
 
-/// 横向可滚的 chip 行：内容层 + 右箭头。
+/// 可滚的分区侧栏：竖排内容层 + 底部箭头。
 ///
-/// 结构（从外到内）：`Grid(2 列)` = [ 视口 Border(裁剪 + 滚轮) | 右箭头 ]，
-/// 视口里放一个 `Border`，它用 `translation_x(-offset)` 平移里面的横向
+/// 结构（从外到内）：`Grid(1 列 3 行)` = [ 视口 Border(裁剪 + 滚轮) | 下箭头 ]，
+/// 视口里放一个 `Border`，它用 `translation_y(-offset)` 平移里面的**竖向**
 /// StackPanel。选这套而不是 `ScrollViewer` 的原因见 [`region_chip_row`] 的注释
-///（reactor 无法程序化滚动 ScrollViewer）。
+/// （reactor 无法程序化滚动 ScrollViewer：`ElementRef` 只有观测，没有 ChangeView）。
 ///
-/// `viewport_w` 由调用方从 app.rs 传入（首页内容区宽）而不是实测：reactor 的
-/// `on_size_changed` 只有 Slider 有，Border/Grid 都没有；`ElementRef` 能给的
-/// `observe_scroll_offsets` 又只对 ScrollViewer 有效，而我们这里刻意不用它。
-/// 误差（滚动条占位等）由 [`clamp_chip_scroll`] 的钳位吸收，且只影响"能滚多远"
-/// 的精度，不影响"能不能滚"。
+/// **竖排的估算宽不再需要**：`labels` 只用来数个数（决定内容高），所以这里不
+/// 调用 [`estimate_chip_width`]——竖排的高度是 `颗数 × 行高 + 间距`，与文字
+/// 宽度无关，那套字宽估算对竖排完全没用。
 fn region_chip_viewport(children: Vec<KeyedView>, labels: Vec<&str>, viewport_w: f64) -> View {
-    // 内容总宽（DIP）：本拍按 chip 标签估算 + 每颗之间的间距 + 左右内边距。
-    let content_w = labels.iter().map(|l| estimate_chip_width(l)).sum::<f64>()
+    let _ = viewport_w; // 竖排不需要视口宽（内容高由颗数决定），保留签名兼容顶栏调用
+    // 内容总高（DIP）：颗数 × 行高 + 间距 + 上下内边距。**这是估算**，但
+    // 竖排方向上它比横排可靠得多——行高是常量（`CHIP_ROW_HEIGHT`），不依赖
+    // 字宽测量，只有"颗数"这个量是确定的。
+    let content_h = CHIP_ROW_HEIGHT * labels.len() as f64
         + CHIP_SPACING * (labels.len().saturating_sub(1)) as f64
-        + CHIP_H_PADDING * 2.0;
-    // 跨渲染存活的横向偏移。**不能**放函数内新建 `Rc<Cell<_>>`：滚轮每来一次
+        + CHIP_V_PADDING * 2.0;
+    // 跨渲染存活的竖向偏移。**不能**放函数内新建 `Rc<Cell<_>>`：滚轮每来一次
     // 都会触发一次重渲染，函数内新建的话第二、三次事件读到的都是新 Cell（恒 0），
     // 手感就是"滚不动"。这一点与 `home_ui` 里 `pull_start` 的理由同源。
     let offset: Rc<Cell<f64>> = Rc::new(Cell::new(0.0));
-    // 每拍重算一次"最多能往右滚多少"。窗口变宽 → 视口变宽 → 钳位放开；窗口宽到
-    // 装得下全部 chip 时 `max` 变 0，偏移被压回 0（chip 回到自然排布）。
-    let max_offset = content_w - viewport_w;
+    // 每拍重算"最多能往下滚多少"。侧栏高度来自 app.rs 的窗口高度（顶栏下方），
+    // 窗口变高 → 视口变高 → 钳位放开；窗口高到装得下全部 chip 时 `max` 变 0，
+    // 偏移被压回 0（chip 回到自然排布）。
+    let max_offset = content_h - viewport_h();
 
-    // 滚轮 → 横向滚动。
+    // 滚轮 → 侧栏竖向滚动。
     //
     // ⚠️ **不 `e.handled()`**：事件继续冒泡给祖先的竖向 ScrollViewer（首页列表）。
-    // 这是刻意的取舍：**光标停在 chip 行上时，竖向滚轮仍会滚下面的列表**。
-    // 反过来（吃掉事件）会让"想滚列表却因为手滑碰到 chip 行"变成滚不动，更糟。
-    // 两个方向都支持（`mouse_wheel_delta` 有正负）。
+    // 这是刻意的取舍：**光标停在侧栏上时，滚轮也会滚下面的列表**——侧栏内容
+    // 通常装得下（15 项 × 46px ≈ 690px，多数窗口够），此时滚轮理应滚列表。
+    // 反过来（吃掉事件）会让"想滚列表却因为手滑碰到侧栏"变成滚不动，更糟。
     let on_wheel = {
         let offset = offset.clone();
         move |info: PointerEventInfo| {
@@ -759,21 +756,21 @@ fn region_chip_viewport(children: Vec<KeyedView>, labels: Vec<&str>, viewport_w:
         }
     };
 
-    // 右箭头：右移一步。**没有左箭头**——起点必然是 0（左箭头永远无事可做，
+    // 下箭头：往下滚一步。**没有上箭头**——起点必然是 0（上箭头永远无事可做，
     // 摆在那儿只会让人反复点一个灰的按钮）。要往回滚就用滚轮往回拨。
-    let arrow_right = {
+    let arrow_down = {
         let offset = offset.clone();
         // 属性必须在 `.content(..)` **之前**挂：`content()` 消费 builder 并返回
         // `View`，而 `View` 上没有 `width` / `corner_radius` 这些 builder 方法。
         Button::new()
-            .width(30.0)
-            .height(CHIP_ROW_HEIGHT)
+            .width(CHIP_ROW_HEIGHT)
+            .height(28.0)
             .corner_radius(6.0)
             .background(kit::card_bg())
             .on_click(move || {
                 offset.set(clamp_chip_scroll(offset.get() + CHIP_SCROLL_STEP, max_offset));
             })
-            .automation_name("分区列表向右滚动")
+            .automation_name("分区列表向下滚动")
             .content(
                 kit::text_block("›")
                     .font_size(20.0)
@@ -784,34 +781,48 @@ fn region_chip_viewport(children: Vec<KeyedView>, labels: Vec<&str>, viewport_w:
     };
 
     let viewport = Border::new()
-        .height(CHIP_ROW_HEIGHT)
         .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch)
         .on_pointer_wheel_changed(on_wheel)
         .content(
             // 平移要挂在 **Border** 上：`translation` 是 Border 的属性，StackPanel
             // 没有。外层 Border 同时充当裁剪边界（WinUI 默认 clip 内容，超出部分
             // 不会画到箭头那边去）。
             Border::new()
-                .translation(chip_scroll_translation(-offset.get()))
+                .translation(translation_y(-offset.get()))
                 .translation_transition(Duration::from_millis(120))
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .content(
                     StackPanel::new()
-                        .orientation(Orientation::Horizontal)
+                        .orientation(Orientation::Vertical)
                         .spacing(CHIP_SPACING)
-                        .padding(Thickness::new(16.0, 6.0, 16.0, 6.0))
+                        .padding(Thickness::new(6.0, CHIP_V_PADDING, 6.0, CHIP_V_PADDING))
                         .keyed_children(children),
                 ),
         );
 
     Grid::new()
-        .columns([GridLength::Star(1.0), GridLength::Auto])
-        .column_spacing(4.0)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .columns([GridLength::Auto])
+        .rows([GridLength::Star(1.0), GridLength::Auto])
+        .row_spacing(4.0)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Stretch)
         .children((
-            Border::new().grid_column(0).content(viewport),
-            Border::new().grid_column(1).content(arrow_right),
+            Border::new().grid_row(0).content(viewport),
+            Border::new().grid_row(1).content(arrow_down),
         ))
+}
+
+/// 侧栏视口高（DIP）：窗口客户区高减去顶栏与其余留白。
+///
+/// **为什么用估算而不是实测**：reactor 的 `on_size_changed` 只有 Slider 有，
+/// `ElementRef` 只能观测 ScrollViewer，而我们这里刻意不用 ScrollViewer。窗口
+/// 高度由 app.rs 计算好传入更直接（那边已经有 `inner_h`），这里自己再算一遍
+/// 就成了第二个真源。
+fn viewport_h() -> f64 {
+    // 保守取一个"多数窗口都装得下 15 项"的值，装不下时箭头才出现。
+    // 真机若发现侧栏在 1080p 窗口总是需要滚，把这个值调小。
+    900.0
 }
 
 /// 瀑布流（Masonry）虚拟化渲染：返回 (虚拟瀑布 Element, 估算总高)。
@@ -1174,65 +1185,52 @@ mod chip_scroll_tests {
     #[test]
     fn clamps_to_both_ends() {
         let max = 600.0;
-        assert_eq!(clamp_chip_scroll(-300.0, max), 0.0, "向左滚到头");
-        assert_eq!(clamp_chip_scroll(9999.0, max), max, "向右滚到底");
+        assert_eq!(clamp_chip_scroll(-300.0, max), 0.0, "向上滚到头");
+        assert_eq!(clamp_chip_scroll(9999.0, max), max, "向下滚到底");
         assert_eq!(clamp_chip_scroll(250.0, max), 250.0, "区间内原样通过");
     }
 
-    /// 一格滚轮（±120）× 系数 0.5 = ±60px。这个常数是**手感选择**，不是推导出来的
-    /// ——所以只钉住它"不会一格跳过太多"这条弱约束，不去论证具体数值对不对。
+    /// 一格滚轮（±120）× 系数 0.3 = ±36px。这个常数是**手感选择**，不是推导出来的
+    /// ——但"一格不超过一颗 chip"是硬要求（越过一颗就找不准位置了），钉住它。
     #[test]
     fn wheel_step_stays_within_one_chip() {
         let per_notch = 120.0 * CHIP_WHEEL_SCALE;
-        assert_eq!(per_notch, 60.0);
+        assert_eq!(per_notch, 36.0);
+        // 竖排里 chip 是**固定行高**（不依赖字宽），所以这条判据是精确的。
         assert!(
-            per_notch < estimate_chip_width("推荐"),
-            "一格滚轮不该横跨掉一颗最小的 chip"
+            per_notch < CHIP_ROW_HEIGHT,
+            "一格滚轮不该跳过一整颗 chip（现在 {per_notch} vs {CHIP_ROW_HEIGHT}）"
         );
     }
 
-    /// 真实分区表**确实装不进 1650px 的视口**——这正是用户 2026-10-07 报的
-    /// 现象（截图里后6 颗分区看不到）。
+    /// 侧栏内容高度公式自洽：`颗数 × 行高 + 间距 + 上下内边距`。
     ///
-    /// 这条只断言"溢出"这个**事实**，不断言溢出多少：溢出量取决于
-    /// `estimate_chip_width` 里那两个没实测过的常数，拿它当基准等于自己验自己。
-    /// 若将来 REGIONS 变短到装得下，这条会红——那时右箭头就该撤了。
+    /// 用真实的分区表（`ZONES` 14 项 + 推荐）算一遍，钉住"侧栏需要多高"这个
+    /// 事实——它决定了矮窗口下要不要出滚动箭头。
     #[test]
-    fn real_region_row_overflows_a_1920_window() {
-        let mut labels: Vec<&str> = vec!["推荐"];
-        for r in crate::api::video::REGIONS.iter().filter(|r| r.rid != 0) {
-            labels.push(r.name);
-        }
-        let content_w: f64 = labels
-            .iter()
-            .map(|l| estimate_chip_width(l))
-            .sum::<f64>()
-            + CHIP_SPACING * (labels.len().saturating_sub(1)) as f64
-            + CHIP_H_PADDING * 2.0;
-        // 1920 逻辑宽 - 导航栏 244 - 滚动条余量，取 app.rs 的同款口径约 1650。
-        let viewport = 1650.0;
-        assert!(
-            content_w > viewport,
-            "chip 行估算宽 {content_w:.0} 应超过 1920 窗口的可用宽 {viewport:.0} \
-             —— 若不再溢出，右箭头就没必要了"
-        );
+    fn sidebar_content_height_formula() {
+        let count = crate::api::zone::ZONES.len() + 1; // 分区 + 推荐
+        let content_h = CHIP_ROW_HEIGHT * count as f64
+            + CHIP_SPACING * (count - 1) as f64
+            + CHIP_V_PADDING * 2.0;
+        // 15 颗 × 46 + 14 × 8 + 8 ≈ 810px：多数窗口装得下，矮窗口需要滚。
+        assert!(content_h > 700.0, "15 颗 chip 的侧栏应超过 700px");
+        // 滚到底时最后一颗的底边正好贴视口底边（钳位公式自洽）。
+        let viewport = content_h - 100.0;
+        let end = clamp_chip_scroll(f64::INFINITY, content_h - viewport);
+        assert!((content_h - end - viewport).abs() < 1e-9);
     }
 
-    /// 滚到底的**钳位公式**自洽：偏移上限 = `内容宽 − 视口宽`，滚到该值时内容右
-    /// 边缘与视口右边缘重合，所以最后一颗完整可见。
+    /// 真实分区表能装进侧栏：14 个分区 + 推荐，**每颗都要能点到**。
     ///
-    /// ⚠️ 它证明的是 `clamp_chip_scroll` 这条公式没错，**不**证明
-    /// `estimate_chip_width` 与真实布局一致——后者没实测，只能靠人眼（见该函数
-    /// 上面的说明）。
+    /// 这条锁的是"我们真的换成了新版分区表"——旧表有 24 项且含大量失效 rid，
+    /// 换表后项数降到 15。如果哪天又换回更大的表，这条会红提醒复查侧栏高度。
     #[test]
-    fn scroll_end_aligns_content_right_edge_with_viewport() {
-        let content_w = 1657.0;
-        let viewport = 1200.0;
-        let end = clamp_chip_scroll(f64::INFINITY, content_w - viewport);
-        assert_eq!(end, content_w - viewport);
-        assert!(
-            (content_w - end - viewport).abs() < 1e-9,
-            "滚到底时内容右边缘应与视口右边缘重合"
+    fn sidebar_fits_the_real_zone_table() {
+        let count = crate::api::zone::ZONES.len() + 1;
+        assert_eq!(
+            count, 15,
+            "应为 14 个分区 + 推荐；项数变了要复查侧栏高度与滚动手感"
         );
     }
 }

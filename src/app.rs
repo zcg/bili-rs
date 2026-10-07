@@ -86,17 +86,6 @@ use std::time::UNIX_EPOCH;
 /// 每页约 12 条，5 页 = 60 条（4 列下约 15 行，远超窗口高度）。
 const HOME_FIRST_PAGES: u32 = 5;
 
-/// 分区流每页条数。
-///
-/// 取 30 而不是推荐流的 12：分区列表是"翻页浏览"而不是"无限推荐"，用户期望的
-/// 节奏是一页接一页翻过去。30 条在 4 列下是 7~8 行，一屏能看完一页，符合直觉；
-/// 而 12 条只有 3 行，会让人以为"怎么这么少"。
-///
-/// 上限不能太大：首屏会连拉 [`HOME_FIRST_PAGES`] 页，30×5 = 150 条，比推荐流首屏
-/// 多一倍半。这是可接受的——分区是**用户主动选中的**（推荐流是打开就有），
-/// 多付这一次往返换来"进分区就能滚起来"。
-const REGION_PAGE_SIZE: u32 = 30;
-
 /// 首页列表保留上限（滑动窗口）：滚动分页超过该数丢弃最旧，防止 FeedItem
 /// 无限堆积 + 瀑布流卡片全量常驻内存（用户反馈 240 条看不完、内存大）。
 /// 90 ≈ 3-4 屏（4 列约 24 行），"最新的一屏多"量级；想继续看新内容 → 回顶
@@ -3550,43 +3539,25 @@ impl Root {
                 // 复位后都回到 (1,1)，所以"是不是首屏"的含义一致。
                 let is_first = !is_refresh && (fresh_idx, fetch_row) == (1, 1);
 
-                // ★ 分区浏览分流：`Some(rid)` 走 `/x/web-interface/newlist`，`None` 走推荐流。
+                // ★ 分区浏览分流：`Some(rid)` 走 `/x/web-interface/ranking/v2`，`None` 走推荐流。
                 //
                 // 为什么不把分区塞进下面推荐流那几条分支里：推荐流的分页是
                 // `(fresh_idx, fetch_row)` 游标 + 首屏多页合并 + 保留上限
-                // `FEED_PAGE_CAP`，分区流是朴素的 `pn` 页码。两条链的语义不同，
-                // 混着写会出现"分区也受 FEED_PAGE_CAP 限制"、"分区也算一遍
-                // HOME_FIRST_PAGES"这类串味。所以这里是**并列的第一条分支**，
+                // `FEED_PAGE_CAP`，而 `ranking/v2` **一次就返回 100 条、没有分页参数**
+                // （实测 2026-10-07：14 个 rid 全部 code=0 / 100 条）。两条链的
+                // 分页语义不同，混着写会出现"分区也受 FEED_PAGE_CAP 限制"这类
+                // 串味。所以这里是**并列的第一条分支**，
                 // 各自产出 `fetched` 后共用后面那一整段去重/追加/游标推进。
                 let region = *region_cell.lock().unwrap();
                 let fetched: Result<Vec<FeedItem>, String> = if let Some(rid) = region {
-                    // 分区流的"页"直接复用 `fetch_row`：它是这条链上唯一单调递增
-                    // 的量（`fresh_idx` 对分区无意义）。首屏同样要多页合并——
-                    // 瀑布流需要内容远超一屏，否则滚轮无效、分页永不触发。
-                    let page = if is_first { 1 } else { fetch_row };
-                    let pages = if is_first { HOME_FIRST_PAGES } else { 1 };
-                    let mut acc: Vec<FeedItem> = Vec::new();
-                    let mut fatal = None;
-                    for i in 0..pages {
-                        match api::video::region_feed(rid, page + i, REGION_PAGE_SIZE) {
-                            Ok(l) => {
-                                // 取空 = 到末尾，后面几页不必再问（省 1~N 次往返）
-                                if l.is_empty() {
-                                    break;
-                                }
-                                acc.extend(l);
-                            }
-                            Err(e) => {
-                                fatal = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    if acc.is_empty() {
-                        Err(fatal.unwrap_or_else(|| "该分区没有内容".to_string()))
-                    } else {
-                        Ok(acc)
-                    }
+                    // `ranking/v2` 一次给 100 条（≈5~6 屏），**没有分页参数**。
+                    // 所以既不用首屏多页合并、也不用 `fetch_row` 推页——它对
+                    // 这条链没有意义。100 条一次到位，瀑布流够滚。
+                    //
+                    // 触底时再调一次拿到的还是同一批（榜单不是时间序，没有"下
+                    // 一页"），所以**分区页不参与触底分页**——见下方游标推进
+                    // 那段对 region 的短路。
+                    api::zone::zone_feed(rid)
                 } else if is_first {
                     let mut acc = Vec::new();
                     let mut fatal = None;
@@ -3669,10 +3640,19 @@ impl Root {
                             // 刷新标志已在本任务开头 take() 消费掉，这里不再清位
                             // ——否则会把"本任务进行中用户又点的刷新"意图一起抹掉。
                         } else {
-                            if (fresh_idx, fetch_row) == (1, 1) {
-                                // 首屏：整体赋值（多页合并，跨页可能撞 bvid）
+                            // 分区榜单**没有分页**（`ranking/v2` 一次给 100 条，
+                            // 再调一次是同一批）。所以每次都是"整体替换"，且
+                            // **不动游标**——动了会让触底判定以为还有下一页，
+                            // 于是滚到底无限次重拉同一批 100 条（每次都触发
+                            // 一次网络 + 100 次封面解码）。
+                            let is_zone = region.is_some();
+                            if is_zone || (fresh_idx, fetch_row) == (1, 1) {
+                                // 首屏 / 分区：整体赋值（推荐流跨页合并可能撞 bvid）
                                 *guard = dedup_feed(list);
                                 *break_ref.lock().unwrap() = None;
+                                if !is_zone {
+                                    *cursor.lock().unwrap() = (fresh_idx + 12, fetch_row + 1);
+                                }
                             } else {
                                 // 分页：末尾追加，但先去掉与已有列表重复的项——
                                 // 重复 bvid 撞 keyed 集合唯一约束（见 `dedup_feed`）。
@@ -3694,9 +3674,9 @@ impl Root {
                                     let excess = guard.len() - FEED_PAGE_CAP;
                                     guard.drain(..excess);
                                 }
+                                *cursor.lock().unwrap() = (fresh_idx + 12, fetch_row + 1);
                             }
                             drop(guard);
-                            *cursor.lock().unwrap() = (fresh_idx + 12, fetch_row + 1);
                         }
                         *err.lock().unwrap() = None;
                     }

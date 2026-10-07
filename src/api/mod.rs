@@ -48,6 +48,9 @@ pub mod pgc;
 pub mod risk_control;
 pub mod up;
 pub mod video;
+/// 分区排行榜（首页「分区」页数据源）。端点/字段/rid 号表都在 bpi-rs 里，
+/// 这里只做"调库 + 映射到 `FeedItem`"，见模块文档。
+pub mod zone;
 
 pub struct Service {
     client: BpiClient,
