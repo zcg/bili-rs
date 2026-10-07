@@ -750,6 +750,20 @@ impl Codec {
         }
     }
 
+    /// 菜单项的**稳定 key**（`MenuItem::item` 的第一个参数）。
+    ///
+    /// 只需同一菜单内唯一、且跨渲染不变。用 `&'static str` 而不是
+    /// `format!("codec:{}")`：控制栏每秒至少重建 5 拍，3 个编码每拍 3 次
+    /// `String` 分配纯属浪费（key 只在 reconciler 内部用于复用控件，
+    /// UI 上不显示它）。
+    pub fn menu_key(self) -> &'static str {
+        match self {
+            Self::Avc => "codec:avc",
+            Self::Hevc => "codec:hevc",
+            Self::Av01 => "codec:av01",
+        }
+    }
+
     /// 从 B 站 `codecs` 字段（如 `"avc1.640032"` / `"hvc1.1.6.L150.90"` /
     /// `"av01.0.08M.08"`）识别编码。识别不出返回 `None`（调用方跳过该流）。
     pub fn from_codecs(codecs: &str) -> Option<Self> {

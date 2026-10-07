@@ -358,9 +358,15 @@ pub enum UpMsg {
     SetSort(u8),
     /// 投稿卡 hover
     SetHover(Option<String>),
-    /// 关注 / 取关（携带点击时的 followed_override 快照，成功回写与旧逻辑一致）
+    /// 关注 / 取关
     ToggleFollow,
-    Followed(Result<(), String>, Option<bool>),
+    /// 关注操作完成。携带**发起时算出的目标状态** `target`：
+    ///
+    /// 旧实现在这里回写 `followed_override = Some(!followed_now.unwrap_or(false))`，
+    /// 而 `followed_now` 在**首次点击**时是 `None`（此时真实状态来自
+    /// `space.is_followed`）——于是它拿 `false` 兜底，把"已关注 → 取关"错误地
+    /// 回写成"已关注"。直接带 `target` 就绕开了这层反推。
+    Followed(Result<(), String>, bool),
     /// 退出登录（自己的空间右上角按钮；内嵌在"我的"页时也走这里）
     Logout,
     /// 切换 Tab（0=投稿 1=合集 2=动态）
@@ -804,20 +810,20 @@ impl Component for UpWindow {
                 let Some(s) = self.space.lock().unwrap().clone() else {
                     return;
                 };
-                let followed_now = self.followed_override;
-                let current = followed_now.unwrap_or(s.is_followed);
-                let target = !current;
+                // `target` 就是这次操作**想要**的最终状态，直接带进 `Followed`，
+                // 成功即回写——不再从 `followed_override` 反推（反推在
+                // `followed_override == None` 的首次点击上会算错，见 `Followed` 注释）。
+                let target = !self.followed_override.unwrap_or(s.is_followed);
                 self.follow_loading = true;
                 let mid = self.mid;
                 cx.spawn_background(move |_cancel| {
-                    UpMsg::Followed(follow_up(mid, target), followed_now)
+                    UpMsg::Followed(follow_up(mid, target), target)
                 });
             }
-            UpMsg::Followed(res, followed_now) => {
+            UpMsg::Followed(res, target) => {
                 self.follow_loading = false;
                 if res.is_ok() {
-                    // 与旧 follow_mutation effect 完全一致的回写表达式（含 None 分支）
-                    self.followed_override = Some(!followed_now.unwrap_or(false));
+                    self.followed_override = Some(target);
                 }
             }
             // 切换 Tab

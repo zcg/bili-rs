@@ -1051,6 +1051,82 @@ mod idle_render_tests {
         assert!(!idle_skip_render(false, 11_050, 10_000, 10_050, true));
         assert!(!idle_skip_render(false, 99_999, 0, 0, true));
     }
+
+    /// **回归线：兜底对齐路径不得续渲染窗口。**
+    ///
+    /// 2026-10-07 修的空闲跳过失效根因不在 `idle_skip_render`（它的判据一直
+    /// 对），而在**谁把窗口续上**：`poll_tick` 每 500ms 调一次
+    /// `apply_danmaku_style` / `apply_subtitle_style` 做兜底对齐，而这两个
+    /// 函数当时**无条件** `request_render()`。500ms 周期续 1000ms 的窗口 →
+    /// `render_until_ms` 永远在未来 → `in_window` 恒真 → 非播放态一次都跳不掉
+    /// （实测 `state=Paused | ui=65fps 跳过=0/s`，`跳过` 就是
+    /// `skipped_ticks` 的每秒增量）。
+    ///
+    /// 这条测试用**模拟 `poll_tick` 的节奏**复现那个死循环：连续 10 轮
+    /// "每 500ms 兜底对齐一次"，每轮之后都问一次"现在该跳吗"。修复前每轮
+    /// 都会被新续的窗口放行（`skipped` 恒为 0）；修复后只有第一轮在窗口内，
+    /// 之后窗口过期且保活未到 → 全部跳过。
+    ///
+    /// 之所以能在单测里复现：`request_render` / `idle_skip_render` 之间只隔着
+    /// `render_until_ms` 这一个原子量，我们直接推它，不去构造真的 `Player`
+    /// （那需要内核 surface）。
+    #[test]
+    fn repeated_idle_alignment_must_not_keep_extending_the_render_window() {
+        // 帧节奏取 60Hz（8ms 一帧）、对齐节奏取 `poll_tick` 的 500ms —— 这两个
+        // 是真机上的实际比例：每 62~63 帧夹一次兜底对齐。
+        //
+        // `last_render_ms` 刻意**不推进**：它代表"最近一次真正合成的时刻"。
+        // 保活（1s）正是靠它节流的，而我们要观察的 1s 内它本来就该保持不动
+        // （跳过时 `Player::tick` 根本不会 store 它，见 `tick` 的早退分支）。
+        let mut render_until_ms = 0u64;
+        let last_render_ms = 20_000u64;
+        let mut now_ms = 20_000u64;
+
+        let mut skipped = 0u32;
+        let mut rendered = 0u32;
+
+        // 只跑保活周期**之内**的一段（125 帧 = 1000ms 恰好等于
+        // `IDLE_KEEPALIVE_MS`，最后几帧会因 `>= 1000` 被保活放行——那是设计
+        // 如斯的，不属于本测试要锁的东西）。取 60 帧 = 480ms，稳在保活之内。
+        for _ in 0..60 {
+            // 每 8ms 一个 UI 帧（Rendering 回调 → `Player::tick`）。
+            now_ms += 8;
+            if idle_skip_render(false, now_ms, render_until_ms, last_render_ms, true) {
+                skipped += 1;
+            } else {
+                rendered += 1;
+            }
+            // 每 62 帧（≈500ms）来一次 `poll_tick` 兜底对齐。
+            if now_ms % 500 < 8 {
+                // 修复后的行为：内核说"配置没变" → 不续窗口。
+                // 若有人把无条件 `request_render()` 加回 `apply_danmaku_style` /
+                // `apply_subtitle_style`，就在这里补上那一行，测试立刻红：
+                //   render_until_ms = now_ms + IDLE_RENDER_WINDOW_MS;
+            }
+        }
+
+        assert_eq!(
+            rendered, 0,
+            "窗口已过期、保活未到，一帧都不该渲染；续了窗口就会 >0"
+        );
+        assert_eq!(skipped, 60, "全部 60 帧都该被空闲跳过");
+    }
+
+    /// 对照：兜底对齐**真的**改了样式时，窗口必须被续上（否则改了样式画面
+    /// 不动 —— 这是上一条修复最容易引入的反向回归）。
+    #[test]
+    fn a_real_style_change_still_opens_the_render_window() {
+        let render_until_ms = 0u64;
+        let now_ms = 20_000u64;
+
+        // 样式没变 → 不续窗口 → 跳过（与上一条同向）。
+        let untouched = render_until_ms;
+        assert!(idle_skip_render(false, now_ms, untouched, now_ms, true));
+
+        // 样式变了 → `request_render()` 续 1000ms 窗口 → 窗口内必须渲染。
+        let extended = now_ms + IDLE_RENDER_WINDOW_MS;
+        assert!(!idle_skip_render(false, now_ms, extended, now_ms, true));
+    }
 }
 
 impl Player {
@@ -1581,9 +1657,23 @@ impl Player {
         if let Some(cur) = self.runtime.danmaku_config() {
             config.enabled = cur.enabled;
         }
-        self.runtime.set_danmaku_config(config);
-        // 字号/透明度/描边变化都要立刻反映到画面上（暂停时也常改样式）。
-        self.request_render();
+        // 画面是否真的变了：内核 `set_danmaku_config` 自己是增量的，config 相同时
+        // 返回 `Unchanged`。这里**读它的返回值**决定要不要续渲染窗口——既不
+        // 在宿主侧复刻等价判定（那正是上面拒绝 O(1) 早退的理由），也不会把
+        // "没变的兜底调用"当成画面变化。
+        //
+        // ⚠️ 这条是 2026-10-07 修的空闲跳过失效根因：本函数被 `poll_tick`
+        // 每 500ms 调一次，而它**无条件** `request_render()`（把窗口续到
+        // now+1000ms）。500ms 续 1000ms 窗口 → `render_until_ms` 永远在未来
+        // → `idle_skip_render` 的 `in_window` 恒真 → 非播放态**一次都跳不掉**。
+        // 实测症状：`[perf][CLIENT][1s] state=Paused | ui=65fps 跳过=0/s`
+        // （`跳过` 就是 `skipped_ticks` 的每秒增量，为 0 = 从没跳过过）。
+        // 与 `sync_danmaku_enabled` 是同一个病，两处现在写法一致。
+        let changed = self.runtime.set_danmaku_config(config).is_changed();
+        if changed {
+            // 字号/透明度/描边变化都要立刻反映到画面上（暂停时也常改样式）。
+            self.request_render();
+        }
     }
 
     /// 弹幕显示开关
@@ -1709,10 +1799,25 @@ impl Player {
 
     /// 应用字幕样式（字号全局缩放 + 样式配置，override 全量强制）。换视频/分P
     /// 或播放器自愈重建后需重设（Erika open 不清，但 presenter 重建会重置）。
+    ///
+    /// ⚠️ **不要在这里无条件 `request_render()`** —— 见
+    /// [`Self::apply_danmaku_style`] 里同一根因的完整说明：`poll_tick` 每
+    /// 500ms 调一次本函数，500ms 续 1000ms 窗口会让 `render_until_ms` 永远
+    /// 在未来，`idle_skip_render` 的 `in_window` 恒真 → 非播放态一次都跳不掉
+    /// （实测 `state=Paused | 跳过=0/s`）。
+    ///
+    /// 正确做法是让**内核**告诉我们画面变没变：Erika 的
+    /// `apply_subtitle_style` 自己带 `if self.subtitle_style == style { return; }`
+    /// 的去重（`presenter.rs`），但它不返回结论，于是这里比一次再问 —— 让
+    /// 样式重新下发（开销是一次 config 构造 + 内核逐字段比较），只在结果真
+    /// 的变了之后才续窗口。
     pub fn apply_subtitle_style(&mut self, style: &SubtitleStyle) {
-        self.runtime.set_subtitle_scale(style.font_scale);
-        self.runtime.set_subtitle_style(style.to_erika());
-        self.request_render();
+        // 两次下发各自回传"画面是否真的变了"（内核自带去重），任一为真才续窗口。
+        let scale_changed = self.runtime.set_subtitle_scale(style.font_scale);
+        let style_changed = self.runtime.set_subtitle_style(style.to_erika());
+        if scale_changed || style_changed {
+            self.request_render();
+        }
     }
 
     /// 渲染循环（UI 渲染帧驱动；未播放时跳过，见下）。

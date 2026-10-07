@@ -2202,6 +2202,14 @@ impl Component for Root {
                     .children((ui::page::home::home_ui(
                         cols,
                         cover_height,
+                        // chip 行的可用宽度（= 首页内容区宽，与上面算 cols 用的
+                        // 同一个值）。首页分区胶囊有 25 颗，估算行宽 ≈2200px，窄窗口
+                        // 装不下 → 需要"内容宽 − 视口宽"才能算出能横移多远。
+                        // 此前拿不到这个数：`on_size_changed` 在 reactor 里只有
+                        // Slider 有（Border/Grid 都没有），而 `ElementRef` 只提供
+                        // 观测（`observe_scroll_offsets`）、没有滚动控制，滚动量
+                        // 与钳位只能由页面自己算。
+                        content_w,
                         &feed_items,
                         *feed_break.lock().unwrap(),
                         feed_break_time.lock().unwrap().clone(),

@@ -2986,11 +2986,38 @@ async fn fetch_play_stream(
                 // B 站调度"与"没有指定"区分开。
                 let force_official = matches!(cdn_override.as_deref(), Some("default"));
                 let prefer_backup = active_name == "backup" && cdn_override.is_none();
+                // **先挑流、再为赢家建候选表**（顺序与原实现相反，结果逐字相同）。
+                //
+                // `stream_sort_key` 只读 `s`（id / codecs），**完全不看候选 URL**，
+                // 而旧写法在 `filter_map` 里为**每一条**流都构建了完整候选表
+                // （base + 全部 backup 的 String 克隆 + 一个 HashSet）——落败流的
+                // 候选表建完就扔。`fnval=4048 + fourk` 把流数抬到 ~20 条，B 站还会
+                // 对部分视频下发 5~10 条 backup_url ⇒ 每次 playurl 约 180 次 URL
+                // 克隆（500~800B/条，~100KB 垃圾）纯属白做。现在候选表只为赢家
+                // 建一次。
+                //
+                // 等价性：下面第二个 `filter` 与旧 `filter_map` 末尾的
+                // `(!cands.is_empty()).then_some(..)` 同判（"至少有一个可播地址"），
+                // 只是改成了纯字符串判定、不建 Vec；`filter` 不改变元素顺序，所以
+                // `max_by_key` 的"同键取后者"平局语义与原来完全一致。
                 let video_pick = dash
                     .video
                     .iter()
                     .filter(|s| !s.base_url.is_empty())
-                    .filter_map(|s| {
+                    .filter(|s| {
+                        !s.base_url.contains("/v1/resource/")
+                            || s.backup_url.iter().any(|u| !u.contains("/v1/resource/"))
+                    })
+                    .max_by_key(|s| {
+                        // ★ 判据见 `stream_sort_key` 的文档。摘要：
+                        // **先看是否不超天花板**（否则请求 4K 会挑到 126 杜比 →
+                        // HDR 流按 SDR 合成 = 整屏过曝，2026-10-06 真机踩到），
+                        // 再**清晰度优先**，编码只在同清晰度内比胜负。
+                        // `ceiling` 就是上面 `playable_ceiling(&data, qn)` 的结果
+                        // （请求档及以下可播流的最大 id），与标签同源。
+                        stream_sort_key(s.id, &s.codecs, prefer_codec, ceiling)
+                    })
+                    .map(|s| {
                         let mut cands: Vec<String> = Vec::new();
                         if !s.base_url.contains("/v1/resource/") {
                             cands.push(s.base_url.clone());
@@ -3010,17 +3037,7 @@ async fn fetch_play_stream(
                         let mut seen = HashSet::new();
                         cands.retain(|u| seen.insert(u.clone()));
                         cands.truncate(4);
-                        // 该流至少有一个可播地址才参与择优；全 TF 流由下方兜底处理
-                        (!cands.is_empty()).then_some((s, cands))
-                    })
-                    .max_by_key(|(s, _)| {
-                        // ★ 判据见 `stream_sort_key` 的文档。摘要：
-                        // **先看是否不超天花板**（否则请求 4K 会挑到 126 杜比 →
-                        // HDR 流按 SDR 合成 = 整屏过曝，2026-10-06 真机踩到），
-                        // 再**清晰度优先**，编码只在同清晰度内比胜负。
-                        // `ceiling` 就是上面 `playable_ceiling(&data, qn)` 的结果
-                        // （请求档及以下可播流的最大 id），与标签同源。
-                        stream_sort_key(s.id, &s.codecs, prefer_codec, ceiling)
+                        (s, cands)
                     });
                 if let Some((s, cands)) = video_pick {
                     // ★★★ **实际生效画质 = 真正选中这条流的 id**（唯一真源）。
@@ -3066,9 +3083,15 @@ async fn fetch_play_stream(
                             s.id, s.codecs
                         ));
                     }
-                    // 稳定排序：同类内保持 base 在 backup 前（backup 模式反之），
-                    // backup 之间保持 API 下发顺序（idx 仅用于诊断判定）
-                    let mut ranked: Vec<(SourceClass, u8, usize, String)> = cands
+                    // **失败分在构建时算好、作为元组字段参与排序**：`host_error_score`
+                    // 内部是 `Url::parse` + `host_str().to_string()` + 一次全局锁，
+                    // 而 `sort_by_key` **不缓存键**——每次比较都重算，4 个候选约
+                    // 5 次比较 = 10 次 URL 解析 + 10 次 String 分配。预先算一次
+                    // （同仓库 `playback/mod.rs` 的既有做法），排序只比整数。
+                    //
+                    // 键序与旧实现一致：`(class, score, rank)` —— `idx` 不参与
+                    // 比较（旧键里就没有它），它只用于诊断/稳定性。
+                    let mut ranked: Vec<(SourceClass, u32, u8, usize, String)> = cands
                         .iter()
                         .enumerate()
                         .map(|(i, u)| {
@@ -3076,22 +3099,32 @@ async fn fetch_play_stream(
                             if prefer_backup {
                                 rank = 1 - rank;
                             }
-                            (classify_source(u), rank, i, u.clone())
+                            (
+                                classify_source(u),
+                                // 第三级排序键 = 会话级 host 失败分：与播放窗口候选链
+                                // 排序（`window/player.rs` 构建 retry_sources 时同样用
+                                // `host_error_score`）保持一致。此前两处口径不同——本处
+                                // 选主源时完全不看失败分，于是"本会话刚失败过一次（未达
+                                // 熔断阈值）的镜像"仍会被选成主源，用户需要再撞一次才
+                                // 知道它不可用。失败分一律为 0 时行为不变。
+                                host_error_score(u),
+                                rank,
+                                i,
+                                u.clone(),
+                            )
                         })
                         .collect();
-                    // 第三级排序键 = 会话级 host 失败分：与播放窗口候选链排序
-                    // （`window/player.rs` 构建 retry_sources 时同样用 host_error_score）
-                    // 保持一致。此前两处口径不同——本处选主源时完全不看失败分，
-                    // 于是"本会话刚失败过一次（未达熔断阈值）的镜像"仍会被选成主源，
-                    // 用户需要再撞一次才知道它不可用。失败分一律为 0 时行为不变。
                     // **失败分必须先于 base/backup rank（2026-09-02）**：旧键序
                     // (class, rank, score) 下 base_url（rank 0）无论死过多少次都
                     // 压过健康 backup（rank 1）——镜像熔断后"改用官方选路"仍选中
                     // 同一死 host 作主源，Toast 宣称换源而实际没换（用户反馈
                     // "提示换了官方源还是播不出"的直接根源）。score 提前 → 本会话
                     // 死过的 host 在同类内沉到健康候选之后，主源真正避开它。
-                    ranked.sort_by_key(|(class, rank, _, u)| (*class, host_error_score(u), *rank));
-                    let (primary_class, _, primary_idx, primary_raw) = &ranked[0];
+                    //
+                    // `sort_by_key` 是稳定排序：同键保持构建顺序（= 原下标序），
+                    // 与旧实现逐字一致。
+                    ranked.sort_by_key(|(class, score, rank, _, _)| (*class, *score, *rank));
+                    let (primary_class, _, _, primary_idx, primary_raw) = &ranked[0];
                     if *primary_class == SourceClass::Pcdn {
                         diag("[play_url] 全部候选均为 PCDN/MCDN → 主源强制替换镜像 host");
                     } else if *primary_idx != 0 {
@@ -3118,7 +3151,7 @@ async fn fetch_play_stream(
                     // 原样 PCDN 候选由播放窗口候选链的"PCDN 垫底"排序兜住。
                     stream.alt_video_url = ranked
                         .get(1)
-                        .map(|(_, _, _, u)| strip_bw(u))
+                        .map(|(_, _, _, _, u)| strip_bw(u))
                         .filter(|a| a.as_str() != primary.as_str());
                     if let Some(alt) = stream.alt_video_url.clone() {
                         diag(format!(
@@ -3157,25 +3190,23 @@ async fn fetch_play_stream(
                         s.id, s.codecs, s.bandwidth
                     ));
                 }
-            // 音频流：音质最高优先。URL 选择移植 PiliPlus `VideoUtils.getCdnUrl`：
-            // 候选 = base_url + 全部 backup_url，按"正常 mirror > 官方直链 >
-            // PCDN/MCDN"择优（pick_audio_url）——避开 mcdn 边缘节点（如
-            // `*.edge.mountaintoys.cn:4483`：HEAD 200 但并发 Range 支持差、偶发
-            // 数据异常导致 avformat 解析失败）；音频沿用"官方直链、不替换 CDN
-            // host"策略（与 PiliPlus 音频 disableAudioCDN 一致），仅当兜底也
-            // 命中 PCDN 时强制替换镜像 host（绝不 PCDN，见 finish_audio_url）。
+            // **先选流、再只为它挑 URL**：`pick_audio_url` 对每个候选做 `Url::parse` +
+            // `strip_bw`（带 `bw=` 时还要把 query 全量收集成 `Vec<(String,String)>`），
+            // 而原实现对**每一条**音频流都跑完整套，最后只采用 id 最大的那条。
+            // 音频流数量少（通常 1~3 条），但这是纯白做的部分。
+            // 平局语义不变：`max_by_key` 对相等键取**后者**，`dash.audio` 的
+            // 顺序与 B 站下发一致（与原来完全一样）。
             let audio_url = dash
                 .audio
                 .iter()
                 .filter(|s| !s.base_url.is_empty())
-                .filter_map(|s| {
+                .max_by_key(|s| s.id)
+                .and_then(|s| {
                     let mut candidates = Vec::with_capacity(1 + s.backup_url.len());
                     candidates.push(s.base_url.clone());
                     candidates.extend(s.backup_url.iter().cloned());
-                    pick_audio_url(&candidates).map(|u| (s.id, u))
+                    pick_audio_url(&candidates)
                 })
-                .max_by_key(|(id, _)| *id)
-                .map(|(_, url)| url)
                 .or_else(|| {
                     dash.audio
                         .iter()
@@ -3186,14 +3217,15 @@ async fn fetch_play_stream(
                 stream.dash_audio = Some(url);
             }
             // 音频备用链：与主音频不同源的首个 backup 直链（自愈第二跳用）。
-            let audio_primary = stream.dash_audio.clone();
+            // 借用比较（`as_deref()`）而不是先 `clone()` 整条 URL —— 主音频直链
+            // 是几百字节的签名 URL，为一次相等比较克隆一份纯属浪费。
             stream.alt_audio_url = dash
                 .audio
                 .iter()
                 .filter(|s| !s.base_url.is_empty())
                 .flat_map(|s| s.backup_url.iter().cloned())
                 .map(|u| finish_audio_url(&u))
-                .find(|u| Some(u.as_str()) != audio_primary.as_deref());
+                .find(|u| Some(u.as_str()) != stream.dash_audio.as_deref());
             // DASH 双流任一缺失：记录原因，供 MP4 兜底仍失败时提示用户
             if stream.dash_video.is_none() || stream.dash_audio.is_none() {
                 let missing = match (stream.dash_video.is_none(), stream.dash_audio.is_none()) {
@@ -3718,7 +3750,6 @@ fn pick_audio_url(candidates: &[String]) -> Option<String> {
     let mut mcdn_tf: Option<String> = None;
     let mut last: Option<String> = None;
     for url in candidates {
-        last = Some(url.clone());
         let parsed = Url::parse(url).ok();
         let host = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("");
         let is_mcdn_os = parsed
@@ -3748,6 +3779,12 @@ fn pick_audio_url(candidates: &[String]) -> Option<String> {
             mcdn_upgcxcode = Some(strip_bw(url));
             continue;
         }
+        // **落点是循环体末尾**：`last` 只在"所有候选都没命中前三个分支"时才被
+        // 读到，而原实现把它放在循环开头 —— 每次迭代都白克隆一条 URL（命中
+        // mirror 就直接 `return`，那次克隆纯属浪费）。放末尾后语义不变：
+        // 走 `continue` 的分支必然已经把 `mcdn_*` 填上（`or(last)` 不会读它），
+        // 只有"一个分支都不命中"的候选才会成为 `last`。
+        last = Some(url.clone());
     }
     mcdn_upgcxcode
         .or(mcdn_tf)
@@ -3921,6 +3958,10 @@ pub fn unfavorite_video(aid: u64, media_id: u64) -> Result<(), String> {
 }
 
 /// 关注/取关 UP 主（账号联动；需登录）。`fid` 为目标 UP 主 mid。
+///
+/// "已关注过"（`22002`）按**成功**处理——用户想要的状态已经成立，报错是纯误导
+/// （见 [`super::is_already_done`]）。取关同理走同一出口，播放页与 UP 空间页
+/// 才能对同一结果给出一致的按钮状态。
 pub fn follow_up(fid: u64, follow: bool) -> Result<(), String> {
     let service = Service::get();
     service.block_on(async {
@@ -3933,19 +3974,102 @@ pub fn follow_up(fid: u64, follow: bool) -> Result<(), String> {
             .map_err(|e| e.to_string())?
             // 来源：视频页（B站会按来源统计，页面右上角关注按钮即此来源）
             .source(RelationSource::Video);
-        service
+        // 成功载荷是 `Option<()>`（接口 data 为空对象），归一成 `()` 才能复用
+        // `swallow_already_done` 这个统一出口——错误**不要**在这里提前转成
+        // String：那个函数需要 `BpiError` 才能读 `code()` 判定 22002，
+        // 提前转写就把它降级成普通字符串了。
+        let res = service
             .client()
             .user()
             .modify_relation(params)
             .await
-            .map_err(|e| super::friendly(&e, "关注操作失败"))?;
-        Ok(())
+            .map(|_| ());
+        super::swallow_already_done(res, "关注操作失败")
     })
 }
 
-/// 查询当前账号与 UP 主的关注关系（是否已关注）。
-/// `/x/relation` 返回 relation.attribute：1=已关注。未登录/失败返回 Err。
+/// `/x/relation` 的 `relation.attribute` 枚举（B 站"我与目标 UP 的关系"）。
+///
+/// ⚠️ **这套编码和关注列表接口（`/x/relation/followings`、`/fans`）不同**——
+/// 列表接口里 `2` 才是"已关注"，单查接口里 `1` 才是。把列表的编码套到单查上，
+/// 最常见的"已关注"（`1`）会被判成未关注，于是播放页对**已关注的 UP 仍显示
+/// 「＋ 关注」**，而 UP 空间页（走 `/x/space/acc/info` 的 `is_followed` 布尔）
+/// 显示「已关注」——两个页面对同一个 UP 给出相反状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelationAttribute {
+    /// 未关注
+    None,
+    /// 已关注
+    Following,
+    /// 悄悄关注（B 站已下线，保留以防回滚）
+    Secret,
+    /// 互相关注（我也关注了对方，且对方也关注我）
+    Mutual,
+    /// 我单向拉黑对方
+    BlockedOneWay,
+    /// 双向拉黑
+    BlockedBoth,
+    /// 特别关注
+    Special,
+    /// 互相拉黑
+    BlockedMutual,
+    /// 未知编码（服务端新增）
+    Unknown,
+}
+
+impl RelationAttribute {
+    /// 按 B 站单查接口的编码解析。
+    fn from_code(code: u64) -> Self {
+        match code {
+            0 => Self::None,
+            1 => Self::Following,
+            2 => Self::Secret,
+            3 => Self::Mutual,
+            4 => Self::BlockedOneWay,
+            5 => Self::BlockedBoth,
+            6 => Self::Special,
+            128 => Self::BlockedMutual,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// 是否算"当前账号关注了这个 UP"（决定按钮显示「＋ 关注」还是「已关注」）。
+    ///
+    /// 拉黑态（`4/5/128`）**不算已关注**：拉黑与关注是互斥关系，把拉黑显示成
+    /// 「已关注」会让用户点一下得到服务端报错（拉黑中无法关注），按钮与真实
+    /// 状态对不上。`Unknown` 按未关注处理——宁可让用户多点一次关注（幂等、
+    /// 服务端会返回"已关注"），也不要显示一个假的「已关注」。
+    fn is_followed(self) -> bool {
+        matches!(
+            self,
+            Self::Following | Self::Secret | Self::Mutual | Self::Special
+        )
+    }
+
+    /// 是否处于拉黑态（按钮需要给出与普通"未关注"不同的反馈）。
+    fn is_blocked(self) -> bool {
+        matches!(
+            self,
+            Self::BlockedOneWay | Self::BlockedBoth | Self::BlockedMutual
+        )
+    }
+}
+
+/// 查询当前账号与 UP 主的关注关系。
+///
+/// 返回值让调用方能区分三态，而不是只有一个 `bool`：
+/// - `followed`：已关注（含悄悄/互关/特别关注）
+/// - `blocked`：处于拉黑态，按钮不该显示成普通的「＋ 关注」
+/// - 两者皆 `false`：确实未关注
+///
+/// 三个调用点（播放页关注按钮、UP 空间页关注按钮、后续复用）都读这一个结果，
+/// 因此不会出现"空间页说已关注、播放页说未关注"的分裂。
 pub fn up_followed(fid: u64) -> Result<bool, String> {
+    up_relation(fid).map(|r| r.followed)
+}
+
+/// 查询当前账号与 UP 主的关系详情（关注 / 拉黑）。
+pub fn up_relation(fid: u64) -> Result<RelationState, String> {
     let service = Service::get();
     service.block_on(async {
         let mid = Mid::new(fid).map_err(|e| e.to_string())?;
@@ -3957,14 +4081,26 @@ pub fn up_followed(fid: u64) -> Result<bool, String> {
             .await
             .map_err(|e| super::friendly(&e, "关注状态查询失败"))?;
         // relation 为 null（接口异常/未登录）时按未关注处理，不当作错误
-        let followed = detail
+        let attr = detail
             .relation
+            .as_ref()
             .and_then(|v| v.get("attribute").and_then(|attr| attr.as_u64()))
-            // B 站 attribute：0=未关注 1=悄悄关注 2=已关注 6=互相关注
-            .map(|attr| attr >= 2)
-            .unwrap_or(false);
-        Ok(followed)
+            .map(RelationAttribute::from_code)
+            .unwrap_or(RelationAttribute::None);
+        Ok(RelationState {
+            followed: attr.is_followed(),
+            blocked: attr.is_blocked(),
+        })
     })
+}
+
+/// 当前账号与某个 UP 主的关系（关注 / 拉黑）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelationState {
+    /// 已关注（含悄悄关注、互相关注、特别关注）
+    pub followed: bool,
+    /// 处于拉黑态（与 `followed` 互斥）
+    pub blocked: bool,
 }
 
 /// 测速专用 HTTP client（进程内复用）。
@@ -4190,6 +4326,98 @@ pub fn absolutize_image_url(url: &str) -> String {
         format!("https:{url}")
     } else {
         url.to_string()
+    }
+}
+
+#[cfg(test)]
+mod relation_attribute_tests {
+    use super::*;
+
+    /// 本 bug 的核心断言：`attribute = 1`（**最常见的"已关注"**）必须判为已关注。
+    ///
+    /// 旧实现写的是 `attr >= 2`（照搬了关注**列表**接口的编码），于是 `1` 被判成
+    /// 未关注——播放页对已关注的 UP 显示「＋ 关注」，而 UP 空间页显示「已关注」，
+    /// 同一账号两个页面状态相反。
+    #[test]
+    fn attribute_1_is_followed() {
+        assert!(RelationAttribute::from_code(1).is_followed());
+    }
+
+    /// `0` 是未关注，不能反过来。
+    #[test]
+    fn attribute_0_is_not_followed() {
+        assert!(!RelationAttribute::from_code(0).is_followed());
+    }
+
+    /// 悄悄关注(2) / 互相关注(3) / 特别关注(6) 都是**已关注**，按钮都该显示「已关注」。
+    #[test]
+    fn all_following_states_count_as_followed() {
+        for code in [2, 3, 6] {
+            assert!(
+                RelationAttribute::from_code(code).is_followed(),
+                "attribute={code} 应算已关注"
+            );
+        }
+    }
+
+    /// 拉黑三态（4 单向 / 5 双向 / 128 互相）**不算已关注**——
+    /// 显示成「已关注」会让用户点一下撞上服务端拒绝。
+    #[test]
+    fn blocked_states_are_not_followed_and_marked_blocked() {
+        for code in [4, 5, 128] {
+            let attr = RelationAttribute::from_code(code);
+            assert!(!attr.is_followed(), "attribute={code} 拉黑态不该算已关注");
+            assert!(attr.is_blocked(), "attribute={code} 应识别为拉黑态");
+        }
+    }
+
+    /// 未关注(0) 与拉黑(4/5/128) 都**不是**拉黑态。
+    #[test]
+    fn unfollowed_states_are_not_blocked() {
+        for code in [0, 1, 2, 3, 6] {
+            assert!(
+                !RelationAttribute::from_code(code).is_blocked(),
+                "attribute={code} 不该是拉黑态"
+            );
+        }
+    }
+
+    /// 未知编码按"未关注 + 未拉黑"处理：宁可让用户多点一次关注（幂等、服务端
+    /// 会回"已关注"并被按成功吞掉），也不要凭空显示一个假的「已关注」。
+    #[test]
+    fn unknown_attribute_falls_back_to_unfollowed() {
+        for code in [7, 42, 999] {
+            let attr = RelationAttribute::from_code(code);
+            assert!(!attr.is_followed(), "未知编码 {code} 不该判为已关注");
+            assert!(!attr.is_blocked(), "未知编码 {code} 不该判为拉黑");
+        }
+    }
+
+    /// 关注与拉黑互斥：任何编码都不许同时是两态。这条不变量保证 UI 三分支
+    /// （已拉黑 / 已关注 / ＋关注）永远互斥可判。
+    #[test]
+    fn followed_and_blocked_are_mutually_exclusive() {
+        for code in 0..=130u64 {
+            let attr = RelationAttribute::from_code(code);
+            assert!(
+                !(attr.is_followed() && attr.is_blocked()),
+                "attribute={code} 同时被判成已关注和拉黑"
+            );
+        }
+    }
+
+    /// 「已关注过」（`22002`）按成功处理——目标状态已达成，报错是纯误导。
+    #[test]
+    fn already_followed_business_code_is_success() {
+        let err = bpi_rs::BpiError::Api {
+            code: 22002,
+            message: "已经关注过TA了".to_string(),
+            category: bpi_rs::ErrorCategory::Business,
+        };
+        assert!(
+            crate::api::is_already_done(&err),
+            "22002（已关注过）应按成功处理"
+        );
     }
 }
 

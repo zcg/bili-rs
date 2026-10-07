@@ -63,7 +63,7 @@ use crate::api::video::play_stream_for_qn_with_cdn;
 use crate::api::video::report_watch_progress;
 use crate::api::video::send_danmaku;
 use crate::api::video::unfavorite_video;
-use crate::api::video::up_followed;
+use crate::api::video::{RelationState, up_relation};
 use crate::api::video::video_relation;
 use crate::core::danmaku_merge::Danmaku;
 use crate::core::datetime;
@@ -990,7 +990,10 @@ pub enum PlayerMsg {
     ToggleFollow,
     /// 带发起时的 **fid**（UP 主 mid）：关注状态属于某个 UP 主，切视频后
     /// 旧响应不能写到新视频的 `followed` 上。
-    FollowQueryDone(u64, Res<bool>),
+    ///
+    /// 载荷是 [`RelationState`]（关注 / 拉黑两态）而不是裸 `bool`——拉黑态必须
+    /// 与"未关注"区分开，否则按钮会显示一个点了必然报错的「＋ 关注」。
+    FollowQueryDone(u64, Res<RelationState>),
     /// 同 `FollowQueryDone`：带发起时的 fid
     FollowDone(u64, Res<()>),
     // ⚠️ 原来这里有 `ToggleFav`（开/关收藏面板）。收藏面板改用原生 `Flyout`
@@ -1807,6 +1810,11 @@ pub struct PlayerWindow {
 
     // ── 关注 UP 主 ──
     followed: bool,
+    /// 处于拉黑态（与 `followed` 互斥，来自 `/x/relation` 的 attribute 4/5/128）。
+    ///
+    /// 必须单独记：拉黑不是"未关注"，按钮若显示成「＋ 关注」，用户一点就得到
+    /// 服务端拒绝（拉黑中无法关注），看起来像功能坏了。
+    follow_blocked: bool,
     follow_query_state: ReqState<()>,
     follow_action_req: u32,
     follow_state: ReqState<()>,
@@ -1862,6 +1870,35 @@ pub struct PlayerWindow {
     // 两者都随收藏面板改用原生 `Flyout` 而删除：`Flyout` 由框架按**真实控件
     // 几何**定位并自带 light-dismiss，既不需要"开/关"状态，也不需要估算锚点。
     fav_folders: Arc<Mutex<Vec<FavFolderModel>>>,
+/// 收藏浮窗内容的**记忆化**结果：`(收藏夹表版本, 加载态/错误态版本, 内容)`。
+    ///
+    /// 理由：这两个 `Flyout` 的内容是**每次渲染都构造**的（`Flyout::rich(内容)` 需要
+    /// 立即拿到 `View`），而 `Flyout` 默认是关闭的 —— 于是收藏/分享面板一秒钟
+    /// 白建几十个 `Button` + 上百个 `String`（N 个收藏夹各 1 个 Button + 1 个
+    /// format!），5 拍/秒（500ms 轮询×2 + 1s FPS + 1s SetDiagNet + 1s ControlsTick）。
+    /// 收藏夹 30 个时就是 ~150 个 Button/秒的纯浪费。
+    ///
+    /// 判据用**版本号**而不是逐字段比值：`fav_folders` 只由 `load_fav_folders`
+    /// 整体替换、`fav_state` 只在加载态/错误态之间迁移、`share_feedback` 只在
+    /// 分享动作后变化。三者任一变了才重建。
+    /// `(缓存键, 内容)`；`None` = 还没建过。
+    fav_popup_cache: Rc<RefCell<Option<(FavPopupKey, View)>>>,
+    /// 分享浮窗内容的记忆化（同上；键只有 `share_feedback` 一个字段，它一变
+    /// 内容就变）。做成 `Rc<RefCell<..>>` 是为了在 `&self` 的渲染函数里写。
+    share_popup_cache: Rc<RefCell<Option<SharePopupCache>>>,
+    /// 收藏浮窗缓存键的两个分量：收藏夹表版本 + 加载/错误态版本。
+    /// 用 `AtomicU64`：收藏夹表是在**后台线程**里写的（`load_fav_folders` 的
+    /// 闭包写 `fav_folders` 槽），版本号必须能从那一侧推进。两个都只增不减，
+    /// `Relaxed` 足够（它只用于"变没变"的判据，不承担任何同步语义）。
+    fav_folders_rev: Arc<AtomicU64>,
+    fav_state_rev: Arc<AtomicU64>,
+    /// 发布时间的**显示文本**记忆化：`(unix 秒, 格式化结果)`。
+    ///
+    /// `fmt_pubdate` 每次调用都要 `TimeZone::system()` + 一次时区换算 + 格式化，
+    /// 而它是详情区每帧渲染的一部分（详情区每秒至少 5 拍），值却是整支视频的
+    /// 常量。缓存一项即可（同一时刻只显示一支视频的发布时间）。
+    /// `Cell<Option<(i64, Rc<str>)>>`：UI 线程单线程读写，`&self` 里可写。
+    pubdate_text: Cell<Option<(i64, std::rc::Rc<str>)>>,
     // ⚠️ 原来这里还有 `fav_load_req: u32`（面板"打开次数"版本号，用于在打开
     // 时重拉收藏夹）。`Flyout` 没有打开事件可挂，预拉改成详情就绪时做一次，
     // 版本号不再需要。
@@ -2004,6 +2041,46 @@ pub struct PlayerWindow {
     /// 一次性定时器注册表：**容量上限 + 淘汰最旧**（防缓慢内存泄漏）
     one_shot_timers: Vec<(u64, ComponentTimer)>,
 }
+
+/// 发布时间的显示文本（**按值记忆化**，见 [`PlayerWindow::pubdate_text`]）。
+///
+/// 返回值是 `Rc<str>`：命中时只克隆引用计数，未命中时才真做一次时区换算 +
+/// 格式化并缓存。调用方（详情区每帧渲染）因此不再每帧付一次 `TimeZone::system()`。
+fn pubdate_text_cached(
+    cache: &Cell<Option<(i64, Rc<str>)>>,
+    secs: i64,
+) -> Rc<str> {
+    if let Some((cached_secs, text)) = cache.take() {
+        if cached_secs == secs {
+            let hit = text.clone();
+            cache.set(Some((cached_secs, text)));
+            return hit;
+        }
+        // 值变了：把旧的放回去再覆盖（下面统一 set）。
+        cache.set(Some((cached_secs, text)));
+    }
+    let text: Rc<str> = Rc::from(fmt_pubdate(secs).as_str());
+    cache.set(Some((secs, text.clone())));
+    text
+}
+
+/// 收藏浮窗的记忆化键：`(收藏夹表版本, 加载/错误态版本)`。
+///
+/// 两个分量都是"变了才有必要重建内容"的单调计数器（见 `fav_popup_cache`
+/// 字段注释）。用 `u64` 而不是存字符串/枚举副本：比较是两次整数比较，O(1)
+/// 且零分配。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FavPopupKey {
+    folders_rev: u64,
+    state_rev: u64,
+}
+
+/// 分享浮窗的记忆化项：`(share_feedback 快照, 内容)`。
+///
+/// `share_feedback` 是浮窗里唯一的可变文本（"已复制链接"之类），其余部分是
+/// 常量（标题 + 4 个固定按钮），所以整个内容只需按它失效。
+type SharePopupCache = (Option<String>, View);
+
 impl PlayerWindow {
     // ===================== 定时器（自唤醒链） =====================
 
@@ -2728,6 +2805,7 @@ impl Component for PlayerWindow {
             action_req: None,
             action_state: ReqState::Idle,
             followed: false,
+            follow_blocked: false,
             follow_query_state: ReqState::Idle,
             follow_action_req: 0,
             follow_state: ReqState::Idle,
@@ -2747,6 +2825,11 @@ impl Component for PlayerWindow {
             comment_send_state: ReqState::Idle,
             sent_rpid: Arc::new(Mutex::new(None)),
             fav_folders: Arc::new(Mutex::new(Vec::new())),
+            fav_popup_cache: Rc::new(RefCell::new(None)),
+            share_popup_cache: Rc::new(RefCell::new(None)),
+            fav_folders_rev: Arc::new(AtomicU64::new(0)),
+            fav_state_rev: Arc::new(AtomicU64::new(0)),
+            pubdate_text: Cell::new(None),
             fav_state: ReqState::Idle,
             fav_add_req: None,
             fav_in_folders: Arc::new(Mutex::new(HashSet::new())),
@@ -3274,7 +3357,7 @@ impl Component for PlayerWindow {
             PlayerMsg::SetShareFeedback(fb) => self.share_feedback = fb,
             PlayerMsg::ToggleFollow => self.request_follow(cx),
             PlayerMsg::FollowQueryDone(fid, result) => self.on_follow_query_done(fid, result),
-            PlayerMsg::FollowDone(fid, result) => self.on_follow_done(fid, result),
+            PlayerMsg::FollowDone(fid, result) => self.on_follow_done(fid, result, cx),
             PlayerMsg::FavLoad => self.load_fav_folders(cx),
             PlayerMsg::FavLoaded(result) => self.on_fav_loaded(result, cx),
             PlayerMsg::AddFav(media_id) => self.add_fav(media_id, cx),
@@ -3895,6 +3978,35 @@ impl PlayerWindow {
         *self.danmaku_raw.lock().unwrap() = None;
         self.danmaku_merge_stats = None;
         *self.danmaku_merge_slot.lock().unwrap() = None;
+        // 待喂的弹幕时间线同样必须清。它的消费点是 `feed_danmaku`（`take()`）
+        // 与 `ensure_player`（补喂），而 `feed_danmaku` 在**播放器正被借用 /
+        // 尚未创建**时会早退并把时间线留在槽里——这个窗口正好覆盖换视频的
+        // 前几拍。不清的后果有两层：
+        //   ① 内存：热门视频的时间线是多 MB 级，换片后一直常驻到新弹幕到达；
+        //   ② 正确性（更严重）：`ensure_player` 的补喂是**无条件 take**——
+        //      若新视频的面板在这个窗口内重建，它会把**上一个视频的弹幕**
+        //      喂进新视频的内核（错屏，且没有任何路径会纠正）。
+        *self.danmaku.lock().unwrap() = None;
+        // 字幕轨道同理：只在 `fetch_subtitle_tracks`（新详情到达之后才跑）里
+        // 被覆盖，中间这一段旧视频的**签名 URL 仍然常驻**，而且 `control_bar`
+        // 每帧都在渲染它们（CC 按钮会显示上一个视频的字幕列表）。
+        self.subtitle_tracks.lock().unwrap().clear();
+        // 三个"按评论 rpid 记账"的表跨视频清空。它们的键空间是**会话级**的
+        // （谁在这个窗口里被展开过 / 点过赞），不清则：
+        //   ① 随浏览时长无界增长（每条被展开/点赞的评论各留一条）；
+        //   ② rpid 与视频无关但**可能撞车**——上个视频的 `expanded_comments`
+        //      会让新视频里同 rpid 的评论莫名处于展开态；
+        //      `comment_like_overrides` 里的旧 `(liked, count)` 会把新视频
+        //      同 rpid 评论的点赞按钮画成"已赞 + 旧计数"。
+        // （`comment_like_rollback` / `comment_like_inflight` 是同一笔账的
+        // 失败回滚与去重位，必须与 overrides 同生共死。）
+        self.expanded_comments.clear();
+        self.comment_like_overrides.clear();
+        self.comment_like_rollback.clear();
+        self.comment_like_inflight.clear();
+        // 诊断快照行也清一笔：新视频的 1s `SetDiagNet` 到达前，浮动摘要会拿
+        // 旧视频的 `content_length`/速度/预取计数当成本视频的（定长，纯正确性）。
+        self.diag_net = NetworkDiag::default();
         // 停止旧媒体
         if let Ok(mut guard) = self.player.try_borrow_mut()
             && let Some(p) = guard.as_mut()
@@ -4126,14 +4238,7 @@ impl PlayerWindow {
         if fid == 0 {
             return;
         }
-        self.follow_query_state = ReqState::loading();
-        cx.spawn_background(move |_| match up_followed(fid) {
-            Ok(v) => PlayerMsg::FollowQueryDone(fid, Ok(v)),
-            Err(e) => {
-                diag(format!("[follow] 关注状态查询失败: {e}"));
-                PlayerMsg::FollowQueryDone(fid, Err(e))
-            }
-        });
+        self.query_follow(fid, cx);
     }
 
     /// 后台拉取弹幕（**含合并**）并写入 Arc 槽（UI 线程消费）。
@@ -4779,12 +4884,21 @@ impl PlayerWindow {
     ///    回落"的症状同类，绝不能静默）。
     /// 3. **画质不动**：`qn` 用 `detail.current_qn`（实际生效档），不是用户偏好档。
     fn switch_codec_request(&mut self, codec: crate::model::Codec, cx: &ComponentContext<Self>) {
-        let Some(d) = self.detail.lock().unwrap().clone() else {
-            diag("[codec] 详情未就绪，编码切换已取消（避免残留过渡提示）");
-            self.switch_notice = None;
-            return;
+        // **只取需要的三个标量，不整份克隆详情模型**（同 `switch_qn_request`
+        // 与 `maybe_open` 的既有做法，见那两处的注释）。
+        // `VideoDetailModel` 含 related（20~40 项 × 6 String）、pages、tags、
+        // qualities、collection.videos、desc/cover/up_face —— 一次深拷贝就是
+        // 上百次堆分配、几十~几百 KB，而这里只用到 `current_codec` /
+        // `current_cid` / `current_qn`。本函数在 UI 线程上跑（点编码按钮）。
+        let (actual, detail_cid, detail_qn) = {
+            let guard = self.detail.lock().unwrap();
+            let Some(d) = guard.as_ref() else {
+                diag("[codec] 详情未就绪，编码切换已取消（避免残留过渡提示）");
+                self.switch_notice = None;
+                return;
+            };
+            (d.current_codec, d.current_cid, d.current_qn)
         };
-        let actual = d.current_codec;
         // ★ **先落偏好，再判断要不要重拉流**（2026-10-06 审查）。
         //
         // 原顺序（早退在前、`set_codec` 在后）让菜单里的「· 偏好」标记成为死路：
@@ -4824,10 +4938,10 @@ impl PlayerWindow {
         let cid = if self.switch_page != 0 {
             self.switch_page
         } else {
-            d.current_cid
+            detail_cid
         };
         // 画质沿用当前**实际生效**档，换编码不该顺带改画质。
-        let qn = d.current_qn;
+        let qn = detail_qn;
         diag(format!(
             "[codec] {actual:?} → {codec:?}（续播位={resume:.1}s，画质沿用 qn={qn}）"
         ));
@@ -6019,35 +6133,57 @@ impl PlayerWindow {
         });
     }
 
-    fn on_follow_query_done(&mut self, fid: u64, result: Res<bool>) {
+    fn on_follow_query_done(&mut self, fid: u64, result: Res<RelationState>) {
         // 陈旧响应丢弃：切视频后旧 UP 主的关注状态不能写到新 UP 主上
         if self.detail.lock().unwrap().as_ref().map(|d| d.up_mid) != Some(fid) {
             diag(format!("[follow] 丢弃陈旧关注查询响应 fid={fid}"));
             return;
         }
         match result {
-            Ok(v) => {
-                self.followed = v;
+            Ok(st) => {
+                self.followed = st.followed;
+                self.follow_blocked = st.blocked;
                 self.follow_query_state = req_ok();
             }
             Err(e) => self.follow_query_state = ReqState::Error(e),
         }
     }
 
-    fn on_follow_done(&mut self, fid: u64, result: Res<()>) {
+    fn on_follow_done(
+        &mut self,
+        fid: u64,
+        result: Res<()>,
+        cx: &ComponentContext<Self>,
+    ) {
         // 陈旧响应丢弃（同上）：否则会把新视频的"关注"按钮状态直接反转错。
         if self.detail.lock().unwrap().as_ref().map(|d| d.up_mid) != Some(fid) {
             diag(format!("[follow] 丢弃陈旧关注响应 fid={fid}"));
             return;
         }
         match result {
-            Ok(()) => {
-                // 服务器已生效 → 本地反转
-                self.followed = !self.followed;
-                self.follow_state = req_ok();
-            }
+            Ok(()) => self.follow_state = req_ok(),
+            // 失败也回源：服务端可能是"已在目标状态"之外的真实拒绝（如拉黑中），
+            // 本地 `followed` 仍应以上一次查询为准——不能因为一次失败就翻转。
             Err(e) => self.follow_state = ReqState::Error(e),
         }
+        // 成功后**回源**而不是本地反转：本地 `self.followed` 可能本来就与服务端
+        // 不一致（这正是本 bug 的成因——查询时的 attribute 解析错误），拿它取反
+        // 会把错误状态固化下来。服务端是唯一真源，多一次查询换状态绝对正确。
+        self.query_follow(fid, cx);
+    }
+
+    /// 查询 UP 关注关系并回写到 `self.followed`（提取自 `kick_account_queries`）。
+    ///
+    /// 两个调用点共用：详情就绪时的首次查询，以及关注操作成功后的回源校正。
+    fn query_follow(&mut self, fid: u64, cx: &ComponentContext<Self>) {
+        self.follow_query_state = ReqState::loading();
+        cx.spawn_background(move |_| match up_relation(fid) {
+            Ok(st) => PlayerMsg::FollowQueryDone(fid, Ok(st)),
+            Err(e) => {
+                diag(format!("[follow] 关注状态查询失败: {e}"));
+                PlayerMsg::FollowQueryDone(fid, Err(e))
+            }
+        });
     }
 
     /// 拉收藏夹列表。
@@ -6061,7 +6197,10 @@ impl PlayerWindow {
     /// 时才有意义（未收藏就没有可移除的位置）。
     fn load_fav_folders(&mut self, cx: &ComponentContext<Self>) {
         self.fav_state = ReqState::loading();
+        // 浮窗内容缓存失效（加载态变了）。
+        self.fav_state_rev.fetch_add(1, Ordering::Relaxed);
         let folders = self.fav_folders.clone();
+        let folders_rev = self.fav_folders_rev.clone();
         cx.spawn_background(move |_| {
             // nav() 需要登录 cookie；未登录直接提示，不阻塞 UI 线程
             let Ok(Some(user)) = nav() else {
@@ -6070,6 +6209,9 @@ impl PlayerWindow {
             match fav_folders(user.mid) {
                 Ok(list) => {
                     *folders.lock().unwrap() = list;
+                    // 浮窗内容缓存失效（收藏夹表变了）。在**后台线程**推进，
+                    // 所以用原子而不是 `Cell`（见 `fav_folders_rev` 字段注释）。
+                    folders_rev.fetch_add(1, Ordering::Relaxed);
                     PlayerMsg::FavLoaded(Ok(Vec::new()))
                 }
                 Err(e) => {
@@ -6083,6 +6225,9 @@ impl PlayerWindow {
     fn on_fav_loaded(&mut self, result: Res<Vec<FavFolderModel>>, cx: &ComponentContext<Self>) {
         let ok = result.is_ok();
         self.fav_state = req_state(result);
+        // 浮窗内容缓存失效（加载态/错误态变了：`req_state` 把 Loading 换成
+        // Success/Error，浮窗里的"加载中…/加载失败"分支要跟着切）。
+        self.fav_state_rev.fetch_add(1, Ordering::Relaxed);
         // 收藏夹到手后才反查"本视频在哪些夹里"（依赖列表里的 media_id）。
         // 只在**已收藏**时查：未收藏就没有可移除的位置，查了也是空。
         if ok && self.has_fav {
@@ -10119,7 +10264,11 @@ impl PlayerWindow {
         // 条，缓冲也跟着倒退"（用户 2026-09-15 反馈的离谱现象）。用户的心智模型
         // 是"缓冲过就是缓冲过"，所以这里取历史最高；真正"能零等待跳到哪"是窗口，
         // 面板里另立一行（可跳转范围）如实展示。
-        let net = data.net.clone();
+        // 借用而非 clone：`data.net` 是 `PlayerUiData` 的字段，下面全是只读访问。
+        // 原实现 `data.net.clone()` 每次渲染克隆两个 `StreamDiag`（各带
+        // `active_host` / `switch_reason` 两个 String）——8 次堆分配 × 每秒
+        // 至少 5 拍（500ms 轮询×2 + 1s FPS + 1s SetDiagNet + 1s ControlsTick）。
+        let net = &data.net;
         let total_mb = net
             .video
             .content_length
@@ -10151,6 +10300,14 @@ impl PlayerWindow {
         } else {
             "○ 未播放"
         };
+        // 多源无缝换 host / 弹幕合并摘要：只在诊断浮层打开时才需要（默认关，
+        // 而本函数每秒至少 5 拍）。`diag_summary` 的唯一消费者在 `player_area`
+        // 里按 `debug_overlay` 分支；原实现无条件构造这几段 `format!`
+        // （`s.brief()` 还要再 `format!` + `human_count` + `placement_report()`
+        // 快照），每秒几十次分配算完就扔。开关关闭时整块零分配。
+        let diag_summary: String = if !debug_overlay {
+            String::new()
+        } else {
         // 多源无缝换 host：浮窗实时显示"当前在用第几个源"，换源时随之跳动，
         // 直观确认"一家死自动切下一家"生效。
         let mhost = if net.video.candidate_count > 1 {
@@ -10169,7 +10326,7 @@ impl PlayerWindow {
             .as_ref()
             .map(|s| format!(" · 弹幕 {}", s.brief()))
             .unwrap_or_default();
-        let diag_summary = if has_media {
+        if has_media {
             // 冻结时**不显示 `缓存 0.0%`** —— 小浮窗是常驻可见的那一行，写死 0.0
             // 会被读成"缓冲一直是零"。`缓存?` 一眼就知道"这个数现在拿不到"。
             // 同一行的「窗 X MB」是**当前窗口**口径（不需要单调保护），所以
@@ -10200,6 +10357,7 @@ impl PlayerWindow {
             }
         } else {
             format!("{status} · 未播放{dm_brief}")
+        }
         };
         // 流诊断小浮窗（点击展开大浮窗）：作为叠加层叠在视频区**左上角**。
         // 摘要文本由 `render_body` 算好传进来（它已经算过 net/cache 等指标，
@@ -12254,6 +12412,15 @@ fn diag_content_width(panel_w: f64) -> f64 {
 /// 尚未到达，此常量只在那一帧兜底（进度条 cell 是 STAR 列，实际宽度通常 > 520）。
 const SLIDER_W_EST: f64 = 520.0;
 
+/// 结束推荐四格的内容总宽上限（DIP，不含外层面板 padding）。
+///
+/// 播放器区是 STAR 列自适应：宽度富余时（最大化 / 全屏）不封顶的话，`Grid` 的
+/// 两个 STAR 列会一路摊开，每张卡被拉成横贯全屏的"长条"——封面被压成薄带、标题
+/// 挤成一行，完全不像卡片。封顶后 2×2 田字格在任何窗口尺寸下都是同一个形状
+/// （用户要求：全屏也保持完整四格，不要被拉成长条）。窄于上限时不生效
+/// （`max_width` 只封顶不撑开），小窗口仍是两列自适应。
+const ENDED_CARDS_MAX_W: f64 = 480.0;
+
 impl PlayerWindow {
     /// 播放器区：SwapChainPanel + 封面/缓冲/结束叠加层 + 控制条 + 样式面板 +
     /// 发弹幕输入层（旧 `fn player_area(...) -> Grid`）。
@@ -12880,9 +13047,15 @@ impl PlayerWindow {
             None => return (View::empty(), View::empty()),
         };
         // 字幕：轨道列表 + 当前选中索引（0=关闭；1..=轨道第 idx-1 项）。
-        // 控制条每帧重渲染：渲染期取一次快照（不整表克隆给每个菜单项）。
-        let subtitle_list: Vec<SubtitleTrackModel> =
-            self.subtitle_tracks.lock().unwrap().clone();
+        // 控制条每帧重渲染：渲染期取一次快照。
+        //
+        // **持锁借用而非整表克隆**：`SubtitleTrackModel` 每项带 `lan`/`lan_doc`/
+        // `url` 三个 `String`（`url` 是签名直链，几百字节），而下方只用到
+        // `.len()` 与 `&[SubtitleTrackModel]` 切片签名 —— 克隆出来的表一次都没被
+        // 改过。控制条每秒至少重建 5 拍（500ms 轮询×2 + 1s FPS + 1s SetDiagNet
+        // + 1s ControlsTick），多轨视频就是每拍 3N 次堆分配。
+        let subtitle_guard = self.subtitle_tracks.lock().unwrap();
+        let subtitle_list: &[SubtitleTrackModel] = &subtitle_guard;
         let subtitle_current = self.subtitle_idx.get();
         // 面板互斥开关的当前值（渲染期快照，回调里不能借用 self）。
         let style_open = self.style_open;
@@ -13554,7 +13727,7 @@ impl PlayerWindow {
                 // 不显示字幕按钮这个控件）。`View::empty()` 是零尺寸 Fragment，
                 // StackPanel 不为其布局 → 其余按钮自然平移、不留空洞。
                 if subtitle_button_visible(subtitle_list.len()) {
-                    self.subtitle_button(&subtitle_list, subtitle_current)
+                    self.subtitle_button(subtitle_list, subtitle_current)
                 } else {
                     View::empty()
                 },
@@ -13752,11 +13925,11 @@ impl PlayerWindow {
                         .map(|(qn, desc)| (*qn, desc.clone(), true)),
                 )
                 .collect();
-        // **把快照写进共享槽**：回调不捕获快照（那样每帧一份新闭包 —— 见函数
-        // 文档），而是读这个槽，所以每次渲染都要刷新它，保证点击时反查的是
-        // "当前这支视频的档位表"。
-        *self.quality_menu_state.borrow_mut() = snapshot.clone();
-        let items: Vec<MenuItem> = snapshot
+        // **快照 move 进共享槽、菜单项只借用**：原先先 `snapshot.clone()` 写槽、
+            // 再 `snapshot.iter()` 建菜单项，等于整表 String 拷两遍。改成先建
+            // `items`（只借 `&snapshot`），最后把 `snapshot` **move** 进槽——
+            // 少一整轮 N×String 分配。槽的语义不变（每次渲染刷新成当前档位表）。
+            let items: Vec<MenuItem> = snapshot
             .iter()
             .enumerate()
             .map(|(idx, (_qn, desc, _enabled))| {
@@ -13778,6 +13951,10 @@ impl PlayerWindow {
                 MenuItem::item(format!("q{idx}"), desc.clone())
             })
             .collect();
+        // **把快照写进共享槽**：回调不捕获快照（那样每帧一份新闭包 —— 见函数
+        // 文档），而是读这个槽，所以每次渲染都要刷新它，保证点击时反查的是
+        // "当前这支视频的档位表"。放在这里 = move（不是 clone）。
+        *self.quality_menu_state.borrow_mut() = snapshot;
         let cb = self.quality_pick_cb.clone();
         Button::new()
             // 圆角：与控制条其余控件同一档（6px）。**这一处此前漏了**——画质是
@@ -13826,22 +14003,56 @@ impl PlayerWindow {
         let _ = cx;
         let actual = detail.current_codec;
         let prefer = crate::prefs::playback::codec();
+        // 编码只有 3 个（`Codec::ALL` 是编译期定长数组），但按钮**每帧都重建**
+        // （控制条每秒至少 5 拍），原实现每拍约 9 次 `String` 分配，其中一条是
+        // ~120 字节的中文 tooltip。这里把能省的都省掉：
+        //   · 菜单项 label 用 `String::with_capacity` 一次成型，不再
+        //     `to_string()` + `push_str` ×2（最多 3 次分配 → 1 次）；
+        //   · `MenuItem::item` 的 key 是**编译期常量**，不再 `format!`；
+        //   · tooltip 的固定说明文字改成 `&'static str` 拼接，只对变化的两段
+        //     （编码名 / codecs 串）分配一次。
         let items: Vec<MenuItem> = crate::model::Codec::ALL
             .into_iter()
             .map(|c| {
                 // 菜单 label 带 `· 当前` 标记的是**实际正在播**的那条；带 `· 偏好`
                 // 的是下次打开会用的那条。两者不同就都标出来（切失败的场景）。
-                let mut label = c.short_label().to_string();
-                if actual == Some(c) {
-                    label.push_str(" · 当前");
-                }
-                if prefer == c && actual != Some(c) {
-                    label.push_str(" · 偏好");
-                }
-                MenuItem::item(format!("codec:{}", c.label()), label)
+                let suffix = match (actual == Some(c), prefer == c && actual != Some(c)) {
+                    (true, _) => " · 当前",
+                    (false, true) => " · 偏好",
+                    (false, false) => "",
+                };
+                let label = if suffix.is_empty() {
+                    c.short_label().to_string()
+                } else {
+                    let mut s = String::with_capacity(c.short_label().len() + suffix.len());
+                    s.push_str(c.short_label());
+                    s.push_str(suffix);
+                    s
+                };
+                // key 用编译期的稳定标识（`Codec::label()` 是 `&'static str`），
+                // 不再每帧 `format!("codec:{}")`。
+                MenuItem::item(c.menu_key(), label)
             })
             .collect();
         let cb = self.codec_pick_cb.clone();
+        let content = match actual {
+            Some(c) => c.short_label().to_string(),
+            None => "编码 —".to_string(),
+        };
+        let tooltip = match actual {
+            Some(c) => {
+                let mut s = String::with_capacity(140);
+                s.push_str("当前编码：");
+                s.push_str(c.label());
+                s.push('（');
+                s.push_str(&detail.current_codec_name);
+                s.push_str(
+                    "）\n同一清晰度下 B 站会同时给 AVC/HEVC/AV1 三条流。\nHEVC 同画质码率约为 AVC 的一半，但老设备可能硬解不了。",
+                );
+                s
+            }
+            None => "编码信息未就绪".to_string(),
+        };
         Button::new()
             .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
             .resource_overrides(Self::control_corner())
@@ -13852,18 +14063,8 @@ impl PlayerWindow {
             // ⚠️ `is_enabled` 必须在 `tooltip` **之前**：`tooltip` 把 builder 转成
             // `AttachedView`（`MenuExt` 同款机制），之后就没有 `is_enabled` 了。
             .is_enabled(actual.is_some())
-            .content(match actual {
-                Some(c) => c.short_label().to_string(),
-                None => "编码 —".to_string(),
-            })
-            .tooltip(match actual {
-                Some(c) => format!(
-                    "当前编码：{}（{}）\n同一清晰度下 B 站会同时给 AVC/HEVC/AV1 三条流。\nHEVC 同画质码率约为 AVC 的一半，但老设备可能硬解不了。",
-                    c.label(),
-                    detail.current_codec_name
-                ),
-                None => "编码信息未就绪".to_string(),
-            })
+            .content(content)
+            .tooltip(tooltip)
             .menu(Menu::new(items, cb))
             .into()
     }
@@ -13903,12 +14104,12 @@ impl PlayerWindow {
             return View::empty();
         }
         let items = subtitle_menu_labels(tracks, current);
-        // 快照槽每帧刷新：回调不捕获快照（理由见 `subtitle_pick_cb` 字段注释），
-        // 反查的是"当前这支视频的轨道表"。`subtitle_menu_labels` 保证 label 逐项
-        // 唯一，所以下标反查是可靠的。
-        *self.subtitle_menu_state.borrow_mut() = items.iter().map(|i| i.label.clone()).collect();
         // 同一个 radio 组：菜单里同时只有一项带勾。
         const RADIO_GROUP: &str = "subtitle-track";
+        // **先建菜单项（只借 `items`）、再把 labels move 进快照槽**：原实现先
+        // `items.iter().map(|i| i.label.clone())` 收一份标签写槽，再在
+        // `menu_items` 里逐项 `it.label.clone()` —— 同一份 N+1 个 `String`
+        // 拷了两遍。`items` 此后不再被读，直接 `into_iter` 取走 label 即可。
         let menu_items: Vec<MenuItem> = items
             .iter()
             .enumerate()
@@ -13916,6 +14117,11 @@ impl PlayerWindow {
                 MenuItem::radio(format!("sub{i}"), it.label.clone(), RADIO_GROUP, it.checked)
             })
             .collect();
+        // 快照槽每帧刷新：回调不捕获快照（理由见 `subtitle_pick_cb` 字段注释），
+        // 反查的是"当前这支视频的轨道表"。`subtitle_menu_labels` 保证 label 逐项
+        // 唯一，所以下标反查是可靠的。
+        *self.subtitle_menu_state.borrow_mut() =
+            items.into_iter().map(|it| it.label).collect();
         let (enabled, active, tip) = subtitle_button_state(tracks.len(), current);
         Button::new()
             .is_enabled(enabled)
@@ -14678,11 +14884,13 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                                         .text_trimming(TextTrimming::CharacterEllipsis),
                                     // 同行只留一行统计：播放/弹幕/发布/在线挤成一行，
                                     // 超长同样截断。省下的一行正是"给简介腾空间"的来源。
+                                    // 发布时间走记忆化（`fmt_pubdate` 要做一次时区换算，而它是整支
+                                    // 视频的常量，详情区却每帧重算）。
                                     caption(format!(
                                         "{}播放 · {}弹幕 · {} 发布 · {} 人正在看",
                                         fmt_count(detail.view),
                                         fmt_count(detail.danmaku),
-                                        fmt_pubdate(detail.pubdate),
+                                        pubdate_text_cached(&self.pubdate_text, detail.pubdate),
                                         fmt_count(detail.online)
                                     ))
                                     .foreground(kit::text_secondary())
@@ -14719,6 +14927,18 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
     // 收藏浮窗内容（居中模态显示；参考 PiliPlus showFavBottomSheet + FavPanel）。
     // 打开时由下方 popup_overlay 承载，不再在操作栏下方展开占位区域。
     let fav_popup_content = {
+        // **记忆化**（理由见 `fav_popup_cache` 字段注释）：内容只依赖"收藏夹表 +
+        // 加载/错误态"，与每帧变化的播放状态无关。键没变就复用上次那份 `View`
+        // （`View::clone` 只复制 `Rc`，O(1)），不再白建 N 个 `Button`。
+        let key = FavPopupKey {
+            folders_rev: self.fav_folders_rev.load(Ordering::Relaxed),
+            state_rev: self.fav_state_rev.load(Ordering::Relaxed),
+        };
+        if let Some((cached_key, view)) = self.fav_popup_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            view.clone()
+        } else {
         let mut rows: Vec<View> = Vec::new();
         rows.push(
             text_block("收藏到收藏夹")
@@ -14790,7 +15010,7 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
         // ⚠️ 新版 `Button` 无 `font_size`（全库只有 TextBlock/RichTextBlock 有）
         // → "↻ 刷新收藏夹" 保持默认字号。
         // 内边距直接给 `StackPanel`（`StackPanel::padding` 可用）。
-        Border::new()
+        let built: View = Border::new()
             .corner_radius(8.0)
             .background(kit::panel_bg())
             .width(240.0) // 固定宽度，浮窗尺寸稳定
@@ -14804,7 +15024,10 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                             .enumerate()
                             .map(|(i, v)| (format!("fav-row-{i}"), v)),
                     ),
-            )
+            );
+        *self.fav_popup_cache.borrow_mut() = Some((key, built.clone()));
+        built
+        }
     };
 
     // 分享面板的**内容**（它不再是自绘浮窗：整块内容是挂在"分享"按钮上的原生
@@ -14812,6 +15035,20 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
     // 布局参考 PiliPlus actionShareVideo 的对话框列表项；本地操作结果
     //（"已复制"之类）反馈到面板内文字。
     let share_popup_content = {
+        // **记忆化**（理由同收藏浮窗）：内容只依赖 `share_feedback` 一个字段，
+        // 而它平时是 `None`（没点过分享）。`None` 时整块内容是**常量**
+        // （标题 + 4 个固定按钮），却每秒重建 5 次、每次 4 个 Button + 4 个
+        // `format!` key。命中缓存时只克隆一个 `Rc`。
+        let cache_hit: Option<View> = {
+            let guard = self.share_popup_cache.borrow();
+            match guard.as_ref() {
+                Some((cached_fb, view)) if cached_fb == &self.share_feedback => Some(view.clone()),
+                _ => None,
+            }
+        };
+        if let Some(view) = cache_hit {
+            view
+        } else {
         let mut rows: Vec<View> = Vec::new();
         rows.push(
             text_block("分享")
@@ -14842,7 +15079,7 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                     .into(),
             );
         }
-        Border::new()
+        let built: View = Border::new()
             .corner_radius(8.0)
             .background(kit::panel_bg())
             .width(240.0) // 固定宽度，浮窗尺寸稳定
@@ -14857,7 +15094,11 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                                 .map(|(i, v)| (format!("share-row-{i}"), v)),
                         ),
                 ),
-            )
+            );
+        *self.share_popup_cache.borrow_mut() =
+            Some((self.share_feedback.clone(), built.clone()));
+        built
+        }
     };
 
     // ---- 浮窗层：锚定在收藏/分享按钮上方的浮窗 + 点击关闭遮罩 ----
@@ -14931,9 +15172,14 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                             // 变成了本 Grid 的第 0 列，右侧只剩按钮组这一格。放在
                             // 组内靠前 = 紧贴 UP 信息，语义与视觉都对。
                             {
+                                // 三态显示（关注 / 已关注 / 已拉黑），全部以
+                                // `/x/relation` 的服务端返回为准，见 `RelationAttribute`。
+                                // 拉黑态禁用按钮而不是显示「＋ 关注」：拉黑中无法关注，
+                                // 让用户点一个注定失败的按钮只会显得功能坏了。
                                 let follow_label: String = match &self.follow_state {
                                     ReqState::Loading => "操作中…".to_string(),
                                     ReqState::Error(e) => err_summary(e),
+                                    _ if self.follow_blocked => "已拉黑".to_string(),
                                     _ if self.followed => "已关注".to_string(),
                                     _ => "＋ 关注".to_string(),
                                 };
@@ -14944,7 +15190,7 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                                 });
                                 follow_btn = follow_btn
                                     .vertical_alignment(VerticalAlignment::Center)
-                                    .is_enabled(logged_in)
+                                    .is_enabled(logged_in && !self.follow_blocked)
                                     .on_click(cx.message(PlayerMsg::ToggleFollow));
                                 follow_btn.content(follow_label)
                             },
@@ -15608,6 +15854,15 @@ fn playlist_panel(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vie
         )
 }
 
+/// 结束推荐四格的内容总宽上限（DIP，不含外层面板 padding）。
+///
+/// 播放器区是 STAR 列自适应：宽度富余时（最大化 / 全屏）不封顶的话，
+/// `Grid` 的两个 STAR 列会一路摊开，每张卡被拉成横贯全屏的"长条"——封面被压成
+/// 薄带、标题挤成一行，看起来完全不像卡片。封顶后 2×2 田字格在任何窗口尺寸下
+/// 都是同一个形状（用户要求：全屏也保持完整四格，不要被拉成长条）。
+/// 窄于上限时不生效（`max_width` 只封顶不撑开），小窗口仍是两列自适应。
+const ENDED_CARDS_MAX_W: f64 = 480.0;
+
 /// 播放结束推荐横幅（叠加在播放器区）
 /// 播放结束推荐（四格卡片网格，叠加在播放器区）。
 ///
@@ -15784,19 +16039,38 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
             g: 0x10,
             b: 0x14,
         })
+        // 面板本身也别摊开：宽度富余时（最大化 / 全屏）封顶并居中，让"标题 + 四格"
+        // 在视频区正中保持紧凑的一块，而不是横贯全屏的一条。
+        //
+        // 用 `Stretch` + `max_width` 而不是 `Center`：`Center` 会让面板按**内容的
+        // 期望宽度**收缩——期望宽度又取决于 ScrollViewer 里 Grid 的自然宽度，
+        // 于是面板宽度随内容浮动（窄窗口下四格被压扁）。`Stretch` + `max_width`
+        // 的行为是确定的：宽度取可用宽与上限的较小值，宽于上限时居中
+        // （同 `ui/page/settings.rs` 的 `CONTENT_MAX_W` 写法）。
+        .max_width(ENDED_CARDS_MAX_W + 32.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .vertical_alignment(VerticalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Center)
         .content(
             StackPanel::new()
                 .spacing(10.0)
-                .horizontal_alignment(HorizontalAlignment::Center)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
                 .vertical_alignment(VerticalAlignment::Center)
                 .children((
                     text_block("播放结束，看看这些")
                         .font_size(14.0)
                         .font_weight(FontWeight::BOLD)
                         .foreground(white),
-                    ScrollViewer::new().content(cards_grid),
+                    // 四格最多两行、内容高度固定，**滚动条没有任何用途**。
+                    // 旧实现套了个裸 `ScrollViewer`（滚动条默认 Auto），于是
+                    // "内容比视口高 1px"（标题换行 / 视频区高度临界）也会冒出
+                    // 一根竖滚动条——四张卡明明一次全览，却看起来像没放完。
+                    // 竖向改成 `Disabled`：不滚动、也不显示滚动条；横向同理。
+                    ScrollViewer::new()
+                        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .content(cards_grid),
                 )),
         )
 }
@@ -16280,10 +16554,12 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     let rpid = c.rpid;
     // 先把要进闭包/要多次用到的字段取成局部量（`item` 仍被结构体各字段借用，
     // 直接把它 move 进闭包会与同一表达式里的字段借用冲突）。
-    let uname = c.uname.clone();
-    let avatar = c.avatar.clone();
-    let message = c.message.clone();
-    let ctime = c.ctime;
+    // `uname` / `avatar` 后面要进事件闭包、要多次用，取 owned；
+        // `message` **不取 owned**（见下方注释，`strip_emote_tokens` 会从
+        // `&c.message` 零分配借用），正文不再每条每帧白拷一遍。
+        let uname = c.uname.clone();
+        let avatar = c.avatar.clone();
+        let ctime = c.ctime;
     let reply_count = c.reply_count;
     // 楼中楼下钻入口：只有存在回复才显示（"查看 N 条回复"）。无回复时
     // 只保留右侧"回复"按钮——避免两个"回复"按钮并列混淆（用户反馈）。
@@ -16409,7 +16685,11 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     // `[doge]` 这种占位符文字、旁边再挂一张图，看起来就像没渲染成功的乱码。
     // 剥完正文为空（纯表情评论）时整段正文不出现，只留表情图带。
         // `Cow`：无表情评论（绝大多数）零分配，有表情时才构造新串。
-    let message = strip_emote_tokens(&message, &c.emotes).unwrap_or_default();
+    // `Cow`：无表情评论（绝大多数）零分配，有表情时才构造新串。
+        // 直接借 `&c.message` 而非先 `c.message.clone()` —— 克隆一份正文只为
+        // 随后被 `strip_emote_tokens` 以 `Cow::Borrowed` 借回同一个字符串，
+        // 等于每条评论每次渲染白拷一遍正文（最长可达上千字符）。
+        let message = strip_emote_tokens(&c.message, &c.emotes).unwrap_or_default();
         let message: &str = &message;
     let cols = comment_text_columns();
         let collapsed = truncate_display_lines(message, cols, COMMENT_COLLAPSED_LINES);
@@ -17394,6 +17674,42 @@ pub(crate) fn soft_wrap_column(text: &str, col_width: usize) -> String {
     out
 }
 
+/// 判断软折行后是否**能装进** `max_lines` 行 —— [`truncate_display_lines`] 的
+/// 零分配预检，也是"要不要显示「查看更多」"的判据。
+///
+/// 必须与 `truncate_display_lines` 的主循环**逐字同判**（换行计行、宽字符按
+/// 2 列、超列即换行、纯尾随换行不算截断）。这里只做算术、不产出字符，因此
+/// 不需要 `String`；主循环保持原样（它要顺便产出截断后的文本）。
+fn fits_within(text: &str, col_width: usize, max_lines: usize) -> bool {
+    let mut width = 0usize;
+    let mut line = 0usize;
+    let mut iter = text.chars().peekable();
+    while let Some(ch) = iter.next() {
+        if ch == '\n' {
+            line += 1;
+            width = 0;
+            if line >= max_lines {
+                // 与主循环同款：跳过连续换行后还有内容才算"放不下"。
+                while matches!(iter.peek(), Some('\n')) {
+                    iter.next();
+                }
+                return iter.peek().is_none();
+            }
+            continue;
+        }
+        let char_width = if ch as u32 >= 0x2E80 { 2usize } else { 1usize };
+        if width + char_width > col_width {
+            line += 1;
+            width = 0;
+            if line >= max_lines {
+                return false;
+            }
+        }
+        width += char_width;
+    }
+    true
+}
+
 /// 把正文按 `col_width` 软折行后，截到 `max_lines` 个显示行；超出则末尾加省略号。
 ///
 /// 返回 `None` 表示**原文本来就放得下**，调用方据此决定要不要给「查看更多」。
@@ -17402,6 +17718,18 @@ pub(crate) fn soft_wrap_column(text: &str, col_width: usize) -> String {
 fn truncate_display_lines(text: &str, col_width: usize, max_lines: usize) -> Option<String> {
     let col_width = col_width.max(1);
     let max_lines = max_lines.max(1);
+    // **先做一次零分配的"装得下吗"预检**：绝大多数评论在 4 行内就放得下，而下面
+    // 那个 `String::with_capacity(text.len())` 会在主循环**之前**分配整条正文的
+    // 副本、然后在 `if !truncated { return None }` 处整个丢掉。评论列表每次渲染
+    // 对全部（最多 `COMMENTS_CAP = 300`）条各跑一次，等于数百次"完整拷贝正文随后
+    // 即扔"；播放中每秒至少 5 拍。
+    //
+    // 判据与主循环**逐字相同**（换行计行、宽字符按 2 列、超列即换行、纯尾随换行
+    // 不算截断），否则会把"其实需要截断"的判成不需要 —— 那是可见的 UI 回归
+    // （长评论不再折叠）。下面的 `fits_within` 就是这个判据的唯一实现，两处共用。
+    if fits_within(text, col_width, max_lines) {
+        return None;
+    }
     let mut chars = text.chars().peekable();
     let mut out = String::with_capacity(text.len());
     let mut width = 0usize;
@@ -17848,6 +18176,10 @@ pub(crate) fn fmt_comment_time(ctime: i64) -> String {
 
 /// 发布时间 → "yyyy-MM-dd HH:mm:ss"（本地时区精确时刻，用户要求不要相对时间）。
 /// jiff 处理 unix 秒 → 系统时区转换（Windows 时区正确，不写死 UTC 偏移）。
+///
+/// **调用方必须走 [`PlayerWindow::pubdate_text`]** —— 本函数每次调用都要
+/// `TimeZone::system()` + 一次时区换算，而它对同一支视频是**常量**，
+/// 详情区每帧都会重算一遍。`pubdate_text` 按 `pubdate` 值记忆化。
 fn fmt_pubdate(secs: i64) -> String {
     match Timestamp::from_second(secs) {
         Ok(ts) => {
@@ -19168,6 +19500,40 @@ mod comment_columns_tests {
                     .map(|c| if c as u32 >= 0x2E80 { 2 } else { 1 })
                     .sum();
                 assert!(cols <= budget, "{s:?} 折出了 {cols} 列的行，超出预算");
+            }
+        }
+    }
+
+    /// `fits_within` 是 `truncate_display_lines` 的零分配预检 —— 两者的判据必须
+    /// **逐字等价**，否则预检会把"其实要截断"的判成不需要，长评论就不再折叠
+    /// （可见回归）。本测试用穷举式输入矩阵把这条等价性钉死：只要
+    /// `fits_within` 说"放得下"，`truncate_display_lines` 就必须返回 `None`；
+    /// 反之必须返回 `Some`。
+    #[test]
+    fn fits_within_agrees_with_truncate_exactly() {
+        let cases = [
+            "", "a", "字", "a\nb", "\n", "\n\n", "a\n\nb", "\n\n\n\n",
+            "aaaa", "字字", "a字b", "  a  ",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+            // 正好在阈值附近的几种（4 行 \n 与超列换行两条路径都要覆盖）
+            "a\nb\nc\nd", "a\nb\nc\nd\ne", "a\nb\nc\nd\n\n\n",
+            "a\nb\nc\nd\n\n\ne", "字字字字\n字字字字\n字字字字\n字字字字",
+            "字字字字\n字字字字\n字字字字\n字字字字\n字字",
+            // 尾随换行（不算截断）与"尾随换行后还有内容"（算截断）
+            "a\nb\nc\nd\n", "a\nb\nc\nd\n\n", "a\nb\nc\nd\ne\n",
+        ];
+        // 多种 (列宽, 行数) 组合：列宽取小值才能让短输入也触到"超列"路径
+        for &(cols, lines) in &[(1usize, 1usize), (2, 2), (4, 4), (8, 4), (3, 5), (20, 4)] {
+            for s in cases {
+                let fits = fits_within(s, cols, lines);
+                let truncated = truncate_display_lines(s, cols, lines);
+                assert_eq!(
+                    fits,
+                    truncated.is_none(),
+                    "判据分叉：cols={cols} lines={lines} text={s:?} \
+                     fits_within={fits} truncate={truncated:?}"
+                );
             }
         }
     }
