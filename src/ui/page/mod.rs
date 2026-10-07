@@ -7,5 +7,6 @@ pub mod home;
 pub mod live;
 pub mod login;
 pub mod me;
+pub mod pgc_rank;
 pub mod search;
 pub mod settings;

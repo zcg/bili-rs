@@ -51,6 +51,15 @@ pub mod video;
 /// 分区排行榜（首页「分区」页数据源）。端点/字段/rid 号表都在 bpi-rs 里，
 /// 这里只做"调库 + 映射到 `FeedItem`"，见模块文档。
 pub mod zone;
+/// 全站热门流（首页顶栏「热门」tab）。与 [`zone`] 分开：数据源不同，且
+/// `popular` **真的能翻页**（`ranking/v2` 是定榜，没有下一页）。
+pub mod popular;
+/// PGC（番剧/影视）榜单数据源。与 [`zone`] 分开：接口参数是 `season_type`
+/// 而非 `rid`，卡片形态也不同（横版封面 + 评分 + 更新至第 N 话）。
+pub mod season_rank;
+/// 追番时间表（PGC 页顶部那条横滚日历）。与 [`season_rank`] 分开：榜单是
+/// "谁最火"（不随日期变），时间表是"今天谁更新"（**每天变**）。
+pub mod season_timeline;
 
 pub struct Service {
     client: BpiClient,

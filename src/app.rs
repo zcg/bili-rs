@@ -53,6 +53,7 @@ use crate::prefs::theme::accent_argb;
 use crate::prefs::theme::set_accent;
 use crate::ui::appearance_window::AppearanceWindow;
 use crate::ui::color_picker_window::ColorPickerWindow;
+use crate::ui::kit;
 use crate::ui::kit::text_block;
 use crate::window::article::ArticleWindow;
 use crate::window::article::open_article_window;
@@ -366,6 +367,10 @@ pub(crate) enum Route {
     Settings,
     /// 关于页（从设置底部进入；模仿 WinUI Gallery About 页）
     About,
+    /// PGC 页（番剧 / 影视）。带 `season_type`（1=番剧 2=电影）——**同一个页面
+    /// 两套数据**，所以是"一个路由带参数"（与 `Search(String)` 同款），不是
+    /// 两个路由。
+    Season(i32),
 }
 
 /// 路由 → 导航项 tag。**页面身份的唯一真源**：导航栏选中态、内容区 keyed
@@ -380,6 +385,10 @@ fn route_tag(route: &Route) -> &'static str {
         Route::Me => "me",
         Route::Settings => "settings",
         Route::About => "about",
+        // ⚠️ 番剧与影视**共用**这个 tag（内容区 keyed fragment 也用它）。这是有意的：
+        // 两者页面骨架完全一样（同一个 `pgc_ui`，只是 season_type 不同），换 tag
+        // 会让切番剧↔影视时整页重建。数据由 `SeasonFire` 按 season_type 重拉。
+        Route::Season(_) => "season",
     }
 }
 
@@ -390,6 +399,181 @@ fn route_tag(route: &Route) -> &'static str {
 /// 给 16ms（≈ 一帧）是为了让新页元素先完成一次挂载/布局，再改透明度才是
 /// 一次"属性变化"。
 const PAGE_FADE_DELAY_MS: u64 = 16;
+
+/// 顶栏 tab 条高度（DIP）。
+const HOME_TAB_BAR_H: f64 = 48.0;
+/// 顶栏「推荐」tab（个性化推荐流，`feed_region = None` + 走推荐端点）。
+const HOME_TAB_RECOMMEND: u8 = 0;
+/// 顶栏「热门」tab（全站热门 `/x/web-interface/popular`）。
+const HOME_TAB_HOT: u8 = 1;
+/// 顶栏「分区」tab（左侧分区栏 + `/x/web-interface/ranking/v2`）。
+const HOME_TAB_ZONE: u8 = 2;
+
+/// 热门流每页条数。B站 `popular` 单页上限 20，实测 20 正好一屏多一点。
+const HOT_PAGE_SIZE: u32 = 20;
+
+/// 首次进「分区」tab 时默认选哪个分区。
+///
+/// 取分区表第一项（动画，rid=1001）——不是硬编码 1001，而是**从表里取**：
+/// 万一 B站改了号表顺序，这里自动跟着变；表空了才兜到 1001（那不是"我以为的
+/// 动画"，只是"总得有个 rid 能发请求"）。
+fn default_zone_rid() -> u32 {
+    api::zone::ZONES.first().map(|z| z.rid).unwrap_or(1001)
+}
+
+/// 首页顶栏 tab 条（截图：直播 / 推荐 / 热门 / 分区 / 番剧 / 影视）。
+///
+/// # 选中态分两路，因为两类 tab 换的是不同的东西
+///
+/// - **换路由**（直播 / 番剧 / 影视）：选中 = `route` 命中。独立页面，卡片
+///   形态与首页瀑布流完全不同（见 [`ui::page::pgc_rank`]）。
+/// - **换流**（推荐 / 热门 / 分区）：选中 = 在首页（`Route::Home`）且
+///   `home_tab` 命中。三者共用首页那套瀑布流 + 虚拟化 + 滚动分页，只换数据源。
+///
+/// # 点「推荐/热门/分区」要**两步**
+///
+/// 当前不在首页时先 `SetRoute(Home)` 再 `SetHomeTab(tab)`——只设 tab 不切页，
+/// 用户点了标签却看不到任何变化。两步都发出后 `update` 跑两次 `view()`，中间
+/// 那帧内容与最终一致，用户看不到闪烁。
+///
+/// # 为什么这排 tab 只在首页/直播/PGC 出现
+///
+/// 搜索页与"我的"页各有自己的标题与操作区（搜索框 / 头像），再插一排首页专属
+/// tab 会挤掉那些。所以是白名单而不是"总是画"。
+fn home_tab_bar(
+    route: &Route,
+    home_tab: u8,
+    set_route: &Callback<Route>,
+    set_tab: &Callback<u8>,
+) -> View {
+    if !matches!(route, Route::Home | Route::Live | Route::Season(_)) {
+        return View::empty();
+    }
+    let is_home = matches!(route, Route::Home);
+
+    /// 「切流」类 tab 的点击：先回首页，再设 tab（见上文"要两步"）。
+    ///
+    /// 返回 `impl Fn() + Clone + 'static` 而不是 `impl Fn()`：reactor 的事件
+    /// 回调要求 `Clone`（元素重建时会克隆回调），裸 `impl Fn()` 不满足。
+    fn stream_tab(
+        tab: u8,
+        set_route: Callback<Route>,
+        set_tab: Callback<u8>,
+    ) -> impl Fn() + Clone + 'static {
+        move || {
+            let _ = set_route.call(Route::Home);
+            let _ = set_tab.call(tab);
+        }
+    }
+
+    let items: [(&str, View); 6] = [
+        (
+            "tab-live",
+            tab_item("直播", route == &Route::Live, {
+                let r = set_route.clone();
+                move || {
+                    let _ = r.call(Route::Live);
+                }
+            }),
+        ),
+        (
+            "tab-rcmd",
+            tab_item(
+                "推荐",
+                is_home && home_tab == HOME_TAB_RECOMMEND,
+                stream_tab(HOME_TAB_RECOMMEND, set_route.clone(), set_tab.clone()),
+            ),
+        ),
+        (
+            "tab-hot",
+            tab_item(
+                "热门",
+                is_home && home_tab == HOME_TAB_HOT,
+                stream_tab(HOME_TAB_HOT, set_route.clone(), set_tab.clone()),
+            ),
+        ),
+        (
+            "tab-zone",
+            tab_item(
+                "分区",
+                is_home && home_tab == HOME_TAB_ZONE,
+                stream_tab(HOME_TAB_ZONE, set_route.clone(), set_tab.clone()),
+            ),
+        ),
+        (
+            "tab-bangumi",
+            tab_item("番剧", route == &Route::Season(1), {
+                let r = set_route.clone();
+                move || {
+                    let _ = r.call(Route::Season(1));
+                }
+            }),
+        ),
+        (
+            "tab-cinema",
+            tab_item("影视", route == &Route::Season(2), {
+                let r = set_route.clone();
+                move || {
+                    let _ = r.call(Route::Season(2));
+                }
+            }),
+        ),
+    ];
+    let keyed: Vec<KeyedView> = items.into_iter().map(|(k, v)| KeyedView::new(k, v)).collect();
+
+    Border::new()
+        .height(HOME_TAB_BAR_H)
+        .padding(Thickness::new(16.0, 4.0, 16.0, 4.0))
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .border_brush(kit::card_border())
+        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(4.0)
+                .keyed_children(keyed),
+        )
+}
+
+/// 单个顶栏 tab 按钮：文字 + 选中时下方一条 accent 短横线（对齐截图）。
+///
+/// 不用 [`kit::chip`]：chip 是实心圆角胶囊（"筛选"语义），顶栏 tab 是"导航"
+/// 语义——截图里选中态是**文字变粉 + 下方一条短横线**。两套形态混用会让用户
+/// 分不清"筛选"和"换页"。
+fn tab_item(label: &str, selected: bool, on_click: impl Fn() + Clone + 'static) -> View {
+    let text = kit::text_block(label)
+        .font_size(15.0)
+        .foreground(if selected {
+            kit::accent()
+        } else {
+            kit::text_primary()
+        })
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center);
+    // 指示条只在选中时挂载（`View::empty()` 高度为 0、不占位，所以选中/未选中
+    // 两种情况下 tab 高度完全一致，不会让整条 tab 条高度跳动）。
+    let underline: View = if selected {
+        Border::new()
+            .height(2.0)
+            .width(20.0)
+            .background(kit::accent())
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .content(View::empty())
+    } else {
+        View::empty()
+    };
+    StackPanel::new()
+        .orientation(Orientation::Vertical)
+        .spacing(2.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .children((
+            Border::new()
+                .padding(Thickness::new(14.0, 0.0, 14.0, 0.0))
+                .on_tapped(on_click)
+                .content(text),
+            underline,
+        ))
+}
 
 /// 根组件消息。
 ///
@@ -485,6 +669,16 @@ pub enum RootMsg {
     /// 首页拉取完成：清忙槽 + 收起下拉刷新指示器（原 `feed_mutation` 的
     /// Success/Error + 那个 `d.complete()` 的 effect）
     FeedDone,
+    /// PGC 页（番剧/影视）榜单拉取，载荷 `season_type`（1 番剧 / 2 电影）。
+    SeasonFire(i32),
+    /// PGC 页拉取完成（清忙槽）。
+    SeasonDone(i32),
+    /// 首页顶栏切 tab（`HOME_TAB_*` 三选一）。
+    ///
+    /// **只有一条消息、没有单独的 `HotFire`**：切 tab 一律复位后发 `FeedFire`，
+    /// 由 [`spawn_feed`] 读 `home_tab` 决定走推荐 / 热门 / 分区哪条分支。分成
+    /// 两条消息的话，"哪些 tab 要重拉"这个判断就要在两个地方各写一遍。
+    SetHomeTab(u8),
     /// 直播列表拉取（原 `live_trigger.fire(..)`）
     LiveFire,
     /// 直播拉取完成
@@ -658,14 +852,41 @@ pub struct Root {
     /// 组件里，**不要**把它 clone 进任何后台任务或 `Arc`。要跨线程发消息用
     /// `core::window_bus` 那套。
     self_tx: LocalSender<RootMsg>,
-    /// 当前首页分区浏览的分区 id。`0` = 推荐流（默认）；其余是 [`api::video::REGIONS`]
-    /// 里的主分区 rid，走 `/x/web-interface/newlist`。
+    /// 当前首页分区浏览的分区 id：`None` = 不看分区（推荐/热门流）；`Some(rid)`
+    /// 是 B站**新版**分区号（1001~1024，见 [`api::zone::ZONES`]），走
+    /// `/x/web-interface/ranking/v2`。
     ///
-    /// 语义选择：`0` 同时是"推荐流"和"全部分区"在 B 站那边的 rid。为免歧义，
-    /// 本项目把 **`None` = 推荐流**、`Some(0)` = 全部分区。放在
-    /// `Arc<Mutex<>>` 里是因为后台加载任务要读它，而渲染路径要读它决定画哪个 chip
-    /// 高亮 —— 与 `feed_cursor` 同一套共享槽模式。
+    /// 2026-10-07 从"旧投稿 tid"换成"新版 rid"：旧 rid 在 `ranking/v2` 上大多
+    /// -404，且 `newlist?rid=` 已不能按分区取内容（见 [`api::zone`] 模块文档）。
+    ///
+    /// 放 `Arc<Mutex<>>` 是因为后台加载任务要读它、渲染路径要读它决定画哪颗
+    /// chip 高亮 —— 与 `feed_cursor` 同一套共享槽模式。
     feed_region: Arc<Mutex<Option<u32>>>,
+    /// 首页顶栏当前 tab（`HOME_TAB_RECOMMEND` / `_HOT` / `_ZONE`）。
+    ///
+    /// **独立于 `feed_region`**：那个是"选中哪个分区"，这个是"选中哪个 tab"。
+    /// 两者要能独立表达"我在分区页但没选分区"（tab=分区 + region=None）。
+    home_tab: u8,
+
+    // ----- PGC 页（番剧 / 影视）-----
+    //
+    // 四个槽**都按 season_type 分开存**。这是必须的：用户可能"番剧 → 影视 →
+    // 番剧"来回切，共用一份的话切到影视会把番剧的卡片留在屏幕上（反之亦然）。
+    /// PGC 榜单卡片。
+    season_cards: Arc<Mutex<std::collections::HashMap<i32, Vec<api::season_rank::PgcRankCard>>>>,
+    /// 追番时间表（与 `season_cards` 同样按 season_type 分开）。
+    ///
+    /// **它是独立的槽而不是塞进 `season_cards`**：时间表每天变、榜单几乎不变，
+    /// 混在一份里的话每刷新一次就要重拉时间表（多一次网络 + 一堆封面解码）。
+    season_days: Arc<Mutex<std::collections::HashMap<i32, Vec<api::season_timeline::TimelineDay>>>>,
+    /// PGC 页错误文案。
+    season_error: Arc<Mutex<std::collections::HashMap<i32, String>>>,
+    /// PGC 页忙态。**首帧要为 false**：组件首帧跑在启动 effect 之前，那时请求
+    /// 还没发出，判成"正在加载"才不会闪一下空态。
+    season_busy: Arc<Mutex<std::collections::HashMap<i32, bool>>>,
+    /// PGC 页"首屏请求是否已发起"——与 `feed_init` 同款，用来区分"组件首帧"
+    /// 与"真加载完了但没内容"。
+    season_init: Arc<Mutex<std::collections::HashMap<i32, bool>>>,
     feed_break: Arc<Mutex<Option<usize>>>,
     feed_cursor: Arc<Mutex<(u32, u32)>>,
     feed_refresh: Arc<Mutex<bool>>,
@@ -887,6 +1108,12 @@ impl Component for Root {
             feed_error: Arc::new(Mutex::new(None)),
             self_tx: cx.sender(),
             feed_region: Arc::new(Mutex::new(None)),
+            home_tab: HOME_TAB_RECOMMEND,
+            season_cards: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            season_days: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            season_error: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            season_busy: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            season_init: Arc::new(Mutex::new(std::collections::HashMap::new())),
             feed_break: Arc::new(Mutex::new(None)),
             feed_cursor: Arc::new(Mutex::new((1u32, 1u32))),
             feed_refresh: Arc::new(Mutex::new(false)),
@@ -974,13 +1201,34 @@ impl Component for Root {
                     return; // 重复点同一个：不重置列表、不重拉
                 }
                 *cell.lock().unwrap() = rid;
-                *self.feed_cursor.lock().unwrap() = (1, 1);
-                *self.feed_refresh.lock().unwrap() = false;
-                *self.feed_break_time.lock().unwrap() = None;
-                // 旧列表立刻清空：留着会让用户以为"点了没反应"，而新分区内容要等
-                // 一整个 RTT 才到。清空后走首屏加载态。
-                *self.feed.lock().unwrap() = Vec::new();
-                *self.feed_error.lock().unwrap() = None;
+                // 从左侧分区栏点了某个分区 → 顶栏高亮要跟着跳到「分区」。
+                // 不设的话会出现"分区内容在显示，但顶栏还亮着『热门』"。
+                self.home_tab = HOME_TAB_ZONE;
+                self.reset_feed_state();
+                let _ = self.self_tx.send(RootMsg::FeedFire);
+            }
+            RootMsg::SetHomeTab(tab) => {
+                if self.home_tab == tab {
+                    return;
+                }
+                // 切 tab 前先把 `feed_region` 对齐，否则两个 tab 会同时命中同一份
+                // 数据源：`分区` 要 `Some(rid)`，`推荐`/`热门` 要 `None`
+                //（`feed_region = Some(..)` 时 `spawn_feed` 走的是分区榜分支，
+                // 点「热门」会拉回分区榜 —— 表现为"点了热门没换内容"）。
+                //
+                // ⚠️ 取旧值和写新值是**两次独立加锁**：写成
+                // `*cell.lock() = Some(cell.lock()...)` 会在同一线程里二次加锁
+                // 同一个 Mutex → 直接死锁（std 的 Mutex 不可重入）。
+                let prev_region = *self.feed_region.lock().unwrap();
+                *self.feed_region.lock().unwrap() = if tab == HOME_TAB_ZONE {
+                    Some(prev_region.unwrap_or_else(default_zone_rid))
+                } else {
+                    None
+                };
+                self.home_tab = tab;
+                // 三个 tab 三个数据源，必须整体复位后重拉：留着旧的 `feed` 会让
+                // 用户在加载态里先看到**上一个 tab 的内容**（最糟的错位）。
+                self.reset_feed_state();
                 let _ = self.self_tx.send(RootMsg::FeedFire);
             }
             // 只更新版本号：值变了 reactor 才会重绘，`view()` 自己重新读外观。
@@ -989,7 +1237,35 @@ impl Component for Root {
             }
             RootMsg::SetRoute(v) => {
                 self.begin_page_fade(cx, &v);
+                // 进 PGC 页 → 按 season_type 拉一次榜单。
+                //
+                // ⚠️ 必须在 `self.route = v` **之前**读 `v`：那条赋值会把 `v`
+                // move 掉，后面再 `if let ... = v` 就是 use-after-move。
+                let season = match &v {
+                    Route::Season(st) => Some(*st),
+                    _ => None,
+                };
                 self.route = v;
+                if let Some(st) = season
+                    && !self
+                        .season_init
+                        .lock()
+                        .unwrap()
+                        .get(&st)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    // 只在**没拉过时**拉：同一页反复切不该每次发请求，而切走再
+                    // 回来该有内容（`season_init` 记着"已拉过"）。
+                    let _ = self.self_tx.send(RootMsg::SeasonFire(st));
+                }
+            }
+            RootMsg::SeasonFire(st) => self.spawn_season(cx, st),
+            RootMsg::SeasonDone(st) => {
+                // 忙态由 `spawn_season` 的任务体清（幂等地再清一遍）：那里清的是
+                // **按 season_type 那一格**，不能在这里整表清——切到另一页时
+                // 它的请求还在飞。
+                self.season_busy.lock().unwrap().insert(st, false);
             }
             // 换页淡入的第二拍（见 `Root::begin_page_fade`）：把内容区透明度抬回 1，
             // 由元素上已挂着的 `opacity_transition`（时长 = 当前动画档位，
@@ -1400,6 +1676,7 @@ impl Component for Root {
         // 旧 hooks：cx.use_state(Route::Home)
         let route = self.route.clone();
         let set_route = cx.callback(RootMsg::SetRoute);
+    let set_tab = cx.callback(RootMsg::SetHomeTab);
         // 窗口客户区尺寸（DIP；resize 时自动重渲染——首页瀑布流列数随宽度调整）
         // 旧 hooks：cx.use_inner_size() 已删除 → 组件字段 + on_window_size 事件。
         // 事件里只写共享槽 + 通知 update 重启去抖定时器（见 update 的
@@ -2273,10 +2550,27 @@ impl Component for Root {
                         },
                     ),))
                     .into();
-                // 首页 = 纯推荐流（用户要求回归：顶部不再常驻搜索栏，搜索入口走
-                // 导航栏「搜索」项 → 搜索页）。feed_grid 内层已是 grid 单 cell 填满。
-                // 页面 key 由下方 content 统一包一层 keyed_fragment（旧 `.with_key`）。
-                feed_grid
+                // 顶栏 tab（直播 / 推荐 / 热门 / 分区 / 番剧 / 影视）。
+                //
+                // **它与左侧 NavigationView 的导航栏是两层**：导航栏切"去哪个
+                // 页面"（首页/搜索/直播/我的/设置），这一排切"首页里看哪一路
+                // 内容"。所以两者共存 —— 与 PiliNara 一致（它的导航栏是
+                // 首页/动态/我的，顶栏另有这六个）。
+                //
+                // ⚠️ tab 条放在**页面内容区之外**（不是在 `home_ui` 内部）：它要
+                // 在 `Route::Live` / `Route::Season(_)` 上也显示，而那三个不是
+                // 首页。放 `home_ui` 里的话就得给它传一堆"我不在首页"的判据，
+                // 反而更容易漏。
+                let tab_bar = home_tab_bar(&route, self.home_tab, &set_route, &set_tab);
+                Grid::new()
+                    .columns([GridLength::Star(1.0)])
+                    .rows([GridLength::Auto, GridLength::Star(1.0)])
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch)
+                    .children((
+                        Border::new().grid_row(0).content(tab_bar),
+                        Border::new().grid_row(1).content(feed_grid),
+                    ))
             }
             Route::Search(keyword) => {
                 // 渲染路径持锁传引用（hover/加载重渲染不 clone 结果列表）
@@ -2937,6 +3231,72 @@ impl Component for Root {
                     let _ = set_route.call(Route::Settings);
                 }
             }),
+            Route::Season(season_type_ref) => {
+                // `match &route` 让载荷是引用；下游全按值用（`pgc_ui` 收 `i32`、
+                // `HashMap` 的 key 要 `i32`），所以这里解一次引用。
+                let season_type = *season_type_ref;
+                // 渲染期读一次该 season_type 的槽快照。克隆而非持锁传引用：PGC
+                // 页**不参与虚拟化**（全榜约 100 条，一次性建树），克隆 100 个
+                // 小结构比给整页生命周期套一把锁简单得多，也不用担心渲染中途
+                // 后台任务回填时被观察到半更新状态。
+                let cards = self
+                    .season_cards
+                    .lock()
+                    .unwrap()
+                    .get(&season_type)
+                    .cloned()
+                    .unwrap_or_default();
+                let days = self
+                    .season_days
+                    .lock()
+                    .unwrap()
+                    .get(&season_type)
+                    .cloned()
+                    .unwrap_or_default();
+                let err = self
+                    .season_error
+                    .lock()
+                    .unwrap()
+                    .get(&season_type)
+                    .cloned();
+                let busy = self
+                    .season_busy
+                    .lock()
+                    .unwrap()
+                    .get(&season_type)
+                    .copied()
+                    .unwrap_or(false);
+                let requested = self
+                    .season_init
+                    .lock()
+                    .unwrap()
+                    .get(&season_type)
+                    .copied()
+                    .unwrap_or(false);
+                ui::page::pgc_rank::pgc_ui(
+                    &days,
+                    &cards,
+                    // 与首页瀑布流同一套可用宽（`content_w`），列数才和首页
+                    // 视觉一致；减去 PGC 页自己那 32 DIP 内边距。
+                    (content_w - 32.0).max(200.0),
+                    season_type,
+                    err,
+                    busy,
+                    requested,
+                    {
+                        let fire = cx.callback(|st: i32| RootMsg::SeasonFire(st));
+                        move || {
+                            let _ = fire.call(season_type);
+                        }
+                    },
+                    {
+                        // 点卡片进已有的 PGC 详情窗口（season_id）。
+                        move |season_id: u64| {
+                            crate::window::pgc::open_pgc_window(season_id);
+                        }
+                    },
+                )
+            }
         };
         // 页面级 key（旧 `.with_key("page:xxx")`）：新版 `.with_key` 已删除，
         // 等价写法是把页面包进 keyed fragment —— key 仍按路由取，reconciler
@@ -3513,6 +3873,65 @@ impl Root {
         }
     }
 
+    /// 首页数据源切换（切顶栏 tab / 换分区）时的**整体复位**。
+    ///
+    /// 复位三样：列表、游标、错误。漏任何一样都会串味：
+    /// - 漏列表 → 加载态里先闪出**上一个 tab 的内容**（最糟，用户以为没点动）；
+    /// - 漏游标 → 新数据源接着旧页码往后翻，服务端早换了数据源，刷不出内容；
+    /// - 漏错误 → 上一轮失败的文案会挂在**新内容**上面（"加载失败"配满屏卡片）。
+    ///
+    /// 抽出来是因为 `SetRegion` 与 `SetHomeTab` 两处要一模一样的复位——写两遍
+    /// 的话，加一样东西时一定会漏一处（且漏的那处不会立刻暴露）。
+    fn reset_feed_state(&self) {
+        *self.feed.lock().unwrap() = Vec::new();
+        *self.feed_cursor.lock().unwrap() = (1, 1);
+        *self.feed_refresh.lock().unwrap() = false;
+        *self.feed_break_time.lock().unwrap() = None;
+        *self.feed_error.lock().unwrap() = None;
+    }
+
+    /// PGC 页（番剧 / 影视）榜单拉取。
+    ///
+    /// 走 `spawn_background_with_rejection`（UI 线程绝不碰网络），三态槽按
+    /// `season_type` 分开存（见字段说明）。
+    ///
+    /// ⚠️ **不做触底分页**：`/pgc/web/rank/list` 一次返回全榜（实测
+    /// `season_type=1` 给 99 条），没有"下一页"，再拉一次拿到的还是同一批。
+    fn spawn_season(&self, cx: &ComponentContext<Self>, season_type: i32) {
+        let cards = self.season_cards.clone();
+        let days = self.season_days.clone();
+        let err = self.season_error.clone();
+        let busy = self.season_busy.clone();
+        let init = self.season_init.clone();
+        busy.lock().unwrap().insert(season_type, true);
+        cx.spawn_background_with_rejection(
+            move |_cancel| {
+                // 时间表失败**不**记进错误槽：UI 上时间表与榜单是两块独立内容，
+                // 时间表挂了就该是"那条不画"，而不是让整页顶一条错误条。
+                //
+                // ⚠️ 必须用 `match` 而不是 `if let Ok(..) = .. else if let Err(..)`
+                // ——后者在 Err 分支会把 `season_rank` **再调一次**（等于每次失败
+                // 都发两遍请求）。
+                match api::season_rank::season_rank(season_type) {
+                    Ok(list) => {
+                        cards.lock().unwrap().insert(season_type, list);
+                        err.lock().unwrap().remove(&season_type);
+                    }
+                    Err(e) => {
+                        err.lock().unwrap().insert(season_type, e);
+                    }
+                }
+                if let Ok(d) = api::season_timeline::timeline(season_type, 7) {
+                    days.lock().unwrap().insert(season_type, d);
+                }
+                init.lock().unwrap().insert(season_type, true);
+                busy.lock().unwrap().insert(season_type, false);
+                RootMsg::SeasonDone(season_type)
+            },
+            RootMsg::SeasonDone(season_type),
+        );
+    }
+
     /// 首页拉取（PiliPlus 式统一通道）：游标指向哪页拉哪页；刷新时新推荐整体
     /// 置顶、旧内容续尾（旧列表过长只留前 50）、交界插"上次看到这里"分隔卡、
     /// 分页游标重置回第 2 页。所有状态走 `Arc<Mutex>`（任务闭包要求 `Send`）。
@@ -3523,6 +3942,7 @@ impl Root {
         let cursor = self.feed_cursor.clone();
         let refresh_flag = self.feed_refresh.clone();
         let region_cell = self.feed_region.clone();
+        let hot_cell = Arc::new(Mutex::new(self.home_tab == HOME_TAB_HOT));
         let break_time = self.feed_break_time.clone();
         cx.spawn_background_with_rejection(
             move |_cancel| {
@@ -3558,6 +3978,38 @@ impl Root {
                     // 一页"），所以**分区页不参与触底分页**——见下方游标推进
                     // 那段对 region 的短路。
                     api::zone::zone_feed(rid)
+                } else if *hot_cell.lock().unwrap() {
+                    // 顶栏「热门」tab：全站热门 `/x/web-interface/popular`。
+                    //
+                    // **与分区榜共用后面那一整段去重/追加/游标推进**是有意的：
+                    // 热门流**真的有 pn 页码**，所以分页语义与推荐流一致（分区榜
+                    // 才是一次性 100 条）。
+                    let mut acc = Vec::new();
+                    let mut fatal = None;
+                    // 首屏多页合并（与推荐流同款理由：瀑布流需要远超一屏的内容，
+                    // 否则 ScrollViewer scrollable=0 → 滚轮无效、分页永不触发）；
+                    // 分页时只取游标那一页。
+                    let pages = if is_first { HOME_FIRST_PAGES } else { 1 };
+                    let first_page = if is_first { 1 } else { fetch_row };
+                    for i in 0..pages {
+                        match api::popular::popular_feed(first_page + i, HOT_PAGE_SIZE) {
+                            Ok(l) => {
+                                if l.is_empty() {
+                                    break; // 到末尾，后面几页不必再问
+                                }
+                                acc.extend(l);
+                            }
+                            Err(e) => {
+                                fatal = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if acc.is_empty() {
+                        Err(fatal.unwrap_or_else(|| "热门流没有内容".to_string()))
+                    } else {
+                        Ok(acc)
+                    }
                 } else if is_first {
                     let mut acc = Vec::new();
                     let mut fatal = None;
