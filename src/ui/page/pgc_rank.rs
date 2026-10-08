@@ -57,7 +57,11 @@ const TIMELINE_COVER_MAX: f64 = 132.0;
 /// - `days` —— 追番时间表（可空：拉失败、当天没更新、或该类型没有时间表
 ///   （影视）时那条不画）。
 /// - `cards` —— 索引库卡片（**能翻页**，见 `busy_more`）。
-/// - `on_retry` / `on_open` —— 重试 / 点卡片进详情。
+/// - `on_open` —— 点卡片进详情。
+///
+///   没有 `on_retry`：PGC 索引（`pgc/season/index/result`）是一次性快照，
+///   原地重试拿到的还是同一批，「重试」按钮只会误导人（见 `kit::inline_error`
+///   的 `on_retry: Option` 说明）。
 ///
 /// **加载中/空态/错误三态的判据与首页一致**（见 `home_ui`）：`!requested`
 /// （组件首帧，请求还没发出）要显示"加载中"而不是"空"，否则会先闪一下
@@ -81,7 +85,6 @@ pub fn pgc_ui(
     // `viewer` 同一套机制：由 `app.rs` 持有并在 `use_effect` 里注册
     // `observe_scroll_offsets`。
     viewer: &ElementRef<ScrollViewer>,
-    on_retry: impl Fn() + Clone + 'static,
     on_open: impl Fn(u64) + Clone + 'static,
 ) -> View {
     let name = crate::api::season_rank::season_type_name(season_type);
@@ -203,7 +206,6 @@ pub fn zone_pgc_grid(
     requested: bool,
     has_more: bool,
     viewer: &ElementRef<ScrollViewer>,
-    on_retry: impl Fn() + Clone + 'static,
 ) -> View {
     let name = crate::api::season_rank::season_type_name(season_type);
 

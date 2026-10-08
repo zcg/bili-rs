@@ -2629,12 +2629,6 @@ impl Component for Root {
                             *self.zone_pgc_init.lock().unwrap(),
                             zg_has_more,
                             &self.zone_pgc_viewer,
-                            {
-                                let fire = cx.callback(|st: i32| RootMsg::ZonePgcFire(st));
-                                move || {
-                                    let _ = fire.call(st);
-                                }
-                            },
                         )
                     });
                 // 属性/行列必须在 `.children(..)` 之前挂：新版 builder 的
@@ -3462,12 +3456,6 @@ impl Component for Root {
                     // 滚动观察锚点（触底翻页）：观察注册在 `view()` 上方那段
                     // `use_effect("season-scroll-observe")` 里。
                     &self.season_viewer,
-                    {
-                        let fire = cx.callback(|st: i32| RootMsg::SeasonFire(st));
-                        move || {
-                            let _ = fire.call(season_type);
-                        }
-                    },
                     {
                         // 点卡片进已有的 PGC 详情窗口（season_id）。
                         move |season_id: u64| {
