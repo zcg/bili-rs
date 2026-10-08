@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows_reactor::{
-    Color, WindowBackdrop, WindowBackdropTuning, WindowCorner, WindowTheme, WindowVisuals,
+    Color, WindowBackdrop, WindowBackdropTuning, WindowCorner, WindowVisuals,
 };
 use crate::core::diag::diag;
 use crate::core::storage::data_dir;
@@ -1101,39 +1101,6 @@ impl Appearance {
         let surface = self.surface();
 
         visuals
-            // ★ 把「浅色 / 深色」设置接到 **WinUI 的主题系统**上。
-            //
-            // # 为什么这是浅色主题下那一堆"看不清"的根因
-            //
-            // 在接这一行之前，界面有**两套互不通气的明暗**：
-            //
-            // 1. **我们显式上色的部分** —— `ui::kit::text_primary()` /
-            //    `card_bg()` 这些每个函数都按 [`crate::ui::kit::dark`]（=
-            //    本模块的 [`effective_is_dark`]，读**设置**）分叉。这套是对的：
-            //    用户强制浅色时，卡片底变白、标题字变黑。
-            // 2. **靠 WinUI 系统资源继承的部分** —— 导航栏图标（`SymbolIcon`）、
-            //    `ComboBox` 的下拉文字、`Flyout` / `ContentDialog`、`ToggleSwitch`
-            //    的 "开/关"、窗口标题栏、以及**亚克力本身的明度**。这些走 WinUI 的
-            //    `ThemeResource`，而它的源头是 `ContentRoot.RequestedTheme` ——
-            //    我们从来没设过，于是它**只跟随系统**，无视用户的设置。
-            //
-            // 两套打架的结果（用户实测截图）：浅色底上配深色主题的白字、白图标；
-            // 亚克力的 luminosity 按深色调、我们的背景按浅色调，叠出来的颜色发灰。
-            //
-            // # 为什么这一行能一次解决全部症状
-            //
-            // `WindowTheme` → reactor 内部 `apply_window_theme` →
-            // `FrameworkElement.SetRequestedTheme(...)`。这是 WinUI 主题的**唯一
-            // 总开关**：设了它，上面第 2 类全部自动跟着走，不需要逐个控件反色，
-            // 也不需要我们再往 `resource_overrides` 里塞几十个 `ThemeResource`。
-            //
-            // ⚠️ 保持 `System` 时下发 `ElementTheme::Default`（不是"强制浅色"）：
-            // 那是 reactor 的既定语义——跟随系统，用户在系统里切深浅色依然生效。
-            .theme(match self.theme {
-                ThemeMode::Light => WindowTheme::Light,
-                ThemeMode::Dark => WindowTheme::Dark,
-                ThemeMode::System => WindowTheme::System,
-            })
             .backdrop(self.material.backdrop())
             .backdrop_tuning(WindowBackdropTuning {
                 tint_opacity: Some(surface.tint_opacity),
