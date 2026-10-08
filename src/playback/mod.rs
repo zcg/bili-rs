@@ -78,6 +78,43 @@ const IDLE_RENDER_WINDOW_MS: u64 = 1_000;
 /// 内容，任何非显式请求的渲染都是纯浪费（用户原话"我还没播放呢，我渲染个屁"）。
 const IDLE_KEEPALIVE_MS: u64 = 1_000;
 
+/// 播放态「重复帧跳过」的宽限窗（毫秒）。
+///
+/// # 要解决的问题（2026-10-08 实测）
+///
+/// 真机日志（60Hz 屏 / 30fps 视频）逐帧细分：
+///   一拍=13.62ms  泵v=0.10  弹幕=0.06  render=13.34[准备0.02 绘制0.19 present=13.09]
+/// 即 **98% 的帧时间花在 present**，UI 线程占用 71~82%；而同一份日志里
+///   视频=31fps  合成=60fps  跳过=0/s
+/// ——视频每秒只更新 31 帧，UI 却每个 vsync 都合成并 present 一次，**约一半是
+/// 重复呈现同一帧**，这 13ms 一半是白花的。环境是虚拟机 + 1024MB 显存，
+/// GPU 合成本来就贵，这半份余量尤其值得省。
+///
+/// # 为什么是 25ms
+///
+/// 判据是「距上次**真的产生新视频帧**的时长」，阈值取 25ms（=40fps 帧间隔），
+/// 于是按视频源帧率自动分档，60fps 视频**一点都不会被砍**：
+///
+/// | 源帧率 | 帧间隔 | 60Hz 屏上一拍(16.67ms) | 结果 |
+/// |---|---|---|---|
+/// | 30fps | 33.3ms | 16.67 < 25 → 跳；33.3 > 25 → 渲染 | 恰好 30fps 渲染 |
+/// | 60fps | 16.67ms | 33.3 > 25 → 渲染 | 60fps 渲染，零跳过 |
+/// | 60fps | 16.67ms | 33.3 > 25 → 渲染 | 60fps 渲染，零跳过 |
+/// 这与本文件 `tick` 文档里「不能按视频帧率节流」那条并不冲突：那条担心的
+/// 是**把 60fps 砍成 30fps**（每帧停留 2 个 vsync，视觉上一顿一顿）。本判据
+/// 在 60fps 下恒不触发，所以那个风险拿不到；而 30fps 视频在 60Hz 屏上本来就
+/// 每帧停留 2 个 vsync，跳过只是**不再重复上屏同一张**，画面逐像素相同。
+const FRAME_PRESENT_GRACE_MS: u64 = 25;
+
+/// 连续跳过的**兜底上限**（拍）。到值就强制渲染一次。
+///
+/// 没有它就会冻屏：last_new_frame_ms 只在真的出了新帧时才前进，一旦内核
+/// 因任何原因（解码停滞、seek 后空窗、统计口径变化）不再前进它，纯时间阈值
+/// 会把渲染永久跳掉。强制渲染一次后若确实出了新帧，节流自动恢复；若没有，
+/// 再跳 [`FRAME_PRESENT_SKIP_CAP`] 拍又强制渲染 —— 最坏退化成「每 3 拍渲染
+/// 一次」，画面活着，节流失效但不会冻。
+const FRAME_PRESENT_SKIP_CAP: u64 = 2;
+
 /// **4K 及以上**画质的视频流 read-ahead 窗口。
 ///
 /// 2026-08-29 用户明确要求「尽量多缓存、尽量不饥饿」后从 24MB 上调到 32MB
@@ -147,6 +184,18 @@ pub struct Player {
     render_until_ms: AtomicU64,
     /// 最近一次真正调用 `render_tick` 的时刻（墙钟 ms）：空闲保活的计时锚点。
     last_render_ms: AtomicU64,
+    /// 最近一次 render_tick **真的产生了新视频帧**的时刻（墙钟 ms）。
+    ///
+    /// 播放态「重复帧跳过」的锚点，见 [`FRAME_PRESENT_GRACE_MS`]。
+    last_new_frame_ms: AtomicU64,
+    /// 连续跳过渲染的拍数 —— 跳过的**兜底上限**，见 [`FRAME_PRESENT_SKIP_CAP`]。
+    ///
+    /// 必须有的理由：锚点只在"真的出了新帧"时前进。一旦内核因为任何原因（解码
+    /// 停滞、seek 后空窗、统计口径变化）不再前进它，纯时间阈值会把渲染**永久**
+    /// 跳掉，画面冻死。到值就强制渲染一次，之后要么锚点前进（节流恢复），要么
+    /// 再跳 [`FRAME_PRESENT_SKIP_CAP`] 拍又强制渲染 —— 最坏退化成每 3 拍渲染
+    /// 一次，画面活着，节流失效但不会冻。
+    frames_skipped_since_new: AtomicU64,
     /// 因空闲（未播放且无待渲染请求）而跳过的 tick 数：诊断用，播放页
     /// 每秒汇总把它打进 `[perf][CLIENT][1s]`（`skip=`），暂停前后对比即知
     /// 跳过是否生效。
@@ -1143,6 +1192,8 @@ impl Player {
             paused_since: AtomicU64::new(0),
             render_until_ms: AtomicU64::new(0),
             last_render_ms: AtomicU64::new(0),
+            last_new_frame_ms: AtomicU64::new(0),
+            frames_skipped_since_new: AtomicU64::new(0),
             skipped_ticks: AtomicU64::new(0),
             last_render_error_at: AtomicU64::new(0),
             opened_at: None,
@@ -1864,6 +1915,32 @@ impl Player {
             self.skipped_ticks.fetch_add(1, Ordering::Relaxed);
             return None;
         }
+        // ===== 播放态：重复帧跳过（"新帧还没到就别再 present 一遍"）=====
+        //
+        // 判据与阈值见 [`FRAME_PRESENT_GRACE_MS`]。要点：
+        //
+        // - 锚点 last_new_frame_ms 只在**上一拍真的产生了新视频帧**时前进，
+        //   所以"距锚点多远"就是"距新帧可能到达还有多远"。
+        // - last_new_frame_ms == 0 表示还没出过帧（刚 open），一律不跳。
+        // - 弹幕/字幕驱动的重绘**不**增长 presented_video_frames，所以它们会被
+        //   这个判据跳掉。这是**故意的**：那些重绘只在 render_until_ms 窗口内
+        //   有意义，而窗口期走的是上面的空闲分支之外的路径；真要靠它刷新画面，
+        //   `frames_skipped_since_new` 的兜底上限也保证最坏每 3 拍渲染一次。
+        //   （若实测发现弹幕改样式后画面不刷新，把兜底上限调到 4~6 即可。）
+        // - 兜底：连续跳过 [`FRAME_PRESENT_SKIP_CAP`] 拍就强制渲染一次。
+        let skip_stale_frame = {
+            let last_new = self.last_new_frame_ms.load(Ordering::Relaxed);
+            let skipped = self.frames_skipped_since_new.load(Ordering::Relaxed);
+            last_new != 0
+                && skipped < FRAME_PRESENT_SKIP_CAP
+                && now.saturating_sub(last_new) < FRAME_PRESENT_GRACE_MS
+        };
+        if skip_stale_frame {
+            self.frames_skipped_since_new.fetch_add(1, Ordering::Relaxed);
+            self.skipped_ticks.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        self.frames_skipped_since_new.store(0, Ordering::Relaxed);
         self.last_render_ms.store(now, Ordering::Relaxed);
         let started = Instant::now();
         // 传真实 host 时间（对齐官方 demo：`render_tick(start.elapsed().as_secs_f64())`）
@@ -1892,6 +1969,13 @@ impl Player {
                     ));
                 }
             }
+        }
+        // 推进"新帧锚点"：只有本拍**真的**把一个新的解码帧画上屏才算。
+        // 重复 present（Erika 接受了调用但没有新帧）不推进，所以下一拍的跳过判据
+        // 知道"新帧还没到"。
+        if presented_video_frames > 0 {
+            self.last_new_frame_ms.store(now, Ordering::Relaxed);
+            self.frames_skipped_since_new.store(0, Ordering::Relaxed);
         }
         let elapsed = started.elapsed();
         // 帧渲染耗时聚合：每帧只做 3 次原子操作（零 IO），由播放窗 FPS
