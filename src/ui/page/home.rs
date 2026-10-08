@@ -279,7 +279,7 @@ pub fn home_ui(
             format!("加载失败：{err}"),
             {
                 let load_more = load_more.clone();
-                move || load_more()
+                Some(move || load_more())
             },
         ),
         None => View::empty(),

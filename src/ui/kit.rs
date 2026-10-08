@@ -513,7 +513,21 @@ fn inline_error_border() -> Color {
 ///
 /// 视觉一律走本文件顶部的调色板真源，首页与直播页共用这一份实现，避免两处各画
 /// 一遍导致形态漂移。
-pub fn inline_error(text: impl Into<String>, on_retry: impl Fn() + Clone + 'static) -> View {
+/// `on_retry` 传 `None` 时**不渲染重试按钮**，错误条只剩一行文案。
+///
+/// 为什么需要这个开关：分区（`ranking/v2`）与番剧索引（`pgc/season/index/result`）
+/// 都是**一次性快照** —— 切进分区那一刻拿到的就是当下最新的一份，B 站侧不会因为
+/// 隔了几分钟就「更新」成另一批内容。用户实测反馈：在分区里点「重试」必然再失败
+/// 一次（该分区本来就不被那个接口支持），于是这个按钮只会误导人，让人以为「刷新
+/// 就能拿到新内容」。
+///
+/// 传 `None` 后恢复方式仍然存在，且是**唯一正确**的那种：切到别的分区再切回来
+/// （`RootMsg::SetRegion` 里 rid 变化会重新触发 `FeedFire` / `ZonePgcFire`）。那条
+/// 路径拿到的是**全新一次**请求，比同分区原地重试更接近「重新获取」。
+pub fn inline_error(
+    text: impl Into<String>,
+    on_retry: Option<impl Fn() + Clone + 'static>,
+) -> View {
     Border::new()
         .background(inline_error_bg())
         .border_brush(inline_error_border())
@@ -546,10 +560,17 @@ pub fn inline_error(text: impl Into<String>, on_retry: impl Fn() + Clone + 'stat
                                 .max_lines(2)
                                 .text_trimming(TextTrimming::CharacterEllipsis),
                         ),
-                    Border::new()
-                        .grid_column(1)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .content(Button::new().on_click(on_retry).content("重试")),
+                    match on_retry {
+                        Some(on_retry) => Border::new()
+                            .grid_column(1)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .content(Button::new().on_click(on_retry).content(
+"
+重试
+"
+)),
+                        None => View::empty(),
+                    },
                 )),
         )
 }

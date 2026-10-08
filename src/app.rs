@@ -3691,7 +3691,12 @@ impl Component for Root {
         // 首页浮动刷新按钮（仅首页显示，右下角）：点击重置分页回第一页重拉。
         // 叠加在主窗口根 grid（与 FPS 面板同层）——scroll_viewer 上叠放浮动
         // 控件交互不可靠且随滚动区裁剪，根 grid 层固定视口右下角。
-        let home_refresh: View = if matches!(&route, Route::Home) {
+        //
+        // 「分区」tab 不出这个按钮：分区榜（`ranking/v2`）一次固定 100 条、
+        // 没有分页，切分区本身就会重拉，刷新拉到的还是同一批榜单；而分区
+        // tab 里的 PGC 项（番剧/影视…）内容走 `spawn_zone_pgc` 通道，这个按钮
+        // 触发的 `spawn_feed` 根本碰不到那份数据。
+        let home_refresh: View = if matches!(&route, Route::Home) && self.home_tab != HOME_TAB_ZONE {
             // 加载中显示白色转圈（ProgressRing），完成后恢复 ↻——给点击明确的
             // 动画反馈，避免"以为没反应"连点触发多次刷新。
             // 旧写法 `matches!(&feed_mutation, MutationState::Loading)` → 读忙槽

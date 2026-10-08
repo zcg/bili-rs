@@ -484,9 +484,9 @@ fn detail_body(d: &PgcDetailModel, st: PgcViewState<'_>, sender: &LocalSender<Pg
         info.push(kit::inline_error(err.to_string(), {
             let sender = sender.clone();
             let target = !st.followed.unwrap_or(false);
-            move || {
+            Some(move || {
                 let _ = sender.send(PgcMsg::RequestFollow { target });
-            }
+            })
         }));
     }
 

@@ -95,7 +95,7 @@ pub fn live_list_ui(
             format!("加载失败：{err}"),
             {
                 let fire = on_retry.clone();
-                move || fire()
+                Some(move || fire())
             },
         )
     } else {

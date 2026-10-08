@@ -100,10 +100,7 @@ pub fn pgc_ui(
     let error_bar: View = match &error {
         Some(err) => kit::inline_error(
             format!("{name}加载失败：{err}"),
-            {
-                let retry = on_retry.clone();
-                move || retry()
-            },
+            None::<fn()>,
         ),
         None => View::empty(),
     };
@@ -227,10 +224,7 @@ pub fn zone_pgc_grid(
             "err",
             kit::inline_error(
                 format!("{name}加载失败：{err}"),
-                {
-                    let retry = on_retry.clone();
-                    move || retry()
-                },
+                None::<fn()>,
             ),
         ));
     }
