@@ -1555,11 +1555,26 @@ impl Player {
             return;
         }
         self.kernel_open_logged = true;
+        // ⚠️ **不能把各 stage 的 `elapsed_ms` 直接相加**：video / audio 两条流的
+        // `avformat_open_*` / `find_stream_info_*` 是**并行**执行的，数值互相重叠，
+        // `dash_open_total` 才是本次 DASH demux open 的整体墙钟（见 Erika
+        // `ffmpeg.rs` 的 `OpenStageTiming` 与 `playback.rs` 的同名说明）。
+        // 旧写法把 total 和它的分部一起相加 → 真机实测打出 2189ms，而真值
+        // `dash_open_total(783) + decoder_open(68) ≈ 851ms`，重复计数会把排查
+        // 方向误导向内核。以 total 为准。
         let parsed_ms = stages
             .iter()
-            .filter(|s| s.stage != "decoder_open")
+            .find(|s| s.stage == "dash_open_total")
             .map(|s| s.elapsed_ms)
-            .sum::<f64>();
+            .unwrap_or_else(|| {
+                // 兜底：单输入（MP4）路径没有 total 段；两个 `_open` 之间不重叠，
+                // 相加即整体。DASH 永远走上面那条 total 分支。
+                stages
+                    .iter()
+                    .filter(|s| s.stage != "decoder_open")
+                    .map(|s| s.elapsed_ms)
+                    .sum()
+            });
         let decoder_ms = stages
             .iter()
             .find(|s| s.stage == "decoder_open")

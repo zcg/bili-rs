@@ -1111,6 +1111,12 @@ pub struct PlayerWindow {
     player: Rc<RefCell<Option<Player>>>,
     /// 交换链桥代理（字段顺序必须在 `player` 之后，保证 `Player` 先析构）
     panel_proxy: Option<Box<PanelProxy>>,
+    /// 交换链面板是否已挂到内核上（`ensure_surface_attached` 成功置 true）。
+    ///
+    /// **内核创建不再等它**：`Player::new()` 只建 `PresenterRuntime`、不需要面板，
+    /// 所以 `open` 可以在面板 realize 之前就提交（把网络开流窗口与窗口 realize
+    /// 重叠掉）。但 `play` 必须等它——面板没挂就播只会有声音、屏幕仍黑。
+    surface_attached: bool,
     /// SwapChainPanel 类型化引用（`observe_surface` / 挂链 / 摘链）
     surface: ElementRef<SwapChainPanel>,
     /// 面板合成缩放（DPI）：DIP → 物理像素换算
@@ -2264,6 +2270,7 @@ impl PlayerWindow {
                 &self.resume_after_heal,
                 &self.resume_seek_sent,
                 &mut self.play_state,
+                self.surface_attached,
             ),
             // 已经在播（`pending_play` 抢跑 / 用户手动播）但位置不对 → 纠偏
             PlayerState::Playing => Self::resume_correct_if_playing(
@@ -2352,7 +2359,21 @@ impl PlayerWindow {
         resume_after_heal: &Arc<AtomicBool>,
         resume_seek_sent: &Rc<Cell<bool>>,
         play_state: &mut PlayState,
+        surface_attached: bool,
     ) {
+        // **面板还没挂到内核上就先别 play**：play 会起音频，而画面要等交换链
+        // present（面板没挂就没有 Rendering 事件 → 渲染循环不跑）——否则用户
+        // 只听到声音、屏幕还是黑的。欠账（`resume_after_heal`）保持不动，
+        // 50ms 就绪探测链 / 500ms 轮询下一拍再看；面板挂载由
+        // `ensure_surface_attached` 完成。
+        //
+        // 这条门只在"open 抢在面板 realize 之前"时才起作用（这正是
+        // `ensure_player_created` 让 open 提前的代价）；内核就绪晚于面板挂载的
+        // 常规路径（真机观测：面板 ~900ms、Ready ~1.15s）恒不触发。
+        if !surface_attached {
+            play_state.buffering = true;
+            return;
+        }
         let gate_nd = p.network_diag();
         let gate_window = gate_nd
             .video
@@ -2613,6 +2634,7 @@ impl Component for PlayerWindow {
             bvid: bvid.clone(),
             player: Rc::new(RefCell::new(None)),
             panel_proxy: None,
+            surface_attached: false,
             surface: ElementRef::new(),
             surface_scale: Rc::new(Cell::new(1.0f32)),
             surface_size: Cell::new((0.0, 0.0)),
@@ -3761,8 +3783,11 @@ impl PlayerWindow {
         {
             self.resize_timer = Some(t);
         }
-        // 面板已发布（Metrics 在订阅时即发射）→ 创建 Player 并挂载交换链。
-        self.ensure_player(cx);
+        // 面板已发布（Metrics 在订阅时即发射）→ 建内核（若还没建）+ 挂交换链。
+        // 内核通常已由 `maybe_open` 提前建好（open 不再等面板，见
+        // `ensure_player_created`）；这里补的是**挂载**这一步。
+        self.ensure_player_created();
+        self.ensure_surface_attached(cx);
     }
 
     /// 尺寸去抖到期：把 DIP 换算成的物理像素尺寸 + 同一份 DPI 缩放交给 Erika。
@@ -3792,7 +3817,7 @@ impl PlayerWindow {
             //     `PlaybackDecoderResources` 在 Windows 上是**空结构体**，
             //     两侧没有共享锁；解码器与渲染器各持一个 D3D11 device，只在
             //     帧导入时按句柄 `OpenSharedResource`。
-            // 而旧行为的代价是确定性的：`ensure_player` 用 960x540 建链，150ms 后
+            // 而旧行为的代价是确定性的：`ensure_surface_attached` 用 960x540 建链，150ms 后
             // 的第一次 resize 若正落在 open 期间就被推迟，交换链会一直停在
             // 960x540 直到 open 结束（慢网数秒），而渲染在 `open_settled`（+100ms）
             // 就已恢复 —— 用户看到"窗口开了但画面尺寸不对"。
@@ -3812,15 +3837,25 @@ impl PlayerWindow {
         }
     }
 
-    /// 创建 Player 并把交换链桥挂到面板上（等价旧 `on_mounted`，幂等）。
-    fn ensure_player(&mut self, cx: &ComponentContext<Self>) {
-        let raw = match self.panel_proxy.as_ref() {
-            Some(proxy) => (&**proxy as *const PanelProxy) as *mut c_void,
-            None => return,
-        };
-        // **try_borrow_mut 防闪退**：幂等检查前先拿借用——冲突时跳过本次挂载。
+    /// 创建播放器内核（`Player::new()`，**不需要交换链面板**）。幂等。
+    ///
+    /// # 为什么要与面板挂载拆开（2026-10-08 真机实测）
+    ///
+    /// 旧实现把"建内核 + 挂面板"绑在一起、且**只在 `on_surface`(Metrics) 里调用**
+    /// ——于是 `open` 必须等 SwapChainPanel realize。日志实测：点击卡片后
+    /// `[play] Player 未创建（SwapChainPanel 未挂载），open 放弃本轮`，直到 ~900ms
+    /// 后面板 Metrics 才到、才重试 open —— 这段是纯黑屏空等。
+    ///
+    /// 而 Erika 的 `open` 只要求内核存在：它只递增 epoch、spawn 后台拉流线程就返回，
+    /// **不碰 surface**（见 `erika/src/core.rs::PresenterRuntime::open`）。所以内核可以
+    /// 尽早建、`open` 尽早提交，把数秒量级的网络开流窗口与窗口 realize 重叠掉。
+    ///
+    /// 面板随后由 [`Self::ensure_surface_attached`] 在 Metrics 到达时补挂；在那之前
+    /// **不能 play**（见 `surface_attached` 字段与 `resume_when_ready` 的门）。
+    fn ensure_player_created(&mut self) {
+        // **try_borrow_mut 防闪退**：幂等检查前先拿借用——冲突时跳过本次创建。
         let Ok(mut guard) = self.player.try_borrow_mut() else {
-            diag("[surface] mount 跳过（player 正被借用）");
+            diag("[play] Player 创建跳过（player 正被借用）");
             return;
         };
         if guard.is_some() {
@@ -3835,6 +3870,37 @@ impl PlayerWindow {
                 return;
             }
         };
+        // 补喂弹幕：弹幕可能在 Player 创建前就已加载完成，喂入时因 player 尚未
+        // 就绪而跳过——这里补上，避免播放中 danmaku_items=0。
+        // **take() 而非 clone**：热门视频时间线可达数万条（数 MB）。
+        if let Some(timeline) = self.danmaku.lock().unwrap().take() {
+            p.set_danmaku_timeline(timeline);
+            p.set_danmaku_enabled(self.danmaku_enabled.get());
+        }
+        *guard = Some(p);
+    }
+
+    /// 交换链面板 realize（Metrics 到达）→ 把交换链桥挂到内核上（等价旧
+    /// `on_mounted`）。幂等：每个内核只挂一次。
+    ///
+    /// 面板未 realize / 内核尚未创建时早退（内核由 [`Self::ensure_player_created`]
+    /// 建，可能早于本方法；见那里的说明）。
+    fn ensure_surface_attached(&mut self, cx: &ComponentContext<Self>) {
+        if self.surface_attached {
+            return; // 幂等
+        }
+        let raw = match self.panel_proxy.as_ref() {
+            Some(proxy) => (&**proxy as *const PanelProxy) as *mut c_void,
+            None => return,
+        };
+        // **try_borrow_mut 防闪退**：冲突时跳过本次挂载，等下一次 Metrics/补挂。
+        let Ok(mut guard) = self.player.try_borrow_mut() else {
+            diag("[surface] mount 跳过（player 正被借用）");
+            return;
+        };
+        let Some(p) = guard.as_mut() else {
+            return; // 内核还没建（maybe_open 会建）
+        };
         // `content_scale` 同样传 **1.0**（不是 `surface_scale`）：交换链按 DIP 建，
         // 内核眼中的"物理像素"就是 DIP，逻辑单位换算是 1:1。与 `on_surface` 的
         // `pending_size` 保持同一口径——旧代码这里传真实 DPI、那边传 1.0，两处
@@ -3846,15 +3912,8 @@ impl PlayerWindow {
             self.open_error = Some(format!("交换链挂载失败：{e}"));
             return;
         }
-        // 补喂弹幕：弹幕可能在 Player 创建前就已加载完成，喂入时因 player 尚未
-        // 就绪而跳过——这里补上，避免播放中 danmaku_items=0。
-        // **take() 而非 clone**：热门视频时间线可达数万条（数 MB）。
-        if let Some(timeline) = self.danmaku.lock().unwrap().take() {
-            p.set_danmaku_timeline(timeline);
-            p.set_danmaku_enabled(self.danmaku_enabled.get());
-        }
-        *guard = Some(p);
         drop(guard);
+        self.surface_attached = true;
         // 面板就绪 → 详情若已到，open effect 之前被 gate 掉的重跑在这里补上
         self.maybe_open(cx);
     }
@@ -3979,11 +4038,11 @@ impl PlayerWindow {
         self.danmaku_merge_stats = None;
         *self.danmaku_merge_slot.lock().unwrap() = None;
         // 待喂的弹幕时间线同样必须清。它的消费点是 `feed_danmaku`（`take()`）
-        // 与 `ensure_player`（补喂），而 `feed_danmaku` 在**播放器正被借用 /
-        // 尚未创建**时会早退并把时间线留在槽里——这个窗口正好覆盖换视频的
-        // 前几拍。不清的后果有两层：
+        // 与 `ensure_player_created`（补喂），而 `feed_danmaku` 在**播放器正被
+        // 借用 / 尚未创建**时会早退并把时间线留在槽里——这个窗口正好覆盖换视频
+        // 的前几拍。不清的后果有两层：
         //   ① 内存：热门视频的时间线是多 MB 级，换片后一直常驻到新弹幕到达；
-        //   ② 正确性（更严重）：`ensure_player` 的补喂是**无条件 take**——
+        //   ② 正确性（更严重）：`ensure_player_created` 的补喂是**无条件 take**——
         //      若新视频的面板在这个窗口内重建，它会把**上一个视频的弹幕**
         //      喂进新视频的内核（错屏，且没有任何路径会纠正）。
         *self.danmaku.lock().unwrap() = None;
@@ -4344,12 +4403,12 @@ impl PlayerWindow {
         // 借用必须**先拿到再 take 时间线**：旧实现先 `take()` 再 `try_borrow_mut()`，
         // 借用冲突时时间线既没喂进内核、槽里也没了（没有任何路径会重新拉取）
         // → 整段视频一条弹幕都没有。现在冲突就直接返回，时间线原样留在槽里，
-        // 下一次 `DanmakuDone`/`ensure_player` 补喂时照常取用。
+        // 下一次 `DanmakuDone`/`ensure_player_created` 补喂时照常取用。
         let Ok(mut guard) = self.player.try_borrow_mut() else {
             diag("[danmaku] 喂入跳过（player 正被借用，时间线留在槽内）");
             return;
         };
-        // 播放器还没创建（面板未挂载）：留槽给 `ensure_player` 补喂。
+        // 播放器内核还没创建：留槽给 `ensure_player_created` 补喂。
         let Some(p) = guard.as_mut() else {
             return;
         };
@@ -7198,6 +7257,12 @@ impl PlayerWindow {
                 candidates_without_probe(&video_target, Some(&audio_target))
             }
         };
+        // 内核未创建就地补建（幂等）：`Player::new()` 只建 `PresenterRuntime`、
+        // **不需要交换链面板**，所以 open 不必再等 SwapChainPanel realize（旧实现
+        // 要等 `on_surface` 才建内核 → 真机实测 `[play] Player 未创建…open 放弃本轮`
+        // 后黑屏空等 ~900ms）。面板由 `ensure_surface_attached` 在 Metrics 到达后
+        // 补挂；那之前不会 play（见 `resume_when_ready` 的面板门）。
+        self.ensure_player_created();
         // **try_borrow_mut 防闪退**：open_dash 在借用内做阻塞网络 IO，Erika
         // 内部等待时可能泵消息 → 其他回调（渲染/定时器/点击）重入。冲突时放弃
         // 本次 open：opened_ref 未置位，用户再点播放或 poll 自愈会重试。
@@ -7206,10 +7271,9 @@ impl PlayerWindow {
             return;
         };
         let Some(p) = guard.as_mut() else {
-            // 可见反馈：此前只有一行 stderr → 用户看到纯黑播放区，不知道发生了什么
-            self.open_error =
-                Some("播放器内核未创建（交换链面板尚未挂载完成），请稍候重试".to_string());
-            diag("[play] Player 未创建（SwapChainPanel 未挂载），open 放弃本轮");
+            // 走到这里 = 上面 `ensure_player_created` 里 `Player::new` 失败
+            //（open_error 已在彼处设置，不再重复）。
+            diag("[play] Player 创建失败，open 放弃本轮");
             return;
         };
         p.pause_rendering();
@@ -8717,6 +8781,7 @@ impl PlayerWindow {
                     &self.resume_after_heal,
                     &self.resume_seek_sent,
                     &mut self.play_state,
+                    self.surface_attached,
                 );
             }
             let pos = p.position();
@@ -12412,7 +12477,8 @@ fn diag_content_width(panel_w: f64) -> f64 {
 //
 // 旧 `swap_chain_panel().on_mounted(...)` / `.on_resize(...)` / `.on_unmounted(...)`
 // 整套挂载/resize/卸载逻辑**已在 `PlayerWindow` 里实现**（见 `on_surface` /
-// `on_surface_resize` / `ensure_player` / `view()` 里的 `observe_surface` /
+// `on_surface_resize` / `ensure_player_created` / `ensure_surface_attached` /
+// `view()` 里的 `observe_surface` /
 // `use_effect_guard` / `use_effect("player-surface-detach")`），所以这里只构造
 // `SwapChainPanel::new().element_ref(&self.surface)`，**不写**任何挂载/resize/
 // unmounted 逻辑，也**不写** `use_effect`。
@@ -12474,7 +12540,7 @@ impl PlayerWindow {
         // SwapChainPanel 类型化引用：只挂 `ElementRef`，**不做**挂载/resize/卸载
         //（那些由 `view()` 的 `observe_surface` + `use_effect_guard` +
         // `use_effect("player-surface-detach")` 与 `on_surface` / `on_surface_resize`
-        // / `ensure_player` 承担）。
+        // / `ensure_surface_attached` 承担）。
         // 不固定 960x540：播放器区是 Star 列自适应，固定尺寸在窗口缩放/最大化时
         // 会被窗口切割（部分画面溢出不可见）。改为填充播放器区域，`on_surface`
         // 收到实际尺寸 → `Player::resize` 同步缩放画面。
