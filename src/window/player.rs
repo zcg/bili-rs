@@ -12229,18 +12229,19 @@ impl PlayerWindow {
             .into();
 
         Border::new()
-            .background(Color {
-                a: 240,
-                r: 0x1A,
-                g: 0x1C,
-                b: 0x21,
-            })
-            .border_brush(Color {
-                a: 255,
-                r: 0x33,
-                g: 0x37,
-                b: 0x40,
-            })
+            // ⚠️ 面板底**必须跟随主题**，不能写死深色（用户实测："流诊断窗口打开
+            // 之后里面一片乌黑，什么字都看不到，完全不跟着主题走"）。
+            //
+            // 根因是**内外两套明暗打架**：面板内部所有文字走
+            // `kit::text_primary()` / `text_secondary()`（那是对的，浅色下给深色
+            // 字），而底是写死的 `0x1A1C21` 深色 —— 浅色主题下就成了"黑字画在
+            // 黑底上"，一个字都读不出来。
+            //
+            // 用 `kit::card_bg()` 而不是自己算 alpha：卡片背景那一套已经处理了
+            // "底要足够实、不能透到背后看不清字"，这里要的是同一个保证（浮层叠在
+            // 视频画面上，画面明暗不定，底太透就彻底没法读）。
+            .background(kit::card_bg())
+            .border_brush(kit::card_border())
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(12.0)
             .padding(Thickness::uniform(DIAG_PANEL_PAD))
@@ -14125,16 +14126,39 @@ impl PlayerWindow {
         let (enabled, active, tip) = subtitle_button_state(tracks.len(), current);
         Button::new()
             .is_enabled(enabled)
-            // 底色/前景：开启态整颗点亮（同排唯一"有状态"的按钮），关闭态透明
-            // ——后者与 PiliPlus 那颗纯图标按钮同观感。
+            // 底色/前景：开启态整颗点亮（"当前正在显示字幕"要一眼可见），
+            // 关闭态**与同排其它按钮同一档浅底**。
+            //
+            // ⚠️ 原先关闭态是**透明底** + `kit::text_primary()`，用户实测反馈两点：
+            // 1. "CC 字幕图标显得特立独行"——同排 1080P / HEVC / Aa / Aa 全是浅底，
+            //    只有 CC 一颗透明，看起来像坏掉了；
+            // 2. 浅色主题下配 `kit::text_primary()`（黑字）画在深色控制条上 =
+            //    **完全看不见**，用户反馈"CC 字幕按钮它就黑掉了，看不见了，鼠标放到
+            //    上面去才能显示出来"。
+            //
+            // 统一成浅底之后这两个问题一起消失：不再有"独苗"的外观，且前景是
+            // 深色压在浅底上——**与视频画面明暗无关**，也不跟 app 主题走。
+            //
+            // 用显式 `.background()` / `.foreground()` 而**不是** `resource_overrides`：
+            // 这颗按钮是 `Button`，我们可以直接给色，不需要走 WinUI 模板资源键。
+            //
+            // ⚠️ 视频控制面板那一整片配色（`Slider` 轨道 / 弹幕 `ToggleButton`）
+            // **刻意没有一起改**：2026-10-08 那次播放窗口崩溃，WinDbg 解 4 份 dump
+            // 得到的栈帧偏移完全一致（`Microsoft_ui_xaml+0x3a9dbd` →
+            // `RoFailFastWithErrorContextInternal2` E_FAIL → `RaiseFailFastException`，
+            // 崩在 `CallWindowProcW`/`NtUserGetMessage` 路径，栈中无 Rust 帧），
+            // 机理与 reactor 作者记的坑一致：资源名或类型不对会让 pump 被 poison，
+            // 症状正是"转圈卡死然后闪退"。那批改动里唯一必须用 WinUI 模板资源键
+            // 的就是 `Slider` 轨道（轨道由模板绘制，没有 API 能直接设色），所以
+            // 嫌疑集中在那里。本文件因此**不再新增任何模板资源键**。
             .background(if active {
                 kit::accent()
             } else {
                 Color {
-                    a: 0,
-                    r: 0,
-                    g: 0,
-                    b: 0,
+                    a: 255,
+                    r: 0xF3,
+                    g: 0xF3,
+                    b: 0xF6,
                 }
             })
             .foreground(if active {
@@ -14145,7 +14169,13 @@ impl PlayerWindow {
                     b: 0xff,
                 }
             } else {
-                kit::text_primary()
+                // 浅底上的深色前景：不跟 app 主题走（否则浅色主题下会变黑而消失）。
+                Color {
+                    a: 255,
+                    r: 0x1B,
+                    g: 0x1B,
+                    b: 0x1F,
+                }
             })
             .width(SUBTITLE_BTN_W)
             .height(SUBTITLE_BTN_H)
