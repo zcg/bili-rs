@@ -7070,6 +7070,15 @@ impl PlayerWindow {
                 self.resume_pos.get(),
                 self.play_state.duration,
             );
+            // 面板还没挂到内核上 → 不能直接 play（只有声音、画面仍黑）：转成
+            // "就绪即播"欠账，面板挂上后由 `resume_when_ready` 补播。
+            if !self.surface_attached {
+                if saved > 1.0 {
+                    self.resume_pos.set(0.0);
+                }
+                self.defer_play_until_ready(saved, cx);
+                return;
+            }
             // **内核还在拉流时不排队裸 play**：`pending_play` 会在 bg_open 完成后
             // 从 0 自动开播，抢在续播 seek 之前（真机实测"Ready 后先播 0.4s、
             // 宿主 0.45s 后才 seek 到 69s"）。判据收在 `play_dispatch`（纯函数，
@@ -7111,6 +7120,15 @@ impl PlayerWindow {
                 self.resume_pos.get(),
                 self.play_state.duration,
             );
+            // 面板还没挂到内核上 → 不能直接 play（只有声音、画面仍黑）：转成
+            // "就绪即播"欠账，面板挂上后由 `resume_when_ready` 补播。
+            if !self.surface_attached {
+                if saved > 1.0 {
+                    self.resume_pos.set(0.0);
+                }
+                self.defer_play_until_ready(saved, cx);
+                return;
+            }
             // 同上：Opening + 有续播目标 → 交给就绪探测链（不要在 Opening 里
             // 排 pending_play 从 0 起跑）
             if play_dispatch(self.kernel_state().unwrap_or(PlayerState::Ready), saved)
@@ -7422,13 +7440,27 @@ impl PlayerWindow {
         } else if req_now > 0 {
             self.switch_notice = None;
             let saved = self.resume_pos.get();
-            if saved > 1.0 {
-                self.resume_pos.set(0.0);
-                pp.seek(saved);
+            // 面板还没挂到内核上 → 先欠着：play 会起音频，而画面要等交换链
+            // present（面板没挂就没有 Rendering 事件）。把目标位转交欠账，末尾
+            // 的 `resume_after_heal` 检查会起就绪探测链，面板挂上后补播。
+            if !self.surface_attached {
+                if saved > 1.0 {
+                    self.resume_pos.set(0.0);
+                    self.heal_resume_pos_ms
+                        .store((saved * 1000.0) as u64, Ordering::Relaxed);
+                }
+                self.resume_seek_sent.set(false);
+                self.resume_after_heal.store(true, Ordering::Relaxed);
+                self.play_state.buffering = true;
+            } else {
+                if saved > 1.0 {
+                    self.resume_pos.set(0.0);
+                    pp.seek(saved);
+                }
+                pp.play();
+                self.play_state.is_playing = true;
+                self.play_state.buffering = false;
             }
-            pp.play();
-            self.play_state.is_playing = true;
-            self.play_state.buffering = false;
         } else {
             // 进入窗口未点播放 → 预载第一段缓存（不播放），点播放命中缓存秒开。
             // is_playing 保持 false（否则按钮误显示"暂停"，观感像自动播放）。
