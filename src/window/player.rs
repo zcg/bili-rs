@@ -12229,19 +12229,18 @@ impl PlayerWindow {
             .into();
 
         Border::new()
-            // ⚠️ 面板底**必须跟随主题**，不能写死深色（2026-10-07 用户实测：
-            // "流诊断窗口打开之后里面一片乌黑，什么字都看不到，完全不跟着主题走"）。
-            //
-            // 根因是**内外两套明暗打架**：面板内部所有文字走
-            // `kit::text_primary()` / `text_secondary()`（那是对的，浅色下给深色
-            // 字），而底是写死的 `0x1A1C21` 深色 —— 浅色主题下就成了"黑字画在
-            // 黑底上"，一个字都读不出来。
-            //
-            // 用 `kit::card_bg()` 而不是自己算 alpha：卡片背景那一套已经处理了
-            // "底要足够实、不能透到背后看不清字"，这里要的是同一个保证（浮层叠在
-            // 视频画面上，画面明暗不定，底太透就彻底没法读）。
-            .background(kit::card_bg())
-            .border_brush(kit::card_border())
+            .background(Color {
+                a: 240,
+                r: 0x1A,
+                g: 0x1C,
+                b: 0x21,
+            })
+            .border_brush(Color {
+                a: 255,
+                r: 0x33,
+                g: 0x37,
+                b: 0x40,
+            })
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(12.0)
             .padding(Thickness::uniform(DIAG_PANEL_PAD))
@@ -12982,142 +12981,11 @@ impl PlayerWindow {
     /// 滑块保持原样。早期版本这里写的"Slider 的元素级覆盖无效、是库侧限制"对
     /// `corner_radius()` **不成立**，已删。
     fn control_corner() -> ResourceOverrides {
-        // 控制条上**绝大多数**控件只需要这一档圆角，别的都不用管。
-        //
-        // # 配色为什么不放这里（2026-10-07 的一次翻车与修正）
-        //
-        // 浅色主题修复时，这里曾经塞进 30 个 WinUI 模板资源键（Button* /
-        // ToggleButton* / Slider* 全家），挂给 16 个控件。结果是**播放窗口直接
-        // 崩溃**：`Microsoft.ui.xaml.dll` 抛 `0xc000027b`
-        // （STATUS_STOWED_EXCEPTION）。reactor 作者在自己的注释里写过这个坑的
-        // 机理：资源名/类型不对会让 pump 被 poison，"一个错的资源名会被读成整个
-        // 窗口停止更新"——症状正是"正在缓冲卡住不转圈 → 闪退"。
-        //
-        // 修正不是"把 30 键改回 1 键然后不用了"，而是**只在真正需要模板资源
-        // 的地方用它**：
-        //
-        // - `Button` / `CC 按钮` 这类**我们显式设了** `.background()` /
-        //   `.foreground()` 的控件：**不需要任何资源键**（见 `subtitle_button`）。
-        // - `ToggleButton`（弹幕）走 WinUI 模板 → [`Self::control_toggle`]。
-        // - `Slider`（进度条 / 音量）的轨道是模板画的，没有 API 能直接设
-        //   → [`Self::control_slider`]。
-        //
-        // 键数因此从 16×30 = 480 降到 16×1 + 1×6 + 3×5 = 37，且框架侧
-        // `ResourceOverrides` 的键已是 `Cow<'static, str>`（构造与 diff **零堆
-        // 分配**）。
         ResourceOverrides::new().set(
             "ControlCornerRadius",
             CornerRadius::uniform(Self::CONTROL_RADIUS_PX),
         )
     }
-
-    /// 弹幕开关那颗 `ToggleButton` 的配色（**只有它**用）。
-    ///
-    /// 键名必须带 `Toggle` 前缀：WinUI 的 `ToggleButton` 模板只查带前缀的那一组，
-    /// `ButtonBackground` 对它无效——这正是"CC 按钮唯独是黑的、旁边 1080P 正常"
-    /// 那次现象的一半原因（另一半是 CC 按钮自己用了透明底 + 跟随主题的字色）。
-    ///
-    /// 配色**不跟 app 主题走**：控制条叠在视频画面上，明暗由视频内容决定（用户会
-    /// 看雪景也会看夜戏），所以它必须是"浅底深字"才能在两种画面上都读得出。
-    fn control_toggle() -> ResourceOverrides {
-        ResourceOverrides::new()
-            .set(
-                "ControlCornerRadius",
-                CornerRadius::uniform(Self::CONTROL_RADIUS_PX),
-            )
-            .set("ToggleButtonBackground", Self::CONTROL_INK_BG)
-            .set("ToggleButtonBackgroundPointerOver", Self::CONTROL_INK_BG_HOVER)
-            .set("ToggleButtonBackgroundPressed", Self::CONTROL_INK_BG_PRESSED)
-            // 勾选态整颗点亮（"弹幕开着"要一眼可见），前景随之转白。
-            .set("ToggleButtonBackgroundChecked", kit::accent())
-            .set("ToggleButtonBackgroundCheckedPointerOver", kit::accent())
-            .set("ToggleButtonForeground", Self::CONTROL_INK_FG)
-            .set("ToggleButtonForegroundPointerOver", Self::CONTROL_INK_FG)
-            .set("ToggleButtonForegroundChecked", Self::CONTROL_ON_ACCENT)
-            .set("ToggleButtonBorderBrush", Self::CONTROL_INK_BG)
-    }
-
-    /// `Slider`（进度条 / 音量）的轨道与滑块头配色（**只有 3 个**用）。
-    ///
-    /// 轨道必须**高对比**：它叠在视频画面上，白底视频上一条浅灰轨道等于消失
-    /// （用户实测"进度条显示不明显，有的不明显，根本看不到"）。所以未播段给
-    /// 中灰（同时压得住白画面与黑画面），已播段走主题粉（一眼看出播到哪里）。
-    fn control_slider() -> ResourceOverrides {
-        ResourceOverrides::new()
-            .set(
-                "ControlCornerRadius",
-                CornerRadius::uniform(Self::CONTROL_RADIUS_PX),
-            )
-            .set("SliderTrackFill", Self::CONTROL_ACCENT)
-            .set("SliderTrackFillPointerOver", Self::CONTROL_ACCENT)
-            .set("SliderTrackFillPressed", Self::CONTROL_ACCENT)
-            .set("SliderTrackBackground", Self::CONTROL_TRACK_IDLE)
-            .set("SliderTrackBackgroundPointerOver", Self::CONTROL_TRACK_IDLE_HOVER)
-            .set("SliderThumbBackground", Self::CONTROL_ACCENT)
-            .set("SliderThumbBackgroundPointerOver", Self::CONTROL_ACCENT)
-            .set("SliderThumbBackgroundPressed", Self::CONTROL_ACCENT)
-    }
-
-    // ---- 控制条配色常量（见 `control_corner` 顶部那段"配色为什么不放这里"）----
-    //
-    // 抽成常量而不是内联：这三组值在 `control_toggle` / `control_slider` /
-    // `subtitle_button` 之间共用，写两遍必然漂。
-    /// 控件常态底（浅底上的深字）。
-    const CONTROL_INK_BG: Color = Color {
-        a: 255,
-        r: 0xF3,
-        g: 0xF3,
-        b: 0xF6,
-    };
-    /// 悬停底（略深，指示"指到了"）。
-    const CONTROL_INK_BG_HOVER: Color = Color {
-        a: 255,
-        r: 0xE4,
-        g: 0xE4,
-        b: 0xEA,
-    };
-    /// 按下底。
-    const CONTROL_INK_BG_PRESSED: Color = Color {
-        a: 255,
-        r: 0xD6,
-        g: 0xD6,
-        b: 0xDE,
-    };
-    /// 浅底上的前景（近黑）。
-    const CONTROL_INK_FG: Color = Color {
-        a: 255,
-        r: 0x1B,
-        g: 0x1B,
-        b: 0x1F,
-    };
-    /// 主题粉（已播段 / 滑块头 / 勾选态底）。
-    const CONTROL_ACCENT: Color = Color {
-        a: 255,
-        r: 0xFB,
-        g: 0x72,
-        b: 0x99,
-    };
-    /// 粉色底上的前景（纯白）。
-    const CONTROL_ON_ACCENT: Color = Color {
-        a: 255,
-        r: 0xFF,
-        g: 0xFF,
-        b: 0xFF,
-    };
-    /// 未播轨道（中性中灰：白画面与黑画面上都压得住）。
-    const CONTROL_TRACK_IDLE: Color = Color {
-        a: 255,
-        r: 0x8A,
-        g: 0x8A,
-        b: 0x92,
-    };
-    /// 未播轨道悬停（略亮，指示"指到了"）。
-    const CONTROL_TRACK_IDLE_HOVER: Color = Color {
-        a: 255,
-        r: 0x9E,
-        g: 0x9E,
-        b: 0xA6,
-    };
 
     /// 面板按钮（样式面板 / 调色板 / 弹幕样式 / 发弹幕输入框）的统一圆角与内边距。
     ///
@@ -13477,14 +13345,6 @@ impl PlayerWindow {
             .minimum(0.0)
             .maximum(duration.max(1.0))
             .step_frequency(1.0)
-            // 轨道/滑块头配色与 app 主题解耦（见 `control_slider` 的说明）：进度条叠在
-            // **视频画面**上，明暗由内容决定。之前不挂覆盖时轨道走 WinUI 主题资源，
-            // 浅色主题下变浅 —— 白底视频画面上一条浅灰轨道等于消失，用户实测
-            // "进度条显示不明显，有的不明显，根本看不到"。
-            //
-            // ⚠️ 必须用 `control_slider()`（含轨道那 5 键）而不是 `control_corner()`
-            // （只有圆角）—— 后者会让轨道退回跟随主题，正是上面那个现象。
-            .resource_overrides(Self::control_slider())
             // 禁用原生 thumb tooltip（裸秒数"1234"），由自绘 drag_tip 显示时间点
             .is_thumb_tool_tip_enabled(false)
             .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -13806,12 +13666,7 @@ impl PlayerWindow {
                     .is_checked(danmaku_on)
                         .on_is_checked_changed(cx.callback(|on: bool| PlayerMsg::SetDanmakuOn(on)))
                     .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
-                    // 必须是 `control_toggle()`（含 `ToggleButton*` 那组键）而不是
-                    // `control_corner()`：弹幕开关走 WinUI 模板，配色只能靠资源键
-                    // 覆盖，且键名必须带 `Toggle` 前缀（模板只查带前缀的那组）。
-                    // 用 `control_corner()` 时它退回跟随主题 —— 浅色主题下变成深色
-                    // 图标画在深色控制条上，等于消失。
-                    .resource_overrides(Self::control_toggle())
+                    .resource_overrides(Self::control_corner())
                     // `ToggleButton` **没有暴露 `padding`**（只有 `Button` 有），
                     // 所以改不掉模板默认的左右 11px 内边距——只能把外框放宽
                     // （40 + 约两倍内边距）去补偿，让图标的**可视尺寸**与旁边那几颗
@@ -13854,9 +13709,6 @@ impl PlayerWindow {
                     .minimum(0.0)
                     .maximum(1.0)
                     .step_frequency(0.05)
-                    // 轨道配色与 app 主题解耦（见 `control_slider`）：音量条同样
-                    // 叠在视频画面上，浅色主题下退回跟随主题就会看不见。
-                    .resource_overrides(Self::control_slider())
                     // 72px（原 100）：控制条在窄窗下最缺的就是横向空间，
                     // 而音量是这条上唯一"不需要精确读数"的连续量。
                     .width(72.0)
@@ -14273,34 +14125,27 @@ impl PlayerWindow {
         let (enabled, active, tip) = subtitle_button_state(tracks.len(), current);
         Button::new()
             .is_enabled(enabled)
-            // 底色/前景：开启态整颗点亮（"当前正在显示字幕"要一眼可见），
-            // 关闭态**与同排其它按钮同一档浅底**。
-            //
-            // ⚠️ 原先关闭态是**透明底**，2026-10-07 用户实测反馈两点：
-            // 1. "CC 字幕图标显得特立独行"——同排 1080P / HEVC / Aa / Aa 全是浅底，
-            //    只有 CC 一颗透明，看起来像坏掉了；
-            // 2. 浅色主题下配 `kit::text_primary()`（黑字）画在深色控制条上 =
-            //    **完全看不见**，用户反馈"CC 字幕按钮它就黑掉了，看不见了，鼠标放到
-            //    上面去才能显示出来"。
-            //
-            // 统一成浅底之后这两个问题一起消失：不再有"独苗"的外观，且前景是
-            // 深色压在浅底上——**与视频画面明暗无关**，也不跟 app 主题走。
-            //
-            // 用显式 `.background()` / `.foreground()` 而**不是** `resource_overrides`：
-            // 这颗按钮是 `Button`，我们可以直接给色，不需要走 WinUI 模板资源键。
-            // （弹幕那颗是 `ToggleButton`，模板自己画底，才需要
-            // [`Self::control_toggle`]。）理由见 [`Self::control_corner`] 顶部那段
-            // "配色为什么不放这里"——那次把 30 键铺给 16 个控件，直接把播放窗口
-            // 搞崩了（`0xc000027b`）。
+            // 底色/前景：开启态整颗点亮（同排唯一"有状态"的按钮），关闭态透明
+            // ——后者与 PiliPlus 那颗纯图标按钮同观感。
             .background(if active {
                 kit::accent()
             } else {
-                Self::CONTROL_INK_BG
+                Color {
+                    a: 0,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                }
             })
             .foreground(if active {
-                Self::CONTROL_ON_ACCENT
+                Color {
+                    a: 255,
+                    r: 0xff,
+                    g: 0xff,
+                    b: 0xff,
+                }
             } else {
-                Self::CONTROL_INK_FG
+                kit::text_primary()
             })
             .width(SUBTITLE_BTN_W)
             .height(SUBTITLE_BTN_H)
@@ -14359,9 +14204,6 @@ impl PlayerWindow {
             .maximum(max)
             .step_frequency(step)
             .orientation(Orientation::Horizontal)
-            // 面板里的滑块（字号 / 透明度 / 描边 / 速度）浮在控制条上方，同样叠在
-            // 视频画面上 —— 配色与 app 主题解耦，理由见 `control_slider`。
-            .resource_overrides(Self::control_slider())
             .width(130.0)
             .on_value_changed(on_value)
             .into();
