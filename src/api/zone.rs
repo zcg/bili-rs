@@ -22,7 +22,15 @@ use crate::model::FeedItem;
 pub use bpi_rs::video_ranking::{RankingZone, ZONES};
 
 /// 分区名（未知 rid 返回 `"分区"`）。转发 [`RankingZone::name_of`]。
+///
+/// ⚠️ **`rid = 0` 特判成「全站」**：实测 `/x/web-interface/ranking/v2?rid=0`
+/// 有效（返回 100 条），它是侧栏第一项。但 `ZONES` 表里没有这一格（它不是
+/// "某个分区"），所以 `name_of(0)` 会落到兜底返回 `"分区"`——那会让「全站」
+/// 的错误文案显示成"分区「分区」加载失败"。
 pub fn zone_name(rid: u32) -> &'static str {
+    if rid == 0 {
+        return "全站";
+    }
     RankingZone::name_of(rid)
 }
 

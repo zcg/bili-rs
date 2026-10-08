@@ -414,11 +414,13 @@ const HOT_PAGE_SIZE: u32 = 20;
 
 /// 首次进「分区」tab 时默认选哪个分区。
 ///
-/// 取分区表第一项（动画，rid=1001）——不是硬编码 1001，而是**从表里取**：
-/// 万一 B站改了号表顺序，这里自动跟着变；表空了才兜到 1001（那不是"我以为的
-/// 动画"，只是"总得有个 rid 能发请求"）。
+/// **`0`（全站）**，不是分区表第一项。理由：侧栏第一项就是「全站」，用户点进
+/// 「分区」tab 时看到的高亮项与侧栏第一项一致才是自然的（"进来就在看这个"）；
+/// 跳到第 5 项「动画」会让人以为程序随机选了个地方。
+///
+/// `0` 在 `ranking/v2` 上实测有效（100 条），见 [`api::zone::zone_name`]。
 fn default_zone_rid() -> u32 {
-    api::zone::ZONES.first().map(|z| z.rid).unwrap_or(1001)
+    0
 }
 
 /// 首页顶栏 tab 条（截图：直播 / 推荐 / 热门 / 分区 / 番剧 / 影视）。
@@ -521,12 +523,14 @@ fn home_tab_bar(
     ];
     let keyed: Vec<KeyedView> = items.into_iter().map(|(k, v)| KeyedView::new(k, v)).collect();
 
+    // 不画底部分隔线（用户实测反馈："红框里的那条白线应该不要了，没有必要"）：
+    // tab 的选中态已经用「粉字 + 下方短横线」表达，再加一条贯穿全宽的分隔线只是
+    // 多一条视觉噪音，而且它和选中指示条在同一个高度区间里，看起来像两个东西
+    // 在抢"下边框"这个位置。
     Border::new()
         .height(HOME_TAB_BAR_H)
         .padding(Thickness::new(16.0, 4.0, 16.0, 4.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .border_brush(kit::card_border())
-        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
         .content(
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
@@ -673,6 +677,15 @@ pub enum RootMsg {
     SeasonFire(i32),
     /// PGC 页拉取完成（清忙槽）。
     SeasonDone(i32),
+    /// PGC 页滚动观察（触底翻页用）。载荷是滚动偏移 / 内容高 / 视口高。
+    SeasonScroll(ScrollOffsets),
+    /// 分区 tab 下选中了 PGC 项（番剧/国创/记录/电影/剧集/综艺）——**就地渲染**
+    /// 竖版卡网格，不切路由（切了左侧栏就没了）。载荷 `season_type`。
+    ZonePgcFire(i32),
+    /// 分区 tab 的 PGC 内容拉取完成。
+    ZonePgcDone,
+    /// 分区 tab 里 PGC 项的滚动观察（触底翻页用）。
+    ZonePgcScroll(ScrollOffsets),
     /// 首页顶栏切 tab（`HOME_TAB_*` 三选一）。
     ///
     /// **只有一条消息、没有单独的 `HotFire`**：切 tab 一律复位后发 `FeedFire`，
@@ -873,7 +886,15 @@ pub struct Root {
     // 四个槽**都按 season_type 分开存**。这是必须的：用户可能"番剧 → 影视 →
     // 番剧"来回切，共用一份的话切到影视会把番剧的卡片留在屏幕上（反之亦然）。
     /// PGC 榜单卡片。
-    season_cards: Arc<Mutex<std::collections::HashMap<i32, Vec<api::season_rank::PgcRankCard>>>>,
+    season_cards: Arc<Mutex<std::collections::HashMap<i32, Vec<api::season_rank::PgcIndexCard>>>>,
+    /// PGC 页码（按 season_type 分开）。**索引接口能翻页**，所以这是真实游标
+    /// （与"榜单一次给全量"不同）。
+    season_page: Arc<Mutex<std::collections::HashMap<i32, u32>>>,
+    /// 还有下一页（`has_next`，按 season_type 分开）。false 时触底不再拉。
+    season_has_more: Arc<Mutex<std::collections::HashMap<i32, bool>>>,
+    /// 翻页加载中（按 season_type 分开）。与 `season_busy`（首屏）分开：
+    /// 首屏转圈在内容区中央，翻页转圈在列表底部，两者不能共用一个位。
+    season_more_busy: Arc<Mutex<std::collections::HashMap<i32, bool>>>,
     /// 追番时间表（与 `season_cards` 同样按 season_type 分开）。
     ///
     /// **它是独立的槽而不是塞进 `season_cards`**：时间表每天变、榜单几乎不变，
@@ -887,6 +908,31 @@ pub struct Root {
     /// PGC 页"首屏请求是否已发起"——与 `feed_init` 同款，用来区分"组件首帧"
     /// 与"真加载完了但没内容"。
     season_init: Arc<Mutex<std::collections::HashMap<i32, bool>>>,
+    /// PGC 页 ScrollViewer 的滚动观察锚点（触底翻页用）。
+    ///
+    /// 与 [`Self::feed_viewer`] 同一套机制：`Root::view` 的 `use_effect` 注册
+    /// `observe_scroll_offsets`，回调把 `ScrollOffsets` 投给 `Root`。
+    /// **只观察、不控制**——reactor 的 `ElementRef` 没有程序化滚动接口。
+    season_viewer: ElementRef<ScrollViewer>,
+
+    // ----- 分区 tab 里的 PGC 项（就地渲染，不切路由）-----
+    //
+    // 与上面的 `season_*` 分开是因为**生命周期不同**：
+    // - `season_*` 属于独立页面 `Route::Season(..)`（顶栏的番剧/影视 tab），
+    //   页面在时才有意义，槽按 `season_type` 分开存；
+    // - `zone_pgc_*` 属于"分区 tab 里点了某个 PGC 项"这一种状态，同一时刻只有
+    //   一个（`feed_region` 只有一个值），所以**不按 season_type 分槽**，被切走
+    //   就整体替换。
+    /// 分区 tab 里 PGC 项的卡片。
+    zone_pgc_cards: Arc<Mutex<Vec<api::season_rank::PgcIndexCard>>>,
+    /// 分区 tab 里 PGC 项的页码 + 还有下一页。
+    zone_pgc_page: Arc<Mutex<(u32, bool)>>,
+    /// 分区 tab 里 PGC 项的忙态。
+    zone_pgc_busy: Arc<Mutex<bool>>,
+    /// 分区 tab 里 PGC 项的"已拉过"标记。
+    zone_pgc_init: Arc<Mutex<bool>>,
+    /// 分区 tab 里 PGC 项滚动观察锚点。
+    zone_pgc_viewer: ElementRef<ScrollViewer>,
     feed_break: Arc<Mutex<Option<usize>>>,
     feed_cursor: Arc<Mutex<(u32, u32)>>,
     feed_refresh: Arc<Mutex<bool>>,
@@ -1092,6 +1138,12 @@ impl Component for Root {
             live_scroll: 0.0,
             live_viewport_h: 0.0,
             live_viewer: ElementRef::new(),
+            season_viewer: ElementRef::new(),
+            zone_pgc_cards: Arc::new(Mutex::new(Vec::new())),
+            zone_pgc_page: Arc::new(Mutex::new((1, true))),
+            zone_pgc_busy: Arc::new(Mutex::new(false)),
+            zone_pgc_init: Arc::new(Mutex::new(false)),
+            zone_pgc_viewer: ElementRef::new(),
             home_hover: None,
             search_hover: None,
             me_view: MeView::Overview,
@@ -1110,6 +1162,9 @@ impl Component for Root {
             feed_region: Arc::new(Mutex::new(None)),
             home_tab: HOME_TAB_RECOMMEND,
             season_cards: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            season_page: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            season_has_more: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            season_more_busy: Arc::new(Mutex::new(std::collections::HashMap::new())),
             season_days: Arc::new(Mutex::new(std::collections::HashMap::new())),
             season_error: Arc::new(Mutex::new(std::collections::HashMap::new())),
             season_busy: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -1205,7 +1260,41 @@ impl Component for Root {
                 // 不设的话会出现"分区内容在显示，但顶栏还亮着『热门』"。
                 self.home_tab = HOME_TAB_ZONE;
                 self.reset_feed_state();
-                let _ = self.self_tx.send(RootMsg::FeedFire);
+                // ⚠️ **不再有"PGC 项切独立页面"这条分支**。
+                //
+                // 2026-10-07 之前，PGC 那 6 项（番剧/国创/记录/电影/剧集/综艺）
+                // 会切到 `Route::Season(..)`，于是左侧栏整个消失——"有的点完
+                // 侧栏还在、有的点完没了"（用户实测反馈）。现在 21 项**全部就地
+                // 渲染**：普通分区走 `spawn_feed` 的瀑布流，PGC 项走
+                // `spawn_zone_pgc` 的竖版卡网格，两者共用右侧那同一个内容区，
+                // 左侧栏永远在。
+                //
+                // 数据源分叉在 `spawn_feed` 里按 `zone_pgc_type(feed_region)` 判
+                // （那是"当前在看哪个榜"的唯一真源，渲染与拉取都读它）。
+                if let Some(st) = ui::page::home::zone_pgc_type(rid) {
+                    let _ = self.self_tx.send(RootMsg::ZonePgcFire(st));
+                } else {
+                    let _ = self.self_tx.send(RootMsg::FeedFire);
+                }
+            }
+            RootMsg::ZonePgcFire(st) => self.spawn_zone_pgc(cx, st),
+            RootMsg::ZonePgcDone => {
+                *self.zone_pgc_busy.lock().unwrap() = false;
+            }
+            RootMsg::ZonePgcScroll(offsets) => {
+                // 触底翻页。守卫在 `spawn_zone_pgc_more` 里（`has_more` + 防连发）。
+                //
+                // ⚠️ 判据用 `zone_pgc_type(feed_region)`：只有当前真的在看某个
+                // PGC 项时才续拉。页面已经切走（或者选中的是普通分区）时，残留的
+                // 滚动事件不该触发请求。
+                if let Some(st) = ui::page::home::zone_pgc_type(*self.feed_region.lock().unwrap())
+                    && offsets.extent_height > 0.0
+                    && offsets.viewport_height > 0.0
+                    && offsets.vertical + offsets.viewport_height + FEED_PREFETCH_MARGIN
+                        >= offsets.extent_height
+                {
+                    self.spawn_zone_pgc_more(cx, st);
+                }
             }
             RootMsg::SetHomeTab(tab) => {
                 if self.home_tab == tab {
@@ -1261,6 +1350,31 @@ impl Component for Root {
                 }
             }
             RootMsg::SeasonFire(st) => self.spawn_season(cx, st),
+            RootMsg::SeasonScroll(offsets) => {
+                // 只在 PGC 页处理：滚动事件每帧都来，页面切走之后不该再触发翻页。
+                let Route::Season(st) = self.route else {
+                    return;
+                };
+                // 还有下一页吗？没有就什么都不做（这是"触底不再无限重拉"的守卫）。
+                if !self
+                    .season_has_more
+                    .lock()
+                    .unwrap()
+                    .get(&st)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                // 触底判据与首页 `FeedScroll` 同款：距底部不足一屏时预取下一页。
+                let reached_bottom = offsets.extent_height > 0.0
+                    && offsets.viewport_height > 0.0
+                    && offsets.vertical + offsets.viewport_height + FEED_PREFETCH_MARGIN
+                        >= offsets.extent_height;
+                if reached_bottom {
+                    self.spawn_season_more(cx, st);
+                }
+            }
             RootMsg::SeasonDone(st) => {
                 // 忙态由 `spawn_season` 的任务体清（幂等地再清一遍）：那里清的是
                 // **按 season_type 那一格**，不能在这里整表清——切到另一页时
@@ -1933,6 +2047,36 @@ impl Component for Root {
                 Some(Box::new(move || drop(observation)))
             });
         }
+        // PGC 页（番剧/影视）ScrollViewer 的引用：滚动观察 → 触底翻页。
+        //
+        // 索引接口**能翻页**（全库番剧 4274 部 / 影视 12660 部），所以这里必须
+        // 有触底续拉——否则用户只能看到第一页 20 条（这正是早期用榜单接口时的
+        // 表现："比他少很多"）。
+        {
+            let viewer = self.season_viewer.clone();
+            let sender = cx.sender();
+            cx.use_effect("season-scroll-observe", (), move || {
+                let observation = viewer.observe_scroll_offsets(move |offsets| {
+                    let _ = sender.send(RootMsg::SeasonScroll(offsets));
+                });
+                Some(Box::new(move || drop(observation)))
+            });
+        }
+        // 分区 tab 里 PGC 项的 ScrollViewer：滚动观察 → 触底翻页。
+        //
+        // 与上面那个 Season 页的观察是**两个独立的 `ElementRef` + 两条消息**：
+        // 两者可能同时存在（分区 tab 里选了番剧，顶栏那个 Season 页的 ref 仍挂
+        // 着但没有元素），共用一个 ref 会让其中一个绑到别人的 ScrollViewer 上。
+        {
+            let viewer = self.zone_pgc_viewer.clone();
+            let sender = cx.sender();
+            cx.use_effect("zone-pgc-scroll-observe", (), move || {
+                let observation = viewer.observe_scroll_offsets(move |offsets| {
+                    let _ = sender.send(RootMsg::ZonePgcScroll(offsets));
+                });
+                Some(Box::new(move || drop(observation)))
+            });
+        }
         // 搜索结果的"没填满一屏就继续拉"通道。
         //
         // 触底加载有个结构性前提：**先得有滚动范围**（extent > viewport），否则不会
@@ -2460,6 +2604,39 @@ impl Component for Root {
                 // 组件首帧：首帧在 `feed-first-load` effect 之前，busy 仍是 false。
                 let feed_busy_now = *feed_busy.lock().unwrap();
                 let feed_requested = *feed_init.lock().unwrap();
+                // ★ 分区 tab 下选中 PGC 项时，内容区换成**竖版卡网格**。
+                //
+                // ⚠️ 必须作为参数传给 `home_ui`、由它在 `home_shell` 里当 body 用，
+                // **不能**在下面替换 `feed_grid`：左侧栏也是 `home_ui` 画的，
+                // 跳过它就连侧栏一起没了——那正是"点综艺跳独立页面、侧栏消失"
+                // 这个 bug 的形态。
+                //
+                // 数据源判据是 `zone_pgc_type(feed_region)`——"当前在看哪个榜"的
+                // 唯一真源，不另设布尔状态（多一个能不同步的地方就多一个 bug）。
+                let zone_pgc_body: Option<View> =
+                    ui::page::home::zone_pgc_type(*self.feed_region.lock().unwrap()).map(|st| {
+                        let zg_cards = self.zone_pgc_cards.lock().unwrap();
+                        let (_, zg_has_more) = *self.zone_pgc_page.lock().unwrap();
+                        ui::page::pgc_rank::zone_pgc_grid(
+                            &zg_cards,
+                            (content_w - 60.0).max(200.0),
+                            st,
+                            // 错误槽与首页瀑布流**共用** `feed_error`：两者不会
+                            // 同时活跃（`feed_region` 只有一个值），分开存反而要
+                            // 处理"切回去时旧错误还挂着"。
+                            feed_error.lock().unwrap().clone(),
+                            *self.zone_pgc_busy.lock().unwrap(),
+                            *self.zone_pgc_init.lock().unwrap(),
+                            zg_has_more,
+                            &self.zone_pgc_viewer,
+                            {
+                                let fire = cx.callback(|st: i32| RootMsg::ZonePgcFire(st));
+                                move || {
+                                    let _ = fire.call(st);
+                                }
+                            },
+                        )
+                    });
                 // 属性/行列必须在 `.children(..)` 之前挂：新版 builder 的
                 // `children()` / `content()` 会消费 builder 并返回 `View`。
                 let feed_grid: View = Grid::new()
@@ -2540,6 +2717,9 @@ impl Component for Root {
                         &self.pull_start,
                         home_hover,
                         home_card_handlers,
+                        // 分区 tab 选中 PGC 项时用它当内容区（侧栏照旧，见上面
+                        // 那段注释）。`None` = 走瀑布流。
+                        zone_pgc_body,
                         // 分区浏览：当前选中 rid（渲染期读共享槽快照）+ 切换回调。
                         *self.feed_region.lock().unwrap(),
                         {
@@ -2550,27 +2730,7 @@ impl Component for Root {
                         },
                     ),))
                     .into();
-                // 顶栏 tab（直播 / 推荐 / 热门 / 分区 / 番剧 / 影视）。
-                //
-                // **它与左侧 NavigationView 的导航栏是两层**：导航栏切"去哪个
-                // 页面"（首页/搜索/直播/我的/设置），这一排切"首页里看哪一路
-                // 内容"。所以两者共存 —— 与 PiliNara 一致（它的导航栏是
-                // 首页/动态/我的，顶栏另有这六个）。
-                //
-                // ⚠️ tab 条放在**页面内容区之外**（不是在 `home_ui` 内部）：它要
-                // 在 `Route::Live` / `Route::Season(_)` 上也显示，而那三个不是
-                // 首页。放 `home_ui` 里的话就得给它传一堆"我不在首页"的判据，
-                // 反而更容易漏。
-                let tab_bar = home_tab_bar(&route, self.home_tab, &set_route, &set_tab);
-                Grid::new()
-                    .columns([GridLength::Star(1.0)])
-                    .rows([GridLength::Auto, GridLength::Star(1.0)])
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .vertical_alignment(VerticalAlignment::Stretch)
-                    .children((
-                        Border::new().grid_row(0).content(tab_bar),
-                        Border::new().grid_row(1).content(feed_grid),
-                    ))
+                feed_grid
             }
             Route::Search(keyword) => {
                 // 渲染路径持锁传引用（hover/加载重渲染不 clone 结果列表）
@@ -3273,6 +3433,20 @@ impl Component for Root {
                     .get(&season_type)
                     .copied()
                     .unwrap_or(false);
+                let has_more = self
+                    .season_has_more
+                    .lock()
+                    .unwrap()
+                    .get(&season_type)
+                    .copied()
+                    .unwrap_or(true);
+                let busy_more = self
+                    .season_more_busy
+                    .lock()
+                    .unwrap()
+                    .get(&season_type)
+                    .copied()
+                    .unwrap_or(false);
                 ui::page::pgc_rank::pgc_ui(
                     &days,
                     &cards,
@@ -3283,6 +3457,11 @@ impl Component for Root {
                     err,
                     busy,
                     requested,
+                    has_more,
+                    busy_more,
+                    // 滚动观察锚点（触底翻页）：观察注册在 `view()` 上方那段
+                    // `use_effect("season-scroll-observe")` 里。
+                    &self.season_viewer,
                     {
                         let fire = cx.callback(|st: i32| RootMsg::SeasonFire(st));
                         move || {
@@ -3314,7 +3493,7 @@ impl Component for Root {
         // 同 tag 内重渲染时 key 不变、Border 复用、opacity 恒为 1 → 不重放动画。
         // Stretch 必须显式写：NavigationView 的 Content 区只有一层 ContentPresenter，
         // 包裹层一旦收缩到内容尺寸，页面里的 ScrollViewer 就没了有限高约束。
-        let content: View = View::keyed_fragment([KeyedView::new(
+        let page: View = View::keyed_fragment([KeyedView::new(
             selected_tag.clone(),
             Border::new()
                 // ⚠️ **换页淡入暂时停用**（2026-09-14 用户实测：启动后整窗黑屏 +
@@ -3328,6 +3507,32 @@ impl Component for Root {
                 .vertical_alignment(VerticalAlignment::Stretch)
                 .content(content),
         )]);
+
+        // ★ 顶栏 tab（直播 / 推荐 / 热门 / 分区 / 番剧 / 影视）。
+        //
+        // **它与左侧 NavigationView 的导航栏是两层**：导航栏切"去哪个页面"
+        // （首页/搜索/直播/我的/设置），这一排切"看哪一路内容"。两者共存 ——
+        // 与 PiliNara 一致（它的导航栏是 首页/动态/我的，顶栏另有这六个）。
+        //
+        // ⚠️ 两个"必须在哪一层"的约束，都踩过：
+        // 1. **必须在 keyed fragment 之外**（即所有路由之外）。写进 `Route::Home`
+        //    分支里的话，直播/番剧/影视三个页面一条 tab 都看不到（用户实测）；
+        //    而且番剧↔影视共用一个 "season" tag，放进 fragment 里会跟着页面一起
+        //    被替换重建，切一次闪一次。
+        // 2. **必须在页面的 Star 行之上**（`Auto` 行）。页面里的 ScrollViewer
+        //    需要有限高约束：放 `Auto` 行会让它拿到无限高、滚动范围直接消失。
+        // 画不画由 `home_tab_bar` 自己按路由白名单决定（搜索/我的/设置不画：
+        // 那些页面各有自己的标题与操作区）。
+        let tab_bar = home_tab_bar(&route, self.home_tab, &set_route, &set_tab);
+        let content: View = Grid::new()
+            .columns([GridLength::Star(1.0)])
+            .rows([GridLength::Auto, GridLength::Star(1.0)])
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .children((
+                Border::new().grid_row(0).grid_column(0).content(tab_bar),
+                Border::new().grid_row(1).grid_column(0).content(page),
+            ));
 
         // 导航项：新版 `NavViewItem` 已删除 → `NavigationViewItem::new()` +
         // `.slot(NavigationViewItemSlot::Icon, SymbolIcon::new().symbol(..))`；
@@ -3903,16 +4108,22 @@ impl Root {
         let err = self.season_error.clone();
         let busy = self.season_busy.clone();
         let init = self.season_init.clone();
+        let page_cell = self.season_page.clone();
+        let more_cell = self.season_has_more.clone();
+        // 首屏：页码复位、列表清空、`has_next` 置真（先假设有，拉回来再判）。
+        page_cell.lock().unwrap().insert(season_type, 1);
+        more_cell.lock().unwrap().insert(season_type, true);
+        cards.lock().unwrap().remove(&season_type);
         busy.lock().unwrap().insert(season_type, true);
         cx.spawn_background_with_rejection(
             move |_cancel| {
-                // 时间表失败**不**记进错误槽：UI 上时间表与榜单是两块独立内容，
+                // 时间表失败**不**记进错误槽：UI 上时间表与索引库是两块独立内容，
                 // 时间表挂了就该是"那条不画"，而不是让整页顶一条错误条。
                 //
                 // ⚠️ 必须用 `match` 而不是 `if let Ok(..) = .. else if let Err(..)`
-                // ——后者在 Err 分支会把 `season_rank` **再调一次**（等于每次失败
+                // ——后者在 Err 分支会把 `index_page` **再调一次**（等于每次失败
                 // 都发两遍请求）。
-                match api::season_rank::season_rank(season_type) {
+                match api::season_rank::index_page(season_type, 1) {
                     Ok(list) => {
                         cards.lock().unwrap().insert(season_type, list);
                         err.lock().unwrap().remove(&season_type);
@@ -3921,11 +4132,84 @@ impl Root {
                         err.lock().unwrap().insert(season_type, e);
                     }
                 }
+                // 时间表：影视没有（`has_timeline` 拦下、不发请求），番剧有。
                 if let Ok(d) = api::season_timeline::timeline(season_type, 7) {
                     days.lock().unwrap().insert(season_type, d);
                 }
                 init.lock().unwrap().insert(season_type, true);
                 busy.lock().unwrap().insert(season_type, false);
+                RootMsg::SeasonDone(season_type)
+            },
+            RootMsg::SeasonDone(season_type),
+        );
+    }
+
+    /// PGC 索引**翻页**（触底时调）。
+    ///
+    /// 与 [`Self::spawn_season`]（首屏）分开：首屏要清列表、复位页码、拉时间表，
+    /// 翻页只追加下一页。共用一条路的话，"要不要清列表"就得靠一个布尔参数分叉，
+    /// 那种写法很容易在某一支漏掉复位（表现是"翻页把已有内容清空了"）。
+    ///
+    /// ⚠️ 命中 `has_more == false` 时**直接返回**，不发请求——这是"触底不再
+    /// 无限重拉"的唯一守卫。
+    fn spawn_season_more(&self, cx: &ComponentContext<Self>, season_type: i32) {
+        if !self
+            .season_has_more
+            .lock()
+            .unwrap()
+            .get(&season_type)
+            .copied()
+            .unwrap_or(false)
+        {
+            return;
+        }
+        // 防连发（滚动的 ViewChanged 每帧都触发，不设守卫会连发请求）。
+        {
+            let mut m = self.season_more_busy.lock().unwrap();
+            if m.get(&season_type).copied().unwrap_or(false) {
+                return;
+            }
+            m.insert(season_type, true);
+        }
+        let cards = self.season_cards.clone();
+        let err = self.season_error.clone();
+        let page_cell = self.season_page.clone();
+        let more_cell = self.season_has_more.clone();
+        let more_busy = self.season_more_busy.clone();
+        let next = self
+            .season_page
+            .lock()
+            .unwrap()
+            .get(&season_type)
+            .copied()
+            .unwrap_or(1)
+            + 1;
+        cx.spawn_background_with_rejection(
+            move |_cancel| {
+                match api::season_rank::index_page(season_type, next) {
+                    Ok(list) => {
+                        let mut guard = cards.lock().unwrap();
+                        let slot = guard.entry(season_type).or_default();
+                        // 去重：索引接口在边界页可能给出与上一页重叠的条目，
+                        // 而重复 `season_id` 会撞 keyed 唯一约束（reactor 遇重复
+                        // key 会直接关掉那个窗口的 pump —— 不是丢一帧那么轻）。
+                        let known: std::collections::HashSet<u64> =
+                            slot.iter().map(|c| c.season_id).collect();
+                        let added = list.iter().filter(|c| !known.contains(&c.season_id)).count();
+                        slot.extend(list.into_iter().filter(|c| !known.contains(&c.season_id)));
+                        page_cell.lock().unwrap().insert(season_type, next);
+                        // ⚠️ 用**去重后**的条数判"这一页有没有新东西"：整页
+                        // 都是重复的话（理论上不该发生），继续翻下去会死循环。
+                        more_cell.lock().unwrap().insert(season_type, added > 0);
+                    }
+                    Err(e) => {
+                        // 翻页失败**不动** `has_more`：下次触底会重试这一页
+                        // （把 has_more 置 false 会让一次网络抖动变成"没有更多了"，
+                        // 用户再也没法往下看）。
+                        err.lock().unwrap().insert(season_type, e);
+                    }
+                }
+                more_busy.lock().unwrap().insert(season_type, false);
                 RootMsg::SeasonDone(season_type)
             },
             RootMsg::SeasonDone(season_type),
@@ -4216,6 +4500,90 @@ impl Root {
                 RootMsg::LiveDone
             },
             RootMsg::LiveDone,
+        );
+    }
+
+    /// 分区 tab 里的 PGC 项：**就地**拉一页竖版卡（首屏）。
+    ///
+    /// 与 [`Self::spawn_season`] 的区别见 `zone_pgc_*` 字段说明。这里**不拉时间表**
+    /// ——时间表只在番剧独立页（顶栏那个 tab）有意义；分区 tab 里点「番剧」是
+    /// "看番剧全库"，与时间表是两件事（PiliNara 也是分开的：它的分区页无时间表）。
+    fn spawn_zone_pgc(&self, cx: &ComponentContext<Self>, season_type: i32) {
+        let cards = self.zone_pgc_cards.clone();
+        let page_cell = self.zone_pgc_page.clone();
+        let busy = self.zone_pgc_busy.clone();
+        let init = self.zone_pgc_init.clone();
+        let err = self.feed_error.clone();
+        page_cell.lock().unwrap().0 = 1;
+        { page_cell.lock().unwrap().1 = true; }
+        *busy.lock().unwrap() = true;
+        cx.spawn_background_with_rejection(
+            move |_cancel| {
+                match api::season_rank::index_page(season_type, 1) {
+                    Ok(list) => {
+                        *cards.lock().unwrap() = list;
+                        *err.lock().unwrap() = None;
+                    }
+                    Err(e) => {
+                        *cards.lock().unwrap() = Vec::new();
+                        *err.lock().unwrap() = Some(e);
+                    }
+                }
+                *init.lock().unwrap() = true;
+                *busy.lock().unwrap() = false;
+                RootMsg::ZonePgcDone
+            },
+            RootMsg::ZonePgcDone,
+        );
+    }
+
+    /// 分区 tab 里的 PGC 项：翻页（触底）。
+    ///
+    /// 与 [`Self::spawn_season_more`] 同款守卫（`has_more` + 防连发），只是槽不同。
+    fn spawn_zone_pgc_more(&self, cx: &ComponentContext<Self>, season_type: i32) {
+        let next;
+        {
+            let mut page = self.zone_pgc_page.lock().unwrap();
+            if !page.1 {
+                return; // 没有下一页
+            }
+            next = page.0 + 1;
+        }
+        {
+            let mut busy = self.zone_pgc_busy.lock().unwrap();
+            if *busy {
+                return; // 防连发（滚动的 ViewChanged 每帧都触发）
+            }
+            *busy = true;
+        }
+        let cards = self.zone_pgc_cards.clone();
+        let page_cell = self.zone_pgc_page.clone();
+        let busy = self.zone_pgc_busy.clone();
+        let err = self.feed_error.clone();
+        cx.spawn_background_with_rejection(
+            move |_cancel| {
+                match api::season_rank::index_page(season_type, next) {
+                    Ok(list) => {
+                        let mut guard = cards.lock().unwrap();
+                        let known: std::collections::HashSet<u64> =
+                            guard.iter().map(|c| c.season_id).collect();
+                        let added = list.iter().filter(|c| !known.contains(&c.season_id)).count();
+                        guard.extend(list.into_iter().filter(|c| !known.contains(&c.season_id)));
+                        let mut page = page_cell.lock().unwrap();
+                        page.0 = next;
+                        // 去重后没新东西就不能继续翻（否则会死循环）。
+                        page.1 = added > 0;
+                        *err.lock().unwrap() = None;
+                    }
+                    Err(e) => {
+                        // 翻页失败不动 `has_more`（一次网络抖动不该变成"没有更多了"）。
+                        *err.lock().unwrap() = Some(e);
+                    }
+                }
+                *busy.lock().unwrap() = false;
+                RootMsg::ZonePgcDone
+            },
+            RootMsg::ZonePgcDone,
         );
     }
 

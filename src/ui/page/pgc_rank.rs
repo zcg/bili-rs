@@ -4,59 +4,59 @@
 //!
 //! ```text
 //! ┌──────────────────────────────────────────┐
-//! │ [周四][周五][周六][周日]…  ← 追番时间表条   │
-//! │  ┌──┐┌──┐┌──┐┌──┐         │  ← 今日更新     │
-//! │  └──┘└──┘└──┘└──┘         │
+//! │ 追番时间表  10-7 周四 10-8 周五 …（横滚）  │  ← 时间表条（只番剧有）
 //! ├──────────────────────────────────────────┤
-//! │ 推荐                                     │
-//! │ [卡][卡][卡][卡]…                         │
-//! │ [卡][卡][卡][卡]…                         │
+//! │ ┌───┐┌───┐┌───┐┌───┐┌───┐┌───┐          │
+//! │ │竖 ││竖 ││竖 ││竖 ││竖 ││竖 │          │  ← 索引库网格（竖版封面）
+//! │ └───┘└───┘└───┘└───┘└───┘└───┘          │
 //! └──────────────────────────────────────────┘
 //! ```
 //!
-//! # 为什么 PGC 页要单独一个模块
+//! # ⚠️ 数据源是**索引**不是**榜单**（2026-10-07 修正）
 //!
-//! PGC（番剧/电影/剧集）**不是普通投稿**：卡片形态是"横版封面 + 评分 + 更新至第
-//! N 话 + 追番数"，数据源是 `/pgc/web/rank/list`（参数 `season_type`）与
-//! `/pgc/web/timeline`（参数 `types`），与首页分区的
-//! `/x/web-interface/ranking/v2`（参数 `rid`）是两套完全不同的东西。硬塞进
-//! [`crate::ui::page::home`] 只会让那个文件同时管两种卡片形态，越改越乱。
+//! 早期版本用 `/pgc/web/rank/list`（PGC 排行榜）：番剧只有 99 条、影视 48 条，
+//! 且不能翻页。用户实测反馈"比他（PiliNara）少很多而且也对不上号，像是我们在
+//! 乱造的"。PiliNara 用的是 `/pgc/season/index/result`（全库：番剧 4274 部、
+//! 影视 12660 部，能翻页），两种页的区分靠 `index_type`（番剧缺省、影视 `102`）
+//! 而不是 `season_type`。详见 [`crate::api::season_rank`] 的模块文档。
+//!
+//! 卡片形态也随之改变：索引条目**没有评分**，封面是**竖版**（不是榜单那种
+//! 横版），下方是标题 + 「更新至第 N 话」/ 追番数。
 //!
 //! 点击卡片进 [`crate::window::pgc::open_pgc_window`]（已有详情窗口），本模块
 //! 不碰播放器。
 
 use windows_reactor::*;
 
-use crate::api::season_rank::PgcRankCard;
+use crate::api::season_rank::PgcIndexCard;
 use crate::api::season_timeline::TimelineDay;
-use crate::model::fmt_count;
 use crate::ui::kit;
 
-/// 横排卡片的目标宽度（DIP）。
+/// 竖版封面卡的目标宽度（DIP）。
 ///
-/// 160 是"能看清封面上的番剧名 + 标题不断太多字"的平衡点；比首页瀑布流的卡片
-/// 宽（因为 PGC 是横向卡，封面本身就是横的）。
-const PGC_CARD_W: f64 = 160.0;
-/// 横排卡片间距（DIP）。
-const PGC_CARD_GAP: f64 = 10.0;
-/// 卡片封面高宽比：PGC 官方横版封面是 16:9。
-const PGC_COVER_RATIO: f64 = 16.0 / 9.0;
+/// 竖版封面（3:4 左右）比横版窄：180 是"能看清番剧名 + 一行放得下 6~7 张"的
+/// 平衡点。
+const PGC_CARD_W: f64 = 180.0;
+/// 卡片间距（DIP）。
+const PGC_CARD_GAP: f64 = 12.0;
+/// 竖版封面的高宽比：B站 PGC 竖版封面约 3:4（实测 480×640）。
+const PGC_COVER_RATIO: f64 = 4.0 / 3.0;
 /// 分区标题行高（DIP）。
 const SECTION_TITLE_H: f64 = 40.0;
-/// 时间表条的日期头高（DIP）。
+/// 时间表条日期头高（DIP）。
 const TIMELINE_HEAD_H: f64 = 28.0;
-/// 时间表单日块宽（DIP）——一个"周四 + 封面 + 更新到"的小格。
-const TIMELINE_DAY_W: f64 = 132.0;
-/// 时间表封面边长的下限（DIP，正方形）。窄窗口下列宽可能小于它，此时就按这个
-/// 下限画（多出的部分被 `Star` 列拉伸，封面不会变形）。
-const TIMELINE_COVER_MIN: f64 = 76.0;
-/// 时间表封面边长的上限（DIP）。防超宽屏解出一张巨大位图。
+/// 时间表卡目标宽度（DIP）。
+const TIMELINE_DAY_W: f64 = 96.0;
+/// 时间表封面边长的下限 / 上限（DIP）。见 [`timeline_ep_card`]。
+const TIMELINE_COVER_MIN: f64 = 72.0;
+/// 见 [`TIMELINE_COVER_MIN`]。
 const TIMELINE_COVER_MAX: f64 = 132.0;
 
 /// PGC 页渲染。
 ///
-/// - `days` —— 追番时间表（可空：拉失败或当天没更新时那条就不画）。
-/// - `cards` —— 推荐榜单。
+/// - `days` —— 追番时间表（可空：拉失败、当天没更新、或该类型没有时间表
+///   （影视）时那条不画）。
+/// - `cards` —— 索引库卡片（**能翻页**，见 `busy_more`）。
 /// - `on_retry` / `on_open` —— 重试 / 点卡片进详情。
 ///
 /// **加载中/空态/错误三态的判据与首页一致**（见 `home_ui`）：`!requested`
@@ -65,14 +65,22 @@ const TIMELINE_COVER_MAX: f64 = 132.0;
 #[allow(clippy::too_many_arguments)]
 pub fn pgc_ui(
     days: &[TimelineDay],
-    cards: &[PgcRankCard],
-    // `available`：内容区可用宽（DIP，`app.rs` 的 `content_w`）。列数由它算出
-    // ——见 [`pgc_grid`] 里"为什么不做横向滚动"那段。
+    cards: &[PgcIndexCard],
+    // `available`：内容区可用宽（DIP，`app.rs` 的 `content_w`）。列数由它算出。
     available: f64,
     season_type: i32,
     error: Option<String>,
     busy: bool,
     requested: bool,
+    // `has_more`：还有下一页（`has_next`）。false 时不再触发触底加载。
+    has_more: bool,
+    // `busy_more`：翻页加载中（只在**已有内容**时才画底部转圈，首屏转圈走
+    // 上面的三态）。
+    busy_more: bool,
+    // `viewer`：PGC 页 ScrollViewer 的滚动观察锚点（触底翻页用）。与首页
+    // `viewer` 同一套机制：由 `app.rs` 持有并在 `use_effect` 里注册
+    // `observe_scroll_offsets`。
+    viewer: &ElementRef<ScrollViewer>,
     on_retry: impl Fn() + Clone + 'static,
     on_open: impl Fn(u64) + Clone + 'static,
 ) -> View {
@@ -100,9 +108,9 @@ pub fn pgc_ui(
         None => View::empty(),
     };
 
-    // 一把 `Vec<KeyedView>` 装下整页各段（而不是每段套一层 StackPanel）：`rows`
-    // 的长度本来就不定（时间表段按有没有数据决定），套多层只是多几层节点。
-    let mut rows: Vec<KeyedView> = Vec::with_capacity(4);
+    // 一把 `Vec<KeyedView>` 装下整页各段（而不是每段套一层 StackPanel）：
+    // `rows` 的长度本来就不定（时间表段、底部"加载更多"都可能不存在）。
+    let mut rows: Vec<KeyedView> = Vec::with_capacity(5);
     rows.push(KeyedView::new("err", error_bar));
     if !days.is_empty() {
         rows.push(KeyedView::new(
@@ -110,21 +118,49 @@ pub fn pgc_ui(
             timeline_strip(days, available, on_open.clone()),
         ));
     }
-    // 「推荐」段标题。PiliNara 这一行右侧有「查看更多」，但榜单接口一次就返回
-    // 全榜（约 100 条），没有"更多"可看——所以这里不放，避免给一个点不动的按钮。
     rows.push(KeyedView::new(
         "section",
         Border::new()
             .height(SECTION_TITLE_H)
             .padding(Thickness::new(4.0, 0.0, 0.0, 0.0))
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .content(kit::body_strong("推荐")),
+            .content(kit::body_strong(if days.is_empty() {
+                name
+            } else {
+                "推荐"
+            })),
     ));
-    rows.push(KeyedView::new("grid", pgc_grid(cards, available, on_open)));
+    rows.push(KeyedView::new(
+        "grid",
+        pgc_grid(cards, available, on_open.clone()),
+    ));
+    // 底部状态：还有下一页 → 转圈（触底时 app.rs 会自动续拉）；到底了 → 一行
+    // 结束语。**两者都不占位**（`View::empty()` 高度 0），所以内容少的时候
+    // 不会在底部吊一块空白。
+    rows.push(KeyedView::new(
+        "foot",
+        if has_more && busy_more {
+            centered_note("正在加载更多…".to_string(), true)
+        } else if has_more {
+            // 还没到底但暂时没在拉：什么都不画（触底由滚动驱动）。
+            View::empty()
+        } else if cards.len() > PGC_FOOT_MIN_CARDS {
+            // 只有内容够多才画"到底了"——两三条内容时写"已经到底了"很怪。
+            Border::new()
+                .padding(Thickness::new(0.0, 12.0, 0.0, 4.0))
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .content(kit::caption("已经到底了").foreground(kit::text_secondary()))
+        } else {
+            View::empty()
+        },
+    ));
 
     ScrollViewer::new()
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
         .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+        // 滚动观察锚点：`app.rs` 侧用同一个 `ElementRef` 注册
+        // `observe_scroll_offsets`，触底时续拉下一页（见 `RootMsg::SeasonScroll`）。
+        .element_ref(viewer)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
         .content(
@@ -140,15 +176,110 @@ pub fn pgc_ui(
         )
 }
 
-/// 追番时间表条：日期头 + 那一整天的封面横排。
+/// 内容条数少于这个值时，底部不写"已经到底了"（几条内容说"到底"很怪）。
+const PGC_FOOT_MIN_CARDS: usize = 12;
+
+/// 分区 tab 里 PGC 项的**就地**渲染（番剧 / 国创 / 记录 / 电影 / 剧集 / 综艺）。
 ///
-/// **日期头与内容分离**（而不是每格自带日期）是因为头要在横排上方常驻——
-/// 一格自带日期的话滚过去就看不到"今天在哪"，而时间表条的核心用途就是"今天
+/// 与 [`pgc_ui`] 的区别只有一处：**没有时间表、没有「推荐」段标题**，而且它不是
+/// 整页——它是 `home_ui` 的内容区（右侧那格），左侧栏由 `home_ui` 的
+/// `home_shell` 画着。其它（三态判据 / 竖版网格 / 触底翻页 / 滚动观察）完全同款。
+///
+/// # 为什么分区 tab 的 PGC 项不画时间表
+///
+/// 时间表回答"今天什么更新"，而分区 tab 里点「番剧」回答的是"番剧库里有什么"。
+/// PiliNara 也是分开的：它的时间表只挂在顶栏的番剧页
+/// （`pages/pgc/controller.dart`：`showPgcTimeline = tabType == bangumi`），
+/// 分区页（`pages/rank/zone/`）没有时间表。
+///
+/// # 三态判据与 `pgc_ui` 同款
+///
+/// `!requested`（组件首帧，请求还没发出）显示"加载中"而不是"空"——否则会先闪
+/// 一下"暂无内容"。
+#[allow(clippy::too_many_arguments)]
+pub fn zone_pgc_grid(
+    cards: &[PgcIndexCard],
+    available: f64,
+    season_type: i32,
+    error: Option<String>,
+    busy: bool,
+    requested: bool,
+    has_more: bool,
+    viewer: &ElementRef<ScrollViewer>,
+    on_retry: impl Fn() + Clone + 'static,
+) -> View {
+    let name = crate::api::season_rank::season_type_name(season_type);
+
+    if cards.is_empty() && error.is_none() && (busy || !requested) {
+        return centered_note(format!("正在加载{name}…"), true);
+    }
+    if cards.is_empty() && let Some(err) = &error {
+        return centered_note(format!("{name}加载失败：{err}"), false);
+    }
+    if cards.is_empty() {
+        return centered_note(format!("暂时没有{name}内容"), false);
+    }
+
+    let mut rows: Vec<KeyedView> = Vec::with_capacity(2);
+    if let Some(err) = &error {
+        // 已有内容时的失败：插一条紧凑错误条（列表停在原地却毫无提示是最糟的）。
+        rows.push(KeyedView::new(
+            "err",
+            kit::inline_error(
+                format!("{name}加载失败：{err}"),
+                {
+                    let retry = on_retry.clone();
+                    move || retry()
+                },
+            ),
+        ));
+    }
+    rows.push(KeyedView::new(
+            "grid",
+            grid_with_open(cards, available, move |sid: u64| {
+                crate::window::pgc::open_pgc_window(sid);
+            }),
+        ));
+    // 底部：有下一页 → 什么都不画（触底由滚动驱动续拉）；到底了 → 一行结束语。
+    // 内容少时也不画"已经到底了"（几条内容说"到底"很怪）。
+    if !has_more && cards.len() > PGC_FOOT_MIN_CARDS {
+        rows.push(KeyedView::new(
+            "foot",
+            Border::new()
+                .padding(Thickness::new(0.0, 12.0, 0.0, 4.0))
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .content(kit::caption("已经到底了").foreground(kit::text_secondary())),
+        ));
+    }
+
+    ScrollViewer::new()
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
+        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+        // 滚动观察锚点：触底翻页（见 `RootMsg::ZonePgcScroll`）。
+        .element_ref(viewer)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .vertical_alignment(VerticalAlignment::Stretch)
+        .content(
+            Border::new()
+                .padding(Thickness::new(12.0, 8.0, 12.0, 16.0))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .content(
+                    StackPanel::new()
+                        .spacing(4.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .keyed_children(rows),
+                ),
+        )
+}
+
+/// 追番时间表条：日期头 + 那一整天的封面网格。
+///
+/// **日期头与内容分离**（而不是每格自带日期）是因为头要在网格上方常驻——
+/// 一格自带日期的话扫过去就看不到"今天在哪"，而时间表条的核心用途就是"今天
 /// 有什么更新"。
 ///
-/// 这里只画**第一天**（通常是今天）：时间表一次给 7~13 天，全画出来就是一屏
-/// 全是封面、榜单被挤到看不见——PiliNara 也是只展示今天。要看别的日期得进
-/// 「追番」页（那个功能本项目还没有）。
+/// 只画**第一天**（通常是今天）：时间表一次给 7~13 天，全画出来就是一屏全是
+/// 封面、索引库被挤到看不见——PiliNara 也是只展示今天。
 fn timeline_strip(
     days: &[TimelineDay],
     available: f64,
@@ -175,8 +306,6 @@ fn timeline_strip(
 
     Border::new()
         .padding(Thickness::new(0.0, 4.0, 0.0, 8.0))
-        .border_brush(kit::card_border())
-        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .content(
             StackPanel::new()
@@ -191,13 +320,7 @@ fn timeline_strip(
         )
 }
 
-/// 时间表封面卡间距（DIP）。
-const TIMELINE_CARD_GAP: f64 = 12.0;
-
-/// 时间表单日网格：方形卡，按可用宽算列数（**不横滚**，理由同 [`pgc_grid`]）。
-///
-/// 列数用"每列至少 [`TIMELINE_DAY_W`] 宽"算，与推荐区的 `PGC_CARD_W` 不同档：
-/// 时间表卡是正方形、比推荐卡窄，多排几列才填得满一行。
+/// 时间表单日网格：方形卡，按可用宽算列数。
 ///
 /// key 用 `season_id` + 下标：同一天可能有两集同一季（同一天更新两话），只用
 /// `season_id` 会撞 keyed 唯一约束（reactor 遇重复 key 会直接关掉那个窗口的
@@ -207,20 +330,18 @@ fn timeline_grid(
     available: f64,
     on_open: impl Fn(u64) + Clone + 'static,
 ) -> View {
-    let cols = ((available + TIMELINE_CARD_GAP) / (TIMELINE_DAY_W + TIMELINE_CARD_GAP))
-        .floor()
-        .max(1.0) as usize;
-    let col_w = ((available - TIMELINE_CARD_GAP * (cols as f64 - 1.0)) / cols as f64).max(1.0);
+    let cols = grid_columns(available, TIMELINE_DAY_W, TIMELINE_FOOT_GAP);
+    let col_w = column_width(available, cols, TIMELINE_FOOT_GAP);
     let rows = eps.len().div_ceil(cols).max(1);
     let mut row_views: Vec<KeyedView> = Vec::with_capacity(rows);
     for r in 0..rows {
         let mut cells: Vec<KeyedView> = Vec::with_capacity(cols);
-        for (i, ep) in eps.iter().skip(r * cols).take(cols).enumerate() {
+        for (c, ep) in eps.iter().skip(r * cols).take(cols).enumerate() {
             let sid = ep.season_id;
             let open = on_open.clone();
             cells.push(KeyedView::new(
-                format!("tl-{sid}-{i}"),
-                timeline_ep_card(ep, col_w, move || open(sid)),
+                format!("tl-{sid}-{c}"),
+                timeline_ep_card(ep, col_w, r as i32, c as i32, move || open(sid)),
             ));
         }
         if cells.is_empty() {
@@ -228,23 +349,30 @@ fn timeline_grid(
         }
         row_views.push(KeyedView::new(
             format!("tlrow{r}"),
+            // 显式定位见 `pgc_grid` 里那段"Grid 子元素必须显式定位"的说明。
             Grid::new()
                 .columns(std::iter::repeat_n(GridLength::Star(1.0), cols))
-                .column_spacing(TIMELINE_CARD_GAP)
+                .column_spacing(TIMELINE_FOOT_GAP)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .keyed_children(cells),
         ));
     }
     StackPanel::new()
-        .spacing(TIMELINE_CARD_GAP)
+        .spacing(TIMELINE_FOOT_GAP)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .keyed_children(row_views)
 }
+
+/// 时间表卡间距（DIP）。与 [`PGC_CARD_GAP`] 分开：时间表是"辅助信息条"，
+/// 排得比主网格紧一点才不抢视觉重心。
+const TIMELINE_FOOT_GAP: f64 = 10.0;
 
 /// 时间表封面卡：方形封面 + 番剧名 + 「更新至第 N 话」。
 fn timeline_ep_card(
     ep: &crate::api::season_timeline::TimelineEpisode,
     col_w: f64,
+    row: i32,
+    col: i32,
     on_click: impl Fn() + Clone + 'static,
 ) -> View {
     // 封面边长跟着列宽走（正方形），否则窄窗口下"卡宽变了、封面没变"会挤爆。
@@ -261,13 +389,16 @@ fn timeline_ep_card(
             .into(),
         Err(_) => View::empty(),
     };
-    // 「更新至第12话」——`pub_index` 是纯数字（如 "12"），补上"更新至…话"才读得懂。
+    // 「更新至第12话」——`pub_index` 是纯数字（如 "12"），补上"更新至…话"才
+    // 读得懂；没有集数信息时退回更新时刻。
     let sub = if ep.pub_index.is_empty() {
         ep.pub_time.clone()
     } else {
         format!("更新至第{}话", ep.pub_index)
     };
     Border::new()
+        .grid_row(row)
+        .grid_column(col)
         .width(col_w)
         .corner_radius(8.0)
         .background(kit::card_bg())
@@ -282,7 +413,7 @@ fn timeline_ep_card(
                         .children((
                             cover,
                             kit::text_block(ep.title.as_str())
-                                .font_size(13.0)
+                                .font_size(12.0)
                                 .max_lines(1)
                                 .text_trimming(TextTrimming::CharacterEllipsis),
                             kit::caption(sub).max_lines(1),
@@ -291,7 +422,15 @@ fn timeline_ep_card(
         )
 }
 
-/// 横排网格（自适应列数，**不横滚**）。
+/// 索引库网格（竖版封面，自适应列数）。
+///
+/// # ⚠️ Grid 的每个子元素都必须**显式**写 `grid_row` / `grid_column`
+///
+/// 不能依赖 WinUI 的自动排列：reactor 的 keyed diff 是按 key 增量插入子元素的，
+/// 插入顺序与"自动排列应该放的格子"不同步，实测所有卡片会堆进第 0 列
+/// （表现为竖排一列、右侧一大片空白）。本仓库每一处 Grid 都是显式定位——
+/// `home.rs` 的瀑布流列有 `.grid_column(c)`、`live.rs` 的 tab 栏有
+/// `.grid_row(n).grid_column(0)`、`home_shell` 用 `slot(row, col, ..)`。
 ///
 /// # 为什么不做横向滚动
 ///
@@ -300,30 +439,40 @@ fn timeline_ep_card(
 ///   **普通鼠标滚轮是竖向的**——用户压根发现不了有东西在右边；
 /// - 本项目另一条横滚（首页分区 chip 行）是自己用 `translation` 手管偏移做的，
 ///   实测鼠标横滚与方向键都不灵；
-/// - 横排网格一旦放不下就"藏内容"，而榜单是"看排名"的内容，藏一列等于排名不全。
+/// - 横排网格一旦放不下就"藏内容"，而索引库是"浏览全库"的内容，藏一列等于
+///   少一列可选项。
 ///
 /// 所以改成**网格按真实可用宽度算列数**（`available` 由 `app.rs` 的 `content_w`
-/// 传进来，与首页瀑布流同一套列数口径）：放得下就并排，放不下就少一列，
+/// 传进来，与首页瀑布流同一套口径）：放得下就并排，放不下就少一列，
 /// 永远不会藏内容。
 fn pgc_grid(
-    cards: &[PgcRankCard],
+    cards: &[PgcIndexCard],
     available: f64,
     on_open: impl Fn(u64) + Clone + 'static,
 ) -> View {
-    let cols = pgc_grid_columns(available);
-    // Star 列要均分：`col_w` 是每列**实际拿到的**宽度（扣掉间距），封面高度按它算
-    // 才不会在窗口缩放时比例错位。
-    let col_w = ((available - PGC_CARD_GAP * (cols as f64 - 1.0)) / cols as f64).max(1.0);
+    grid_with_open(cards, available, on_open)
+}
+
+/// [`pgc_grid`] 的实现（`on_open` 已由调用方包好）。抽出是为了让
+/// `zone_pgc_grid` 能传**同一个形状**的回调而不必改 `pgc_grid` 的签名顺序
+/// ——两处共用一套网格实现，只有回调来源不同。
+fn grid_with_open(
+    cards: &[PgcIndexCard],
+    available: f64,
+    on_open: impl Fn(u64) + Clone + 'static,
+) -> View {
+    let cols = grid_columns(available, PGC_CARD_W, PGC_CARD_GAP);
+    let col_w = column_width(available, cols, PGC_CARD_GAP);
     let rows = cards.len().div_ceil(cols).max(1);
     let mut row_views: Vec<KeyedView> = Vec::with_capacity(rows);
     for r in 0..rows {
         let mut children: Vec<KeyedView> = Vec::with_capacity(cols);
-        for card in cards.iter().skip(r * cols).take(cols) {
+        for (c, card) in cards.iter().skip(r * cols).take(cols).enumerate() {
             children.push(KeyedView::new(
                 // key 用 season_id（稳定身份），不能用 idx——刷新后顺序会变，
                 // 而 reactor 撞重复 key 会直接关掉那个窗口的 pump。
                 format!("pgc-{}", card.season_id),
-                pgc_card(card, col_w, {
+                pgc_card(card, col_w, r as i32, c as i32, {
                     let open = on_open.clone();
                     let sid = card.season_id;
                     move || open(sid)
@@ -348,33 +497,50 @@ fn pgc_grid(
         .keyed_children(row_views)
 }
 
-/// 自适应列数：每列至少 [`PGC_CARD_W`] 宽，上限 8 列（再宽就没法一眼扫完）。
+/// 自适应列数：每列至少 `card_w` 宽，上限 [`MAX_COLS`]。
 ///
-/// **纯函数**（抽出来便于单测）：与首页瀑布流的 `cols` 同口径——"整行放得下
-/// 几颗"，只是这里多了个上限 8。
-///
-/// ⚠️ 返回 0 时（宽度算出负数 / NaN）必须兜成 1，否则 `div_ceil(0)` 直接 panic。
-fn pgc_grid_columns(available: f64) -> usize {
+/// **纯函数**（抽出来便于单测）。两条硬约束：
+/// - 返回 **≥1**：它会进 `div_ceil(cols)`，取 0 直接 panic。
+/// - 非有限值（窗口尺寸回调还没量到时可能是 NaN/∞）兜成 1，不能让它流进去。
+fn grid_columns(available: f64, card_w: f64, gap: f64) -> usize {
     if !available.is_finite() {
         return 1;
     }
-    let by_width = ((available + PGC_CARD_GAP) / (PGC_CARD_W + PGC_CARD_GAP)).floor();
-    // `as usize` 对负数是饱和转换（→0），.floor() 对 NaN 也是 0，所以
-    // 非有限值在上一行已经走了 early return，这里 clamp 到 [1, 8]。
-    (by_width as usize).clamp(1, 8)
+    let by_width = ((available + gap) / (card_w + gap)).floor();
+    // `as usize` 对负数是饱和转换（→0），所以这里 clamp 到 [1, MAX_COLS]。
+    (by_width as usize).clamp(1, MAX_COLS)
 }
 
-/// 单张 PGC 卡：横版封面 + 标题 + 更新信息 + 播放/追番数。
+/// 列宽：可用宽扣掉间距后均分。**下限 1.0**——封面高度 = 列宽 / 比例，列宽为
+/// 0 会得到 0 高封面（整行卡塌成一条线）。
+fn column_width(available: f64, cols: usize, gap: f64) -> f64 {
+    if !available.is_finite() {
+        return 1.0;
+    }
+    ((available - gap * (cols as f64 - 1.0)) / cols as f64).max(1.0)
+}
+
+/// 列数上限（DIP 无意义，是"一眼能扫完"的视觉上限）。超过 8 列时卡片已很小，
+/// 再多的列只会让每张卡难以辨认。
+const MAX_COLS: usize = 8;
+
+/// 单张 PGC 索引卡：竖版封面 + 角标 + 标题 + 更新信息 + 追番数。
 ///
-/// `col_w` 是这一格的实际宽度（由 [`pgc_grid_columns`] 按可用宽算出来、再均分
-/// 得到）。封面高度**跟着 `col_w` 走**（16:9）——写死高度的话窗口一变窄封面就
-/// 被 `UniformToFill` 裁切，封面上的番剧名会被切掉。
-fn pgc_card(card: &PgcRankCard, col_w: f64, on_click: impl Fn() + Clone + 'static) -> View {
-    let cover_h = col_w / PGC_COVER_RATIO;
-    // `decode_width` 是**解码后的像素宽**，不是 DIP：150% DPI 下 1 DIP = 1.5 物理
-    // 像素，所以按 `col_w * 1.5` 取整并夹在 [160, 400]：夹上界是防超宽屏解出
-    // 一张 1200px 宽的位图（≈2MB/张，100 张就是 200MB——这类"内存暴涨"就是这么
-    // 来的），夹下界是防极窄窗口解出看不清的 60px 缩略图。
+/// `col_w` 是这一格的实际宽度。封面高度**跟着 `col_w` 走**（竖版比例）——
+/// 写死高度的话窗口一变窄封面就会被 `UniformToFill` 裁切，封面上的番剧名
+/// 会被切掉。
+fn pgc_card(
+    card: &PgcIndexCard,
+    col_w: f64,
+    row: i32,
+    col: i32,
+    on_click: impl Fn() + Clone + 'static,
+) -> View {
+    let cover_h = col_w * PGC_COVER_RATIO;
+    // `decode_width` 是**解码后的像素宽**，不是 DIP：150% DPI 下 1 DIP = 1.5
+    // 物理像素，所以按 `col_w * 1.5` 取整并夹在 [160, 400]：夹上界是防超宽屏
+    // 解出一张 1200px 宽的位图（≈2MB/张，100 张就是 200MB——这类"内存暴涨"
+    // 就是这么来的），夹下界是防极窄窗口解出看不清的缩略图。
     let decode_w = ((col_w * 1.5).round() as i32).clamp(160, 400);
     let cover: View = match Image::new().source(crate::core::image_cache::display_uri(&card.cover))
     {
@@ -392,63 +558,73 @@ fn pgc_card(card: &PgcRankCard, col_w: f64, on_click: impl Fn() + Clone + 'stati
         .width(col_w)
         .content(cover);
 
-    // 角标：评分（如「8.8」）优先，它更"档案感"；没有评分才退到「更新至第 N 话」；
-    // 再没有就画 B站的权益角标（「大会员」「独家」）——那是真实信息，藏起来是浪费。
-    let badge_text: Option<(&str, Color)> = match (&card.rating, &card.index_show, &card.badge) {
-        (Some(r), _, _) => Some((r.as_str(), kit::accent())),
-        (None, Some(i), _) => Some((i.as_str(), kit::accent())),
-        (None, None, Some(b)) => Some((b.as_str(), kit::text_primary())),
-        (None, None, None) => None,
-    };
+    // 角标：索引接口**没有评分**（那是榜单才有的字段），所以只可能来自
+    // `badge`（「大会员」「独家」）或 `index_show`（「更新至第 N 话」）。
+    let badge_text: Option<&str> = card
+        .badge
+        .as_deref()
+        .or(card.index_show.as_deref());
     let badge: View = match badge_text {
-        Some((t, fg)) => Border::new()
+        Some(t) => Border::new()
             .horizontal_alignment(HorizontalAlignment::Right)
             .vertical_alignment(VerticalAlignment::Bottom)
             .margin(4.0)
-            .content(badge_pill(t, fg)),
+            .content(badge_pill(t, kit::accent())),
         None => View::empty(),
     };
 
-    // 角标叠在封面右下：Grid 的行列都是单列/单行，两个子元素自然叠在一起。
+    // `View` 挂不了网格位置（builder 已被 `content()` 消费）→ 包一层 `Border`
+    // 承载行列号（与 `home.rs` 的 `home_shell` 的 `slot` 同一做法）。
+    let overlay = |view: View| {
+        Border::new()
+            .grid_row(0)
+            .grid_column(0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .content(view)
+    };
+    // 角标叠在封面**右下角**：两者都显式定位到 (0,0) 同一个格子（叠在一起），
+    // 而不是靠自动排列——自动排列会把角标推到下一行去。
     let cover_with_badge = Grid::new()
         .columns([GridLength::Star(1.0)])
         .rows([GridLength::Auto])
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .children((cover, badge));
+        .children((overlay(cover), overlay(badge)));
+
+    // 副行：优先「更新至第 N 话」，没有就用追番数文本。两者都是**现成文本**
+    // （B站已在服务端格式化），不要再做一次 `fmt_count`。
+    //
+    // ⚠️ 有/没有副行必须**在同一次 `children()` 调用里**分叉：`children()` 是
+    // "换掉整份子元素列表"而不是 append，先 `children((a,b))` 再
+    // `children((c,))` 会把 a、b 丢掉（表现为卡片只剩副行）。
+    let title = kit::text_block(card.title.as_str())
+        .font_size(13.0)
+        .max_lines(2)
+        .text_wrapping(TextWrapping::Wrap)
+        .text_trimming(TextTrimming::CharacterEllipsis);
+    let inner = match card.index_show.clone().or_else(|| card.order.clone()) {
+        Some(sub) => StackPanel::new()
+            .spacing(6.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .children((cover_with_badge, title, kit::caption(sub).max_lines(1))),
+        None => StackPanel::new()
+            .spacing(6.0)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .children((cover_with_badge, title)),
+    };
 
     Border::new()
+        .grid_row(row)
+        .grid_column(col)
         .width(col_w)
         .corner_radius(8.0)
         .background(kit::card_bg())
         .border_brush(kit::card_border())
         .border_thickness(Thickness::uniform(1.0))
         .on_tapped(on_click)
-        .content(
-            Border::new()
-                .padding(8.0)
-                .content(
-                    StackPanel::new()
-                        .spacing(6.0)
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .children((
-                            cover_with_badge,
-                            kit::text_block(card.title.as_str())
-                                .font_size(13.0)
-                                .max_lines(2)
-                                .text_wrapping(TextWrapping::Wrap)
-                                .text_trimming(TextTrimming::CharacterEllipsis),
-                            // 播放 / 追番：两个数挤一行（`·` 分隔）。
-                            kit::caption(format!(
-                                "◉ {}　♡ {}",
-                                fmt_count(card.view),
-                                fmt_count(card.follow)
-                            )),
-                        )),
-                ),
-        )
+        .content(Border::new().padding(8.0).content(inner))
 }
 
-/// 小圆角标签（评分 / 更新信息）。
+/// 小圆角标签（角标 / 更新信息）。
 fn badge_pill(text: &str, fg: Color) -> View {
     Border::new()
         .background(kit::panel_bg())
@@ -462,11 +638,25 @@ fn badge_pill(text: &str, fg: Color) -> View {
         )
 }
 
+/// 叠在**彩色/封面**上的文字色（纯白、不随主题变）。
+///
+/// 只在"底是不透明彩色"时用：accent 按钮上的字、封面右下角的时长/评分角标。
+/// ⚠️ **不要**拿它当普通正文色——浅色主题下白字画在白底上就是看不见（这是本项目
+/// 踩过的坑：正文色一律走 [`crate::ui::kit::text_primary`] / `text_secondary`）。
+pub fn on_accent() -> Color {
+    Color {
+        a: 255,
+        r: 0xFF,
+        g: 0xFF,
+        b: 0xFF,
+    }
+}
+
 /// 居中提示（加载中转圈 / 纯文案）。
 fn centered_note(text: String, spinning: bool) -> View {
-    // 转圈与文案是两个分支，不能用 `Vec<View>` 一次拼完：reactor 的 `IntoViews`
-    // 只覆盖 `()` 与定长元组、**不覆盖 `Vec`**（编译期就报 trait 不满足）。
-    // 单个 `TextBlock` 也要包成 `(x,)` 元组。所以按 `spinning` 各建一个分支。
+    // 转圈与文案是两个分支，不能用 `Vec<View>`：reactor 的 `IntoViews` 只覆盖
+    // `()` 与定长元组、**不覆盖 `Vec`**（编译期就报 trait 不满足），单个
+    // `TextBlock` 也要包成 `(x,)` 元组。所以按 `spinning` 各建一个分支。
     let inner = if spinning {
         StackPanel::new()
             .spacing(12.0)
@@ -486,6 +676,7 @@ fn centered_note(text: String, spinning: bool) -> View {
             .children((kit::text_block(text).foreground(kit::text_secondary()),))
     };
     Border::new()
+        .padding(Thickness::new(0.0, 24.0, 0.0, 24.0))
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center)
         .content(inner)
@@ -495,38 +686,39 @@ fn centered_note(text: String, spinning: bool) -> View {
 mod tests {
     use super::*;
 
-    /// 列数：随宽度递增、封顶 8、**下限 1**。
+    /// 列数：随宽度递增、封顶 [`MAX_COLS`]、**下限 1**。
     ///
-    /// 下限 1 是硬要求：`cols` 会进 `div_ceil(cols)`，取 0 直接 panic（首页
-    /// 那边靠 `.max(2)` 躲过，这里没那个兜底）。
+    /// 下限 1 是硬要求：`cols` 会进 `div_ceil(cols)`，取 0 直接 panic。
     #[test]
     fn grid_columns_scale_and_clamp() {
-        assert_eq!(pgc_grid_columns(0.0), 1, "宽度 0 也要 1 列，不能是 0");
-        assert_eq!(pgc_grid_columns(100.0), 1, "比一卡还窄时仍 1 列");
-        assert_eq!(pgc_grid_columns(340.0), 2, "刚好放下 2 列");
-        assert_eq!(pgc_grid_columns(1440.0), 8, "宽屏封顶 8 列");
-        assert_eq!(pgc_grid_columns(9999.0), 8, "再宽也不超过 8 列");
-        // 非有限值（窗口尺寸回调还没量到时可能是 NaN）必须兜住，不能变 0。
-        assert_eq!(pgc_grid_columns(f64::NAN), 1);
-        assert_eq!(pgc_grid_columns(f64::INFINITY), 1);
-        assert_eq!(pgc_grid_columns(-500.0), 1, "负宽（导航栏折叠瞬间）不能变 0 列");
+        assert_eq!(grid_columns(0.0, PGC_CARD_W, PGC_CARD_GAP), 1, "宽度 0 也要 1 列");
+        assert_eq!(grid_columns(100.0, PGC_CARD_W, PGC_CARD_GAP), 1, "比一卡还窄仍 1 列");
+        assert_eq!(grid_columns(380.0, PGC_CARD_W, PGC_CARD_GAP), 2, "刚好放下 2 列");
+        assert_eq!(grid_columns(9999.0, PGC_CARD_W, PGC_CARD_GAP), MAX_COLS);
+        assert_eq!(grid_columns(f64::NAN, PGC_CARD_W, PGC_CARD_GAP), 1, "NaN 兜 1");
+        assert_eq!(grid_columns(f64::INFINITY, PGC_CARD_W, PGC_CARD_GAP), 1, "∞ 兜 1");
+        assert_eq!(
+            grid_columns(-500.0, PGC_CARD_W, PGC_CARD_GAP),
+            1,
+            "负宽（导航栏折叠瞬间）不能变 0 列"
+        );
     }
 
-    /// 列宽均分后必须为正：封面高度 = 列宽 / 16:9，列宽为 0 会得到 0 高封面
-    /// （整行卡塌成一条线）。
+    /// 列宽必须为正：封面高度 = 列宽 × 比例，列宽为 0 会得到 0 高封面。
     #[test]
     fn column_width_stays_positive() {
-        for avail in [0.0, 1.0, 100.0, 340.0, 1440.0, 9999.0] {
-            let cols = pgc_grid_columns(avail) as f64;
-            let col_w = ((avail - PGC_CARD_GAP * (cols - 1.0)) / cols).max(1.0);
-            assert!(col_w >= 1.0, "available={avail} 算出 col_w={col_w}");
+        for avail in [0.0, 1.0, 100.0, 380.0, 1440.0, 9999.0] {
+            let cols = grid_columns(avail, PGC_CARD_W, PGC_CARD_GAP);
+            let w = column_width(avail, cols, PGC_CARD_GAP);
+            assert!(w >= 1.0, "available={avail} 算出 col_w={w}");
         }
+        assert_eq!(column_width(f64::NAN, 3, PGC_CARD_GAP), 1.0);
     }
 
     /// 行数：末尾不满一行也要占一行，且不能是 0（否则空列表塌成空块）。
     #[test]
     fn row_count_rounds_up() {
-        let cols = pgc_grid_columns(1440.0);
+        let cols = grid_columns(1440.0, PGC_CARD_W, PGC_CARD_GAP);
         assert!(cols >= 1);
         assert_eq!(0usize.div_ceil(cols).max(1), 1, "0 张也要占一行");
         assert_eq!(cols.div_ceil(cols).max(1), 1);
@@ -534,13 +726,17 @@ mod tests {
         assert_eq!((cols * 3 + 5).div_ceil(cols), 4);
     }
 
+    /// 竖版封面比例必须是"高 > 宽"（3:4）。写反了（横版）会让整个网格错位。
+    #[test]
+    fn cover_ratio_is_portrait() {
+        assert!(PGC_COVER_RATIO > 1.0, "竖版封面高应大于宽（现在 {PGC_COVER_RATIO}）");
+    }
+
     /// 时间表列数同样不能是 0（它也进 `div_ceil`）。
     #[test]
     fn timeline_columns_never_zero() {
         for avail in [0.0, 50.0, 300.0, 1440.0, 9999.0] {
-            let cols = ((avail + TIMELINE_CARD_GAP) / (TIMELINE_DAY_W + TIMELINE_CARD_GAP))
-                .floor()
-                .max(1.0) as usize;
+            let cols = grid_columns(avail, TIMELINE_DAY_W, TIMELINE_FOOT_GAP);
             assert!(cols >= 1, "available={avail} 算出 cols={cols}");
         }
     }

@@ -55,9 +55,12 @@ const PULL_SNAP_MS: u64 = 150;
 /// 拖到阈值时环正好走满 3/4，一眼能看出"还差多少"。
 const PULL_PROGRESS_SPAN: f64 = 0.75;
 /// 等高化文本区高度（`TEXT_AREA_HEIGHT` 上方那批布局常量的邻居）。
-/// chip 行高（DIP）：`kit::chip` 靠 `MinHeight=32` + 纵向 padding 5×2 = 42，
-/// 这里给 46 留 4px 余量（旧实现就是这个值，视觉不变）。
-const CHIP_ROW_HEIGHT: f64 = 46.0;
+///
+/// ⚠️ 这里**不再有 `CHIP_ROW_HEIGHT`**：侧栏的行高原来只被"手管滚动 + 下箭头"
+///
+/// 那套自算内容高用；换成原生 `ScrollViewer` 之后侧栏高度由布局真实约束决定，
+/// 这个估算值失去了唯一用途（留着的后果是"看起来还在起作用、其实没人读"的
+/// 死常量，下次改侧栏行高的人会去改它）。
 /// chip 之间的横向间距（DIP），与 `CHIP_ROW_HEIGHT` 同批（旧实现是 8.0）。
 const CHIP_SPACING: f64 = 8.0;
 /// 竖排侧栏的上下内边距（DIP）。侧栏顶部要与内容区顶部对齐、底部留一点呼吸。
@@ -138,6 +141,18 @@ pub fn home_ui(
     pull_start: &Rc<Cell<Option<f64>>>,
     hover: Option<String>,
     handlers: impl Fn(&str) -> CardHandlers + Clone + 'static,
+    // 分区 tab 下选中 PGC 项（番剧/国创/记录/电影/剧集/综艺）时，**用它当内容区**。
+    //
+    // `None` = 走瀑布流（推荐 / 热门 / 14 个普通分区）。
+    //
+    // # 为什么是参数而不是"换掉整个 home_ui"
+    //
+    // 左侧栏是画在本函数里的（[`home_shell`]）。早期版本让 PGC 项切到独立页面
+    // （`Route::Season`），于是"有的点完侧栏还在、有的点完侧栏没了"——用户实测
+    // 反馈："点综艺之后左侧那条竖的分区选项就没了……有的不会这样跳，有的是这样
+    // 跳的，就很奇怪"。所以现在 21 项**全部就地渲染**：侧栏、错误条、两列布局、
+    // 滚动/分页全部照旧，只把右边那格换掉。
+    zone_pgc: Option<View>,
     // 分区浏览：当前选中的 rid（`None` = 推荐流）+ 切换回调。
     //
     // `on_pick` 收 `Option<u32>` 而不是裸 `u32`：**推荐流本身也是一种"选择"**
@@ -147,13 +162,35 @@ pub fn home_ui(
     on_pick_region: impl Fn(Option<u32>) + Clone + 'static,
 ) -> View {
 
-    // ★ 分区浏览 chip 行。
+    // ★ 分区浏览 chip 行（竖排左侧栏）。
+    //
+    // **只在「分区」tab 出现**（判据：`current_region.is_some()`）——推荐 / 热门
+    // 两个 tab 里根本没有分区浏览这回事，画一条常驻侧栏既占掉一大块横向空间，
+    // 又让用户以为"推荐也是按分区筛的"。
+    //
+    // 判据用 `feed_region.is_some()` 而不是单独传一个 `show_regions` 标志：
+    // `app.rs` 的 `SetHomeTab` 在切到「分区」时保证它非空（没选过就给默认分区），
+    // 切到另外两个 tab 时保证它为空。两者恒等，多一个布尔就多一处能不同步的地方。
     //
     // 必须在下面那两段"列表为空"的 early-return **之前**画出来：切分区时列表会被
     // 立刻清空 → 走进"正在加载"分支 → 若 chip 行画在后面，用户在加载期间就
     // 看不到自己刚点的那个区还选着，也无法在加载中改主意。那种"点了之后入口整个
     // 消失"的反馈比慢更糟。
-    let region_bar = region_chip_row(current_region, on_pick_region, content_w);
+    let region_bar = if current_region.is_some() {
+        region_chip_row(current_region, on_pick_region, content_w)
+    } else {
+        View::empty()
+    };
+
+    // ★ PGC 项的就地渲染。
+    //
+    // 必须在**所有** early-return（加载中 / 首屏失败 / 空态）**之前**返回：
+    // 否则选中的 PGC 项在加载期间会走进瀑布流那三条分支（拿 `items`（空）判成
+    // "正在加载"），右侧闪一下普通分区的转圈，侧栏高亮与内容对不上——正是用户
+    // 说的"很奇怪"那种错位。
+    if let Some(body) = zone_pgc {
+        return home_shell(region_bar, View::empty(), body);
+    }
 
     // 首屏加载中：请求进行中，或**首屏请求还没发起**。
     // 后半句不能省：组件首帧跑在启动 effect（`feed-first-load` 发 FeedFire）之前，
@@ -537,12 +574,24 @@ pub fn home_ui(
     // 滚动区 + 指示器叠在同一个 cell 上：内容照常滚动，指示器由 `translation`
     // 独立定位，不参与滚动内容的布局。外壳把 chip 行与错误条放在上面两行
     // （见 `home_shell`）。
+    // 显式定位（不靠自动排列，见 pgc_rank.rs 里那段"Grid 子元素必须显式定位"的说明）：
+    // 滚动区与下拉指示器**叠在同一个 (0,0) 格子**里——指示器浮在内容之上，
+    // 若被自动排列推到 (0,1) 就会在右边凭空多出一列、内容被挤窄。
+    //
+    // `View` 挂不了网格位置（builder 已被 `content()` 消费）→ 包一层 `Border`
+    // 承载行列号，与 [`home_shell`] 的 `slot` 同一做法。
+    let slot = |row: i32, col: i32, view: View| {
+        Border::new()
+            .grid_row(row)
+            .grid_column(col)
+            .content(view)
+    };
     let scroll_area: View = Grid::new()
         .columns([GridLength::Star(1.0)])
         .rows([GridLength::Star(1.0)])
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
-        .children((sv, indicator));
+        .children((slot(0, 0, sv), slot(0, 0, indicator)));
 
     home_shell(region_bar, error_bar, scroll_area)
 }
@@ -561,12 +610,11 @@ pub fn home_ui(
 /// 一模一样**，分支只管自己的中部内容，不再有"谁忘了画"的可能。
 ///
 /// 行高分工（也是本函数存在的另一半理由）：
-/// - 行 0 `Auto` = 分区 chip 行；
-/// - 行 1 `Auto` = "已有内容时失败"的错误条（只在失败时有高度，其余时候是
-///   `View::empty()`、整行高度为 0）；
-/// - 行 2 `Star` = 内容区。**ScrollViewer 必须在 `Star` 行**：两个 `Auto` 行都
-///   存在时把滚动区放 `Auto` 行，测量会给它无限高约束，滚动范围直接消失
-///   （滚轮与滚动条一起失效）。
+/// - 外层只有**一行** `Star`：分区侧栏与内容区并排，各占满高。
+/// - 内容列内部两行：行 0 `Auto` = "已有内容时失败"的错误条（只在失败时有高度，
+///   其余时候是 `View::empty()`、整行高度为 0）；行 1 `Star` = 可滚动列表。
+///   **ScrollViewer 必须在 `Star` 行**：放 `Auto` 行时测量会给它无限高约束，
+///   滚动范围直接消失（滚轮与滚动条一起失效）。
 ///
 /// 首页外壳：**左侧分区栏 + 右侧内容区**（对齐 PiliNara 的分区页布局）。
 ///
@@ -577,10 +625,15 @@ pub fn home_ui(
 /// │        │ 错误条（Auto，仅失败时）  │
 /// │ 分区   ├──────────────────────────┤
 /// │ 侧栏   │                          │
-/// │（Auto）│  可滚动内容区（Star）    │
+/// │（Auto  │  可滚动内容区（Star）    │
+/// │  列）  │                          │
 /// │  ↓     │                          │
 /// └────────┴──────────────────────────┘
 /// ```
+///
+/// ⚠️ 分区栏**不在页面顶部**、也**不与内容上下叠**。旧版是「两行两列」：侧栏占
+/// 上面那个 `Auto` 行，内容在下面那行，于是内容上方出现与侧栏等高的空白
+/// （实测约 640 DIP），列表能滚的高度被吃掉大半。
 ///
 /// 列 0 = 分区侧栏（`Auto`，宽度由 chip 内容决定）、列 1 = 内容区（`Star`）。
 /// 行 0 = 错误条（`Auto`）、行 1 = 内容区（`Star`）。
@@ -596,6 +649,12 @@ pub fn home_ui(
 fn home_shell(region_bar: View, error_bar: View, body: View) -> View {
     // `View` 挂不了网格位置（builder 已被 `content()` 消费）→ 包一层 Border 承载
     // 行列号（与 live.rs 的 tab 栏 / 列表写法一致）。
+    //
+    // ⚠️ **单行两列**，不是「两行两列」。旧版把分区侧栏放 (0,0)、错误条 (0,1)、
+    // 内容 (1,1)，于是侧栏那一行是 `Auto`——**高度按 14 个 chip 的内容算**，
+    // 而内容区在它下面那一行，于是整个瀑布流被顶到侧栏底部以下：侧栏有多高，
+    // 内容上方就有多高的空白（实测约 640 DIP），内容能滚的高度只剩一小条。
+    // 现在侧栏与内容**并排、各占满高**，侧栏宽度仍由内容定（`Auto` 列）。
     let slot = |row: i32, col: i32, view: View| {
         Border::new()
             .grid_row(row)
@@ -604,225 +663,325 @@ fn home_shell(region_bar: View, error_bar: View, body: View) -> View {
     };
     Grid::new()
         .columns([GridLength::Auto, GridLength::Star(1.0)])
-        .rows([GridLength::Auto, GridLength::Star(1.0)])
+        .rows([GridLength::Star(1.0)])
         .column_spacing(12.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
         .children((
-            // 分区侧栏：跨两行（它比错误条高），宽 Auto 由内容定。
+            // 分区侧栏：宽 Auto 由内容定；高 Star 与内容区一样占满。
             slot(0, 0, region_bar),
-            slot(0, 1, error_bar),
-            slot(1, 1, body),
+            // 内容列：错误条在上、列表在下（错误条嵌在内容列里而不是单独占一行，
+            // 见上方那段"为什么单行"的说明）。
+            slot(
+                0,
+                1,
+                Grid::new()
+                    .columns([GridLength::Star(1.0)])
+                    .rows([GridLength::Auto, GridLength::Star(1.0)])
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch)
+                    .children((
+                        Border::new().grid_row(0).grid_column(0).content(error_bar),
+                        Border::new().grid_row(1).grid_column(0).content(body),
+                    )),
+            ),
         ))
 }
 
-/// 分区浏览 chip 行：「推荐」+ [`crate::api::video::REGIONS`] 里除"全部分区"
-/// 以外的各分区。
+/// 侧栏一项：**要么**是普通分区（按 `rid` 取 `ranking/v2`），**要么**是 PGC 榜
+/// （按 `season_type` 取 `pgc/web/rank/list`）。
 ///
-/// 由 [`home_shell`] 放在**滚动区之外的顶梁行**：它是分区浏览的常驻入口，一旦被
-/// 滚进内容里滚走，用户就再也回不来（首屏那几个胶囊尤其容易滚出视野）。
-/// 分区选择栏：**竖排**左侧栏（对齐 PiliNara 的分区页布局，见用户截图）。
+/// 为什么合成一个类型而不是两张表拼起来："侧栏里第 N 项是什么"只能有一个真源，
+/// 否则每一项的当前值判定要写两遍（`rid` 一次、`season_type` 一次），加一种榜
+/// 就再多一处漏。
+#[derive(Debug, Clone, Copy)]
+pub struct RankTab {
+    pub name: &'static str,
+    /// 普通分区：`ranking/v2` 的 `rid`。
+    pub rid: Option<u32>,
+    /// PGC 榜：`pgc/web/rank/list` 的 `season_type`。
+    pub season_type: Option<i32>,
+}
+
+impl RankTab {
+    /// keyed 集合的稳定身份。两类号加不同前缀：它们的数字空间有重叠的可能
+    /// （`rid` 是 1001~1024，`season_type` 是 1~7，现在不撞，但前缀让"以后
+    /// 号表变了"不会突然变成 key 冲突）。
+    fn key(self) -> String {
+        match (self.rid, self.season_type) {
+            (Some(rid), _) => format!("zone-{rid}"),
+            (None, Some(st)) => format!("season-{st}"),
+            // 构造上不可能（见 `RANK_TABS` 的每项都恰好一个字段有值），
+            // 但不能 panic：兜一个不会与任何真 key 相撞的名字。
+            (None, None) => "zone-invalid".to_string(),
+        }
+    }
+}
+
+/// 侧栏的完整内容表：**与 PiliNara 的 `RankType.values` 逐项对齐**（21 项，
+/// 顺序也一致）。用户截图为证（PiliNara 侧栏：全站/番剧/国创/动画/音乐/舞蹈/
+/// 游戏/知识/科技/运动/汽车/美食/动物/鬼畜/时尚/娱乐/影视/记录/电影/剧集/综艺）。
+///
+/// ⚠️ 这是**唯一的真源**：侧栏项、顶栏「分区」下的内容路由，都读这张表。
+/// 别再在别处硬编一份分区名列表——早前那个只有 14 项的版本就是这么漏掉
+/// PGC 那 6 项（番剧/国创/记录/电影/剧集/综艺）的，用户一眼就看出来了。
+///
+/// # 两类项的去处（**完全不同的两条路**）
+///
+/// - **`rid` 那 15 项（含「全站」`rid=0`）** → `/x/web-interface/ranking/v2`，
+///   在首页那套瀑布流里就地换数据源（`feed_region`）。实测 14 个分区各 100 条、
+///   `rid=0` 也是 100 条。
+/// - **`season_type` 那 6 项** → 切到**独立页面** `Route::Season(st)`，用
+///   `/pgc/season/index/result` 拉全库（能翻页）。点击值用 `PGC_TAB_RID_BASE`
+///   编码进 `rid` 这条线，`app.rs` 的 `SetRegion` 负责拦下并转成路由。
+///
+/// `season_type` 的实测全库量（`pagesize=20` 时 `total`）：
+/// `1` 番剧 4274 / `4` 国创 3218 / `3` 记录 3812 / `5` 剧集 2062 / `7` 综艺 579。
+/// **影视**走的是另一条参数（`index_type=102`，见下），不受 `season_type` 影响。
+///
+/// # ⚠️ 影视（`2`）为什么特殊
+///
+/// 实测 `index_type=102` 会**忽略** `season_type`、直接返回影视库（12660 部）。
+/// 这正是 PiliNara 的做法（`indexType = tabType == cinema ? 102 : null`），
+/// 也是"番剧页与影视页内容不同"的关键——早期版本两边都用 `/pgc/web/rank/list`
+/// 的 `season_type` 区分，而那个接口的 `2` 是"电影榜"（只有 48 条），
+/// 用户实测反馈"比他少很多而且也对不上号，像是我们在乱造的"。
+pub const RANK_TABS: &[RankTab] = &[
+    RankTab {
+        name: "全站",
+        rid: Some(0),
+        season_type: None,
+    },
+    RankTab {
+        name: "番剧",
+        rid: None,
+        season_type: Some(1),
+    },
+    RankTab {
+        name: "国创",
+        rid: None,
+        season_type: Some(4),
+    },
+    RankTab {
+        name: "动画",
+        rid: Some(1005),
+        season_type: None,
+    },
+    RankTab {
+        name: "音乐",
+        rid: Some(1003),
+        season_type: None,
+    },
+    RankTab {
+        name: "舞蹈",
+        rid: Some(1004),
+        season_type: None,
+    },
+    RankTab {
+        name: "游戏",
+        rid: Some(1008),
+        season_type: None,
+    },
+    RankTab {
+        name: "知识",
+        rid: Some(1010),
+        season_type: None,
+    },
+    RankTab {
+        name: "科技",
+        rid: Some(1012),
+        season_type: None,
+    },
+    RankTab {
+        name: "运动",
+        rid: Some(1018),
+        season_type: None,
+    },
+    RankTab {
+        name: "汽车",
+        rid: Some(1013),
+        season_type: None,
+    },
+    RankTab {
+        name: "美食",
+        rid: Some(1020),
+        season_type: None,
+    },
+    RankTab {
+        name: "动物",
+        rid: Some(1024),
+        season_type: None,
+    },
+    RankTab {
+        name: "鬼畜",
+        rid: Some(1007),
+        season_type: None,
+    },
+    RankTab {
+        name: "时尚",
+        rid: Some(1014),
+        season_type: None,
+    },
+    RankTab {
+        name: "娱乐",
+        rid: Some(1002),
+        season_type: None,
+    },
+    RankTab {
+        name: "影视",
+        rid: Some(1001),
+        season_type: None,
+    },
+    RankTab {
+        name: "记录",
+        rid: None,
+        season_type: Some(3),
+    },
+    RankTab {
+        name: "电影",
+        rid: None,
+        season_type: Some(2),
+    },
+    RankTab {
+        name: "剧集",
+        rid: None,
+        season_type: Some(5),
+    },
+    RankTab {
+        name: "综艺",
+        rid: None,
+        season_type: Some(7),
+    },
+];
+
+/// 分区侧栏：**竖排**左侧栏（对齐 PiliNara 的分区页，见用户截图）。
 ///
 /// # 为什么从横排 chip 改成竖排侧栏
 ///
 /// 2026-10-07 之前这里是**顶部横排 chip**（推荐 + 24 个分区）。三个问题叠在
 /// 一起，且第一个是硬的：
 ///
-/// 1. **一行放不下**：14 个新区 + 推荐，估算行宽远超 1920 窗口扣掉导航后的
-///    可用宽，横排必然溢出 → 要么滚动（看不出能滚、且滚轮/箭头都得自己实现），
-///    要么两行（吃掉垂直空间）。竖排 14 项在侧栏里纵向排下毫无压力。
+/// 1. **一行放不下**：21 项在 1920 窗口扣掉导航后的可用宽里必然溢出 → 要么
+///    滚动（看不出能滚、滚轮/箭头都得自己实现），要么两行（吃掉垂直空间）。
+///    竖排在侧栏里纵向排下毫无压力。
 /// 2. **数据源已失效**：横排那版用的 `newlist?rid=` 实测不能按分区取内容
-///    （`rid` 被忽略、`page.count` 恒 0），所以"运动/汽车/家居…"那几个点进去
-///    是空的。现在改用 `ranking/v2`，14 个 rid 全部实测可用。
-/// 3. **PiliNara 就是这么做的**（用户截图：左侧竖排「全站/番剧/国创/动画/
-///    音乐/舞蹈/游戏/知识/科技/运动/汽车/美食/动物/鬼畜/时尚/娱乐/影视/
-///    记录/电影/剧集/综艺」），且每个分区的卡片形态都贴合该分区特征。
-///    竖排 + 分区名直接可读，比横向胶囊更容易扫视定位。
+///    （`rid` 被忽略、`page.count` 恒 0）。现在改用 `ranking/v2` + PGC 榜，
+///    号表见 [`RANK_TABS`]。
+/// 3. **PiliNara 就是这么做的**，竖排 + 分区名直接可读，比横向胶囊更容易扫视。
 ///
-/// # 为什么顶部还留「推荐」
+/// # 为什么不再有「推荐」项
 ///
-/// 「推荐」不是分区（`current == None` 走个性化推荐流），与侧栏的分区项是
-/// 两个不同数据源。它留在顶栏那个位置，不混进侧栏——用户看到侧栏时上下文是
-/// "我在浏览分区"，推荐是另一件事。
+/// 「推荐」（个性化推荐流）只存在于顶栏那排 tab。早期版本在这里放了一个
+/// 「推荐」而且点它切回推荐流，留下一条半截状态：列表已是推荐流、侧栏却还挂着
+/// 且没有任何项高亮。用户实测反馈："在分区里点『推荐』之后，左侧的推荐栏就没了…
+/// 点击的话直接跳到上面的『推荐』tab 不就得了吗？和直播是一个样子的。"
 ///
 /// # 选中态
 ///
-/// 完全由 `current` 决定、每拍重新声明（`kit::chip` 的胶囊本体是无状态
-/// `Button`，没有"控件自己记住的选中态"可以跟 state 脱节）。
+/// 完全由 `current`（`app.rs` 的 `feed_region`）决定、每拍重新声明
+/// （`kit::chip` 是无状态 `Button`，没有"控件自己记住的选中态"可以跟 state 脱节）。
+///
+/// **21 项全都能高亮**：2026-10-07 之前 PGC 那 6 项（番剧/国创/记录/电影/剧集/
+/// 综艺）点下去是切独立页面，于是"有的点完侧栏还在、有的点完侧栏没了"——用户
+/// 实测反馈："我在这些分区里随便点了一个『综艺』，点完之后就直接跳到了综艺的
+/// 完整页面，但是左侧那条竖的分区选项就没了。而且我尝试了其他分区，发现有的
+/// 不会这样跳，有的是这样跳的，就很奇怪。"现在全部**就地渲染**（见
+/// `home_ok` 里 `zone_pgc_type` 那条分支），侧栏永远在。
 fn region_chip_row(
     current: Option<u32>,
     on_pick: impl Fn(Option<u32>) + Clone + 'static,
-    // chip 行可用宽度（DIP），见 [`region_chip_viewport`]。竖排侧栏不需要它，
-    // 保留参数是为了让"顶栏那一行"与侧栏共用同一份宽度口径。
+    // 侧栏可用宽（DIP）。竖排不需要它（高由项数决定），保留签名是为了让调用点
+    // 不必按"横/竖排"分两套调用形状。
     #[allow(unused_variables)] content_w: f64,
 ) -> View {
-    // key 用**分区名 + rid**：横/竖排容器里元素都会随滚动被回收再用、位置会
-    // 变，所以 key 必须是稳定身份。带 rid 是为了「新旧两套号」共存时不撞名
-    // （旧表里 1=动画，新表里 1005=动画；若哪天两套并存，名字相同 rid 不同）。
-    let mut children: Vec<KeyedView> = Vec::with_capacity(crate::api::zone::ZONES.len() + 1);
-    // 同一批标签的估算总宽（`region_chip_viewport` 用它算能滚多远）。与 children
-    // 同源构造，避免"算宽用一套标签、画 chip 用另一套"。
-    let mut labels: Vec<&str> = Vec::with_capacity(crate::api::zone::ZONES.len() + 1);
-    children.push(KeyedView::new(
-        "feed-recommend",
-        kit::chip("推荐", current.is_none(), {
-            let cb = on_pick.clone();
-            move || cb(None)
-        }),
-    ));
-    labels.push("推荐");
-    for z in crate::api::zone::ZONES.iter() {
-        let rid = z.rid;
+    let mut children: Vec<KeyedView> = Vec::with_capacity(RANK_TABS.len());
+    for t in RANK_TABS.iter() {
+        // 选中判定对两类项**同一套**：比的就是 `feed_region` 那个编码值。
+        // 普通分区比 `rid`，PGC 项比 `PGC_TAB_RID_BASE + season_type`。
+        let rid_for_click = match (t.rid, t.season_type) {
+            (Some(rid), _) => rid,
+            (None, Some(st)) => PGC_TAB_RID_BASE + st as u32,
+            // 构造上不可能（每项恰好一个号），兜 0（=全站）而不是 panic。
+            (None, None) => 0,
+        };
+        let sel = current == Some(rid_for_click);
         children.push(KeyedView::new(
-            format!("zone-{}", z.rid),
-            kit::chip(z.name, current == Some(rid), {
+            t.key(),
+            kit::chip(t.name, sel, {
                 let cb = on_pick.clone();
-                move || cb(Some(rid))
+                move || cb(Some(rid_for_click))
             }),
         ));
-        labels.push(z.name);
     }
-    region_chip_viewport(children, labels, content_w)
+    region_chip_viewport(children)
 }
 
-/// 侧栏一次滚动的步长（DIP）：约 3 颗的高度。
+/// 侧栏里 PGC 项（番剧/国创/记录/电影/剧集/综艺）点击时，把 `season_type` 编码
+/// 成 rid 用的基址。
 ///
-/// 不做成"滚一屏"是刻意的：一次甩掉大半列表会让用户丢掉"刚才选的那个在哪"
-/// 的上下文。步长小一点，下箭头可以连续点着看。
-const CHIP_SCROLL_STEP: f64 = 220.0;
+/// # 为什么要编码
+///
+/// 侧栏的点击回调只有一条线：`Fn(Option<u32>)`（`rid`）。加第二条线
+/// （`Fn(Option<i32>)` 收 `season_type`）意味着 `home_ui` → `app.rs` 的
+/// `SetRegion` 消息签名、`feed_region` 的类型（`Option<u32>`）全都要再分叉出一
+/// 份。
+///
+/// 编码法让"点了侧栏哪一项"这件事仍然只有一条线，`app.rs` 收到后按
+/// [`zone_pgc_type`] 判定是哪种。
+pub const PGC_TAB_RID_BASE: u32 = 100_000;
 
-/// 滚轮一次拨动换算成的竖向位移（DIP）。
+/// 把 `feed_region` 解回 PGC 的 `season_type`（不是 PGC 项则 `None`）。
 ///
-/// `mouse_wheel_delta` 是 Windows 的 ±120 刻度，一"格"滚轮 = 120。系数 0.3
-/// 让普通一格滚轮滚约 36px（**小于**一颗 chip 的 46px）——一格不超过一颗，
-/// 侧栏里的定位感才成立（0.5 时一格是 1.3 颗，会"一跳越过一颗"，用户
-/// 找不准自己选中的是哪个）。
-const CHIP_WHEEL_SCALE: f64 = 0.3;
-
-/// 把目标竖向偏移钳到 `[0, max_offset]`。
-///
-/// `max_offset <= 0` 表示"内容装得下"（内容高 ≤ 视口高），此时恒返回 0——
-/// 装得下就不该能滚，这是最重要的一条：否则会出现"侧栏明明全露着却还能滚"
-/// 的空档，让"能否滚"这件事与真实布局脱钩。
-///
-/// 抽成纯函数是为了能直接单测边界（`max_offset` 的钳位、负增量反向、
-/// 一步滚到底）。它**不**能证明真实布局下滚轮/箭头的观感，只能证明
-/// "算术不会把内容滚出界"——真机那部分仍需人眼确认。
-fn clamp_chip_scroll(target: f64, max_offset: f64) -> f64 {
-    target.clamp(0.0, max_offset.max(0.0))
+/// **这是解码的唯一入口**——`app.rs` 里所有"这个 region 是不是 PGC 项"的判断
+/// 都必须走它，别在别处写 `>= PGC_TAB_RID_BASE`：那样一旦编码规则变了
+/// （比如换个基址），就会有一处漏改，而漏改的表现是"拿一个假 rid 去调
+/// `ranking/v2`"（返回空列表，看不出原因）。
+pub fn zone_pgc_type(region: Option<u32>) -> Option<i32> {
+    region
+        .filter(|r| *r >= PGC_TAB_RID_BASE)
+        .map(|r| (r - PGC_TAB_RID_BASE) as i32)
 }
 
-/// 可滚的分区侧栏：竖排内容层 + 底部箭头。
+/// 分区侧栏的滚动容器：**原生 `ScrollViewer`（竖滚）**。
 ///
-/// 结构（从外到内）：`Grid(1 列 3 行)` = [ 视口 Border(裁剪 + 滚轮) | 下箭头 ]，
-/// 视口里放一个 `Border`，它用 `translation_y(-offset)` 平移里面的**竖向**
-/// StackPanel。选这套而不是 `ScrollViewer` 的原因见 [`region_chip_row`] 的注释
-/// （reactor 无法程序化滚动 ScrollViewer：`ElementRef` 只有观测，没有 ChangeView）。
+/// # 为什么换掉自己那套「平移 + 下箭头」
 ///
-/// **竖排的估算宽不再需要**：`labels` 只用来数个数（决定内容高），所以这里不
-/// 调用 [`estimate_chip_width`]——竖排的高度是 `颗数 × 行高 + 间距`，与文字
-/// 宽度无关，那套字宽估算对竖排完全没用。
-fn region_chip_viewport(children: Vec<KeyedView>, labels: Vec<&str>, viewport_w: f64) -> View {
-    let _ = viewport_w; // 竖排不需要视口宽（内容高由颗数决定），保留签名兼容顶栏调用
-    // 内容总高（DIP）：颗数 × 行高 + 间距 + 上下内边距。**这是估算**，但
-    // 竖排方向上它比横排可靠得多——行高是常量（`CHIP_ROW_HEIGHT`），不依赖
-    // 字宽测量，只有"颗数"这个量是确定的。
-    let content_h = CHIP_ROW_HEIGHT * labels.len() as f64
-        + CHIP_SPACING * (labels.len().saturating_sub(1)) as f64
-        + CHIP_V_PADDING * 2.0;
-    // 跨渲染存活的竖向偏移。**不能**放函数内新建 `Rc<Cell<_>>`：滚轮每来一次
-    // 都会触发一次重渲染，函数内新建的话第二、三次事件读到的都是新 Cell（恒 0），
-    // 手感就是"滚不动"。这一点与 `home_ui` 里 `pull_start` 的理由同源。
-    let offset: Rc<Cell<f64>> = Rc::new(Cell::new(0.0));
-    // 每拍重算"最多能往下滚多少"。侧栏高度来自 app.rs 的窗口高度（顶栏下方），
-    // 窗口变高 → 视口变高 → 钳位放开；窗口高到装得下全部 chip 时 `max` 变 0，
-    // 偏移被压回 0（chip 回到自然排布）。
-    let max_offset = content_h - viewport_h();
-
-    // 滚轮 → 侧栏竖向滚动。
-    //
-    // ⚠️ **不 `e.handled()`**：事件继续冒泡给祖先的竖向 ScrollViewer（首页列表）。
-    // 这是刻意的取舍：**光标停在侧栏上时，滚轮也会滚下面的列表**——侧栏内容
-    // 通常装得下（15 项 × 46px ≈ 690px，多数窗口够），此时滚轮理应滚列表。
-    // 反过来（吃掉事件）会让"想滚列表却因为手滑碰到侧栏"变成滚不动，更糟。
-    let on_wheel = {
-        let offset = offset.clone();
-        move |info: PointerEventInfo| {
-            let delta = info.mouse_wheel_delta as f64 * CHIP_WHEEL_SCALE;
-            if delta == 0.0 {
-                return;
-            }
-            offset.set(clamp_chip_scroll(offset.get() + delta, max_offset));
-        }
-    };
-
-    // 下箭头：往下滚一步。**没有上箭头**——起点必然是 0（上箭头永远无事可做，
-    // 摆在那儿只会让人反复点一个灰的按钮）。要往回滚就用滚轮往回拨。
-    let arrow_down = {
-        let offset = offset.clone();
-        // 属性必须在 `.content(..)` **之前**挂：`content()` 消费 builder 并返回
-        // `View`，而 `View` 上没有 `width` / `corner_radius` 这些 builder 方法。
-        Button::new()
-            .width(CHIP_ROW_HEIGHT)
-            .height(28.0)
-            .corner_radius(6.0)
-            .background(kit::card_bg())
-            .on_click(move || {
-                offset.set(clamp_chip_scroll(offset.get() + CHIP_SCROLL_STEP, max_offset));
-            })
-            .automation_name("分区列表向下滚动")
-            .content(
-                kit::text_block("›")
-                    .font_size(20.0)
-                    .foreground(kit::text_secondary())
-                    .horizontal_alignment(HorizontalAlignment::Center)
-                    .vertical_alignment(VerticalAlignment::Center),
-            )
-    };
-
-    let viewport = Border::new()
+/// 2026-10-07 之前的实现是：一个 `Border` 裁剪 + `translation_y(-offset)` 平移
+/// 里面的 StackPanel，偏移由滚轮事件手算，底部再挂一个「›」按钮往下滚一屏。
+/// 换掉它有三个理由，前两个是硬伤：
+///
+/// 1. **偏移存在 `Rc<Cell>` 里，跨渲染存活全靠"没被重建"**。而它是每次
+///    `home_ui` 调用时新建的（`offset` 那个局部量）—— 只要那次重渲染不是因为
+///    滚轮本身触发（切 tab、hover、FPS 每秒那一拍…），偏移就被悄悄复位成 0。
+///    用户看到的是"侧栏滚下去了，过一会儿自己弹回顶上"。
+/// 2. **那套东西要自己实现滚动条、滚轮步长、边界钳位、惯性**，每一样都得跟
+///    真实布局对齐（`viewport_h()` 是个 **写死的 900.0** 估值，不是实测）。
+///    于是"装得下时不该能滚"这条只能靠估算维持，窗口一变就不对。
+/// 3. **原生 `ScrollViewer` 自带这一切**：滚轮、滚动条、触控惯性、边界回弹，
+///    而且**高度由布局真实约束**（放在 `Star` 行里就有确定高），不需要任何
+///    估算。用户反馈的那个「›」按钮（"红框圈出来的那个控件，现在就可以不要了，
+///    感觉没什么太大意义"）也随之删掉——原生滚动条比它表达力强。
+///
+/// ⚠️ 用户早前反馈过"首页那行横向滚动没达到效果（鼠标横滚 / 方向键都有问题）"，
+/// 那是**手管偏移的横滚**，与这里的**原生竖向** `ScrollViewer` 不是一回事：
+/// 竖滚是 `ScrollViewer` 最成熟的路径（滚轮默认就是竖向），不是 Shift+滚轮
+/// 那种边缘用法。项目里直播页与首页列表用的也正是这个。
+fn region_chip_viewport(children: Vec<KeyedView>) -> View {
+    ScrollViewer::new()
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+        // 横滚彻底禁用：内容宽度就是侧栏宽度，横向没有可滚的东西；不禁用的话
+        // ScrollViewer 会给内容无限宽约束，`kit::chip` 的胶囊会被拉成整条宽。
+        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
-        .on_pointer_wheel_changed(on_wheel)
         .content(
-            // 平移要挂在 **Border** 上：`translation` 是 Border 的属性，StackPanel
-            // 没有。外层 Border 同时充当裁剪边界（WinUI 默认 clip 内容，超出部分
-            // 不会画到箭头那边去）。
-            Border::new()
-                .translation(translation_y(-offset.get()))
-                .translation_transition(Duration::from_millis(120))
-                .horizontal_alignment(HorizontalAlignment::Left)
-                .content(
-                    StackPanel::new()
-                        .orientation(Orientation::Vertical)
-                        .spacing(CHIP_SPACING)
-                        .padding(Thickness::new(6.0, CHIP_V_PADDING, 6.0, CHIP_V_PADDING))
-                        .keyed_children(children),
-                ),
-        );
-
-    Grid::new()
-        .columns([GridLength::Auto])
-        .rows([GridLength::Star(1.0), GridLength::Auto])
-        .row_spacing(4.0)
-        .horizontal_alignment(HorizontalAlignment::Left)
-        .vertical_alignment(VerticalAlignment::Stretch)
-        .children((
-            Border::new().grid_row(0).content(viewport),
-            Border::new().grid_row(1).content(arrow_down),
-        ))
-}
-
-/// 侧栏视口高（DIP）：窗口客户区高减去顶栏与其余留白。
-///
-/// **为什么用估算而不是实测**：reactor 的 `on_size_changed` 只有 Slider 有，
-/// `ElementRef` 只能观测 ScrollViewer，而我们这里刻意不用 ScrollViewer。窗口
-/// 高度由 app.rs 计算好传入更直接（那边已经有 `inner_h`），这里自己再算一遍
-/// 就成了第二个真源。
-fn viewport_h() -> f64 {
-    // 保守取一个"多数窗口都装得下 15 项"的值，装不下时箭头才出现。
-    // 真机若发现侧栏在 1080p 窗口总是需要滚，把这个值调小。
-    900.0
+            StackPanel::new()
+                .orientation(Orientation::Vertical)
+                .spacing(CHIP_SPACING)
+                .padding(Thickness::new(6.0, CHIP_V_PADDING, 6.0, CHIP_V_PADDING))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .keyed_children(children),
+        )
 }
 
 /// 瀑布流（Masonry）虚拟化渲染：返回 (虚拟瀑布 Element, 估算总高)。
@@ -969,7 +1128,7 @@ fn break_marker(break_time: Option<String>, on_refresh: impl Fn() + Clone + 'sta
     // 点击刷新（回到最新）。`Button::on_click` 的语义比 `on_tapped` 更严：按下后
     // 拖出去再松手被判为取消，不会误触发。
     Button::new()
-        .on_click(move || on_refresh())
+        .on_click(on_refresh)
         .corner_radius(6.0)
         .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -1169,68 +1328,114 @@ fn feed_card(
 }
 
 #[cfg(test)]
-mod chip_scroll_tests {
+mod sidebar_tests {
     use super::*;
 
-    /// 装得下时不能滚（最重要的一条）：窗口够宽 / 分区变少时`max_offset <= 0`，
-    /// 此时任何滚轮增量或箭头点击都必须把偏移压回 0，不能让内容滑出可视区。
+    /// 侧栏项数 = PiliNara 的 `RankType.values` 项数（21）。
+    ///
+    /// 这条锁的是"抄全了"这件事：只做 14 个普通分区的话，用户一眼就能看出少了
+    /// 番剧/国创/记录/电影/剧集/综艺这 6 项（他实测反馈过）。
     #[test]
-    fn fits_on_screen_never_scrolls() {
-        assert_eq!(clamp_chip_scroll(0.0, 0.0), 0.0);
-        assert_eq!(clamp_chip_scroll(120.0, 0.0), 0.0, "max=0 时不许滚出");
-        assert_eq!(clamp_chip_scroll(120.0, -50.0), 0.0, "max 为负（装得下）视作 0");
+    fn sidebar_has_every_tab_pilina_has() {
+        assert_eq!(RANK_TABS.len(), 21, "PiliNara 的 RankType 有 21 项");
+        assert_eq!(RANK_TABS[0].name, "全站", "第一项必须是全站（用户截图）");
     }
 
-    /// 两端钳位：滚过头不越界，滚回头不出现空白。
+    /// 每项**恰好**有一个号：要么 `rid`、要么 `season_type`。
+    ///
+    /// 两个都有 → 点击语义有歧义（走哪条端点？）；两个都没有 → 点了没反应。
+    /// 这是表本身的硬约束，不是风格问题。
     #[test]
-    fn clamps_to_both_ends() {
-        let max = 600.0;
-        assert_eq!(clamp_chip_scroll(-300.0, max), 0.0, "向上滚到头");
-        assert_eq!(clamp_chip_scroll(9999.0, max), max, "向下滚到底");
-        assert_eq!(clamp_chip_scroll(250.0, max), 250.0, "区间内原样通过");
+    fn every_tab_has_exactly_one_id() {
+        for t in RANK_TABS {
+            let has = t.rid.is_some() as u8 + t.season_type.is_some() as u8;
+            assert_eq!(has, 1, "「{}」应当恰好有一个号（rid/season_type）", t.name);
+        }
     }
 
-    /// 一格滚轮（±120）× 系数 0.3 = ±36px。这个常数是**手感选择**，不是推导出来的
-    /// ——但"一格不超过一颗 chip"是硬要求（越过一颗就找不准位置了），钉住它。
+    /// key 必须互不相同：撞 key 会触发 reactor 的 keyed 唯一约束
+    /// （**整个窗口被关掉**，不是"丢一帧"那么轻）。
     #[test]
-    fn wheel_step_stays_within_one_chip() {
-        let per_notch = 120.0 * CHIP_WHEEL_SCALE;
-        assert_eq!(per_notch, 36.0);
-        // 竖排里 chip 是**固定行高**（不依赖字宽），所以这条判据是精确的。
+    fn tab_keys_are_unique() {
+        let mut keys: Vec<String> = RANK_TABS.iter().map(|t| t.key()).collect();
+        keys.sort();
+        let before = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), before, "侧栏 key 有重复");
+    }
+
+    /// 名字也要唯一：两个同名的项用户分不清哪个是哪个。
+    #[test]
+    fn tab_names_are_unique() {
+        let mut names: Vec<&str> = RANK_TABS.iter().map(|t| t.name).collect();
+        names.sort();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(names.len(), before, "侧栏有重名项");
+    }
+
+    /// `PGC_TAB_RID_BASE + season_type` **绝不能**落进真 `rid` 的空间
+    /// （1001~1024），否则 PGC 项的点击会被 `SetRegion` 当成某个真分区，
+    /// 拿假 rid 去调 `ranking/v2`。
+    #[test]
+    fn pgc_encoding_never_collides_with_a_real_rid() {
+        let max_real_rid = crate::api::zone::ZONES
+            .iter()
+            .map(|z| z.rid)
+            .chain(std::iter::once(0)) // 「全站」的 rid=0 也是真值
+            .max()
+            .unwrap();
         assert!(
-            per_notch < CHIP_ROW_HEIGHT,
-            "一格滚轮不该跳过一整颗 chip（现在 {per_notch} vs {CHIP_ROW_HEIGHT}）"
+            PGC_TAB_RID_BASE > max_real_rid,
+            "编码基址 {PGC_TAB_RID_BASE} 必须大于所有真 rid（最大 {max_real_rid}）"
         );
+        // 反向也要成立：每个 PGC 项的编码值都不能撞上真 rid。
+        for t in RANK_TABS.iter().filter(|t| t.season_type.is_some()) {
+            let encoded = PGC_TAB_RID_BASE + t.season_type.unwrap() as u32;
+            assert!(
+                !crate::api::zone::ZONES.iter().any(|z| z.rid == encoded),
+                "「{}」的编码值 {encoded} 撞上了真分区 rid",
+                t.name
+            );
+        }
     }
 
-    /// 侧栏内容高度公式自洽：`颗数 × 行高 + 间距 + 上下内边距`。
+    /// 普通分区那 15 项（含全站）的 `rid` 必须都在 `ZONES` 里（全站 0 不在表里，
+    /// 是 `ranking/v2` 的特殊值，单独放行）。
     ///
-    /// 用真实的分区表（`ZONES` 14 项 + 推荐）算一遍，钉住"侧栏需要多高"这个
-    /// 事实——它决定了矮窗口下要不要出滚动箭头。
+    /// 锁的是"号表一致"：侧栏写错一个 rid 的表现是"点进去内容和名字对不上"，
+    /// 肉眼看名字看不出来。
     #[test]
-    fn sidebar_content_height_formula() {
-        let count = crate::api::zone::ZONES.len() + 1; // 分区 + 推荐
-        let content_h = CHIP_ROW_HEIGHT * count as f64
-            + CHIP_SPACING * (count - 1) as f64
-            + CHIP_V_PADDING * 2.0;
-        // 15 颗 × 46 + 14 × 8 + 8 ≈ 810px：多数窗口装得下，矮窗口需要滚。
-        assert!(content_h > 700.0, "15 颗 chip 的侧栏应超过 700px");
-        // 滚到底时最后一颗的底边正好贴视口底边（钳位公式自洽）。
-        let viewport = content_h - 100.0;
-        let end = clamp_chip_scroll(f64::INFINITY, content_h - viewport);
-        assert!((content_h - end - viewport).abs() < 1e-9);
+    fn plain_rids_match_the_zone_table() {
+        for t in RANK_TABS.iter().filter(|t| t.rid.is_some()) {
+            let rid = t.rid.unwrap();
+            if rid == 0 {
+                continue; // 全站：`ranking/v2` 的 rid=0，不是"某个分区"
+            }
+            let name = crate::api::zone::zone_name(rid);
+            assert_eq!(
+                name, t.name,
+                "rid={rid} 在分区表里叫「{name}」，侧栏写的却是「{}」——号写错了",
+                t.name
+            );
+        }
     }
 
-    /// 真实分区表能装进侧栏：14 个分区 + 推荐，**每颗都要能点到**。
-    ///
-    /// 这条锁的是"我们真的换成了新版分区表"——旧表有 24 项且含大量失效 rid，
-    /// 换表后项数降到 15。如果哪天又换回更大的表，这条会红提醒复查侧栏高度。
+    /// PGC 那 6 项的 `season_type` 必须都在"有时间表/有榜"的集合里，且**影视(2)
+    /// 必须不在时间表集合里**（那个"番剧页与影视页一模一样"的根因）。
     #[test]
-    fn sidebar_fits_the_real_zone_table() {
-        let count = crate::api::zone::ZONES.len() + 1;
-        assert_eq!(
-            count, 15,
-            "应为 14 个分区 + 推荐；项数变了要复查侧栏高度与滚动手感"
+    fn pgc_tabs_respect_the_timeline_split() {
+        for t in RANK_TABS.iter().filter(|t| t.season_type.is_some()) {
+            let st = t.season_type.unwrap();
+            assert!(
+                matches!(st, 1 | 2 | 3 | 4 | 5 | 7),
+                "「{}」的 season_type={st} 不在已知的 PGC 榜里",
+                t.name
+            );
+        }
+        assert!(
+            !crate::api::season_timeline::has_timeline(2),
+            "影视(2) 没有追番时间表——给它兜番剧的会画出错的内容"
         );
     }
 }

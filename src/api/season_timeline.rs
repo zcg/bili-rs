@@ -47,6 +47,11 @@ pub struct TimelineEpisode {
 ///
 /// `days` 是返回的天数（实测 13 天）。
 pub fn timeline(season_type: i32, days: u32) -> Result<Vec<TimelineDay>, String> {
+    // 没有时间表的类型（影视）直接返回空，**不发请求**：既省一次网络，也
+    // 从源头上杜绝"给影视页画番剧时间表"这类错配（见 [`has_timeline`]）。
+    if !has_timeline(season_type) {
+        return Ok(Vec::new());
+    }
     let service = Service::get();
     let tt = to_timeline_type(season_type);
     let params = BangumiTimelineParams::new(tt, days as i32, 0)
@@ -81,15 +86,31 @@ pub fn timeline(season_type: i32, days: u32) -> Result<Vec<TimelineDay>, String>
     }
 }
 
+/// 这个 `season_type` 有没有"每周几更新"的时间表。
+///
+/// ⚠️ **这是本项目唯一判断"要不要拉时间表"的地方**，不要在别处再写一份。
+///
+/// 影视（`2`）**没有时间表**：电影是单片不是连载，"今天更新第几话"对它没有
+/// 意义。早期版本在这里给了个"兜底到番剧"的 `_ => Anime`，结果是**影视页顶部
+/// 画的是番剧的追番时间表**——用户看到番剧页与影视页"内容一模一样"，最显眼的
+/// 那条时间表就是元凶（榜单本身是分开拉的两份数据，99 条 vs 48 条）。
+/// 兜底在这里是有害的：它把"没有"伪装成"有，但是错的"。
+pub fn has_timeline(season_type: i32) -> bool {
+    matches!(season_type, 1 | 3 | 4)
+}
+
 /// 本项目的 `season_type` → 时间表端点的 `types`。
 ///
 /// ⚠️ **两套号**：榜单用 `season_type`（1 番剧/2 电影/3 纪录片/4 国创/5 电视剧/
-/// 7 综艺），时间表用 `types`（1 番剧/3 电影/4 国创）。所以"影视"（`2`）在时间表
-/// 端点上**没有对应值**——兜到番剧（`Anime`），而不是硬编一个 `2` 发过去
-/// （实测 `types=2` 返回空数组）。
+/// 7 综艺），时间表端点用 `types`（bpi-rs 的 `BangumiTimelineType`：1 番剧/
+/// 3 电影/4 国创）。调用方必须先过 [`has_timeline`]，这里只做有值的那几个映射
+/// ——**没有兜底分支**，因为能走到这里的都一定有时间表。
 fn to_timeline_type(season_type: i32) -> BangumiTimelineType {
     match season_type {
-        3 | 4 => BangumiTimelineType::ChineseAnimation,
+        3 => BangumiTimelineType::Movie,
+        4 => BangumiTimelineType::ChineseAnimation,
+        // 1（番剧）以及任何调用方漏过滤的值：给番剧。走到这里说明 `has_timeline`
+        // 让步了（比如 1 本身），不是"未知值兜底"。
         _ => BangumiTimelineType::Anime,
     }
 }
@@ -149,13 +170,34 @@ mod tests {
         assert_eq!(weekday_cn(99), "周一");
     }
 
-    /// `types` 与 `season_type` 是两套号：影视(2) 在时间表端点没有对应值，
-    /// 必须兜番剧（硬编 2 会拿到空数组）。
+    /// `types` 与 `season_type` 是两套号，映射要按 bpi-rs 的枚举来。
     #[test]
     fn timeline_type_is_a_separate_number_space() {
         assert_eq!(to_timeline_type(1), BangumiTimelineType::Anime);
-        assert_eq!(to_timeline_type(2), BangumiTimelineType::Anime, "影视无对应 → 兜番剧");
         assert_eq!(to_timeline_type(4), BangumiTimelineType::ChineseAnimation);
-        assert_eq!(to_timeline_type(3), BangumiTimelineType::ChineseAnimation);
+        assert_eq!(to_timeline_type(3), BangumiTimelineType::Movie);
+    }
+
+    /// **影视没有时间表**。这是那个"番剧页与影视页看起来一模一样"的根因：
+    /// 早期 `to_timeline_type` 用 `_ => Anime` 兜底，影视页于是画出了**番剧的**
+    /// 时间表。这里把"没有"钉死成测试——哪天有人为了"让影视页也有内容"把兜底
+    /// 加回来，这条会红。
+    #[test]
+    fn movie_has_no_timeline() {
+        assert!(has_timeline(1), "番剧有");
+        assert!(has_timeline(3), "纪录片有");
+        assert!(has_timeline(4), "国创有");
+        assert!(!has_timeline(2), "影视（电影）没有时间表——别给它兜番剧的");
+        assert!(!has_timeline(5), "电视剧没有");
+        assert!(!has_timeline(7), "综艺没有");
+    }
+
+    /// 没有时间表时不发请求（直接空返回），且**不报错**——UI 侧的表现应该是
+    /// "那条不画"，不是"整页弹错误"。
+    #[test]
+    fn no_timeline_returns_empty_without_requesting() {
+        let out = timeline(2, 7);
+        assert!(out.is_ok(), "无时间表不是错误：{out:?}");
+        assert!(out.unwrap().is_empty());
     }
 }

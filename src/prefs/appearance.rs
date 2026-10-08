@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows_reactor::{
-    Color, WindowBackdrop, WindowBackdropTuning, WindowCorner, WindowVisuals,
+    Color, WindowBackdrop, WindowBackdropTuning, WindowCorner, WindowTheme, WindowVisuals,
 };
 use crate::core::diag::diag;
 use crate::core::storage::data_dir;
@@ -978,11 +978,24 @@ impl Appearance {
                 } else {
                     lerp(0.04, 0.42, intensity)
                 };
-                let luminosity_opacity = if base {
-                    lerp(0.38, 0.82, intensity)
+                // ⚠️ **浅色下的 luminosity 要比深色高一档**，这是 2026-10-07 用户实测
+                // 反馈后修的（"卡片后面这套背景怎么忽明忽暗"）。
+                //
+                // 亚克力**不是模糊自己，是模糊背后的一切**——包括别的窗口。所以
+                // 底越亮，"透过来多少"越显眼：深色底本身把透过的光压住了，同一个
+                // 0.38 看着正常；浅色底（本身接近白）再透过一层浅色窗口就直接
+                // 过曝，表现为"背景忽明忽暗"——用户实测："如果背景是黑色的它就会
+                // 偏暗，但我打开播放窗口，它作为背景的时候就会亮起来……因为它是
+                // 偏白色的，所以就会亮起来"。
+                //
+                // 两层浅色叠起来最坏，所以浅色下的下界抬到深色之上（不是平移，
+                // 是整体抬到"浅底也足够实"的那一档）。
+                let (lum_lo, lum_hi) = if base {
+                    (if dark { 0.38 } else { 0.72 }, if dark { 0.82 } else { 0.94 })
                 } else {
-                    lerp(0.16, 0.56, intensity)
+                    (if dark { 0.16 } else { 0.46 }, if dark { 0.56 } else { 0.78 })
                 };
+                let luminosity_opacity = lerp(lum_lo, lum_hi, intensity);
                 // 两个滑块各管一个维度，互不侵占：
                 //
                 // - **浓度**决定色层厚度（`tint`），行程保持全幅；
@@ -992,7 +1005,21 @@ impl Appearance {
                 // 整条行程被透明度腰斩」：透明度 47% 时系数只剩 0.512，标准亚克力的
                 // 浓度行程从 0.18~0.72 缩成 0.09~0.37，拖浓度几乎看不出变化（用户
                 // 反馈的"浓度调节不深刻"）。而两个滑块管同一个量，本来也说不清谁管谁。
-                let surface_strength = lerp(0.08, 1.0, opacity);
+                //
+                // ⚠️ **浅色的下界必须抬高**（0.08 → 0.62），这是浅色主题可读性的
+                // 关键一环（2026-10-07 用户实测，见 [`Self::surface`] 里那段
+                // "亚克力模糊的是背后的一切"）。用户反复确认的现象是："打开播放窗口
+                // 时主窗口作为背景会立刻变不透明，白色主题下字立刻清晰；关掉播放窗口
+                // 恢复透明，字就看不清了。"——他自己也定位到了"透明是元凶"。
+                //
+                // 旧值 0.08 意味着即使把透明度滑块拉到**中位**，系数也只有 0.51，
+                // 前面抬高的 luminosity（0.72）被打回 0.37，等于白抬。抬到 0.62
+                // 之后，浅色下即使透明度在中位，系数也有 0.81，底足够实——**不依赖
+                // 用户手动拉滑块**，也**不依赖背后是桌面还是别的窗口**。
+                //
+                // 深色保持 0.08：深色底本身压得住透过来的光，通透一点反而有质感，
+                // 强行做实会让深色主题变得像"黑板"（这是另一个方向的过头）。
+                let surface_strength = lerp(if dark { 0.08 } else { 0.62 }, 1.0, opacity);
                 Surface {
                     tint_opacity: clamp01(tint_opacity),
                     luminosity_opacity: clamp01(luminosity_opacity * surface_strength),
@@ -1074,6 +1101,39 @@ impl Appearance {
         let surface = self.surface();
 
         visuals
+            // ★ 把「浅色 / 深色」设置接到 **WinUI 的主题系统**上。
+            //
+            // # 为什么这是浅色主题下那一堆"看不清"的根因
+            //
+            // 在接这一行之前，界面有**两套互不通气的明暗**：
+            //
+            // 1. **我们显式上色的部分** —— `ui::kit::text_primary()` /
+            //    `card_bg()` 这些每个函数都按 [`crate::ui::kit::dark`]（=
+            //    本模块的 [`effective_is_dark`]，读**设置**）分叉。这套是对的：
+            //    用户强制浅色时，卡片底变白、标题字变黑。
+            // 2. **靠 WinUI 系统资源继承的部分** —— 导航栏图标（`SymbolIcon`）、
+            //    `ComboBox` 的下拉文字、`Flyout` / `ContentDialog`、`ToggleSwitch`
+            //    的 "开/关"、窗口标题栏、以及**亚克力本身的明度**。这些走 WinUI 的
+            //    `ThemeResource`，而它的源头是 `ContentRoot.RequestedTheme` ——
+            //    我们从来没设过，于是它**只跟随系统**，无视用户的设置。
+            //
+            // 两套打架的结果（用户实测截图）：浅色底上配深色主题的白字、白图标；
+            // 亚克力的 luminosity 按深色调、我们的背景按浅色调，叠出来的颜色发灰。
+            //
+            // # 为什么这一行能一次解决全部症状
+            //
+            // `WindowTheme` → reactor 内部 `apply_window_theme` →
+            // `FrameworkElement.SetRequestedTheme(...)`。这是 WinUI 主题的**唯一
+            // 总开关**：设了它，上面第 2 类全部自动跟着走，不需要逐个控件反色，
+            // 也不需要我们再往 `resource_overrides` 里塞几十个 `ThemeResource`。
+            //
+            // ⚠️ 保持 `System` 时下发 `ElementTheme::Default`（不是"强制浅色"）：
+            // 那是 reactor 的既定语义——跟随系统，用户在系统里切深浅色依然生效。
+            .theme(match self.theme {
+                ThemeMode::Light => WindowTheme::Light,
+                ThemeMode::Dark => WindowTheme::Dark,
+                ThemeMode::System => WindowTheme::System,
+            })
             .backdrop(self.material.backdrop())
             .backdrop_tuning(WindowBackdropTuning {
                 tint_opacity: Some(surface.tint_opacity),
