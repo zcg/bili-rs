@@ -5871,6 +5871,8 @@ impl PlayerWindow {
                     .spacing(3.0)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
+                        // ⚠️ `SymbolIcon` 没有 `foreground()` 可设（见 `action_btn_content` 的注释），
+                        // 所以这里的图标只能继承主题前景；下方计数显式上了色。
                         SymbolIcon::new().symbol(Symbol::Like),
                         caption(fmt_count(like_count as u64)).foreground(if liked {
                                 kit::accent()
@@ -10458,8 +10460,18 @@ impl PlayerWindow {
         // empty 的话，那层半透明黑底会自己留在画面上。
         let fps_readout: View = if debug_overlay {
             Border::new()
+                // ⚠️ 底**必须不透明**（a: 255，不是原来的 140）。
+                //
+                // 这个角标叠在**视频画面**上，而画面的明暗由内容决定：140 的半透明
+                // 黑底叠在白画面上会变成「浅灰底」，而上面的字是白色 —— 白字画浅灰底，
+                // 几乎读不出来。用户实测「白色背景下字体和图标看不清」，指的就是这处。
+                //
+                // 不透明深底 + 白字与画面明暗**无关**：白画面上是深底白字，黑画面上
+                // 仍是深底白字，两种情况都读得出。这是「叠在画面上的浮层」该有的样子，
+                // 与诊断浮层那类「叠在 app 界面上、必须跟随主题」的浮层性质不同
+                // （后者见 `diagnostic_panel` 用 `kit::card_bg()`）。
                 .background(Color {
-                    a: 140,
+                    a: 255,
                     r: 0x10,
                     g: 0x10,
                     b: 0x14,
@@ -16439,6 +16451,11 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
                     // 楼根表情图带（`content.emote`）
                     comment_emote_strip(&root.emotes),
                     // 页脚：单色 Like 图标 + 计数 + 时间 + 回复（原来 👍 是彩色 emoji）
+                    //
+                    // 下面那两个 `caption` 都显式设了 `kit::text_secondary()`，所以计数和时间读得出；
+                    // 而 `SymbolIcon` **没有** `foreground()` 可设（见 `action_btn_content`
+                    // 的注释：reactor 未给继承型依赖属性生成 setter），只能继承主题前景
+                    // ——所以白底上只有图标消失。统一由 `WindowTheme` 总开关解决。
                     StackPanel::new()
                         .orientation(Orientation::Horizontal)
                         .spacing(8.0)
@@ -16472,14 +16489,15 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
         ));
 
     // 分隔线（根评论与回复列表之间）
+    //
+    // ⚠️ 原本是**白色 11% 透明**（`a: 28`），那是给深色底准备的。浅色主题下底是白的，
+    // 白线画白底等于**完全看不见** —— 分隔线消失，整个回复区糊成一片。
+    //
+    // 改用 `kit::card_border()`：卡片边框那一套已经按浅/深主题各给一档
+    // （浅色下是浅灰线、深色下是深灰线），正是「同一根线在两种主题下都读得出」。
     let divider: View = Border::new()
         .height(1.0)
-        .background(Color {
-            a: 28,
-            r: 0xFF,
-            g: 0xFF,
-            b: 0xFF,
-        })
+        .background(kit::card_border())
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .content(View::empty());
 
@@ -17381,6 +17399,11 @@ fn action_btn_label(
 /// 随所在控件的 `foreground` 自动变色 —— 已赞 / 已收藏时按钮是 Accent 样式，图标
 /// 跟着变主色，不需要第二套彩色资源。
 fn action_btn_content(symbol: Symbol, label: String) -> View {
+    // ⚠️ 这里**不能**给 `SymbolIcon` 显式设前景：reactor �� `generated.rs` 只为直接
+    // 声明该依赖属性的控件生成 setter，而 `SymbolIcon` 继承 `Control` 却没自己声明，
+    // 所以它**没有** `foreground()` 方法（`TextBlock` 有）。唯一的替代是走
+    // `SymbolIconForeground` 模板资源键，而模板资源键正是 2026-10-08 播放窗口崩溃的
+    // 嫌疑区，不碰。图标前景统一由 `appearance.rs` 的 `WindowTheme` 总开关解决。
     action_btn_content_with_icon(SymbolIcon::new().symbol(symbol).into(), label)
 }
 
@@ -17597,11 +17620,30 @@ fn collection_neighbours(
 /// `Symbol` 的图标"（投币）只能退化成纯文字。这里把图标放宽成 `View`，投币
 /// 用 `coin_icon`（`Ellipse` + `Line` 拼的描边图元）走同一个出口。
 fn action_btn_content_with_icon(icon: View, label: String) -> View {
+    // ⚠️ 前景**必须显式给在这两个叶子元素上**，不能指望从 `Button` 继承。
+    //
+    // 原因：这一排按钮用 `ButtonStyle::Default` / `Accent`，而 WinUI 的按钮模板把
+    // `ContentPresenter` 的 `Foreground` 硬绑到 `{ThemeResource ButtonForeground}`
+    // ——那个资源的源头是 `ContentRoot.RequestedTheme`，我们从来没设过，于是它**只
+    // 跟随系统**，无视应用内的浅/深设置（见 `appearance.rs` 里 `apply()` 的说明）。
+    //
+    // 症状：用户把主题设成浅色后，这一排在**白色区域**上仍是浅色字 —— 点赞数
+    // "1.7万"、收藏数、分享数全部读不出来（用户截图标注）。
+    //
+    // 为什么在叶子元素上设就够：模板只会给 `ContentPresenter` 自己的 `Foreground`
+    // 赋值，不会去改子 `TextBlock` / `SymbolIcon` 上已显式设好的 `Foreground`。
+    // 所以这是唯一不碰任何模板资源键、且确定生效的位置。
+    //
+    // 同一批问题见 [`Self::tab_button`] 与 `window::app` 的侧栏导航（那两处的**文字**
+    // 由模板生成，改不了，只能靠 `WindowTheme` 总开关）。
     StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(5.0)
         .vertical_alignment(VerticalAlignment::Center)
-        .children((icon, caption(label)))
+        .children((
+            icon,
+            caption(label).foreground(kit::text_primary()),
+        ))
         .into()
 }
 

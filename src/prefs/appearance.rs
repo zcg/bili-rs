@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows_reactor::{
-    Color, WindowBackdrop, WindowBackdropTuning, WindowCorner, WindowVisuals,
+    Color, WindowBackdrop, WindowBackdropTuning, WindowCorner, WindowTheme, WindowVisuals,
 };
 use crate::core::diag::diag;
 use crate::core::storage::data_dir;
@@ -1105,6 +1105,45 @@ impl Appearance {
         let surface = self.surface();
 
         visuals
+            // ★ 把「浅色 / 深色」设置接到 **WinUI 的主题系统**上。
+            //
+            // # 为什么这是浅色主题那一堆「看不清」的根因
+            //
+            // 界面有**两套互不通气的明暗**：
+            //
+            // 1. **我们显式上色的部分** —— `ui::kit::text_primary()` / `card_bg()`
+            //    等，每个函数都按 `crate::ui::kit::dark`（读**设置**）分叉。这套是对的：
+            //    用户强制浅色时卡片底变白、标题字变黑。
+            // 2. **靠 WinUI 系统资源继承的部分** —— 导航栏图标（`SymbolIcon`）、
+            //    `ComboBox` 的下拉文字与展开列表、`Flyout` / `ContentDialog`、
+            //    `ButtonStyle::Subtle` 与 `Default` 的按钮文字（"白天刷视频""相关视频"
+            //    那一排 tab）、窗口标题栏、以及亚克力本身的明度。这些走 WinUI 的
+            //    `ThemeResource`，源头是 `ContentRoot.RequestedTheme` —— 我们从来没
+            //    设过，于是它**只跟随系统**，无视用户的设置。
+            //
+            // 第 2 类控件**没有第二条路**：
+            //
+            // - 它们按不上的控件**没有** `foreground()` setter（reactor 的 codegen 只为
+            //   直接声明该依赖属性的控件生成，`SymbolIcon` 继承 `Control` 却没自己声明）；
+            // - 能改的只能用 `XXXForeground` 模板资源键 —— 而 2026-10-08 播放窗口那次
+            //   崩溃的嫌疑正好落在模板资源键上（`set_resource_overrides` 那条路），
+            //   不碰；
+            // - 逐个套容器指望继承也压不住（模板会显式给自己的 ContentPresenter 赋值）。
+            //
+            // 所以 `WindowTheme` 是唯一解：它是 WinUI 主题的**总开关**，设了它第 2 类
+            // 全部自动跟着走，不需要逐控件反色，也不需要往资源字典里塞几十个键。
+            //
+            // ⚠️ 保持 `System` 时下发 `ElementTheme::Default`（不是"强制浅色"）：
+            // 那是 reactor 的既定语义——跟随系统，用户在系统里切深浅色依然生效。
+            //
+            // ⚠️ 崩溃风险：2026-10-08 曾因模板资源键导致播放窗口 0xc000027b 闪退，
+            //   那一批（含本行）已整体撤回。这次是**在其它改动全部撤回之后**单独加回，
+            //   便于一旦复现就直接把嫌疑锁定在本行。
+            .theme(match self.theme {
+                ThemeMode::Light => WindowTheme::Light,
+                ThemeMode::Dark => WindowTheme::Dark,
+                ThemeMode::System => WindowTheme::System,
+            })
             .backdrop(self.material.backdrop())
             .backdrop_tuning(WindowBackdropTuning {
                 tint_opacity: Some(surface.tint_opacity),
