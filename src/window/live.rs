@@ -35,7 +35,6 @@ use std::fs::write;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::result::Result;
-use std::sync::atomic::AtomicBool;
 use std::thread::sleep;
 use std::time::Instant;
 
@@ -521,11 +520,6 @@ pub struct LiveWindow {
     pending_size: Option<(u32, u32, f64)>,
     /// 交换链面板引用（挂/摘交换链 + 表面事件观察）
     surface: ElementRef<SwapChainPanel>,
-    /// 交换链**帧消息**在飞标志（节流用，见 `view` 里 observe_surface 的注释）：
-    /// 每帧一条 `Surface(Rendering)` 消息 = 一次 `update` + 一次全树重建；
-    /// 重建比一帧慢时消息会无限堆积。置位由事件回调做，复位在 `view()` 末尾。
-    /// `Arc<AtomicBool>`：回调要跨渲染持有（`Fn + 'static`）。
-    render_msg_in_flight: Arc<AtomicBool>,
     /// 500ms 轮询 timer（自唤醒链：每次 tick 末尾 arm 下一个）
     poll_timer: Option<ComponentTimer>,
     /// resize 去抖 timer（一次性）
@@ -997,7 +991,6 @@ impl Component for LiveWindow {
             reconnect_state: AutoReconnectState::default(),
             pending_size: None,
             surface: ElementRef::new(),
-            render_msg_in_flight: Arc::new(AtomicBool::new(false)),
             poll_timer: None,
             resize_timer: None,
             danmaku_alpha_timer: None,
@@ -1324,27 +1317,30 @@ impl Component for LiveWindow {
         let guard_surface = self.surface.clone();
         let guard_player = self.player.clone();
         let guard_stream = self.danmaku_stream.clone();
-        let render_gate = self.render_msg_in_flight.clone();
+        let tick_player = self.player.clone();
         let sender = cx.sender();
         cx.use_effect_guard("live-surface", (), move || {
             let observation = surface_ref.observe_surface(move |ev| {
-                // **帧消息节流**：`Rendering` 是合成帧事件（~60fps），而每条消息都
-                // 会走一次 `update` + 一次 `view`（整棵树重建，含 ≤120 条弹幕的
-                // Grid/2×TextBlock）。全树重建一旦慢过一帧，进来多少帧就堆多少条
-                // "注定只为了重建全树"的陈旧消息，UI 线程被自己烧穿。用一个在飞
-                // 标志把同一时刻的帧消息限为 1 条：处理完（`view()` 末尾复位）才
-                // 允许下一条。`Metrics` 不节流——尺寸变化必须一条不落。
-                if matches!(ev, SwapChainPanelEvent::Rendering)
-                    && render_gate.swap(true, Ordering::AcqRel)
-                {
-                    return; // 上一帧还没处理完
+                // **帧事件不排队**（与播放窗 `player-surface` 完全同款）：`Rendering`
+                // 是合成帧事件（~60fps）。旧实现每帧 `send(LiveMsg::Surface(..))`，
+                // 而"收消息即标脏"会让整棵 `view()` **每帧重建**（含 ≤120 条弹幕的
+                // Grid / 2×TextBlock）——这是本窗最大的一笔 UI 开销，且重建率**等于
+                // 帧率**（旧的 `render_msg_in_flight` 只防了队列堆积，没降重建率）。
+                // 改成本回调里 inline tick：UI 线程节拍完全不变（音频帧仍逐帧消费，
+                // 不会触发 Erika 音频背压 fatal），但**不再产生任何重渲染**。
+                if matches!(ev, SwapChainPanelEvent::Rendering) {
+                    // **try_lock 防死锁/闪退**：本回调跑在 UI 线程内，`p.tick()` 经
+                    // Erika 可能泵消息重入此处；阻塞式 `lock()` 会自锁死，必须非
+                    // 阻塞。冲突时跳过本帧——回调绝不能 panic（reactor 视为致命）。
+                    if let Ok(mut guard) = tick_player.try_lock()
+                        && let Some(p) = guard.as_mut()
+                    {
+                        let _ = p.tick();
+                    }
+                    return;
                 }
-                if !sender.send(LiveMsg::Surface(ev)) {
-                    // 投递被拒（本地队列满 / 组件已退场）：必须立刻放行，否则标志位
-                    // 永久卡死 → 渲染循环停摆 → 音频帧不再被消费 → 10s 后 Erika
-                    // 音频背压 fatal（正是上面 `Rendering` 注释里那种"误报断流"）。
-                    render_gate.store(false, Ordering::Release);
-                }
+                // `Metrics` 等仍走消息（不节流：尺寸变化必须一条不落）。
+                let _ = sender.send(LiveMsg::Surface(ev));
             });
             LiveSurfaceGuard {
                 observation,
@@ -1732,12 +1728,6 @@ impl Component for LiveWindow {
             .vertical_alignment(VerticalAlignment::Stretch)
             .children((title_bar, content));
 
-        // **帧节流标志复位**：放在 view() 末尾而不是 update 里——一次帧消息的
-        // 处理 = update(tick) + 本次全树重建，整段跑完才算"这一帧处理完"。
-        // 期间到达的 Rendering 事件会被 observe 回调丢掉（见那里的注释），
-        // 队列里因此最多只有一条帧消息。注意：任何提前 return 都会让标志位
-        // 永久卡死（渲染循环随之停摆），所以本函数必须走到这里才返回。
-        self.render_msg_in_flight.store(false, Ordering::Release);
         root
     }
 }

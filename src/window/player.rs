@@ -3729,6 +3729,15 @@ impl Component for PlayerWindow {
                 } else {
                     diag("[player-window] cleanup 跳过 stop（player 正被借用）");
                 }
+                // 关窗即无人再用的两处进程级残留（都是"越开越涨"的账）：
+                // ① 外观订阅表里本窗的死条目——reactor 没有窗口销毁回调，不 prune
+                //    就随"开窗→关窗"次数**线性增长**（全仓唯一无界增长的表），且
+                //    每条死条目还按着该窗口的消息队列（容量上界 4096 条）。
+                // ② 候选链缓存（`CANDIDATE_CACHE`）——只为"详情就绪 → 点播放"那个
+                //    窗口服务，关窗即无用途；其过期清理只在被读/被写时触发，用户
+                //    不再开播就永远留着（cap 64 条，约 0.2~0.5MB）。
+                crate::prefs::appearance::prune_dead_subscribers();
+                crate::playback::invalidate_candidates();
             }))
         });
 
@@ -12581,8 +12590,10 @@ impl PlayerWindow {
         let ever_played = self.ever_played;
         let controls_visible = self.controls_visible;
         let switch_notice = self.switch_notice.clone();
-        let subtitle_style = self.subtitle_style.clone();
-        let danmaku_style = self.danmaku_style.clone();
+        // ⚠️ `subtitle_style` / `danmaku_style` 的 clone **不能提到这里**：三个样式
+        // 面板默认全关，而这两份是每拍必跑的无条件深拷贝（`DanmakuStyle` 里
+        // `block_words: Vec<String>`，每条用户规则一个 String 分配）。它们只在
+        // 对应分支里才被用到 → 下沉到分支内 clone（见下方 `style_panel_content`）。
         let is_playing = play_state.is_playing;
         // 封面 hover（视频未播放时鼠标悬停 → 显示居中播放按钮，同首页卡片效果；
         // 点击封面/按钮 = 播放/继续播放。暂停只能用控制条播放按钮——播放中不显示）。
@@ -12931,14 +12942,19 @@ impl PlayerWindow {
         // 字幕样式；都关时空（透明背景高度 0，不拦截视频区点击）。
         // 打开时在控制条上方（Bottom+margin 110px）展示。
         let style_panel_content: View = if self.color_picker_open {
+            // clone 下沉到此分支（面板默认关，见上方 `player_area` 开头的说明）：
+            // 每拍省掉 `block_words` 的全部 String 分配。
+            let subtitle_style = self.subtitle_style.clone();
             self.color_picker_view(&subtitle_style, cx)
         } else if self.danmaku_style_open {
+            let danmaku_style = self.danmaku_style.clone();
             self.danmaku_style_panel(&danmaku_style, cx)
         } else if self.style_open {
             // 旧：on_close = set_style_open(false)；
             //     on_open_color = { set_style_open(false); set_color_picker(true) }
             // 「打开调色板」由面板内按钮排 `SetColorPickerOpen(true)`，
             // `update` 里的互斥分支保证样式面板同时关闭。
+            let subtitle_style = self.subtitle_style.clone();
             self.subtitle_style_panel(&subtitle_style, cx)
         } else {
             View::empty()
@@ -13630,13 +13646,19 @@ impl PlayerWindow {
             // 而重渲染频率从数百/s 降到 ≤17/s。
             .on_pointer_moved({
                 let ping_at = self.slider_hover_ping_at.clone();
-                cx.callback(move |info: PointerEventInfo| {
+                let sender = cx.sender();
+                // **节流必须"不发送"**：`PlayerMsg::Noop` 仍是一条消息，而"收消息
+                // 即标脏 → 整棵 `view()` 重建 + 全量 reconcile"（见上方说明）——
+                // 返回 Noop 等于没节流。这里改用原生 `Callback<PointerEventInfo>`
+                // （返回 `()`），节流窗口内直接 return 不投递，与同文件
+                // `controls_pointer_moved` 同款。
+                Callback::new(move |info: PointerEventInfo| {
                     let now = policy_now_ms();
                     if now.saturating_sub(ping_at.get()) < SLIDER_HOVER_PING_THROTTLE_MS {
-                        return PlayerMsg::Noop;
+                        return;
                     }
                     ping_at.set(now);
-                PlayerMsg::SetSliderHoverPos(info.x)
+                    let _ = sender.send(PlayerMsg::SetSliderHoverPos(info.x));
                 })
             })
             .on_pointer_exited(
