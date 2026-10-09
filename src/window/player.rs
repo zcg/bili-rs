@@ -7350,10 +7350,6 @@ impl PlayerWindow {
 
     /// open 提交后的 100ms 收尾（原 timer100）。
     fn open_settled(&mut self, cx: &ComponentContext<Self>) {
-        // 诊断：本次收尾是否真的跑到（2026-10-08 排查"渲染恢复被拖到 500ms
-        // 轮询"时加的——4 次开播里 3 次没有这条，说明收尾没执行，而
-        // `arm_one_shot` 注册是成功的）。
-        diag("[timer100] 收尾执行");
         self.opened_once.set(true);
         // open 已经有结果了（无论成功/仍 Opening/失败）→ 撤掉"在飞"标记，
         // 允许后续按需重开（Error 自愈、切画质）。
