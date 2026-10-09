@@ -2256,6 +2256,16 @@ impl PlayerWindow {
             self.arm_open_ready_probe(cx);
             return;
         };
+        // 欠下的渲染恢复在这里一并补做。`open_settled`（100ms 收尾）真机实测
+        // 常没跑到（2026-10-08：4 次开播里 3 次没有 `[timer100]` 行，而
+        // `arm_one_shot` 注册**成功**）——收尾没跑 → 渲染一直暂停 → 首帧直到
+        // 500ms 轮询兜底才上屏（日志里那句 `[render] poll 补做欠下的…`）。
+        // 内核离开 Opening 这一拍正是"该恢复渲染"的时刻，`resume_rendering` 幂等。
+        if self.pending_render_resume.get() {
+            p.resume_rendering();
+            self.pending_render_resume.set(false);
+            diag("[render] 就绪探测补做欠下的 resume_rendering");
+        }
         match p.state() {
             // 内核就绪的这一拍：把续播 seek 与 play 顺序交出去
             //
@@ -3912,7 +3922,11 @@ impl PlayerWindow {
             self.open_error = Some(format!("交换链挂载失败：{e}"));
             return;
         }
+        // 面板就绪 = 渲染可以跑了：顺带补做欠下的 resume（`open_settled` 收尾
+        // 真机实测常没执行，见 `open_ready_probe` 里同款说明）。幂等。
+        p.resume_rendering();
         drop(guard);
+        self.pending_render_resume.set(false);
         self.surface_attached = true;
         // 面板就绪 → 详情若已到，open effect 之前被 gate 掉的重跑在这里补上
         self.maybe_open(cx);
@@ -7336,6 +7350,10 @@ impl PlayerWindow {
 
     /// open 提交后的 100ms 收尾（原 timer100）。
     fn open_settled(&mut self, cx: &ComponentContext<Self>) {
+        // 诊断：本次收尾是否真的跑到（2026-10-08 排查"渲染恢复被拖到 500ms
+        // 轮询"时加的——4 次开播里 3 次没有这条，说明收尾没执行，而
+        // `arm_one_shot` 注册是成功的）。
+        diag("[timer100] 收尾执行");
         self.opened_once.set(true);
         // open 已经有结果了（无论成功/仍 Opening/失败）→ 撤掉"在飞"标记，
         // 允许后续按需重开（Error 自愈、切画质）。
@@ -7355,6 +7373,7 @@ impl PlayerWindow {
         };
         let Some(pp) = g.as_mut() else {
             self.pending_render_resume.set(true);
+            diag("[timer100] 收尾时 player 为 None（内核未建/已释放）→ resume 交探测链/轮询");
             return;
         };
         pp.resume_rendering();
