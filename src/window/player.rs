@@ -10636,9 +10636,17 @@ impl PlayerWindow {
         // `debug_overlay` 门控——所以关掉开关就等于"大浮窗也关"，即使它此前
         // 被点开过（用户关的是"诊断浮层"这整块，不该留一个孤儿浮窗）。
         // `SetDiagOpen` 的消息链路保持不变：开关打开后，小浮窗仍是大浮窗的入口。
+        // 诊断浮层外壳：**浮窗的底就在这里**（`diagnostic_panel` 自身不设背景，
+        // 全窗扫过没有第二处），所以这里的 alpha 直接决定"能不能看清"。
+        //
+        // `a: 0`（全透明）是错的：面板内容直接叠在视频上，浅色画面下白字/深底
+        // 混在一起、深色画面下整块糊掉，两种主题都读不清（用户反馈）。
+        // 取 **0.86（220/255）**：接近不透明、保留一点通透感，黑底白字与白底
+        // 深字都能清晰阅读——即"80~90% 不透明"那一档。底色调沿用原来的深灰蓝，
+        // 它在两种主题下都有足够对比度。
         let diag_overlay = Border::new()
             .background(Color {
-                a: 0,
+                a: 220,
                 r: 0x10,
                 g: 0x12,
                 b: 0x16,
@@ -16898,11 +16906,15 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
         let message: &str = &message;
     let cols = comment_text_columns();
         let collapsed = truncate_display_lines(message, cols, COMMENT_COLLAPSED_LINES);
+    // 「查看更多」只需要"是否被截断"这一个布尔（见下方 expander），而截断后的
+    // 文本是要**move 进正文**的——旧写法 `short.clone()` 让每条被折叠的评论每次
+    // 渲染多分配一份正文（最长上千字符），列表 300 条、稳态 ≥5 拍/s。
+    let collapsed_is_some = collapsed.is_some();
     let body_text = if is_expanded {
             soft_wrap_column(message, cols)
     } else {
-        match &collapsed {
-            Some(short) => short.clone(),
+        match collapsed {
+            Some(short) => short,
                 None => soft_wrap_column(message, cols),
         }
     };
@@ -16989,16 +17001,18 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
             }
         }
     };
-    let expander: View = match &collapsed {
-        // 原文就放得下 → 不给「查看更多」，避免出现点了没有新内容的空链接。
-        None => View::empty(),
-        Some(_) => HyperlinkButton::new()
+    // 原文就放得下（`!collapsed_is_some`）→ 不给「查看更多」，避免出现点了没有
+    // 新内容的空链接。
+    let expander: View = if collapsed_is_some {
+        HyperlinkButton::new()
             .on_click(cx.message(PlayerMsg::ToggleCommentExpanded(rpid)))
             .content(
                 text_block(if is_expanded { "收起" } else { "查看更多" })
                     .font_size(13.0),
             )
-            .into(),
+            .into()
+    } else {
+        View::empty()
     };
 
     // 头像列固定（Auto）+ 文本列星号（STAR 有界宽 → message text_block 的 wrap
