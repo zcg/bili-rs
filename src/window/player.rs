@@ -3793,9 +3793,10 @@ impl PlayerWindow {
         {
             self.resize_timer = Some(t);
         }
-        // 面板已发布（Metrics 在订阅时即发射）→ 建内核（若还没建）+ 挂交换链。
-        // 内核通常已由 `maybe_open` 提前建好（open 不再等面板，见
-        // `ensure_player_created`）；这里补的是**挂载**这一步。
+        // 面板已发布（Metrics 在订阅时即发射）= **窗口已完成布局** → 这时才建内核
+        // （`Player::new` 会同步建 D3D11 设备+渲染器，是 UI 线程上的重活，不能提前
+        // 到窗口首帧之前，见 `ensure_player_created` 的说明）+ 挂交换链。核建好后
+        // `ensure_surface_attached` 末尾会补跑 `maybe_open`，把欠下的 open 提交。
         self.ensure_player_created();
         self.ensure_surface_attached(cx);
     }
@@ -3847,21 +3848,20 @@ impl PlayerWindow {
         }
     }
 
-    /// 创建播放器内核（`Player::new()`，**不需要交换链面板**）。幂等。
+    /// 创建播放器内核（`Player::new()`）。幂等。
     ///
-    /// # 为什么要与面板挂载拆开（2026-10-08 真机实测）
+    /// # 为什么和面板挂载拆开、且只在窗口布局后调用（2026-10-09 修订）
     ///
-    /// 旧实现把"建内核 + 挂面板"绑在一起、且**只在 `on_surface`(Metrics) 里调用**
-    /// ——于是 `open` 必须等 SwapChainPanel realize。日志实测：点击卡片后
-    /// `[play] Player 未创建（SwapChainPanel 未挂载），open 放弃本轮`，直到 ~900ms
-    /// 后面板 Metrics 才到、才重试 open —— 这段是纯黑屏空等。
+    /// 原来是"建内核 + 挂面板"一步、只在 `on_surface`(Metrics) 里做。2026-10-08
+    /// 曾把"建内核"提前到 `maybe_open`，想用早提交 `open` 盖住面板 realize 的空等；
+    /// 但 `Player::new()` 会**同步创建 D3D11 设备 + 渲染器**，提前到"窗口首帧还没
+    /// 画出来"就在 UI 线程上做大活 → 与窗口自身的布局/渲染抢线程，用户看到"先白
+    /// 一下、然后啪地全出来"（2026-10-09 反馈）。**已改回**：内核只在 `on_surface`
+    /// （窗口已布局）建，`maybe_open` 遇到内核未就绪就本轮不提交、等这里补跑。
     ///
-    /// 而 Erika 的 `open` 只要求内核存在：它只递增 epoch、spawn 后台拉流线程就返回，
-    /// **不碰 surface**（见 `erika/src/core.rs::PresenterRuntime::open`）。所以内核可以
-    /// 尽早建、`open` 尽早提交，把数秒量级的网络开流窗口与窗口 realize 重叠掉。
-    ///
-    /// 面板随后由 [`Self::ensure_surface_attached`] 在 Metrics 到达时补挂；在那之前
-    /// **不能 play**（见 `surface_attached` 字段与 `resume_when_ready` 的门）。
+    /// 拆成两个函数只是为了给"面板门"一个清晰落点：挂载成功后的 `surface_attached`
+    /// 决定能不能 play（见 [`Self::resume_when_ready`] 的门）——面板没挂就 play 会
+    /// 只出声音、画面仍黑。
     fn ensure_player_created(&mut self) {
         // **try_borrow_mut 防闪退**：幂等检查前先拿借用——冲突时跳过本次创建。
         let Ok(mut guard) = self.player.try_borrow_mut() else {
@@ -7289,12 +7289,15 @@ impl PlayerWindow {
                 candidates_without_probe(&video_target, Some(&audio_target))
             }
         };
-        // 内核未创建就地补建（幂等）：`Player::new()` 只建 `PresenterRuntime`、
-        // **不需要交换链面板**，所以 open 不必再等 SwapChainPanel realize（旧实现
-        // 要等 `on_surface` 才建内核 → 真机实测 `[play] Player 未创建…open 放弃本轮`
-        // 后黑屏空等 ~900ms）。面板由 `ensure_surface_attached` 在 Metrics 到达后
-        // 补挂；那之前不会 play（见 `resume_when_ready` 的面板门）。
-        self.ensure_player_created();
+        // **内核未创建 = 窗口/面板还没就绪 → 本轮不 open。**
+        //
+        // 刻意**不**在这里就地建内核：`Player::new()` 会**同步创建 D3D11 设备 +
+        // 渲染器**，是 UI 线程上的重活。实测把它提前到"窗口首帧还没画出来"的时刻，
+        // 会和窗口自身的渲染/布局抢 UI 线程 → 用户看到"先白一下、然后啪地全出来"。
+        // 改成等 `on_surface`（Metrics 到了 = 窗口已完成布局）建好内核再回来开流：
+        // 界面先渲染出来，用户进窗先看到封面（不是黑屏，见 `cover_backdrop`），
+        // 之后转圈等流——和"转圈本来就要等"那段重叠。网络拉流本身是内核后台线程，
+        // 不进 UI 线程；这里挪后的只是"建设备 + 提交 open"的**提交时机**。
         // **try_borrow_mut 防闪退**：open_dash 在借用内做阻塞网络 IO，Erika
         // 内部等待时可能泵消息 → 其他回调（渲染/定时器/点击）重入。冲突时放弃
         // 本次 open：opened_ref 未置位，用户再点播放或 poll 自愈会重试。
@@ -7303,9 +7306,10 @@ impl PlayerWindow {
             return;
         };
         let Some(p) = guard.as_mut() else {
-            // 走到这里 = 上面 `ensure_player_created` 里 `Player::new` 失败
-            //（open_error 已在彼处设置，不再重复）。
-            diag("[play] Player 创建失败，open 放弃本轮");
+            // 内核还没建（窗口/面板还没布局）→ 本轮不 open，等 `on_surface`
+            // 建好内核后由那里的 `maybe_open` 补跑。**这不是错误**：不置
+            // `open_error`（旧实现把它当失败，用户会看到莫名奇妙的重试提示）。
+            diag("[open] 内核未就绪（窗口/面板未布局）→ 本轮不 open，待 on_surface 补跑");
             return;
         };
         p.pause_rendering();
