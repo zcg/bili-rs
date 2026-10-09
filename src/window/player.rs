@@ -12609,6 +12609,29 @@ impl PlayerWindow {
             .clone()
             .or_else(|| self.open_error.clone());
         let show_play_error = !is_playing && !ever_played && play_fail_reason.is_some();
+        // 「首帧到达前」的封面底：**从未播放过**时铺封面，避免开流那几百 ms~数秒里
+        // 只看到一块黑交换链（用户反馈的"点开先黑一下"正是它）。
+        //
+        // 用 `image_cache::display_uri`：封面若已在磁盘缓存（首页/相关视频卡片先
+        // 下过就是常态）→ 直接给 `file://` **秒出**；未命中才回落网络 URL。
+        // 已播放过（暂停 / 播放中缓冲）返回空——那时必须保留最后一帧，不能盖封面。
+        let cover_backdrop = || -> View {
+            if ever_played {
+                return View::empty();
+            }
+            Image::new()
+                .source(crate::core::image_cache::display_uri(&detail.cover))
+                .map(|img| {
+                    // 只解码 720px 宽：整窗封面显示尺寸远小于源图，全尺寸解码
+                    // 是几十 MB 的位图（旧实现 `.decode_width(720)` 同款优化）。
+                    img.decode_width(720)
+                        .stretch(Stretch::UniformToFill)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .vertical_alignment(VerticalAlignment::Stretch)
+                        .into()
+                })
+                .unwrap_or_else(|_| View::empty())
+        };
         let overlay_content: View = if is_ended {
             // 播放结束推荐横幅：由 `ended_overlay` 实现（不在本文件范围）。点击
             // 推荐卡片 → `PlayerMsg::SetBvid`；「复位结束态」由 `switch_bvid` 内
@@ -12657,14 +12680,24 @@ impl PlayerWindow {
                     .height(26.0)
                     .into(),
             )];
-            StackPanel::new()
+            let spinner: View = StackPanel::new()
                 .spacing(10.0)
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .vertical_alignment(VerticalAlignment::Center)
                 // 旧 `vstack(rows)`：动态 Vec → `keyed_children`（key 用固定字面量，
-                // 每帧稳定：spinner）；布局属性须在 `.keyed_children()`
-                // 之前施加（它返回 `View`，`View` 上没有 `LayoutControl`）。
-                .keyed_children(rows.into_iter().map(|(k, v)| (k, v)))
+                // 每帧稳定：spinner）；布局属性须在 `.keyed_children()` 之前施加
+                // （它返回 `View`，`View` 上没有 `LayoutControl`）。
+                .keyed_children(rows.into_iter().map(|(k, v)| (k, v)));
+            // **首次缓冲（从未播放）铺封面打底**：开流要等 CDN（实测 0.36~1.7s）
+            // + 首帧上屏，此前只画一个圈 → 整块视频区是黑的（"点开先黑一下"）。
+            // 播放中缓冲（已播放过）不铺封面：那会盖掉正在看的最后一帧，只叠转圈。
+            Grid::new()
+                .rows([GridLength::Star(1.0)])
+                .columns([GridLength::Star(1.0)])
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .children((cover_backdrop(), spinner))
+                .into()
         } else if !is_playing {
             // 未播放：从未播放 → 封面；已播放过暂停 → 空（透出最后一帧）。
             // 两种都叠居中 hover 播放按钮（粉色圆环+白三角，同首页卡片）：
@@ -12672,22 +12705,7 @@ impl PlayerWindow {
             //
             // `Image::new().source(u)` 返回 `Result<Image>`（uri 非法即 Err →
             // 回退空视图），`.decode_width(720)` 限制解码宽度。
-            let base: View = if ever_played {
-                View::empty()
-            } else {
-                Image::new()
-                    .source(detail.cover.clone())
-                    .map(|img| {
-                        // 只解码 720px 宽：整窗封面显示尺寸远小于源图，全尺寸解码
-                        // 是几十 MB 的位图（旧实现 `.decode_width(720)` 同款优化）。
-                        img.decode_width(720)
-                            .stretch(Stretch::UniformToFill)
-                            .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .vertical_alignment(VerticalAlignment::Stretch)
-                            .into()
-                    })
-                    .unwrap_or_else(|_| View::empty())
-            };
+            let base: View = cover_backdrop();
             let cover_white = Color {
                 a: 255,
                 r: 0xFF,
