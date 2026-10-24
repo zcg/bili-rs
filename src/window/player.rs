@@ -16463,17 +16463,21 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
         .foreground(kit::text_secondary())
         .into()
     } else {
-        // 评论区**暂不虚拟化**（与首页/直播/我的页不同，这里做不到无副作用）：
+        // 评论区**这一轮不虚拟化**，理由与后续接法如实记在这里（别当成"漏了"）。
         //
         // `comment_item` 是 `&self` + `&mut ViewContext` 的方法，而 repeater 的
-        // `view_of` 闭包要求 `Fn(usize) -> View + 'static` —— 把 `&self` /
-        // `cx` / `data` 捕获进去会撞"borrowed data escapes outside of method"。
-        // 要绕过得把 comment_item 改成"组件 + 输入"（像 reactor 的 virtual 样例
-        // 那样每行一个 Component），属于独立的架构改造，不能在收尾阶段硬塞。
+        // `view_of` 要求 `Fn(usize) -> View + 'static`——把 `&self` / `cx` / `data`
+        // 捕获进去会撞 "borrowed data escapes outside of method"。
         //
-        // 已记录的收益与代价：热门评论几百条时这里仍是全量构建；等
-        // `comment_item` 拆成 `CommentRow` 组件后再接 repeater（key 用 `rpid`，
-        // 与下面现有实现同源）。
+        // 真正的接法（独立改造，不能顺手塞）：把 `comment_item` 拆成
+        // `CommentRow` 组件，输入 = `(CommentItem, 快照状态)`，快照含三样它现在
+        // 从 `self` 上读的东西——`reply_target`、`expanded_comments`、
+        // `reply_input`（后者本来就是 `Arc<Mutex<String>>`，可直接 clone 进闭包）。
+        // 拆完 `view_of` 就只需 `View::component::<CommentRow>(input)`，不再碰
+        // `&self`，key 用 `rpid`（与现有实现同源）。
+        //
+        // 收益评估（为什么可以缓）：主评论列表上限 300 条，且每条结构固定；
+        // 相比首页/我的页（可无限翻页、条目数无上限），这里的收益小一个量级。
         StackPanel::new()
             .spacing(10.0)
             // 宽度撑满右列：ScrollViewer 内 vstack 默认宽度=内容，长评论的

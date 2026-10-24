@@ -180,47 +180,52 @@ pub fn me_ui(
                 on_load_more,
             )
         }
-        MeView::Favorites => sub_page(
-            "我的收藏",
-            folders
-                .iter()
-                .enumerate()
-                .map(|(i, f)| {
+        MeView::Favorites => {
+            let hover_c = hover;
+            let set_hover_c = set_hover.clone();
+            let on_open_c = on_open_folder.clone();
+            let folders_rc = Rc::new(folders.to_vec());
+            sub_page(
+                "我的收藏",
+                folders_rc.len(),
+                {
+                    let folders = Rc::clone(&folders_rc);
+                    move |i| format!("fav-{}", folders[i].id)
+                },
+                move |i| {
+                    let f = &folders_rc[i];
                     let id = f.id;
                     let title = f.title.clone();
-                    (
-                        format!("fav-{}", f.id),
-                        folder_row(
-                            &f.title,
-                            f.media_count,
-                            hover == Some(i),
-                            {
-                                let set = set_hover.clone();
-                                move || set(Some(i))
-                            },
-                            {
-                                let set = set_hover.clone();
-                                move || set(None)
-                            },
-                            {
-                                let on = on_open_folder.clone();
-                                move || {
-                                    // 闭包实现 Fn：每次调用 clone 局部副本，避免 move 走
-                                    // 捕获的 title（否则首次调用后闭包退化为 FnOnce）
-                                    let t = title.clone();
-                                    on(id, t)
-                                }
-                            },
-                        ),
+                    folder_row(
+                        &f.title,
+                        f.media_count,
+                        hover_c == Some(i),
+                        {
+                            let set = set_hover_c.clone();
+                            move || set(Some(i))
+                        },
+                        {
+                            let set = set_hover_c.clone();
+                            move || set(None)
+                        },
+                        {
+                            let on = on_open_c.clone();
+                            move || {
+                                // 闭包实现 Fn：每次调用 clone 局部副本，避免 move 走
+                                // 捕获的 title（否则首次调用后闭包退化为 FnOnce）
+                                let t = title.clone();
+                                on(id, t)
+                            }
+                        },
                     )
-                })
-                .collect(),
-            "还没有收藏夹",
-            error.clone(),
-            is_loading,
-            on_back.clone(),
-            on_retry.clone(),
-        ),
+                },
+                "还没有收藏夹",
+                error.clone(),
+                is_loading,
+                on_back.clone(),
+                on_retry.clone(),
+            )
+        }
         MeView::FavDetail => {
             // 同历史记录：传构建器而不是建好的卡片，让 repeater 只建可见项。
             let hover_c = hover;
@@ -535,7 +540,11 @@ fn sub_header(title: &str, on_back: impl Fn() + Clone + 'static) -> View {
 /// 子页骨架：顶部返回 + 标题 + 列表（scroll_viewer），含加载/空/错误态
 fn sub_page(
     title: &str,
-    rows: Vec<(String, View)>,
+    // ⚠️ 同 `card_page`：传**构建器**而不是建好的行。收藏夹列表可以很长，
+    // 预建 `Vec<(key, View)>` 会让每行都被构建出来。
+    count: usize,
+    key_of: impl Fn(usize) -> String + Clone + 'static,
+    view_of: impl Fn(usize) -> View + Clone + 'static,
     empty_text: &str,
     error: Option<String>,
     is_loading: bool,
@@ -545,7 +554,7 @@ fn sub_page(
     let header = sub_header(title, on_back);
 
     // 加载 / 错误 / 空 / 列表
-    let body: View = if is_loading && rows.is_empty() {
+    let body: View = if is_loading && count == 0 {
         Border::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
@@ -575,16 +584,18 @@ fn sub_page(
                     })
                     .content("重试"),
             )).into()
-    } else if rows.is_empty() {
+    } else if count == 0 {
         Border::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
             .content(kit::text_block(empty_text).foreground(kit::text_secondary())).into()
     } else {
+        // **B 方案**：单列 repeater，只建可见行（收藏夹可能有几百个）。
         StackPanel::new()
             .spacing(10.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .keyed_children(rows.into_iter().map(|(k, v)| KeyedView::new(k, v))).into()
+            .children((virtual_grid::repeater_column(count, 0, key_of, view_of),))
+            .into()
     };
 
     // ScrollViewer 没有 padding：整页内边距由外层 Border 提供
