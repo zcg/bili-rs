@@ -24,9 +24,7 @@ use crate::ui::virtual_grid;
 // ——否则 window 层为了一个类型别名就得依赖某个页面（见 ui/card.rs 的模块说明）。
 use crate::ui::card::{CardHandlers, CardHover};
 use crate::core::image_cache::display_uri;
-use std::iter::repeat_n;
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 
 /// 瀑布流虚拟化：列内卡间距（与 vstack spacing 一致，估算累积高度用）。
 const CARD_SPACING: f64 = 12.0;

@@ -665,3 +665,97 @@ pub fn motion(role: MotionRole) -> Option<Duration> {
         (role.base_ms() * scale).round() as u64,
     ))
 }
+
+/// **分页控件**（复刻 WinUI Gallery 的 `PipsPager` 示例版式）：
+///
+/// ```text
+///   • • • • ● •          ← 圆点：当前页居中高亮
+///  [上一页] [下一页]  第 5 页 / 共 9 页
+/// ```
+///
+/// ## 为什么自己拼而不是直接用 `PipsPager`
+///
+/// 库里的 `PipsPager` 在这版把事件载荷固定成了 `EventValue::Unit`（**零参数**
+/// 回调），且没有任何"读回当前页"的入口 —— 宿主无法知道用户点了第几页，
+/// 圆点点击因而做不到跳页（同款问题见 `ui/page/search.rs` 的记录）。
+///
+/// 所以这里用"圆点（纯视觉反馈）+ 两个按钮（真正的驱动）"复刻同一观感：
+/// 观感与 Gallery 示例一致，行为可控、可验证。
+///
+/// ## 参数
+///
+/// * `page` —— 当前页（从 1 起）
+/// * `total_pages` —— 已知总页数（接口给了 total 才算得出；游标分页给 `None`，
+///   此时只显示"第 N 页"）
+/// * `has_more` —— 还有下一页吗（决定「下一页」是否可点）
+/// * `loading` —— 正在加载（两个按钮一起置灰，防连点与并发翻页）
+///
+/// 边界处按钮是**禁用而不是隐藏**：隐藏会让控件宽度跳动，看起来像界面坏了。
+pub fn pager(
+    page: u32,
+    total_pages: Option<u32>,
+    has_more: bool,
+    loading: bool,
+    on_prev: impl Fn() + 'static,
+    on_next: impl Fn() + 'static,
+) -> View {
+    // 圆点最多画 7 个（窗口窄也放得下）；超出时只显示包含当前页的局部窗口，
+    // 语义与 Gallery 的 `max_visible_pips` 一致。
+    const MAX_PIPS: u32 = 7;
+    let page = page.max(1);
+    let last = total_pages.unwrap_or(page).max(page);
+    let start = if last <= MAX_PIPS {
+        1
+    } else {
+        (page.saturating_sub(MAX_PIPS / 2)).clamp(1, last - MAX_PIPS + 1)
+    };
+    let end = (start + MAX_PIPS - 1).min(last);
+    let mut dots: Vec<KeyedView> = Vec::with_capacity((end - start + 1) as usize);
+    for p in start..=end {
+        let cur = p == page;
+        let dot: View = Border::new()
+            .width(if cur { 9.0 } else { 7.0 })
+            .height(if cur { 9.0 } else { 7.0 })
+            .corner_radius(5.0)
+            .background(if cur { accent() } else { text_secondary() })
+            .into();
+        dots.push(KeyedView::new(format!("pip-{p}"), dot));
+    }
+    let pips: View = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(6.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .keyed_children(dots)
+        .into();
+
+    let label = match total_pages {
+        Some(t) if t > 0 => format!("第 {page} 页 / 共 {t} 页"),
+        _ => format!("第 {page} 页"),
+    };
+
+    let buttons: View = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(12.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((
+            Button::new()
+                .is_enabled(page > 1 && !loading)
+                .on_click(move || on_prev())
+                .content("上一页"),
+            Button::new()
+                .is_enabled(has_more && !loading)
+                .on_click(move || on_next())
+                .content("下一页"),
+            caption(label).foreground(text_secondary()),
+        ))
+        .into();
+
+    StackPanel::new()
+        .spacing(10.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((pips, buttons))
+        .into()
+}

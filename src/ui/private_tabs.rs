@@ -32,9 +32,13 @@ pub fn private_tabs(
     // ≈ 1.5 万次分配，而 UI 一个像素都不会显示。改为只构造目标 Tab。
     tab: u8,
     history: &[HistoryItemModel],
-    // 历史是否还有下一页。**只用于状态文案**（"已到底"）——不再有手动翻页按钮
-    // （2026-10-04 删），翻页走 `window/up.rs` 的触底自动加载。
+    // 历史是否还有下一页（决定「下一页」可用态）
     history_has_more: bool,
+    // 历史当前页码（分页浏览）
+    history_page: u32,
+    // 上一页 / 下一页（翻页**替换**，不累加）
+    on_prev_page: impl Fn() + Clone + 'static,
+    on_next_page: impl Fn() + Clone + 'static,
     folders: &[FavFolderModel],
     toview: &[ToViewItemModel],
     error: &Option<String>,
@@ -64,6 +68,9 @@ pub fn private_tabs(
     };
     // 卡片网格：新版 `children()` 只接受静态形状（元组 / 定长数组），动态列表
     // 一律走 `keyed_children`，key 用调用方给的稳定标识（bvid / fav-{id}）。
+    //
+    // ⚠️ **保留给不分页的小列表**（收藏夹卡片、稍后再看首屏）。历史/视频这类
+    // 可能几百上千条的列表改用 `virtual_grid::repeater_masonry`（懒建）。
     let grid_of = |cards: Vec<(String, View)>| -> View {
         let rows = cards.len().div_ceil(cols);
         Grid::new()
@@ -108,67 +115,92 @@ pub fn private_tabs(
             kit::caption("还没有观看记录").foreground(kit::text_secondary()),
         )).into()
     } else {
-        // 观看时间格式化上下文（时区 + "现在"）：每帧只算一次，循环里逐卡复用
+        // **懒建 + 翻页**（2026-10-24）：
+        //
+        // 旧实现把整个 history 建成 `Vec<(key, View)>` 再摆进 Grid —— 历史可以
+        // 翻到几千条，视图树全量建出来，正是"内容多就卡/吃内存"的根因。
+        // 现在交给 `repeater_masonry`：只有库判定可见的项才会 `view_of`。
+        //
+        // 翻页用**替换**语义（不是追加）：一页 20 条 ≈ 3 行，一屏放得下 ——
+        // 这也是绕开"`ItemsRepeater` 只 realize 首屏"这个已知限制的唯一可靠办法
+        //（实测：一列 27 项时只 realize 0..7，滚动不会 realize 新项）。
         let clock = ViewClock::new();
-        let cards: Vec<(String, View)> = history
+        // 统计信息每帧算一次，逐卡复用
+        let metas: Vec<String> = history
             .iter()
-            .enumerate()
-            .map(|(i, h)| {
-                let progress_ratio = if h.duration_secs > 0 {
-                    Some((h.progress_secs as f64 / h.duration_secs as f64).clamp(0.0, 1.0))
-                } else {
-                    None
-                };
-                let meta = format!("🕐 {}", fmt_view_time(h.view_at, &clock));
-                (
-                    // key 必须唯一：B 站游标历史是按**分 P** 记录的（同一稿件看过两个
-                    // 分 P 就是两条同 bvid 的记录），model 里没有 cid/part 可区分；
-                    // bvid 撞车会让 reactor 关掉整个窗口（`DuplicateKey`：声明期关该
-                    // 窗口的 pump、只剩一个窗口时退出 UI 线程，运行期
-                    // `exit_ui_thread()`）——不是"丢一帧"。带序号兜底，与 search.rs
-                    // 的 `{bvid}-{i}` 写法一致。
-                    format!("{}-{}", h.bvid, i),
+            .map(|h| format!("🕐 {}", fmt_view_time(h.view_at, &clock)))
+            .collect();
+        let metas = std::rc::Rc::new(metas);
+        let history_rc = std::rc::Rc::new(history.to_vec());
+        let handlers_rc = std::rc::Rc::new(handlers.clone());
+        let hover_now = hover.clone();
+        let count = history_rc.len();
+        let (grid_el, _total) = crate::ui::virtual_grid::repeater_masonry(
+            cols,
+            16.0,
+            count,
+            move |_| cover_h + 96.0,
+            {
+                let history = std::rc::Rc::clone(&history_rc);
+                // key 必须唯一：B 站游标历史是**按分 P** 记录的（同一稿件看过两个
+                // 分 P 就是两条同 bvid 的记录），model 里没有 cid/part 可区分；
+                // bvid 撞车会让 reactor 关掉整个窗口（`DuplicateKey`）。带序号兜底。
+                move |i| format!("{}-{}", history[i].bvid, i)
+            },
+            {
+                let history = std::rc::Rc::clone(&history_rc);
+                let metas = std::rc::Rc::clone(&metas);
+                let handlers = std::rc::Rc::clone(&handlers_rc);
+                let hover_now = hover_now.clone();
+                move |i| {
+                    let h = &history[i];
+                    let progress_ratio = if h.duration_secs > 0 {
+                        Some((h.progress_secs as f64 / h.duration_secs as f64).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    };
                     video_card(
                         &h.bvid,
                         &h.title,
                         &h.cover,
                         &h.up_name,
                         h.duration_secs as u64,
-                        &meta,
+                        &metas[i],
                         progress_ratio,
                         cover_h,
-                        hover.as_deref() == Some(h.bvid.as_str()),
+                        hover_now.as_deref() == Some(h.bvid.as_str()),
                         handlers(&h.bvid),
-                    ),
-                )
-            })
-            .collect();
-        let mut sections: Vec<(String, View)> = vec![("grid".to_string(), grid_of(cards))];
-        // 列表非空时也要有错误出口：此前 `err_note` 只挂在"空列表"分支上，翻页失败后
-        // 整页没有任何提示，用户只能干等。
+                    )
+                }
+            },
+        );
+        let mut sections: Vec<(String, View)> = vec![("grid".to_string(), grid_el)];
         sections.push(("err".to_string(), err_note()));
-        // ⚠️ **没有「加载更多」按钮**（2026-10-04 删）。翻页由
-        // `window/up.rs` 的 `observe_scroll_offsets` 触底自动触发（含内容不足一屏
-        // 时的欠填补页），历史 Tab 也在那个 `match tab` 里（`TAB_HISTORY` 分支）。
-        // 按钮是手动时代的遗留，且有害：
-        // - 触底已经先加载过一次，用户再点它几乎总是"点了没反应"（重复入口）；
-        // - 它把后端游标故障（只传 `max`、漏 `view_at`，服务端每页返回第一页，
-        //   见 `api::fav::HistoryCursor`）包装成"按钮坏了"，掩盖了真正的病因；
-        // - 它唯一有意义的场景（触底逻辑失效时兜底）恰好也是它自己失效的场景，
-        //   所以从未兜住过一次故障。
-        //
-        // `history_has_more` 现在只用于**状态文案**（见下），`on_load_more` 参数一并删掉
-        // —— 留着不用的参数比没有更糟，它会让下一个人以为还有一条手动翻页路径。
-        sections.push(("loading".to_string(), loading_row()));
-        // 「已到底」：只在**确定没有下一页**时出现（不是加载中，也不是初次未加载）。
-        // 没有它的话，用户滚到底看到的是一片空白，分不清"到底了"和"还没加载"。
-        if !history_has_more && !is_loading {
+        // **分页控件**（PipsPager 版式：圆点 + 上一页/下一页 + 页码）。
+        // 这一块是用户反复反馈"看不到分页"的直接原因 —— 上一版改成懒建时
+        // 把底部整段删掉、没有补回，于是历史 Tab 底下什么都没有。
+        if count > 0 {
             sections.push((
-                "end".to_string(),
-                kit::caption("· 已到底 ·")
-                    .foreground(kit::text_secondary())
-                    .into(),
+                "pager".to_string(),
+                kit::pager(
+                    history_page,
+                    // 历史是游标分页，接口不给总页数 → 只显示"第 N 页"。
+                    None,
+                    history_has_more,
+                    is_loading,
+                    {
+                        let cb = on_prev_page.clone();
+                        move || cb()
+                    },
+                    {
+                        let cb = on_next_page.clone();
+                        move || cb()
+                    },
+                ),
             ));
+        }
+        if is_loading {
+            sections.push(("loading".to_string(), loading_row()));
         }
         StackPanel::new()
             .spacing(14.0)
@@ -350,24 +382,38 @@ pub fn private_tabs(
             kit::caption("稍后再看还是空的").foreground(kit::text_secondary()),
         )).into()
     } else {
-        let cards: Vec<(String, View)> = toview
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let progress_ratio = if t.duration_secs > 0 {
-                    Some((t.progress_secs as f64 / t.duration_secs as f64).clamp(0.0, 1.0))
-                } else {
-                    None
-                };
-                let meta = if t.progress_secs > 0 {
-                    format!("{}播放 · 看到 {}", fmt_count(t.view), fmt_duration(t.progress_secs as u64))
-                } else {
-                    format!("{}播放", fmt_count(t.view))
-                };
-                (
-                    // key 必须唯一（同历史：bvid 重复 → `DuplicateKey`
-                    // 关窗口 / 退出 UI 线程，不是丢一帧）
-                    format!("{}-{}", t.bvid, i),
+        // **懒建 + 分页**（同历史 Tab）：稍后再看也能攒到几千条。
+        let toview_rc = std::rc::Rc::new(toview.to_vec());
+        let handlers_rc = std::rc::Rc::new(handlers.clone());
+        let hover_now = hover.clone();
+        let count = toview_rc.len();
+        let (grid_el, _total) = crate::ui::virtual_grid::repeater_masonry(
+            cols,
+            16.0,
+            count,
+            move |_| cover_h + 96.0,
+            {
+                let items = std::rc::Rc::clone(&toview_rc);
+                // key 必须唯一（同历史：bvid 重复 → `DuplicateKey`
+                // 关窗口 / 退出 UI 线程，不是丢一帧）
+                move |i| format!("{}-{}", items[i].bvid, i)
+            },
+            {
+                let items = std::rc::Rc::clone(&toview_rc);
+                let handlers = std::rc::Rc::clone(&handlers_rc);
+                let hover_now = hover_now.clone();
+                move |i| {
+                    let t = &items[i];
+                    let progress_ratio = if t.duration_secs > 0 {
+                        Some((t.progress_secs as f64 / t.duration_secs as f64).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    };
+                    let meta = if t.progress_secs > 0 {
+                        format!("{}播放 · 看到 {}", fmt_count(t.view), fmt_duration(t.progress_secs as u64))
+                    } else {
+                        format!("{}播放", fmt_count(t.view))
+                    };
                     video_card(
                         &t.bvid,
                         &t.title,
@@ -377,17 +423,40 @@ pub fn private_tabs(
                         &meta,
                         progress_ratio,
                         cover_h,
-                        hover.as_deref() == Some(t.bvid.as_str()),
+                        hover_now.as_deref() == Some(t.bvid.as_str()),
                         handlers(&t.bvid),
-                    ),
-                )
-            })
-            .collect();
+                    )
+                }
+            },
+        );
+        let mut sections: Vec<(String, View)> = vec![("grid".to_string(), grid_el)];
+        sections.push(("err".to_string(), err_note()));
+        if count > 0 {
+            sections.push((
+                "pager".to_string(),
+                kit::pager(
+                    history_page,
+                    None,
+                    history_has_more,
+                    is_loading,
+                    {
+                        let cb = on_prev_page.clone();
+                        move || cb()
+                    },
+                    {
+                        let cb = on_next_page.clone();
+                        move || cb()
+                    },
+                ),
+            ));
+        }
+        if is_loading {
+            sections.push(("loading".to_string(), loading_row()));
+        }
         StackPanel::new()
             .spacing(14.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            // 错误行与卡片网格并存（列表非空时错误此前完全不可见）
-            .children((grid_of(cards), err_note(), loading_row())).into()
+            .keyed_children(sections.into_iter().map(|(k, v)| KeyedView::new(k, v))).into()
     };
 
     // **只交出被点中的那一个**（理由见 `tab` 参数的注释）。越界值走兜底文案，

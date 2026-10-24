@@ -19,7 +19,6 @@ use crate::ui::card::CardHover;
 use crate::ui::kit;
 use crate::ui::virtual_grid;
 use crate::core::image_cache::display_uri;
-use std::iter::repeat_n;
 use std::rc::Rc;
 
 // 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
@@ -296,8 +295,10 @@ fn virtual_live_grid<F>(
     items: &[LiveRoomItem],
     handlers: F,
     hover: Option<u64>,
-    offset: f64,
-    viewport_h: f64,
+    // ⚠️ 这两个参数在 B 方案下**已不需要**（可见窗口由 repeater 按视口自行
+    // 决定，宿主不自算）。保留形参只为不改调用点签名；下划线标明不再读取。
+    _offset: f64,
+    _viewport_h: f64,
 ) -> View
 where
     F: Fn(u64) -> LiveHandlers + Clone + 'static,

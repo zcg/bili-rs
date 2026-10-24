@@ -149,12 +149,32 @@ pub fn repeater_column_with_tail(
         count,
         move |index| Key::from(key_of(index)),
         move |index| {
-            // 触底探针：`view_of` 只对"即将可见"的项调用，命中尾部区间就通知
-            // 调用方拉下一页。放在 `view_of` 里而不是 `key_of` 里 —— key 闭包
-            // 会被 reconcile 的快速路径批量调用（包括不可见的项），会造成误触发。
+            // ⚠️ **实测结论（2026-10-24，别再重走这条路）**：
+            // reactor 的 `ItemsRepeater` 目前**只 realize 首屏那一批项**（实测
+            // 一列 27 项时，`view_of` 只被调用 0..7，滚动后仍是 0..7）——
+            // 它的虚拟化没有和 ScrollViewer 的滚动位置联动。
+            //
+            // 后果有两条，都要记住：
+            // 1. **不能用"尾部项被 realize"做触底探针**：尾部永远进不来，
+            //    探针一次都不会命中（实测 0 次）。触底加载改用**分页按钮**。
+            // 2. **滚动到底会看不到后续项**（首屏之外的项永远不 realize）——
+            //    所以页面不能只依赖 repeater 撑起长列表，分页才是可达路径。
+            //
+            // 下面这段 trace 保留：将来库修好滚动联动时，用它一条命令就能确认
+            //（`BILI_RS_VIRTUAL_TRACE=1` 看 realize 下标是否随滚动增长）。
+            if std::env::var_os("BILI_RS_VIRTUAL_TRACE").is_some() {
+                crate::core::diag::diag(format!(
+                    "[virtual] realize index={index} / count={count}"
+                ));
+            }
+            // 触底探针保留但**默认不生效**（只有调用方显式给 tail 才会走）：
+            // 当前所有页面都不再传 tail（见 me.rs / up.rs 的分页按钮）。
             if let Some((tail, on_tail)) = &tail
                 && index + tail >= count
             {
+                crate::core::diag::diag(format!(
+                    "[virtual] 触底命中：index={index} + tail={tail} >= count={count}"
+                ));
                 on_tail();
             }
             view_of(index)

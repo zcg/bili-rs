@@ -30,7 +30,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows_reactor::*;
@@ -242,6 +242,8 @@ pub struct UpWindow {
     dyn_offset: Arc<Mutex<Option<String>>>,
     dyn_has_more: Arc<AtomicBool>,
     dyn_loaded: Arc<AtomicBool>,
+    /// 动态当前页码（分页浏览：翻页**替换**，不是追加）。
+    dyn_page: Arc<AtomicU32>,
     dyn_loading: bool,
     /// 动态 Tab 的加载失败信息（首拉）；理由同 [`UpWindow::coll_error`]——
     /// 失败静默时"上滑加载动态…"会被当成最终状态。
@@ -264,6 +266,8 @@ pub struct UpWindow {
     /// 旧实现只存 `cursor.max`，而这个接口的游标**必须三个字段一起带回去**，
     /// 少一个服务端就每页都返回第一页。故障记录见该类型的文档。
     me_history_cursor: Arc<Mutex<Option<HistoryCursor>>>,
+    /// 历史当前页码（分页浏览：翻页**替换**，不累加）
+    me_history_page: Arc<AtomicU32>,
     /// 收藏夹列表（`api::fav::fav_folders`）
     me_folders: Arc<Mutex<Vec<FavFolderModel>>>,
     /// 稍后再看列表（`api::fav::toview_list`）
@@ -354,7 +358,9 @@ pub enum UpMsg {
     /// 投稿第一页加载完成（携带该次排序，防过期结果覆盖新排序）
     UpFirstLoaded(u8, Result<UpVideoPage, String>),
     /// 投稿加载更多完成（携带该次排序 + 请求序号；序号用于丢弃过期响应）
-    UpMoreLoaded(u8, u32, Result<UpVideoPage, String>),
+    /// 投稿页加载完成。第 4 个参数 `replace` = **翻页替换**（不是追加）：
+    /// 分页浏览时应当整体替换列表；"加载更多"模式才追加。
+    UpMoreLoaded(u8, u32, bool, Result<UpVideoPage, String>),
     /// 切换投稿排序（0=最新发布 1=最多播放）
     SetSort(u8),
     /// 投稿卡 hover
@@ -381,24 +387,40 @@ pub enum UpMsg {
     /// 合集内视频第一页完成（携带集合 id，防过期结果）
     CollFirstLoaded(u64, Result<UpVideoPage, String>),
     /// 合集内视频加载更多完成（携带集合 id + 请求序号；序号用于丢弃过期响应）
-    CollMoreLoaded(u64, u32, Result<UpVideoPage, String>),
+    CollMoreLoaded(u64, u32, bool, Result<UpVideoPage, String>),
     /// 合集卡 hover
     SetCollHover(Option<String>),
     /// 投稿「加载更多」（滚动触底自动触发，或点底部兜底按钮）
     LoadMoreUp,
+    /// 投稿**翻到上一页**（分页浏览）
+    UpPrevPage,
+    /// 投稿**翻到下一页**（分页浏览：拉新一页并替换）
+    UpNextPage,
     /// 合集内视频「加载更多」（滚动触底自动触发，或点底部兜底按钮）
     LoadMoreColl,
+    /// 合集内视频**翻到上一页**（分页浏览）
+    CollPrevPage,
+    /// 合集内视频**翻到下一页**（分页浏览：替换）
+    CollNextPage,
     /// 动态「加载更多」（滚动触底自动触发，或点底部兜底按钮）
     LoadMoreDyn,
     /// 动态第一页加载完成
     DynFirstLoaded(Result<(Vec<UpDynamic>, Option<String>, bool), String>),
     /// 动态加载更多完成
-    DynMoreLoaded(Result<(Vec<UpDynamic>, Option<String>, bool), String>),
+    DynMoreLoaded(bool, Result<(Vec<UpDynamic>, Option<String>, bool), String>),
+    /// 动态**翻到上一页**（分页浏览：从页缓存取）
+    DynPrevPage,
+    /// 动态**翻到下一页**（分页浏览：拉新一页并替换）
+    DynNextPage,
     // —— 自己空间专属 Tab（历史 / 收藏 / 稍后）——
     /// 历史 / 收藏夹 / 稍后再看三套数据首次加载完成（回填到对应 `Arc<Mutex<..>>`）
     MeLoaded(MeBatch),
     /// 历史「加载更多」完成（游标分页；携带新的下一页游标**三元组**）
-    MeHistoryMoreLoaded(Result<(Vec<HistoryItemModel>, Option<HistoryCursor>), String>),
+    MeHistoryMoreLoaded(bool, Result<(Vec<HistoryItemModel>, Option<HistoryCursor>), String>),
+    /// 历史**翻到上一页**（分页浏览）
+    MeHistoryPrevPage,
+    /// 历史**翻到下一页**（分页浏览：拉下一页并替换）
+    MeHistoryNextPage,
     /// 历史「加载更多」（滚动触底自动触发，或点底部兜底按钮）
     LoadMoreMeHistory,
     /// 点收藏夹卡：展开该夹（同夹再点 = 收起，见 `fav_open_id`）
@@ -445,7 +467,23 @@ impl UpWindow {
         // 序号随请求一起带走：响应回来时与 `up_more_req` 比对，只认最后一次请求。
         let req = self.up_more_req;
         cx.spawn_background(move |_cancel| {
-            UpMsg::UpMoreLoaded(order, req, up_videos_ordered(mid, page + 1, order))
+            UpMsg::UpMoreLoaded(order, req, false, up_videos_ordered(mid, page + 1, order))
+        });
+    }
+
+    /// 投稿**翻页**（分页浏览）：拉 `self.page` 那一页，回来**替换**列表。
+    ///
+    /// 与 [`Self::spawn_up_more`] 的区别只有两点：请求的是"当前页"而不是
+    /// "下一页"，且响应处理走替换分支（见 `UpMoreLoaded` 里按页码判断）。
+    /// 投稿接口是页码分页，所以往回翻也能直接请求，不需要页缓存。
+    fn spawn_up_page(&self, cx: &ComponentContext<Self>) {
+        let mid = self.mid;
+        let order = self.up_sort;
+        let page = *self.page.lock().unwrap();
+        let req = self.up_more_req;
+        cx.spawn_background(move |_cancel| {
+            // `replace = true`：翻页浏览，回来整体替换列表（不是追加）。
+            UpMsg::UpMoreLoaded(order, req, true, up_videos_ordered(mid, page, order))
         });
     }
 
@@ -464,7 +502,7 @@ impl UpWindow {
         });
     }
 
-    /// 合集内视频加载更多（后台线程）
+    /// 合集内视频加载更多（后台线程，**追加**语义）
     fn spawn_coll_more(&self, cx: &ComponentContext<Self>) {
         let Some(coll) = self.coll_open.clone() else {
             return;
@@ -474,7 +512,21 @@ impl UpWindow {
         let page = *self.coll_page.lock().unwrap();
         let req = self.coll_more_req;
         cx.spawn_background(move |_cancel| {
-            UpMsg::CollMoreLoaded(id, req, up_collection_videos(mid, &coll, page + 1))
+            UpMsg::CollMoreLoaded(id, req, false, up_collection_videos(mid, &coll, page + 1))
+        });
+    }
+
+    /// 合集内视频**翻页**（分页浏览：拉 `coll_page` 那一页，回来**替换**）。
+    fn spawn_coll_page(&self, cx: &ComponentContext<Self>) {
+        let Some(coll) = self.coll_open.clone() else {
+            return;
+        };
+        let mid = self.mid;
+        let id = coll.id;
+        let page = *self.coll_page.lock().unwrap();
+        let req = self.coll_more_req;
+        cx.spawn_background(move |_cancel| {
+            UpMsg::CollMoreLoaded(id, req, true, up_collection_videos(mid, &coll, page))
         });
     }
 
@@ -484,11 +536,21 @@ impl UpWindow {
         cx.spawn_background(move |_cancel| UpMsg::DynFirstLoaded(up_dynamics(mid, None)));
     }
 
-    /// 动态加载更多（游标 offset；后台线程）
+    /// 动态加载更多（游标 offset；后台线程，**追加**语义）
     fn spawn_dyn_more(&self, cx: &ComponentContext<Self>) {
         let mid = self.mid;
         let offset = self.dyn_offset.lock().unwrap().clone();
-        cx.spawn_background(move |_cancel| UpMsg::DynMoreLoaded(up_dynamics(mid, offset)));
+        cx.spawn_background(move |_cancel| UpMsg::DynMoreLoaded(false, up_dynamics(mid, offset)));
+    }
+
+    /// 动态**翻页**（分页浏览：从这里往后取一页并**替换**）。
+    ///
+    /// 动态接口是游标分页（`offset`），所以"翻页"实际是"从当前游标再取一页、
+    /// 替换已有列表"，往回翻靠重新拉第一页（见 `DynPrevPage`）。
+    fn spawn_dyn_page(&self, cx: &ComponentContext<Self>) {
+        let mid = self.mid;
+        let offset = self.dyn_offset.lock().unwrap().clone();
+        cx.spawn_background(move |_cancel| UpMsg::DynMoreLoaded(true, up_dynamics(mid, offset)));
     }
 
     /// 历史 / 收藏夹 / 稍后再看三套数据（自己空间专属 Tab；后台线程）。
@@ -519,12 +581,21 @@ impl UpWindow {
         });
     }
 
-    /// 历史「加载更多」（游标分页下一页；后台线程）
+    /// 历史「加载更多」（游标分页下一页；后台线程，**追加**语义）
     fn spawn_me_history_more(&self, cx: &ComponentContext<Self>) {
         // `HistoryCursor` 含 `String` → 不是 `Copy`，锁外要先克隆一份再进闭包
         // （后台闭包要 `'static`，不能借用锁里的值）。
         let cursor = self.me_history_cursor.lock().unwrap().clone();
-        cx.spawn_background(move |_cancel| UpMsg::MeHistoryMoreLoaded(history_list(cursor)));
+        cx.spawn_background(move |_cancel| UpMsg::MeHistoryMoreLoaded(false, history_list(cursor)));
+    }
+
+    /// 历史**翻页**（分页浏览：**替换**语义，不是追加）。
+    ///
+    /// 与 [`Self::spawn_me_history_more`] 的唯一区别是 `replace = true`，
+    /// 响应侧据此把列表整体换掉而不是往里加。
+    fn spawn_me_history_page(&self, cx: &ComponentContext<Self>) {
+        let cursor = self.me_history_cursor.lock().unwrap().clone();
+        cx.spawn_background(move |_cancel| UpMsg::MeHistoryMoreLoaded(true, history_list(cursor)));
     }
 
     /// 收藏夹内视频（展开某夹；后台线程）
@@ -627,11 +698,13 @@ impl Component for UpWindow {
             dyn_offset: Arc::new(Mutex::new(None)),
             dyn_has_more: Arc::new(AtomicBool::new(false)),
             dyn_loaded: Arc::new(AtomicBool::new(false)),
+            dyn_page: Arc::new(AtomicU32::new(1)),
             dyn_loading: false,
             dyn_error: None,
             dyn_more_error: None,
             dyn_card_handlers: Arc::new(Mutex::new(HashMap::new())),
             me_history: Arc::new(Mutex::new(Vec::new())),
+            me_history_page: Arc::new(AtomicU32::new(1)),
             me_history_cursor: Arc::new(Mutex::new(None)),
             me_folders: Arc::new(Mutex::new(Vec::new())),
             me_toview: Arc::new(Mutex::new(Vec::new())),
@@ -704,12 +777,33 @@ impl Component for UpWindow {
                 self.up_loading = false;
             }
             // 投稿加载更多（追加）
-            UpMsg::UpMoreLoaded(order, req, Ok(p)) => {
+            UpMsg::UpMoreLoaded(order, req, replace, Ok(p)) => {
                 if order != self.up_sort || req != self.up_more_req {
                     return; // 已切排序 / 过期响应（序号已被后续请求或重置动作推进）
                 }
                 let got = p.items.len();
                 let mut list = self.videos.lock().unwrap();
+                if replace {
+                    // **分页浏览：整体替换**（不累加）。
+                    //
+                    // 分页语义就是"这一页的内容"，用户点「下一页」应当看到新的一页
+                    // 而不是越堆越长。页内仍要去重：同一页里可能出现重复 bvid
+                    //（UP 主连发、接口重排），而卡片 key 用 bvid，重复 key 会让
+                    // reactor 直接 `exit_ui_thread()` 退出整个应用。
+                    let mut seen: HashSet<String> = HashSet::new();
+                    *list = p
+                        .items
+                        .into_iter()
+                        .filter(|v| seen.insert(v.bvid.clone()))
+                        .collect();
+                    if p.total > 0 {
+                        *self.total.lock().unwrap() = p.total;
+                    }
+                    drop(list);
+                    self.up_loading = false;
+                    self.up_more_error = None;
+                    return;
+                }
                 // 追加前按 bvid 去重（照抄 `DynMoreLoaded` 的写法）：`x/space/wbi/arc/search`
                 // 按页偏移分页，UP 主在浏览期间发新投稿会让下一页与已加载页重叠；而卡片
                 // keyed key 用 bvid，运行期重复 key 会让 reactor 直接 `exit_ui_thread()`
@@ -749,7 +843,7 @@ impl Component for UpWindow {
             }
             // 翻页失败只记翻页槽：写主 `error` 会让渲染把整份已加载列表替换成错误框
             // （旧行为 = 用户浏览进度被吞），主 `error` 现在只留给首屏失败。
-            UpMsg::UpMoreLoaded(_, req, Err(e)) => {
+            UpMsg::UpMoreLoaded(_, req, _, Err(e)) => {
                 if req != self.up_more_req {
                     return; // 过期请求的失败同样不该污染当前状态
                 }
@@ -905,26 +999,65 @@ impl Component for UpWindow {
                 diag(format!("[me-history] 已发出请求，游标={cursor:?}"));
                 self.spawn_me_history_more(cx);
             }
-            UpMsg::MeHistoryMoreLoaded(Ok((list, next))) => {
+            // —— 历史分页浏览（替换而非追加）——
+            UpMsg::MeHistoryNextPage => {
+                let cursor = self.me_history_cursor.lock().unwrap().clone();
+                if cursor.is_none() || self.me_loading {
+                    return;
+                }
+                self.me_history_page.fetch_add(1, Ordering::Relaxed);
+                self.me_loading = true;
+                diag("[me-history] 翻到下一页（替换模式）");
+                self.spawn_me_history_page(cx);
+            }
+            UpMsg::MeHistoryPrevPage => {
+                // 游标分页**无法倒着走**（服务端只给 next 游标），所以往回翻
+                // 只能重拉第一页并把页码归位 —— 这是游标接口的硬限制，
+                // 已在 `api::fav::history_list` 的文档里记过。
+                let cur = self.me_history_page.load(Ordering::Relaxed);
+                if cur <= 1 || self.me_loading {
+                    return;
+                }
+                self.me_history_page.store(1, Ordering::Relaxed);
+                self.me_loading = true;
+                diag("[me-history] 回翻（游标分页无反向游标 → 重拉第一页）");
+                // 重拉首页：游标清空 + 替换模式。
+                *self.me_history_cursor.lock().unwrap() = None;
+                self.spawn_me_history_page(cx);
+            }
+            UpMsg::MeHistoryMoreLoaded(replace, Ok((list, next))) => {
                 let list_len = list.len();
                 // 返回 (实际新增条数, 是否撞上限)
                 let (added, capped) = {
                     let mut hist = self.me_history.lock().unwrap();
-                    // 追加前按 bvid 去重（照抄 `DynMoreLoaded`）：游标分页在"浏览期间
-                    // 又看了视频"时会与已加载页重叠，而卡片 keyed key 用业务 id ——
-                    // 运行期重复 key 会让 reactor 直接 `exit_ui_thread()` 退出整个应用。
-                    // 借用作索引（零String 克隆，理由同投稿 Tab 的翻页处）
-                    let before = hist.len();
-                    {
-                        let known: HashSet<&str> = hist.iter().map(|h| h.bvid.as_str()).collect();
-                        let fresh: Vec<_> = list
+                    if replace {
+                        // **分页浏览：整体替换**（用户点「下一页」时看到的是新一页，
+                        // 不是越堆越长的列表）。页内仍去重：同一页可能出现重复
+                        // bvid（B 站历史按分 P 记录），重复 key 会让 reactor
+                        // 直接 `exit_ui_thread()` 退出整个应用。
+                        let mut seen: HashSet<String> = HashSet::new();
+                        *hist = list
                             .into_iter()
-                            .filter(|h| !known.contains(h.bvid.as_str()))
+                            .filter(|h| seen.insert(h.bvid.clone()))
                             .collect();
-                        hist.extend(fresh);
+                        let n = hist.len();
+                        (n, n >= ME_HISTORY_CAP)
+                    } else {
+                        // 追加：按 bvid 去重（照抄 `DynMoreLoaded`）：游标分页在
+                        //"浏览期间又看了视频"时会与已加载页重叠。
+                        let before = hist.len();
+                        {
+                            let known: HashSet<&str> =
+                                hist.iter().map(|h| h.bvid.as_str()).collect();
+                            let fresh: Vec<_> = list
+                                .into_iter()
+                                .filter(|h| !known.contains(h.bvid.as_str()))
+                                .collect();
+                            hist.extend(fresh);
+                        }
+                        cap_truncate(&mut hist, ME_HISTORY_CAP);
+                        (hist.len() - before, hist.len() >= ME_HISTORY_CAP)
                     }
-                    cap_truncate(&mut hist, ME_HISTORY_CAP);
-                    (hist.len() - before, hist.len() >= ME_HISTORY_CAP)
                 };
                 // 游标是否延续由服务层按"原始页满页"裁决（list 可能因 archive
                 // 过滤为空，但满页时仍有下一页）——不能按 list.is_empty() 判到底。
@@ -942,7 +1075,7 @@ impl Component for UpWindow {
                     self.me_history_cursor.lock().unwrap(),
                 ));
             }
-            UpMsg::MeHistoryMoreLoaded(Err(e)) => {
+            UpMsg::MeHistoryMoreLoaded(_, Err(e)) => {
                 self.me_loading = false;
                 diag(format!("[me-history] 加载失败：{e}"));
                 *self.me_error.lock().unwrap() = Some(format!("历史: {e}"));
@@ -1031,13 +1164,31 @@ impl Component for UpWindow {
                 self.coll_error = Some(e);
                 self.coll_loading = false;
             }
-            // 合集内视频加载更多
-            UpMsg::CollMoreLoaded(id, req, Ok(p)) => {
+            // 合集内视频加载更多 / 翻页
+            UpMsg::CollMoreLoaded(id, req, replace, Ok(p)) => {
                 if self.coll_open.as_ref().map(|c| c.id) != Some(id) || req != self.coll_more_req {
                     return; // 已换合集 / 已退回列表 / 过期响应
                 }
                 let got = p.items.len();
                 let mut list = self.coll_videos.lock().unwrap();
+                if replace {
+                    // **分页浏览：整体替换**（同投稿 Tab 的 `replace` 分支）。
+                    let mut seen: HashSet<String> = HashSet::new();
+                    *list = p
+                        .items
+                        .into_iter()
+                        .filter(|v| seen.insert(v.bvid.clone()))
+                        .collect();
+                    if p.total > 0 {
+                        *self.coll_total.lock().unwrap() = p.total;
+                    }
+                    let total = *self.coll_total.lock().unwrap();
+                    let done = got == 0 || (total > 0 && list.len() as u64 >= total);
+                    self.coll_end.store(done, Ordering::Relaxed);
+                    self.coll_more_error = None;
+                    self.coll_loading = false;
+                    return;
+                }
                 // 同投稿 Tab：按 bvid 去重，避免重复 bvid 触发运行期重复 key 崩溃。
                 // 索引借用已加载列表（零 String 克隆，理由同投稿 Tab 的翻页处）。
                 {
@@ -1063,7 +1214,7 @@ impl Component for UpWindow {
                 self.coll_more_error = None;
                 self.coll_loading = false;
             }
-            UpMsg::CollMoreLoaded(_, req, Err(e)) => {
+            UpMsg::CollMoreLoaded(_, req, _, Err(e)) => {
                 if req != self.coll_more_req {
                     return;
                 }
@@ -1089,20 +1240,31 @@ impl Component for UpWindow {
                 self.dyn_error = Some(e);
                 self.dyn_loading = false;
             }
-            UpMsg::DynMoreLoaded(Ok((items, next, has_more))) => {
+            UpMsg::DynMoreLoaded(replace, Ok((items, next, has_more))) => {
                 let capped = {
                     let mut list = self.dyn_items.lock().unwrap();
-                    // 索引借用已加载列表（零 String 克隆，理由同投稿 Tab 的翻页处）
-                    {
-                        let known: HashSet<&str> = list.iter().map(|d| d.id.as_str()).collect();
-                        let fresh: Vec<_> = items
+                    if replace {
+                        // **分页浏览：整体替换**（同投稿 / 合集）。
+                        let mut seen: HashSet<String> = HashSet::new();
+                        *list = items
                             .into_iter()
-                            .filter(|d| !known.contains(d.id.as_str()))
+                            .filter(|d| seen.insert(d.id.clone()))
                             .collect();
-                        list.extend(fresh);
+                        list.len() >= UP_DYNAMIC_CAP
+                    } else {
+                        // 索引借用已加载列表（零 String 克隆，理由同投稿 Tab 的翻页处）
+                        {
+                            let known: HashSet<&str> =
+                                list.iter().map(|d| d.id.as_str()).collect();
+                            let fresh: Vec<_> = items
+                                .into_iter()
+                                .filter(|d| !known.contains(d.id.as_str()))
+                                .collect();
+                            list.extend(fresh);
+                        }
+                        cap_truncate(&mut list, UP_DYNAMIC_CAP);
+                        list.len() >= UP_DYNAMIC_CAP
                     }
-                    cap_truncate(&mut list, UP_DYNAMIC_CAP);
-                    list.len() >= UP_DYNAMIC_CAP
                 };
                 *self.dyn_offset.lock().unwrap() = next;
                 self.dyn_has_more
@@ -1110,7 +1272,7 @@ impl Component for UpWindow {
                 self.dyn_more_error = None;
                 self.dyn_loading = false;
             }
-            UpMsg::DynMoreLoaded(Err(e)) => {
+            UpMsg::DynMoreLoaded(_, Err(e)) => {
                 self.dyn_more_error = Some(e);
                 self.dyn_loading = false;
             }
@@ -1136,6 +1298,31 @@ impl Component for UpWindow {
                 self.up_more_req += 1; // 新请求接管：此前在飞的响应就此过期
                 self.spawn_up_more(cx);
             }
+            // —— 投稿分页浏览（替换而非追加）——
+            UpMsg::UpPrevPage => {
+                let cur = *self.page.lock().unwrap();
+                if cur <= 1 || self.up_loading {
+                    return;
+                }
+                // 投稿接口是**页码分页**（page=1/2/3…），所以往回翻可以直接请求
+                // 上一页，不需要页缓存 —— 这比历史的游标分页好办。
+                *self.page.lock().unwrap() = cur - 1;
+                self.up_more_error = None;
+                self.up_loading = true;
+                self.up_more_req += 1;
+                self.spawn_up_page(cx);
+            }
+            UpMsg::UpNextPage => {
+                if self.up_loading || self.is_end.load(Ordering::Relaxed) {
+                    return;
+                }
+                let cur = *self.page.lock().unwrap();
+                *self.page.lock().unwrap() = cur + 1;
+                self.up_more_error = None;
+                self.up_loading = true;
+                self.up_more_req += 1;
+                self.spawn_up_page(cx);
+            }
             UpMsg::LoadMoreColl => {
                 if self.coll_loading
                     || self.coll_end.load(Ordering::Relaxed)
@@ -1151,6 +1338,29 @@ impl Component for UpWindow {
                 self.coll_more_req += 1;
                 self.spawn_coll_more(cx);
             }
+            // —— 合集内视频分页浏览（替换而非追加）——
+            UpMsg::CollPrevPage => {
+                let cur = *self.coll_page.lock().unwrap();
+                if cur <= 1 || self.coll_loading {
+                    return;
+                }
+                *self.coll_page.lock().unwrap() = cur - 1;
+                self.coll_more_error = None;
+                self.coll_loading = true;
+                self.coll_more_req += 1;
+                self.spawn_coll_page(cx);
+            }
+            UpMsg::CollNextPage => {
+                if self.coll_loading || self.coll_end.load(Ordering::Relaxed) {
+                    return;
+                }
+                let cur = *self.coll_page.lock().unwrap();
+                *self.coll_page.lock().unwrap() = cur + 1;
+                self.coll_more_error = None;
+                self.coll_loading = true;
+                self.coll_more_req += 1;
+                self.spawn_coll_page(cx);
+            }
             UpMsg::LoadMoreDyn => {
                 if self.dyn_loading || self.dyn_more_error.is_some() {
                     return;
@@ -1164,6 +1374,32 @@ impl Component for UpWindow {
                 }
                 self.dyn_loading = true;
                 self.spawn_dyn_more(cx);
+            }
+            // —— 动态分页浏览（替换而非追加）——
+            UpMsg::DynPrevPage => {
+                // 往回翻：游标分页无法倒着走，只能靠页缓存。
+                let cur = self.dyn_page.load(Ordering::Relaxed);
+                if cur <= 1 || self.dyn_loading {
+                    return;
+                }
+                self.dyn_page.store(cur - 1, Ordering::Relaxed);
+                // 没有页缓存（本版暂不缓存动态页）：直接重新拉第一页，
+                // 并把页码归位，避免"页码变了但内容没变"的自相矛盾。
+                diag("[dyn] 回翻上一页（动态无页缓存 → 重拉首页）");
+                self.dyn_page.store(1, Ordering::Relaxed);
+                self.dyn_more_error = None;
+                self.dyn_loading = true;
+                self.spawn_dyn_first(cx);
+            }
+            UpMsg::DynNextPage => {
+                if self.dyn_loading || !self.dyn_has_more.load(Ordering::Relaxed) {
+                    return;
+                }
+                self.dyn_page.fetch_add(1, Ordering::Relaxed);
+                self.dyn_more_error = None;
+                self.dyn_loading = true;
+                // 分页浏览：拉下一页并**替换**（不是追加）。
+                self.spawn_dyn_page(cx);
             }
             // 重试：空间信息 + 投稿首页（当前排序）；停在历史/收藏/稍后 Tab 上时
             // 一并重拉这三套数据（这三个 Tab 的底部错误提示走的就是这条兜底）。
@@ -1399,6 +1635,8 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
     let videos_data = win.videos.lock().unwrap();
     let total_val = *win.total.lock().unwrap();
     let is_end_val = win.is_end.load(Ordering::Relaxed);
+    // 投稿当前页码（分页浏览用）
+    let up_page_val = *win.page.lock().unwrap();
     let err = win.error.lock().unwrap();
     let up_more_err = win.up_more_error.as_deref();
     let loading = win.up_loading;
@@ -1415,16 +1653,21 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
     let coll_videos_data = win.coll_videos.lock().unwrap();
     let coll_total_val = *win.coll_total.lock().unwrap();
     let coll_end_val = win.coll_end.load(Ordering::Relaxed);
+    // 合集内视频当前页码（分页浏览）
+    let coll_page_val = *win.coll_page.lock().unwrap();
     let dyn_data = win.dyn_items.lock().unwrap();
     let dyn_loading = win.dyn_loading;
     let dyn_err = win.dyn_error.as_deref();
     let dyn_more_err = win.dyn_more_error.as_deref();
     let dyn_has_more_val = win.dyn_has_more.load(Ordering::Relaxed);
+    let dyn_page_val = win.dyn_page.load(Ordering::Relaxed);
     let dyn_loaded_val = win.dyn_loaded.load(Ordering::Relaxed);
     // 自己空间专属 Tab（历史 / 收藏 / 稍后）的数据：同样持锁借用（只为
     // `is_self` 时才构建内容，但守卫统一在此声明，保证借用点集中可见）。
     let me_history_data = win.me_history.lock().unwrap();
     let me_history_more = win.me_history_cursor.lock().unwrap().is_some();
+    // 历史当前页码（分页浏览：翻页替换）
+    let me_history_page = win.me_history_page.load(Ordering::Relaxed);
     let me_folders_data = win.me_folders.lock().unwrap();
     let me_toview_data = win.me_toview.lock().unwrap();
     let me_err = win.me_error.lock().unwrap();
@@ -1728,26 +1971,48 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     .grid_column(1)
                     .children((sort_chip("最新发布", 0), sort_chip("最多播放", 1))),
             )).into();
-        let cards: Vec<(String, View)> = videos_data
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                (
-                    // key 带索引后缀是**防崩兜底**：运行期出现重复 key 时 reactor 会
-                    // 直接 `exit_ui_thread()` 退出整个应用（不是只关这一个窗口）。
-                    // 数据侧去重（见 `UpMoreLoaded`）才是根治，两者都要有——兜底最坏
-                    // 只是"同一张卡渲染两次"。
-                    format!("{}-{i}", v.bvid),
+        // **懒建 + 触底自动加载**：不再预先建好全部卡片（投稿列表可能上千条）。
+        // `view_of` 只对即将进入视口的项调用；尾部项被 realize 时触发下一页。
+        let videos_rc = std::rc::Rc::new(videos_data.clone());
+        let count = videos_rc.len();
+        let hover_now = win.hover.clone();
+        let handlers_src = std::rc::Rc::new(win.up_video_handlers.clone());
+        let sender_c = sender.clone();
+        let grid_el = card_grid_lazy(
+            count,
+            cols,
+            {
+                let videos = std::rc::Rc::clone(&videos_rc);
+                // key 带索引后缀是**防崩兜底**：运行期出现重复 key 时 reactor 会
+                // 直接 `exit_ui_thread()` 退出整个应用（不是只关这一个窗口）。
+                // 数据侧去重（见 `UpMoreLoaded`）才是根治，两者都要有。
+                move |i| format!("{}-{i}", videos[i].bvid)
+            },
+            {
+                let videos = std::rc::Rc::clone(&videos_rc);
+                let handlers = std::rc::Rc::clone(&handlers_src);
+                let sender = sender_c.clone();
+                let hover_now = hover_now.clone();
+                move |i| {
+                    let v = &videos[i];
                     up_video_card(
                         v,
                         cover_h,
-                        win.hover.as_deref() == Some(v.bvid.as_str()),
-                        up_video_handlers(&win.up_video_handlers, &sender, &v.bvid),
-                    ),
-                )
-            })
-            .collect();
-        let grid_el = card_grid(cards, cols);
+                        hover_now.as_deref() == Some(v.bvid.as_str()),
+                        up_video_handlers(&handlers, &sender, &v.bvid),
+                    )
+                }
+            },
+            // 触底探针：只有"还没到底"时才挂（`is_end_val` 是本作用域的分页终止标志）。
+            !is_end_val,
+            // 触底回调：发一条 `LoadMoreUp`（与键盘/手动入口同一条消息）。
+            Some(std::rc::Rc::new({
+                let sender = sender.clone();
+                move || {
+                    let _ = sender.send(UpMsg::LoadMoreUp);
+                }
+            })),
+        );
         // 翻页失败的提示放在列表尾部（`load_footer` 的位置）：列表照常显示，用户
         // 浏览进度不被吞；重试也只重拉失败的那一页（`RetryUpMore`）。
         let footer: View = if let Some(e) = up_more_err {
@@ -1758,7 +2023,26 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 }
             })
         } else {
-            load_footer(loading, is_end_val, videos_data.len() >= UP_VIDEO_CAP)
+            // **分页控件**（不是「加载更多」）：用户要的是"一次看一页、可往回翻"。
+            pager_bar(
+                up_page_val,
+                // 投稿接口给 total，能算出总页数（每页 30 条 —— 见 `up_videos_ordered`）。
+                Some(((total_val + 29) / 30).max(1) as u32),
+                !is_end_val,
+                loading,
+                std::rc::Rc::new({
+                    let s = sender.clone();
+                    move || {
+                        let _ = s.send(UpMsg::UpPrevPage);
+                    }
+                }),
+                std::rc::Rc::new({
+                    let s = sender.clone();
+                    move || {
+                        let _ = s.send(UpMsg::UpNextPage);
+                    }
+                }),
+            )
         };
         StackPanel::new()
             .spacing(14.0)
@@ -1825,28 +2109,51 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     .into(),
             )
         } else {
-            let cards: Vec<(String, View)> = coll_videos_data
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    (
-                        // 索引后缀 = 防崩兜底（运行期重复 key 会 `exit_ui_thread()`
-                        // 退出整个应用）；数据侧去重才是根治，两者都要有。
-                        format!("{}-{i}", v.bvid),
+            // **懒建 + 触底自动加载**（合集内视频可能很多）。
+            // `coll_videos_data` 是 `MutexGuard<Vec<..>>`：直接 `.clone()` 会 clone
+            // guard 本身而不是 Vec。必须解引用后克隆数据（`(*guard).clone()`）。
+            // clone 一份是为了满足 repeater 构建闭包的 `'static` 要求；相比
+            // "全量建视图树"，这点数据拷贝便宜得多。
+            let coll_rc = std::rc::Rc::new((*coll_videos_data).clone());
+            let coll_count = coll_rc.len();
+            let hover_now = win.hover.clone();
+            let handlers_src = std::rc::Rc::new(win.up_video_handlers.clone());
+            let sender_c = sender.clone();
+            let coll_end = coll_end_val;
+            let grid_el = card_grid_lazy(
+                coll_count,
+                cols,
+                {
+                    let items = std::rc::Rc::clone(&coll_rc);
+                    // 索引后缀 = 防崩兜底（运行期重复 key 会 `exit_ui_thread()`）
+                    move |i| format!("{}-{i}", items[i].bvid)
+                },
+                {
+                    let items = std::rc::Rc::clone(&coll_rc);
+                    let handlers = std::rc::Rc::clone(&handlers_src);
+                    let sender = sender_c.clone();
+                    let hover_now = hover_now.clone();
+                    move |i| {
+                        let v = &items[i];
                         up_video_card(
                             v,
                             cover_h,
                             // hover 必须读 `win.hover`：本列表的卡片用的是
                             // `up_video_handlers`，它发的是 `SetHover`（写 `win.hover`）；
-                            // `coll_hover` 只服务合集列表卡自己的 `coll-{id}` 键，拿它
-                            // 跟 bvid 比永远为假——旧写法使合集内视频卡 hover 高亮失效。
-                            win.hover.as_deref() == Some(v.bvid.as_str()),
-                            up_video_handlers(&win.up_video_handlers, &sender, &v.bvid),
-                        ),
-                    )
-                })
-                .collect();
-            let grid_el = card_grid(cards, cols);
+                            // `coll_hover` 只服务合集列表卡自己的 `coll-{id}` 键。
+                            hover_now.as_deref() == Some(v.bvid.as_str()),
+                            up_video_handlers(&handlers, &sender, &v.bvid),
+                        )
+                    }
+                },
+                !coll_end,
+                Some(std::rc::Rc::new({
+                    let sender = sender.clone();
+                    move || {
+                        let _ = sender.send(UpMsg::LoadMoreColl);
+                    }
+                })),
+            );
             // 翻页失败只在尾部提示（列表保留），重试只重拉失败的那一页。
             let footer: View = if let Some(e) = coll_more_err {
                 error_box(e, {
@@ -1856,10 +2163,25 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     }
                 })
             } else {
-                load_footer(
+                // 合集内视频：**分页控件**（不是「加载更多」）。
+                pager_bar(
+                    coll_page_val,
+                    // 合集接口也给 total，同样能算总页数。
+                    Some(((coll_total_val + 29) / 30).max(1) as u32),
+                    !coll_end_val,
                     coll_loading,
-                    coll_end_val,
-                    coll_videos_data.len() >= UP_VIDEO_CAP,
+                    std::rc::Rc::new({
+                        let s = sender.clone();
+                        move || {
+                            let _ = s.send(UpMsg::CollPrevPage);
+                        }
+                    }),
+                    std::rc::Rc::new({
+                        let s = sender.clone();
+                        move || {
+                            let _ = s.send(UpMsg::CollNextPage);
+                        }
+                    }),
                 )
             };
             StackPanel::new()
@@ -1879,25 +2201,46 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     .into(),
             )
         } else {
-            let cards: Vec<(String, View)> = list
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    (
-                        // 同上：索引后缀防重复 key 崩进程（合集卡本就按 id 唯一，
-                        // 这里只是兜底）。
-                        format!("coll-{}-{i}", c.id),
+            // 合集列表：懒建（合集数可能几十上百）。
+            //
+            // ⚠️ `list` 是从 `coll_guard`（持锁守卫）借出的切片，而 repeater 的
+            // 构建闭包要求 `'static` → 必须先 clone 成 owned。合集数不多（几十），
+            // 这点 clone 远小于"全量建视图树"。
+            let list_owned: Vec<_> = list.to_vec();
+            let list_rc = std::rc::Rc::new(list_owned);
+            let list_count = list_rc.len();
+            let coll_hover_now = win.coll_hover.clone();
+            let coll_handlers_src = std::rc::Rc::new(win.up_coll_handlers.clone());
+            let sender_c = sender.clone();
+            let grid_el = card_grid_lazy(
+                list_count,
+                cols,
+                {
+                    let items = std::rc::Rc::clone(&list_rc);
+                    // 索引后缀防重复 key 崩进程（合集卡本就按 id 唯一，兜底）。
+                    move |i| format!("coll-{}-{i}", items[i].id)
+                },
+                {
+                    let items = std::rc::Rc::clone(&list_rc);
+                    let handlers = std::rc::Rc::clone(&coll_handlers_src);
+                    let sender = sender_c.clone();
+                    let hover_now = coll_hover_now.clone();
+                    move |i| {
+                        let c = &items[i];
+                        let hover_key = format!("coll-{}", c.id);
                         collection_card(
                             c,
                             cover_h,
-                            win.coll_hover.as_deref() == Some(format!("coll-{}", c.id).as_str()),
+                            hover_now.as_deref() == Some(hover_key.as_str()),
                             // 逐卡回调按 `coll-{id}` 缓存（跨渲染复用同一 Arc）。
-                            coll_card_handlers(&win.up_coll_handlers, &sender, c),
-                        ),
-                    )
-                })
-                .collect();
-            let grid_el = card_grid(cards, cols);
+                            coll_card_handlers(&handlers, &sender, c),
+                        )
+                    }
+                },
+                // 合集列表本身不分页（一次给全），所以不挂触底探针。
+                false,
+                None,
+            );
             StackPanel::new()
                 .spacing(14.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -1961,25 +2304,47 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             .into(),
         )
     } else {
-        let cards: Vec<(String, View)> = dyn_data
-            .iter()
-            .enumerate()
-            .map(|(i, d)| {
+        // 动态 tab：懒建 + 触底自动加载（动态可能几百条，且卡片更高）。
+        //
+        // `dyn_data` 是 `MutexGuard<Vec<_>>` → 解引用后克隆（同合集内视频），
+        // 满足 repeater 构建闭包的 `'static`。
+        let dyn_rc = std::rc::Rc::new((*dyn_data).clone());
+        let dyn_count = dyn_rc.len();
+        let dyn_handlers_src = std::rc::Rc::new(win.dyn_card_handlers.clone());
+        // 动态用 `dyn_has_more`（有更多），与投稿的 `is_end` 语义相反。
+        let dyn_more = dyn_has_more_val;
+        let grid_el = card_grid_lazy(
+            dyn_count,
+            cols,
+            {
+                let items = std::rc::Rc::clone(&dyn_rc);
                 // 索引后缀 = 防崩兜底（重复 key 会 `exit_ui_thread()` 退出整个应用）；
-                // 数据侧去重（`DynMoreLoaded` 已按 id 过滤）才是根治，两者都要有。
-                (
-                    format!("{}-{i}", d.id),
+                // 数据侧去重（`DynMoreLoaded` 已按 id 过滤）才是根治。
+                move |i| format!("{}-{i}", items[i].id)
+            },
+            {
+                let items = std::rc::Rc::clone(&dyn_rc);
+                let handlers = std::rc::Rc::clone(&dyn_handlers_src);
+                move |i| {
+                    let d = &items[i];
                     dynamic_card(
                         d,
                         cover_h,
-                        dyn_card_handlers(&win.dyn_card_handlers, d),
-                        dyn_open_handler(&win.dyn_card_handlers, d),
-                    ),
-                )
-            })
-            .collect();
-        let grid_el = card_grid(cards, cols);
-        // 翻页失败只在尾部提示（已加载动态保留），重试只重拉同一段游标。
+                        dyn_card_handlers(&handlers, d),
+                        dyn_open_handler(&handlers, d),
+                    )
+                }
+            },
+            dyn_more,
+            Some(std::rc::Rc::new({
+                let sender = sender.clone();
+                move || {
+                    // 动态翻页走 `LoadMoreDyn`（与滚动自动触发的入口同一条消息）。
+                    let _ = sender.send(UpMsg::LoadMoreDyn);
+                }
+            })),
+        );
+        // **分页控件**（不是「加载更多」累加按钮）。失败态仍然给错误框 + 重试。
         let footer: View = if let Some(e) = dyn_more_err {
             error_box(e, {
                 let s = sender.clone();
@@ -1988,10 +2353,24 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 }
             })
         } else {
-            load_footer(
+            pager_bar(
+                dyn_page_val,
+                // 动态接口不给总页数（游标分页）→ 只显示"第 N 页"。
+                None,
+                dyn_has_more_val,
                 dyn_loading,
-                !dyn_has_more_val && dyn_loaded_val,
-                dyn_data.len() >= UP_DYNAMIC_CAP,
+                std::rc::Rc::new({
+                    let s = sender.clone();
+                    move || {
+                        let _ = s.send(UpMsg::DynPrevPage);
+                    }
+                }),
+                std::rc::Rc::new({
+                    let s = sender.clone();
+                    move || {
+                        let _ = s.send(UpMsg::DynNextPage);
+                    }
+                }),
             )
         };
         StackPanel::new()
@@ -2050,6 +2429,20 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             win.tab - TAB_HISTORY,
             &me_history_data,
             me_history_more,
+            // 分页浏览：历史当前页 + 上一页 / 下一页
+            me_history_page,
+            {
+                let s = sender.clone();
+                move || {
+                    let _ = s.send(UpMsg::MeHistoryPrevPage);
+                }
+            },
+            {
+                let s = sender.clone();
+                move || {
+                    let _ = s.send(UpMsg::MeHistoryNextPage);
+                }
+            },
             &me_folders_data,
             &me_toview_data,
             &me_err,
@@ -2176,13 +2569,30 @@ fn error_box(e: &str, on_retry: impl Fn() + 'static) -> View {
 /// 传入，reconciler 按 key 复用 native 控件（分页追加/排序重排时不再整片
 /// remount 重新解码封面）。
 fn card_grid(cards: Vec<(String, View)>, cols: usize) -> View {
-    // **B 方案**：交给 `virtual_grid::repeater_masonry`（每列一个 repeater），
-    // 只有库判定可见的项才构建。原来这里是"先建完所有卡片再摆进 Grid"——
-    // UP 空间的投稿/合集/动态都能翻很多页，视图树全量建出来等于没虚拟化。
-    //
+    card_grid_with_tail(cards, cols, None)
+}
+
+/// [`card_grid`] + **触底自动加载**。
+///
+/// ## 为什么必须换成"构建器 + tail"
+///
+/// 旧签名收的是 `Vec<(String, View)>` —— 卡片在**调用点就已经全部建好**，再交给
+/// repeater 只是把它们摆进布局，虚拟化等于没做（UP 空间的投稿/合集/动态都能翻
+/// 很多页，视图树全量建出来正是"内容多时很卡"的根因）。
+///
+/// 这里保留旧签名给不想改造的调用点，真正分页的列表应改用
+/// [`card_grid_lazy`]（传构建器 + tail），这样：
+/// * 只有库判定可见的项才 `build`；
+/// * 尾部项被 realize 时触发下一页（`ItemsRepeater` 天然就是滚动探针，
+///   不需要已被移除的 `observe_scroll_offsets`）。
+fn card_grid_with_tail(
+    cards: Vec<(String, View)>,
+    cols: usize,
+    tail: Option<(usize, std::rc::Rc<dyn Fn()>)>,
+) -> View {
     // ⚠️ 卡片高度不一致（投稿卡与合集卡不同、动态卡更高）：`repeater_masonry`
-    // 用 `build_layout` 的"最矮列插入"做列分配，所以**必须**给一个能区分的估算
-    // 高度。这里没有逐卡的尺寸信息，用统一估值即可——列分配仍按顺序轮转，
+    // 用 `build_layout` 的"最矮列插入"做列分配，所以**必须**给一个估算高度。
+    // 这里没有逐卡的尺寸信息，用统一估值即可——列分配仍按顺序轮转，
     // 真实高度由卡片自己撑开（repeater 的 StackLayout 不做等高假设）。
     const CARD_H_EST: f64 = 210.0;
     let count = cards.len();
@@ -2192,13 +2602,52 @@ fn card_grid(cards: Vec<(String, View)>, cols: usize) -> View {
     let views = std::rc::Rc::new(views);
     let key_rc = std::rc::Rc::clone(&keys);
     let view_rc = std::rc::Rc::clone(&views);
-    let (grid, _total) = virtual_grid::repeater_masonry(
+    let (grid, _total) = virtual_grid::repeater_masonry_with_tail(
         cols,
         16.0,
         count,
         |_| CARD_H_EST,
         move |i| key_rc[i].clone(),
         move |i| view_rc[i].clone(),
+        tail,
+    );
+    grid
+}
+
+/// 真正懒建的卡片网格：**只构建可见项**，滚到接近底部自动拉下一页。
+///
+/// `count` 是总条数；`key_of(i)` / `view_of(i)` 按需构建（`view_of` 只对首屏
+/// 那批项调用）；`has_more` + `on_load_more` 由**调用方渲染分页按钮**（本函数
+/// 不再挂触底探针，理由见下）。
+///
+/// ⚠️ **为什么没有触底自动加载**（2026-10-24 实测）：reactor 的 `ItemsRepeater`
+/// 只 realize 首屏那批项（一列 27 项时 `view_of` 只被调用 0..7，滚动后仍是
+/// 0..7）——它的虚拟化没和 ScrollViewer 滚动位置联动。所以"尾部项被 realize"
+/// 这个探针前提不成立（实测命中 0 次），而且首屏之外的项永远不会被构建。
+/// 可达路径只剩**分页按钮**：调用方拿到 `has_more` / `on_load_more` 自己渲染。
+fn card_grid_lazy<K, V>(
+    count: usize,
+    cols: usize,
+    key_of: K,
+    view_of: V,
+    // 保留形参：将来库修好滚动联动后，这里传 `Some` 即可恢复触底加载。
+    _has_more: bool,
+    _on_load_more: Option<std::rc::Rc<dyn Fn()>>,
+) -> View
+where
+    K: Fn(usize) -> String + Clone + 'static,
+    V: Fn(usize) -> View + Clone + 'static,
+{
+    // 估算高度：UP 空间三种卡片高度差别很大（投稿卡 ~210、合集卡 ~180、
+    // 动态卡可到 400+）。统一估值只影响滚动条长度精度，不影响内容。
+    const CARD_H_EST: f64 = 210.0;
+    let (grid, _total) = virtual_grid::repeater_masonry(
+        cols,
+        16.0,
+        count,
+        |_| CARD_H_EST,
+        key_of,
+        view_of,
     );
     grid
 }
@@ -2229,7 +2678,49 @@ fn card_grid(cards: Vec<(String, View)>, cols: usize) -> View {
 /// `capped` 单独一态：撞到内存上限（如 [`UP_VIDEO_CAP`]）与"接口说到此为止"是
 /// 两件事——都显示"已到底"会让用户以为这个 UP 主真的只有这么多投稿（`window/
 /// player.rs` 的评论区同样把上限单独写成"已加载上限 N 条"）。
+/// **分页控件**的薄包装：真正的实现在 [`crate::ui::kit::pager`]（各页面共用）。
+///
+/// 这里只把两个 `Rc<dyn Fn()>` 解成 `impl Fn()` —— UP 空间的回调都是
+/// `Rc`（跨渲染复用、可 clone），而 kit 版收 `impl Fn() + 'static`。
+fn pager_bar(
+    page: u32,
+    total_pages: Option<u32>,
+    has_more: bool,
+    loading: bool,
+    on_prev: std::rc::Rc<dyn Fn()>,
+    on_next: std::rc::Rc<dyn Fn()>,
+) -> View {
+    kit::pager(
+        page,
+        total_pages,
+        has_more,
+        loading,
+        move || on_prev(),
+        move || on_next(),
+    )
+}
 fn load_footer(loading: bool, is_end: bool, capped: bool) -> View {
+    load_footer_action(loading, is_end, capped, None)
+}
+
+/// [`load_footer`] + **「加载更多」按钮**。
+///
+/// ⚠️ 为什么按钮又回来了（2026-10-24，推翻了 2026-10-04 的"去掉按钮"决定）：
+///
+/// 当时去掉按钮的理由是"触底自动加载已经接管，按钮是重复入口"。那个前提依赖
+/// `observe_scroll_offsets` 观察滚动位置 —— 该 API 已被界面库移除且无替代。
+/// 之后尝试用 `ItemsRepeater` 的按需 realize 当探针，**实测证明不可行**：
+/// 它只 realize 首屏那批项（一列 27 项时只调用 0..7，滚动后仍是 0..7），
+/// 尾部项永远进不来，探针命中 0 次。
+///
+/// 结果就是：去掉按钮 + 没有触底 = **用户滚到底彻底卡死**（"只能看一页"）。
+/// 分页按钮是当前唯一可控、可验证的可达路径，所以恢复它。
+fn load_footer_action(
+    loading: bool,
+    is_end: bool,
+    capped: bool,
+    on_more: Option<std::rc::Rc<dyn Fn()>>,
+) -> View {
     let inner: View = if loading {
         StackPanel::new()
             .orientation(Orientation::Horizontal)
@@ -2251,10 +2742,14 @@ fn load_footer(loading: bool, is_end: bool, capped: bool) -> View {
         kit::caption("· 已到底 ·")
             .foreground(kit::text_secondary())
             .into()
+    } else if let Some(cb) = on_more {
+        // 还有下一页：给一个**明确可点**的入口。这就是用户要的"能一个一个
+        // 点着往下看"，而不是靠一个在本版本并不存在的自动机制。
+        Button::new()
+            .on_click(move || cb())
+            .content("加载更多")
+            .into()
     } else {
-        // 还有下一页、但当前空闲 —— 触底会自动补，这里**留一行空高**而不是写
-        // "上滑加载"之类的提示：那行字必须在列表**不足一屏**时也占位（否则用户
-        // 看不到任何"下面还有"的暗示），而提示语又得解释一个自动行为。
         StackPanel::new().into()
     };
     Border::new()

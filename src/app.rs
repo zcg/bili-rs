@@ -780,6 +780,10 @@ pub enum RootMsg {
     MeLoad,
     /// 历史记录"加载更多"（游标追加，原 `me_trigger.fire(..)`）
     MeHistoryMoreLoad,
+    /// 我的页**翻到上一页**（从页缓存取，不重新请求）
+    MePagePrev,
+    /// 我的页**翻到下一页**（拉新一页并替换当前列表）
+    MePageNext,
     /// 收藏夹展开拉取（原 `me_trigger.fire(..)`）
     FavDetailLoad,
     /// "我的"页后台任务全部完成
@@ -906,6 +910,17 @@ pub struct Root {
     /// 视图用 bvid（稳定标识），me_ui 入口用索引。
     me_hover_idx: Option<usize>,
     me_history_more: u32,
+    /// 我的页三个视频列表的**当前页码**（从 1 起）—— 分页浏览，翻页替换。
+    ///
+    /// 为什么要有页码：用户要的是"一次看一页 + 可以往回翻"，不是无限累加。
+    /// 而且实测 reactor 的 `ItemsRepeater` 只 realize 首屏那批项（滚动不 realize
+    /// 新项），所以"一页塞几百条让用户滚"本来就走不通 —— 一页必须一屏放得下。
+    me_history_page: u32,
+    me_fav_page: u32,
+    me_toview_page: u32,
+    /// 上一页缓存：翻回上一页时直接复用，不重新请求（游标分页无法倒着走，
+    /// 见 `MeHistoryPrev` 的说明）。
+    me_history_pages: std::collections::HashMap<u32, Vec<HistoryItemModel>>,
     cdn_test_request: u32,
     cdn_version: u32,
     prefer_qn: u64,
@@ -1198,6 +1213,10 @@ impl Component for Root {
             me_hover: None,
             me_hover_idx: None,
             me_history_more: 0,
+            me_history_page: 1,
+            me_fav_page: 1,
+            me_toview_page: 1,
+            me_history_pages: std::collections::HashMap::new(),
             cdn_test_request: 0,
             cdn_version: 0,
             prefer_qn: playback::load(),
@@ -1634,6 +1653,43 @@ impl Component for Root {
             RootMsg::MeHistoryMoreLoad => {
                 *self.me_busy.lock().unwrap() = true;
                 self.spawn_me_history_more(cx);
+            }
+            RootMsg::MePagePrev => {
+                // 上一页：游标分页**无法倒着走**（服务端只给 next 游标），所以
+                // 往回翻必须靠页缓存。第 1 页时什么也不做（按钮本身已禁用）。
+                if self.me_history_page <= 1 {
+                    return;
+                }
+                self.me_history_page -= 1;
+                let page = self.me_history_page;
+                match self.me_history_pages.get(&page).cloned() {
+                    Some(cached) => {
+                        *self.me_history.lock().unwrap() = cached;
+                        diag(&format!("[me-history] 回翻到第 {page} 页（缓存命中）"));
+                    }
+                    None => {
+                        // 缓存缺失（内存页表被换出/该页当初是从别的入口来的）：
+                        // 拿到什么就先显示什么，并提示需要重新拉。
+                        diag(&format!(
+                            "[me-history] 回翻到第 {page} 页，但缓存缺失 → 重新拉取"
+                        ));
+                        *self.me_busy.lock().unwrap() = true;
+                        self.spawn_me_history_more(cx);
+                    }
+                }
+            }
+            RootMsg::MePageNext => {
+                // 下一页：拉新一页并**替换**当前列表（分页浏览，不累加）。
+                if !self.me_history_cursor.lock().unwrap().is_some() {
+                    return;
+                }
+                // 先把当前页存进缓存，回翻时用。
+                let cur = self.me_history_page;
+                let snapshot = self.me_history.lock().unwrap().clone();
+                self.me_history_pages.insert(cur, snapshot);
+                self.me_history_page = cur + 1;
+                *self.me_busy.lock().unwrap() = true;
+                self.spawn_me_page_next(cx);
             }
             RootMsg::FavDetailLoad => {
                 *self.me_busy.lock().unwrap() = true;
@@ -2272,6 +2328,10 @@ impl Component for Root {
         // 旧 hooks：cx.use_state(0u32)
         let me_history_more = self.me_history_more.clone();
         let set_me_history_more = cx.callback(RootMsg::SetMeHistoryMore);
+        // 分页浏览的页码（渲染期快照）：`me_ui` 用它显示"第 N 页"与按钮可用态。
+        let me_history_page = self.me_history_page;
+        let me_fav_page = self.me_fav_page;
+        let me_toview_page = self.me_toview_page;
 
         // CDN 测速请求开关 + 选择版本
         // 旧 hooks：cx.use_state(0u32)
@@ -3127,10 +3187,22 @@ impl Component for Root {
                         me_cols,
                         me_cover_h,
                         me_history_cursor.lock().unwrap().is_some(),
+                        // 分页浏览：页码 + 上一页 / 下一页（**翻页替换**，不累加）。
+                        me_history_page,
+                        me_fav_page,
+                        me_toview_page,
                         {
-                            let set_more = set_me_history_more.clone();
+                            // 上一页：从页缓存里取（游标分页无法倒着走）。
+                            let sender = cx.sender();
                             move || {
-                                let _ = set_more.call(me_history_more + 1);
+                                let _ = sender.send(RootMsg::MePagePrev);
+                            }
+                        },
+                        {
+                            // 下一页：拉下一页数据并**替换**当前列表。
+                            let sender = cx.sender();
+                            move || {
+                                let _ = sender.send(RootMsg::MePageNext);
                             }
                         },
                         me_toview_guard.as_slice(),
@@ -4743,6 +4815,46 @@ impl Root {
                 }
                 RootMsg::MeDone
             });
+    }
+
+    /// 历史记录"下一页"（**分页浏览，替换而非追加**）。
+    ///
+    /// 与 `spawn_me_history_more`（追加）的区别就是这一行：拿到新页后 `*g = 新页`。
+    /// 用户点「下一页」看到的永远是"这一页的 20 条"，而不是越堆越长的列表——
+    /// 这正是分页浏览的语义，也规避了 `ItemsRepeater` 只 realize 首屏的限制
+    /// （一页一屏放得下，所以每一页都能完整看到）。
+    ///
+    /// 旧页已经在 `MePageNext` 里存进 `me_history_pages`，回翻靠它。
+    fn spawn_me_page_next(&self, cx: &ComponentContext<Self>) {
+        let history = self.me_history.clone();
+        let history_cursor = self.me_history_cursor.clone();
+        let err = self.me_error.clone();
+        let busy = self.me_busy.clone();
+        cx.spawn_background(move |_cancel| {
+            let cursor = history_cursor.lock().unwrap().clone();
+            match api::fav::history_list(cursor) {
+                Ok((list, next)) => {
+                    // 去重：B 站历史按分 P 记录，同一稿件可能重复出现（同 bvid），
+                    // 而卡片 key 用 bvid —— 重复 key 会让 reactor 直接退出整个应用。
+                    let mut seen: HashSet<String> = HashSet::new();
+                    let page: Vec<HistoryItemModel> = list
+                        .into_iter()
+                        .filter(|h| seen.insert(h.bvid.clone()))
+                        .collect();
+                    let n = page.len();
+                    // **替换**（不是 extend）：这就是分页浏览与"加载更多"的分界。
+                    *history.lock().unwrap() = page;
+                    *history_cursor.lock().unwrap() = next;
+                    *err.lock().unwrap() = None;
+                    diag(format!("[me-history] 第 N 页加载完成：{n} 条（已替换）"));
+                }
+                Err(e) => {
+                    *err.lock().unwrap() = Some(e);
+                }
+            }
+            *busy.lock().unwrap() = false;
+            RootMsg::MeDone
+        });
     }
 
     /// 历史记录"加载更多"：以游标追加下一页。

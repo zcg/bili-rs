@@ -22,7 +22,6 @@ use crate::ui::card::{CardHandlers, CardHover, ViewClock, fmt_view_time, video_c
 use crate::ui::kit;
 use crate::ui::card;
 use crate::ui::virtual_grid;
-use std::iter::repeat_n;
 use std::rc::Rc;
 
 // 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
@@ -60,9 +59,16 @@ pub fn me_ui(
     // 历史卡片网格：列数（随窗口宽度自适应）+ 封面高度（16:10 随列宽）
     history_cols: usize,
     history_cover_h: f64,
-    // 历史是否还有下一页（游标有效 → 显示"加载更多"）
+    // 历史是否还有下一页（游标有效 → 「下一页」可用）
     history_has_more: bool,
-    on_load_more: impl Fn() + Clone + 'static,
+    // 当前页码（从 1 起）——分页浏览用，不是"加载更多"的累加次数。
+    history_page: u32,
+    // 收藏夹详情 / 稍后再看的当前页（同为分页浏览）
+    fav_page: u32,
+    toview_page: u32,
+    // 上一页 / 下一页（翻页替换，不累加）
+    on_prev_page: impl Fn() + Clone + 'static,
+    on_next_page: impl Fn() + Clone + 'static,
     toview: &[ToViewItemModel],
     error: Option<String>,
     is_loading: bool,
@@ -128,6 +134,17 @@ pub fn me_ui(
         MeView::History => {
             // 观看时间格式化上下文：时区对象与"现在"每帧只算一次（见 `ViewClock`）
             let clock = ViewClock::new();
+            // **决定性诊断**（定位"只加载一页"到底卡在哪一环）：
+            // 三个量一次看全 —
+            //   count     : UI 手上到底有多少条（数据侧给够了吗）
+            //   has_more  : 还有下一页吗（游标是否延续）
+            //   is_loading: 正在加载吗（防连发是否卡住）
+            // 若 count 恒为 20~30 且 has_more=false → **接口/游标**问题；
+            // 若 has_more=true 但滚动不加载 → **UI 触发**问题。
+            crate::core::diag::diag(format!(
+                "[me-history/ui] 渲染 count={} has_more={history_has_more} is_loading={is_loading}",
+                history.len()
+            ));
             // ⚠️ 只算"构建时需要的东西"，**不**在这里把卡片建出来：`view_of` 交给
             // repeater，只有可见项才会被调用（历史记录几百条时这是主要的内存差别）。
             let hover_c = hover;
@@ -171,13 +188,22 @@ pub fn me_ui(
                         handlers_c(&h.bvid),
                     )
                 },
+                // 分页状态：页码从 1 起；`has_more` 决定「下一页」是否可用。
+                history_page,
                 history_has_more,
                 "还没有观看记录",
                 error.clone(),
                 is_loading,
                 on_back.clone(),
                 on_retry.clone(),
-                on_load_more,
+                {
+                    let cb = on_prev_page.clone();
+                    move || cb()
+                },
+                {
+                    let cb = on_next_page.clone();
+                    move || cb()
+                },
             )
         }
         MeView::Favorites => {
@@ -258,13 +284,24 @@ pub fn me_ui(
                         handlers_c(&v.bvid),
                     )
                 },
+                // 收藏夹内视频：接口是游标分页，一页 20 条；`has_more` 恒 false
+                // 时「下一页」禁用（收藏夹详情当前只拉首屏，翻页需要新的游标态）。
+                fav_page,
                 false,
                 "这个收藏夹还没有视频",
                 error.clone(),
                 is_loading,
                 on_back.clone(),
                 on_retry.clone(),
-                on_load_more.clone(),
+                // 收藏夹内视频分页（同样翻页替换，不累加）。
+                {
+                    let cb = on_prev_page.clone();
+                    move || cb()
+                },
+                {
+                    let cb = on_next_page.clone();
+                    move || cb()
+                },
             )
         }
         MeView::ToView => {
@@ -308,13 +345,22 @@ pub fn me_ui(
                         handlers_c(&t.bvid),
                     )
                 },
+                // 稍后再看：同为游标分页，翻页替换。
+                toview_page,
                 false,
                 "稍后再看还是空的",
                 error.clone(),
                 is_loading,
                 on_back.clone(),
                 on_retry.clone(),
-                on_load_more,
+                {
+                    let cb = on_prev_page.clone();
+                    move || cb()
+                },
+                {
+                    let cb = on_next_page.clone();
+                    move || cb()
+                },
             )
         }
     }
@@ -620,13 +666,17 @@ fn card_page(
     count: usize,
     key_of: impl Fn(usize) -> String + Clone + 'static,
     view_of: impl Fn(usize) -> View + Clone + 'static,
+    // **分页浏览**（不是"加载更多"累加）：`page` 从 1 开始；`has_more` 表示
+    // 还有下一页。用户点「下一页」时整页**替换**成新的一批，而不是越堆越长。
+    page: u32,
     has_more: bool,
     empty_text: &str,
     error: Option<String>,
     is_loading: bool,
     on_back: impl Fn() + Clone + 'static,
     on_retry: impl Fn() + Clone + 'static,
-    on_load_more: impl Fn() + Clone + 'static,
+    on_prev_page: impl Fn() + Clone + 'static,
+    on_next_page: impl Fn() + Clone + 'static,
 ) -> View {
     let header = sub_header(title, on_back);
     // 加载 / 错误 / 空 / 卡片网格
@@ -668,56 +718,67 @@ fn card_page(
         // 卡片等高（规则网格）：估算高度用 `cover_h` + 文本区，列分配退化成
         // 规则轮转 `i % cols`（与旧 Grid 的行列排布逐一对应）。
         //
-        // **触底自动加载**：`repeater_masonry_with_tail` 在尾部项被 realize 时回调
-        // ——那正是"用户滚到接近底部"的精确信号，不需要滚动观察 API，也不需要
-        // 底部那颗「加载更多」按钮（用户明确说那按钮很烦）。幂等由 app.rs 侧
-        // `spawn_*_more` 的 `is_loading` / `has_more` 守卫保证。
-        let on_tail: Option<(usize, std::rc::Rc<dyn Fn()>)> = if has_more && !is_loading {
-            let cb = on_load_more.clone();
-            Some((cols * 2, std::rc::Rc::new(move || cb())))
-        } else {
-            None
-        };
-        let (grid_el, _total) = virtual_grid::repeater_masonry_with_tail(
+        // **分页按钮**（2026-10-24 实测后的最终方案）。
+        //
+        // 为什么不用"滚动触底自动加载"：实测证明 reactor 的 `ItemsRepeater`
+        // **只 realize 首屏那一批项**（一列 27 项时 `view_of` 只被调用 0..7，
+        // 滚动后仍是 0..7）——它的虚拟化没和 ScrollViewer 滚动位置联动。
+        // 于是"尾部项被 realize"这个探针前提根本不成立（实测命中 0 次），
+        // 而首屏之外的项也永远不会被构建 → **滚动到底确实看不到更多**。
+        //
+        // 分页按钮不依赖虚拟化的滚动联动，是当前唯一 100% 可控的可达路径：
+        // 点一次拉下一页、把结果追加进来，用户有明确预期。
+        //
+        // 注意：`ItemsRepeater` 仍只 realize 首屏——所以**每页条数不能超过一屏
+        // 能显示的量**，否则该页后半部分仍然看不到。这就是 `ME_PAGE_HINT` 的
+        // 由来说明：它把每页的条数压在一屏内（见 app.rs 的页大小）。
+        let (grid_el, _total) = virtual_grid::repeater_masonry(
             cols,
             16.0,
             count,
             move |_| cover_h + 96.0,
             key_of,
             view_of,
-            on_tail,
         );
         let mut sections: Vec<(String, View)> = vec![("grid".to_string(), grid_el)];
-        if is_loading {
-            // 只在**加载中**给一行提示（没有按钮）。用户滚到底自动续页 —— 触发点
-            // 是 repeater 的 `view_of` 命中尾部项（见 `repeater_column_with_tail`），
-            // 不依赖已被移除的滚动观察 API。
-            sections.push((
-                "loading-more".to_string(),
-                StackPanel::new()
-                    .horizontal_alignment(HorizontalAlignment::Center)
-                    .children((
-                        kit::text_block(format!("正在加载更多…（已 {count} 条）"))
-                            .font_size(12.0)
-                            .foreground(kit::text_secondary()),
-                    ))
-                    .into(),
-            ));
-        } else if !has_more && count > 0 {
-            // 到底了：给一句结束语。**不留按钮**——按钮既占地方又让人以为
-            // "不点就不加载"。
-            sections.push((
-                "the-end".to_string(),
-                StackPanel::new()
-                    .horizontal_alignment(HorizontalAlignment::Center)
-                    .children((
-                        kit::text_block(format!("已全部加载（{count} 条）"))
-                            .font_size(12.0)
-                            .foreground(kit::text_secondary()),
-                    ))
-                    .into(),
-            ));
-        }
+        // **分页控件：上一页 / 第 N 页 / 下一页**（用户明确要的形态）。
+        //
+        // 为什么是翻页而不是"加载更多"：用户要的是"一次看一页、可以往回翻"，
+        // 不是无限累加。翻页还顺带解决了另一个硬约束 —— 实测 reactor 的
+        // `ItemsRepeater` 只 realize 首屏那批项（滚动不会 realize 新项），
+        // 所以一页必须能在一屏内放下才保证"全都看得见"；一页 20 条 6 列约
+        // 3 行正好。
+        //
+        // 「上一页」在第 1 页禁用；「下一页」在 `has_more=false` 时禁用（不是
+        // 隐藏——隐藏会让按钮位置跳动，用户还以为界面坏了）。
+        sections.push((
+            "pager".to_string(),
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(12.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    {
+                        let cb = on_prev_page.clone();
+                        Button::new()
+                            .is_enabled(page > 1 && !is_loading)
+                            .on_click(move || cb())
+                            .content("上一页")
+                    },
+                    kit::text_block(format!("第 {page} 页"))
+                        .font_size(13.0)
+                        .foreground(kit::text_secondary()),
+                    {
+                        let cb = on_next_page.clone();
+                        Button::new()
+                            .is_enabled(has_more && !is_loading)
+                            .on_click(move || cb())
+                            .content("下一页")
+                    },
+                ))
+                .into(),
+        ));
         StackPanel::new()
             .spacing(16.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
