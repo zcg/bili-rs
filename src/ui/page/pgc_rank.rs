@@ -31,6 +31,8 @@ use windows_reactor::*;
 use crate::api::season_rank::PgcIndexCard;
 use crate::api::season_timeline::TimelineDay;
 use crate::ui::kit;
+use crate::ui::virtual_grid;
+use std::rc::Rc;
 
 /// 竖版封面卡的目标宽度（DIP）。
 ///
@@ -41,6 +43,12 @@ const PGC_CARD_W: f64 = 180.0;
 const PGC_CARD_GAP: f64 = 12.0;
 /// 竖版封面的高宽比：B站 PGC 竖版封面约 3:4（实测 480×640）。
 const PGC_COVER_RATIO: f64 = 4.0 / 3.0;
+/// 单张索引库卡片的总高（封面 + 标题行）：列分配用。
+///
+/// 封面按 [`PGC_COVER_RATIO`] 由**列宽**算出（随窗口缩放），这里给的是"标题区 +
+/// 内边距"的固定部分；等比缩放的封面高度由 `pgc_card` 自己撑开，不影响列分配
+/// 的相对顺序（等高卡片 → 最矮列插入恒等价于规则轮转）。
+const PGC_CARD_H: f64 = 56.0;
 /// 分区标题行高（DIP）。
 const SECTION_TITLE_H: f64 = 40.0;
 /// 时间表条日期头高（DIP）。
@@ -461,38 +469,33 @@ fn grid_with_open(
 ) -> View {
     let cols = grid_columns(available, PGC_CARD_W, PGC_CARD_GAP);
     let col_w = column_width(available, cols, PGC_CARD_GAP);
-    let rows = cards.len().div_ceil(cols).max(1);
-    let mut row_views: Vec<KeyedView> = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let mut children: Vec<KeyedView> = Vec::with_capacity(cols);
-        for (c, card) in cards.iter().skip(r * cols).take(cols).enumerate() {
-            children.push(KeyedView::new(
-                // key 用 season_id（稳定身份），不能用 idx——刷新后顺序会变，
-                // 而 reactor 撞重复 key 会直接关掉那个窗口的 pump。
-                format!("pgc-{}", card.season_id),
-                pgc_card(card, col_w, r as i32, c as i32, {
-                    let open = on_open.clone();
-                    let sid = card.season_id;
-                    move || open(sid)
-                }),
-            ));
-        }
-        if children.is_empty() {
-            break;
-        }
-        row_views.push(KeyedView::new(
-            format!("row{r}"),
-            Grid::new()
-                .columns(std::iter::repeat_n(GridLength::Star(1.0), cols))
-                .column_spacing(PGC_CARD_GAP)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .keyed_children(children),
-        ));
-    }
-    StackPanel::new()
-        .spacing(PGC_CARD_GAP)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .keyed_children(row_views).into()
+    // **B 方案**：交给 `virtual_grid::repeater_masonry`（每列一个 repeater），
+    // 只有库判定可见的项才构建。原来是"先按行切好、每行一个 Grid、全部塞进
+    // StackPanel"——索引库能翻很多页，视图树会全量建出来。
+    //
+    // 卡片等高（`PGC_CARD_H`），列分配退化成规则轮转 `i % cols`，与原来"每行
+    // 依次填 cols 张"的排布逐一对应。key 用 season_id（稳定身份），不能用
+    // 下标——刷新后顺序会变，而 reactor 撞重复 key 会直接关掉那个窗口的 pump。
+    let cards_rc = Rc::new(cards.to_vec());
+    let (grid, _total) = virtual_grid::repeater_masonry(
+        cols,
+        PGC_CARD_GAP,
+        cards_rc.len(),
+        |_| PGC_CARD_H + PGC_CARD_GAP,
+        {
+            let cards = Rc::clone(&cards_rc);
+            move |i| format!("pgc-{}", cards[i].season_id)
+        },
+        move |i| {
+            let card = &cards_rc[i];
+            let open = on_open.clone();
+            let sid = card.season_id;
+            // 卡片自带行列修饰（`pgc_card` 的 grid_row/grid_column 参数）：
+            // repeater 按列排布，这里传 0/0 让卡片自身不再依赖外层行列号。
+            pgc_card(card, col_w, 0, 0, move || open(sid))
+        },
+    );
+    grid
 }
 
 /// 自适应列数：每列至少 `card_w` 宽，上限 [`MAX_COLS`]。

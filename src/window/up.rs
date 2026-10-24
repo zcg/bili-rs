@@ -64,6 +64,7 @@ use crate::prefs::appearance::subscribe_checked;
 use crate::ui::card::handlers;
 use crate::ui::card::CardHandlers;
 use crate::ui::card::CardHover;
+use crate::ui::virtual_grid;
 use crate::ui::kit;
 use crate::ui::private_tabs::private_tabs;
 use crate::window::article::open_article_window;
@@ -2175,22 +2176,31 @@ fn error_box(e: &str, on_retry: impl Fn() + 'static) -> View {
 /// 传入，reconciler 按 key 复用 native 控件（分页追加/排序重排时不再整片
 /// remount 重新解码封面）。
 fn card_grid(cards: Vec<(String, View)>, cols: usize) -> View {
-    let rows = cards.len().div_ceil(cols);
-    let placed = cards.into_iter().enumerate().map(|(i, (key, card))| {
-        KeyedView::new(
-            key,
-            Border::new()
-                .grid_row((i / cols) as i32)
-                .grid_column((i % cols) as i32)
-                .content(card),
-        )
-    });
-    Grid::new()
-        .columns(repeat_n(GridLength::STAR, cols))
-        .rows(repeat_n(GridLength::Auto, rows.max(1)))
-        .column_spacing(16.0)
-        .row_spacing(16.0)
-        .keyed_children(placed).into()
+    // **B 方案**：交给 `virtual_grid::repeater_masonry`（每列一个 repeater），
+    // 只有库判定可见的项才构建。原来这里是"先建完所有卡片再摆进 Grid"——
+    // UP 空间的投稿/合集/动态都能翻很多页，视图树全量建出来等于没虚拟化。
+    //
+    // ⚠️ 卡片高度不一致（投稿卡与合集卡不同、动态卡更高）：`repeater_masonry`
+    // 用 `build_layout` 的"最矮列插入"做列分配，所以**必须**给一个能区分的估算
+    // 高度。这里没有逐卡的尺寸信息，用统一估值即可——列分配仍按顺序轮转，
+    // 真实高度由卡片自己撑开（repeater 的 StackLayout 不做等高假设）。
+    const CARD_H_EST: f64 = 210.0;
+    let count = cards.len();
+    let keys: Vec<String> = cards.iter().map(|(k, _)| k.clone()).collect();
+    let views: Vec<View> = cards.into_iter().map(|(_, v)| v).collect();
+    let keys = std::rc::Rc::new(keys);
+    let views = std::rc::Rc::new(views);
+    let key_rc = std::rc::Rc::clone(&keys);
+    let view_rc = std::rc::Rc::clone(&views);
+    let (grid, _total) = virtual_grid::repeater_masonry(
+        cols,
+        16.0,
+        count,
+        |_| CARD_H_EST,
+        move |i| key_rc[i].clone(),
+        move |i| view_rc[i].clone(),
+    );
+    grid
 }
 
 /// 列表底部**状态提示**（加载中 / 已到底 / 已加载上限）。保持元素存在以防布局跳变。

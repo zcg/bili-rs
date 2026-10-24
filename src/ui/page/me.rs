@@ -21,7 +21,9 @@ use crate::api::auth::LoginUser;
 use crate::ui::card::{CardHandlers, CardHover, ViewClock, fmt_view_time, video_card};
 use crate::ui::kit;
 use crate::ui::card;
+use crate::ui::virtual_grid;
 use std::iter::repeat_n;
+use std::rc::Rc;
 
 // 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
 // 本文件此前自带一份拷贝，浅色主题下就是白底白字——不要再复制回来。
@@ -126,45 +128,49 @@ pub fn me_ui(
         MeView::History => {
             // 观看时间格式化上下文：时区对象与"现在"每帧只算一次（见 `ViewClock`）
             let clock = ViewClock::new();
-            let cards = history
+            // ⚠️ 只算"构建时需要的东西"，**不**在这里把卡片建出来：`view_of` 交给
+            // repeater，只有可见项才会被调用（历史记录几百条时这是主要的内存差别）。
+            let hover_c = hover;
+            let handlers_c = handlers.clone();
+            let meta: Vec<String> = history
                 .iter()
-                .enumerate()
-                .map(|(i, h)| {
+                .map(|h| format!("🕐 {}", fmt_view_time(h.view_at, &clock)))
+                .collect();
+            let meta = Rc::new(meta);
+            let history_rc = Rc::new(history.to_vec());
+            card_page(
+                "历史记录",
+                history_cols,
+                history_cover_h,
+                history.len(),
+                // key 必须唯一：B 站游标历史是**按分 P** 记录的（同一稿件看过两个
+                // 分 P 就是两条同 bvid 的记录），`HistoryItemModel` 又没保留 cid/part
+                // 可用于区分；直接拿 bvid 当 key 会撞 reactor 的 `DuplicateKey`
+                // （关窗 / 退 UI 线程，不是丢一帧）。带序号兜底，与 search.rs 同款。
+                {
+                    let history = Rc::clone(&history_rc);
+                    move |i| format!("{}-{}", history[i].bvid, i)
+                },
+                move |i| {
+                    let h = &history_rc[i];
                     let progress_ratio = if h.duration_secs > 0 {
                         Some((h.progress_secs as f64 / h.duration_secs as f64).clamp(0.0, 1.0))
                     } else {
                         None
                     };
-                    let meta = format!("🕐 {}", fmt_view_time(h.view_at, &clock));
-                    (
-                        // key 必须唯一：B 站游标历史是**按分 P** 记录的（同一稿件看过
-                        // 两个分 P 就是两条同 bvid 的记录），`HistoryItemModel` 又没保留
-                        // cid/part 可用于区分；直接拿 bvid 当 key 会撞上 reactor 的
-                        // `DuplicateKey` → 关掉整个窗口 / 退出 UI 线程（不是"丢一帧"：
-                        // 声明期关该窗口的 pump，只剩一个窗口时直接退出 UI 线程；
-                        // 运行期 `exit_ui_thread()`）。带序号兜底，写法与 search.rs 的
-                        // `{bvid}-{i}` 一致。
-                        format!("{}-{}", h.bvid, i),
-                        video_card(
-                            &h.bvid,
-                            &h.title,
-                            &h.cover,
-                            &h.up_name,
-                            h.duration_secs as u64,
-                            &meta,
-                            progress_ratio,
-                            history_cover_h,
-                            hover == Some(i),
-                            handlers(&h.bvid),
-                        ),
+                    video_card(
+                        &h.bvid,
+                        &h.title,
+                        &h.cover,
+                        &h.up_name,
+                        h.duration_secs as u64,
+                        &meta[i],
+                        progress_ratio,
+                        history_cover_h,
+                        hover_c == Some(i),
+                        handlers_c(&h.bvid),
                     )
-                })
-                .collect();
-            card_page(
-                "历史记录",
-                history_cols,
-                history_cover_h,
-                cards,
+                },
                 history_has_more,
                 "还没有观看记录",
                 error.clone(),
@@ -216,35 +222,37 @@ pub fn me_ui(
             on_retry.clone(),
         ),
         MeView::FavDetail => {
-            let cards = fav_videos
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    let meta = format!("{}播放", fmt_count(v.view));
-                    (
-                        // 同一收藏夹理论上不该重复，但 key 撞车会让整帧渲染被丢弃
-                        // （不是"少一张卡"这么轻），统一带序号兜底（同 search.rs）。
-                        format!("{}-{}", v.bvid, i),
-                        video_card(
-                            &v.bvid,
-                            &v.title,
-                            &v.cover,
-                            &v.up_name,
-                            v.duration_secs as u64,
-                            &meta,
-                            None,
-                            history_cover_h,
-                            hover == Some(i),
-                            handlers(&v.bvid),
-                        ),
-                    )
-                })
-                .collect();
+            // 同历史记录：传构建器而不是建好的卡片，让 repeater 只建可见项。
+            let hover_c = hover;
+            let handlers_c = handlers.clone();
+            let videos_rc = Rc::new(fav_videos.to_vec());
             card_page(
                 &fav_cur_title,
                 history_cols,
                 history_cover_h,
-                cards,
+                videos_rc.len(),
+                // 同一收藏夹理论上不该重复，但 key 撞车会让整帧渲染被丢弃
+                // （不是"少一张卡"这么轻），统一带序号兜底（同 search.rs）。
+                {
+                    let videos = Rc::clone(&videos_rc);
+                    move |i| format!("{}-{}", videos[i].bvid, i)
+                },
+                move |i| {
+                    let v = &videos_rc[i];
+                    let meta = format!("{}播放", fmt_count(v.view));
+                    video_card(
+                        &v.bvid,
+                        &v.title,
+                        &v.cover,
+                        &v.up_name,
+                        v.duration_secs as u64,
+                        &meta,
+                        None,
+                        history_cover_h,
+                        hover_c == Some(i),
+                        handlers_c(&v.bvid),
+                    )
+                },
                 false,
                 "这个收藏夹还没有视频",
                 error.clone(),
@@ -255,10 +263,23 @@ pub fn me_ui(
             )
         }
         MeView::ToView => {
-            let cards = toview
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
+            // 同历史记录：传构建器，让 repeater 只建可见项。
+            let hover_c = hover;
+            let handlers_c = handlers.clone();
+            let toview_rc = Rc::new(toview.to_vec());
+            card_page(
+                "稍后再看",
+                history_cols,
+                history_cover_h,
+                toview_rc.len(),
+                // key 必须唯一（同历史：bvid 重复会触发 `DuplicateKey`，
+                // 关窗口 / 退出 UI 线程，不是丢一帧）
+                {
+                    let items = Rc::clone(&toview_rc);
+                    move |i| format!("{}-{}", items[i].bvid, i)
+                },
+                move |i| {
+                    let t = &toview_rc[i];
                     let progress_ratio = if t.duration_secs > 0 {
                         Some((t.progress_secs as f64 / t.duration_secs as f64).clamp(0.0, 1.0))
                     } else {
@@ -269,30 +290,19 @@ pub fn me_ui(
                     } else {
                         format!("{}播放", fmt_count(t.view))
                     };
-                    (
-                        // key 必须唯一（同历史：bvid 重复会触发 `DuplicateKey`，
-                        // 关窗口 / 退出 UI 线程，不是丢一帧）
-                        format!("{}-{}", t.bvid, i),
-                        video_card(
-                            &t.bvid,
-                            &t.title,
-                            &t.cover,
-                            &t.up_name,
-                            t.duration_secs as u64,
-                            &meta,
-                            progress_ratio,
-                            history_cover_h,
-                            hover == Some(i),
-                            handlers(&t.bvid),
-                        ),
+                    video_card(
+                        &t.bvid,
+                        &t.title,
+                        &t.cover,
+                        &t.up_name,
+                        t.duration_secs as u64,
+                        &meta,
+                        progress_ratio,
+                        history_cover_h,
+                        hover_c == Some(i),
+                        handlers_c(&t.bvid),
                     )
-                })
-                .collect();
-            card_page(
-                "稍后再看",
-                history_cols,
-                history_cover_h,
-                cards,
+                },
                 false,
                 "稍后再看还是空的",
                 error.clone(),
@@ -592,8 +602,13 @@ fn sub_page(
 fn card_page(
     title: &str,
     cols: usize,
-    _cover_h: f64,
-    cards: Vec<(String, View)>,
+    cover_h: f64,
+    // ⚠️ 传**构建器**而不是建好的卡片：`Vec<(key, View)>` 会在这里之前就把每一张
+    // 卡都建出来（历史记录动辄几百条 → 全量视图树），虚拟化就白做了。改成
+    // `(count, key_of, view_of)` 后，只有库判定"可见"的项才会真正构建。
+    count: usize,
+    key_of: impl Fn(usize) -> String + Clone + 'static,
+    view_of: impl Fn(usize) -> View + Clone + 'static,
     has_more: bool,
     empty_text: &str,
     error: Option<String>,
@@ -604,7 +619,7 @@ fn card_page(
 ) -> View {
     let header = sub_header(title, on_back);
     // 加载 / 错误 / 空 / 卡片网格
-    let body: View = if is_loading && cards.is_empty() {
+    let body: View = if is_loading && count == 0 {
         Border::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
@@ -629,33 +644,27 @@ fn card_page(
                     .text_wrapping(TextWrapping::Wrap),
                 Button::new().on_click(on_retry).content("重试"),
             )).into()
-    } else if cards.is_empty() {
+    } else if count == 0 {
         Border::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
             .content(kit::text_block(empty_text).foreground(kit::text_secondary())).into()
     } else {
-        // 每个卡片必须显式设置 grid_column/grid_row：WinUI Grid 中未指定位置
-        // 的子元素默认全落在 (0,0) 单元格 → 所有卡片重叠（"只剩一个 + 文字
-        // 重影"的根因）。按 cols 列逐行排布。
-        let rows = cards.len().div_ceil(cols);
-        let grid_el = Grid::new()
-            .columns(repeat_n(GridLength::STAR, cols))
-            .rows(repeat_n(GridLength::Auto, rows.max(1)))
-            .column_spacing(16.0)
-            .row_spacing(16.0)
-            .keyed_children(cards.into_iter().enumerate().map(|(i, (key, card))| {
-                // 卡片是 View（上游 if-else 产物，类型不统一）：包一层 border
-                // 获得 grid 位置修饰（新 reactor 只在具体控件类型上开放修饰）。
-                KeyedView::new(
-                    key,
-                    Border::new()
-                        .grid_row((i / cols) as i32)
-                        .grid_column((i % cols) as i32)
-                        .content(card),
-                )
-            }));
-        let mut sections: Vec<(String, View)> = vec![("grid".to_string(), grid_el.into())];
+        // **B 方案**：交给 `virtual_grid::repeater_masonry`（每列一个 repeater），
+        // 只有库判定可见的项才会被构建。原来这里是"先把所有卡片建成 Vec<(key,View)>
+        // 再摆进 Grid"——历史记录动辄几百条，视图树全量建出来，虚拟化等于没做。
+        //
+        // 卡片等高（规则网格）：估算高度用 `cover_h` + 文本区，列分配退化成
+        // 规则轮转 `i % cols`（与旧 Grid 的行列排布逐一对应）。
+        let (grid_el, _total) = virtual_grid::repeater_masonry(
+            cols,
+            16.0,
+            count,
+            move |_| cover_h + 96.0,
+            key_of,
+            view_of,
+        );
+        let mut sections: Vec<(String, View)> = vec![("grid".to_string(), grid_el)];
         if has_more {
             sections.push((
                 "load-more".to_string(),

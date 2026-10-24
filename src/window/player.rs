@@ -16463,6 +16463,17 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
         .foreground(kit::text_secondary())
         .into()
     } else {
+        // 评论区**暂不虚拟化**（与首页/直播/我的页不同，这里做不到无副作用）：
+        //
+        // `comment_item` 是 `&self` + `&mut ViewContext` 的方法，而 repeater 的
+        // `view_of` 闭包要求 `Fn(usize) -> View + 'static` —— 把 `&self` /
+        // `cx` / `data` 捕获进去会撞"borrowed data escapes outside of method"。
+        // 要绕过得把 comment_item 改成"组件 + 输入"（像 reactor 的 virtual 样例
+        // 那样每行一个 Component），属于独立的架构改造，不能在收尾阶段硬塞。
+        //
+        // 已记录的收益与代价：热门评论几百条时这里仍是全量构建；等
+        // `comment_item` 拆成 `CommentRow` 组件后再接 repeater（key 用 `rpid`，
+        // 与下面现有实现同源）。
         StackPanel::new()
             .spacing(10.0)
             // 宽度撑满右列：ScrollViewer 内 vstack 默认宽度=内容，长评论的

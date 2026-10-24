@@ -20,6 +20,7 @@ use crate::model::{
 // hover 上浮量与「我的」页 / 直播页卡片同源（见 `ui/card.rs` 的常量说明）。
 use crate::ui::card::CARD_HOVER_LIFT_DIP;
 use crate::ui::kit;
+use crate::ui::virtual_grid;
 use crate::core::diag::diag;
 use crate::core::image_cache::display_uri;
 use std::iter::repeat_n;
@@ -710,6 +711,11 @@ fn hot_bar(words: &[(String, u64)], on_search: impl Fn(String) + Clone + 'static
 /// 点击卡片 → on_open_bvid 进播放窗口。标题 max_lines(2) 截断 → 卡片等高，网格行整齐。
 const SEARCH_COVER_H: f64 = 140.0;
 const SEARCH_TEXT_H: f64 = 86.0;
+/// 单张结果卡的总高（封面 + 文本区 + 内边距）：列分配用。
+///
+/// 标题 `max_lines(2)` 截断 → 卡片等高，规则网格行整齐（与旧 Grid 的
+/// `GridLength::Auto` 行行为一致）。
+const SEARCH_CARD_H: f64 = SEARCH_COVER_H + SEARCH_TEXT_H + 24.0;
 
 fn video_cards_grid(
     items: &[CategorySearchItem],
@@ -718,60 +724,52 @@ fn video_cards_grid(
     set_hover: impl Fn(Option<usize>) + Clone + 'static,
 ) -> View {
     const COLS: usize = 4;
-    let cards: Vec<(String, View)> = items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let on_open_bvid = on_open_bvid.clone();
-            let set_hover = set_hover.clone();
-            let hovered = hover == Some(i);
+    // **B 方案**：交给 `virtual_grid::repeater_masonry`（每列一个 repeater），
+    // 只有库判定可见的项才构建。原来这里是"先建完所有卡片再摆进 Grid"——
+    // 搜索结果一页 20+ 条、翻页后更多，视图树全量建出来等于没虚拟化。
+    //
+    // ⚠️ reactor 的 Grid 不自动放置子元素（必须显式 grid_row/grid_column，否则
+    // 全叠在 (0,0)：这就是历史上"只显示一张卡 / 文字重叠"的根因）。repeater 走
+    // 每列一个纵向 StackLayout，**天然按顺序排列**，不再需要手工行列号。
+    let items_rc = Rc::new(items.to_vec());
+    let count = items_rc.len();
+    let hover_c = hover;
+    let open_c = on_open_bvid;
+    let hover_set = set_hover;
+    let (grid, _total) = virtual_grid::repeater_masonry(
+        COLS,
+        16.0,
+        count,
+        |_| SEARCH_CARD_H,
+        {
+            let items = Rc::clone(&items_rc);
+            // 稳定 key（bvid + 索引）：单用 bvid 会在 B 站返回重复条目/空 bvid
+            // 时触发 reactor 的 `DuplicateKey` fault（进程直接终止）。
+            move |i| match items[i].bvid.as_deref() {
+                Some(b) if !b.is_empty() => format!("{b}-{i}"),
+                _ => format!("idx-{i}"),
+            }
+        },
+        move |i| {
+            let item = &items_rc[i];
+            let hovered = hover_c == Some(i);
             let tapped = {
                 let bvid = item.bvid.clone().unwrap_or_default();
-                move || on_open_bvid(bvid.clone())
+                let open = open_c.clone();
+                move || open(bvid.clone())
             };
             let entered = {
-                let set = set_hover.clone();
+                let set = hover_set.clone();
                 move |_info: PointerEventInfo| set(Some(i))
             };
             let exited = {
-                let set = set_hover.clone();
+                let set = hover_set.clone();
                 move || set(None)
             };
-            (
-                // 稳定 key（bvid + 索引）：单用 bvid 会在 B 站返回重复条目/空 bvid
-                // 时触发 reactor 的 `DuplicateKey` fault（进程直接终止）。
-                match item.bvid.as_deref() {
-                    Some(b) if !b.is_empty() => format!("{b}-{i}"),
-                    _ => format!("idx-{i}"),
-                },
-                search_video_card(item, hovered, tapped, entered, exited),
-            )
-        })
-        .collect();
-    // ⚠️ reactor 的 grid 不自动放置子元素——必须显式 grid_row/grid_column，
-    // 否则所有卡片都叠在 (0,0)：搜索结果"只显示一张卡片 / 文字全重叠"的根因
-    // （同首页重影）。4 列 → 第 i 张卡放 row=i/4、col=i%4。
-    let placed = cards.into_iter().enumerate().map(|(i, (key, c))| {
-        // 卡片是 View（if-else 产物）：包 border 获得 grid 位置修饰
-        KeyedView::new(
-            key,
-            Border::new()
-                .grid_row((i / COLS) as i32)
-                .grid_column((i % COLS) as i32)
-                .content(c),
-        )
-    });
-    // ⚠️ 行高必须显式 rows(Auto×行数)：WinUI Grid 的 RowDefinitions 为空时
-    // 不会为 grid_row 越界索引隐式建行（那是 WPF 行为）→ 20 张卡全部挤进
-    // row 0（4 列 × 5 层重叠，视觉上"4 个卡片 + 标签文字重叠"）。显式声明
-    // 行数，第 2+ 行才有布局空间正常排布。
-    let row_count = items.len().div_ceil(COLS);
-    Grid::new()
-        .columns(repeat_n(GridLength::STAR, COLS))
-        .rows(repeat_n(GridLength::Auto, row_count))
-        .column_spacing(16.0)
-        .row_spacing(16.0)
-        .keyed_children(placed).into()
+            search_video_card(item, hovered, tapped, entered, exited)
+        },
+    );
+    grid
 }
 
 /// 单张视频结果卡片（竖版，复刻首页 feed_card 结构）
