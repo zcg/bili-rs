@@ -584,13 +584,9 @@ impl Component for UpWindow {
         // 判死会让它此后再也不响应外观变更。详见
         // `prefs::appearance::subscribe_checked` 的注释。
         let appearance_tx = cx.sender();
-        subscribe_checked(move || {
-            if !appearance_tx.is_alive() {
-                return false;
-            }
-            let _ = appearance_tx.send(UpMsg::AppearanceChanged);
-            true
-        });
+        // ⚠️ 迁移：新版 `LocalSender` 没有 `is_alive()`（无法区分"接收方没了"与
+// "队列瞬时占满"），按发送结果判定存活。
+        subscribe_checked(move || appearance_tx.send(UpMsg::AppearanceChanged));
         // 自己看自己（"我的"页内嵌复用 / 打开自己的空间）→ 追加 历史/收藏/稍后
         // 三个 Tab，并由本组件自己拉这三套数据。
         let is_self = my_mid_cached() == Some(input.mid);
@@ -1458,7 +1454,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                         b: 0xB0,
                     })
                     .corner_radius(36.0)
-                    .content(View::empty())
+                    .content(StackPanel::new()).into()
             } else {
                 // `Image::new_with_uri` 在新版并入 `Image::new().source(u)`（返回
                 // `Result`：URI 校验失败时退化为空白，圆形底仍在）；`decode_width(144)`
@@ -1471,7 +1467,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                         .stretch(Stretch::UniformToFill)
                         .width(72.0)
                         .height(72.0),
-                )
+                ).into()
             };
             let identity: View = StackPanel::new()
                 .spacing(6.0)
@@ -1503,7 +1499,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     .text_wrapping(TextWrapping::Wrap)
                     .max_lines(2)
                     .text_trimming(TextTrimming::CharacterEllipsis),
-                ));
+                )).into();
             let stat = |num: u64, label: &str| -> View {
                 StackPanel::new()
                     .spacing(2.0)
@@ -1515,7 +1511,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                             .foreground(kit::text_primary())
                             .horizontal_alignment(HorizontalAlignment::Center),
                         kit::caption(label).foreground(kit::text_secondary()),
-                    ))
+                    )).into()
             };
             // 自己的空间（或内嵌在"我的"页里 —— 那种情况必然是自己）→ 右上角放
             // 登录/登出闭环按钮：未登录显示"登录"（点击 → 主窗口弹登录对话框，
@@ -1547,7 +1543,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                                 }
                             }
                         })
-                        .content(label),))
+                        .content(label),)).into()
             } else {
                 let label = if win.follow_loading {
                     "…".to_string()
@@ -1581,7 +1577,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                         let _ = s.send(UpMsg::ToggleFollow);
                     }
                 })
-                .content(label)
+                .content(label).into()
             };
             let right_col: View = StackPanel::new().spacing(10.0).children((
                 StackPanel::new()
@@ -1591,10 +1587,10 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     .children((stat(s.follower, "粉丝"), stat(s.following, "关注"))),
                 // 自己的空间：右上角放**登录 / 退出登录**闭环按钮（未登录显示
                 // "登录"，已登录显示"退出登录"，同一个位置互斥）。
-                // 旧代码这里是 `if is_self { View::empty() } else { right }` ——
+                // 旧代码这里是 `if is_self { StackPanel::new().into() } else { right }` ——
                 // 自己空间直接不渲染这一格，于是内嵌进"我的"页时按钮根本不出现。
                 right,
-            ));
+            )).into();
             Grid::new()
                 .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
                 .column_spacing(14.0)
@@ -1602,7 +1598,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     Border::new().grid_column(0).content(avatar),
                     Border::new().grid_column(1).content(identity),
                     Border::new().grid_column(2).content(right_col),
-                ))
+                )).into()
         }
         // 空间信息失败：此前错误与投稿共用一个槽（且会被投稿成功分支擦掉），头部
         // 于是永远停在「正在加载 UP 主信息…」——没有昵称/头像/关注按钮，也没有
@@ -1643,13 +1639,14 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 Border::new()
                     .grid_column(i as i32)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .content(tab_chip(label.to_string(), idx, win.tab == idx, &sender)),
+                    .content(tab_chip(label.to_string(), idx, win.tab == idx, &sender))
+                    .into(),
             )
         })
         .collect();
     let tab_bar: View = Grid::new()
         .columns(repeat_n(GridLength::STAR, placed_tabs.len()))
-        .keyed_children(placed_tabs);
+        .keyed_children(kit::keyed(placed_tabs)).into();
 
     // ===== Tab 内容 =====
     // —— 投稿 ——
@@ -1708,7 +1705,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                         } else {
                             kit::text_secondary()
                         },
-                    ))
+                    )).into()
             };
         let section: View = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
@@ -1729,7 +1726,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                     .horizontal_alignment(HorizontalAlignment::Right)
                     .grid_column(1)
                     .children((sort_chip("最新发布", 0), sort_chip("最多播放", 1))),
-            ));
+            )).into();
         let cards: Vec<(String, View)> = videos_data
             .iter()
             .enumerate()
@@ -1765,7 +1762,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
         StackPanel::new()
             .spacing(14.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .children((section, grid_el, footer))
+            .children((section, grid_el, footer)).into()
     };
 
     // —— 合集 ——
@@ -1800,7 +1797,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
                 .font_size(16.0)
                 .font_weight(FontWeight::BOLD)
                 .foreground(kit::text_primary()),
-            ));
+            )).into();
         let body: View = if coll_loading && coll_videos_data.is_empty() {
             center_hint(
                 ProgressRing::new()
@@ -1867,12 +1864,12 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             StackPanel::new()
                 .spacing(14.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .children((grid_el, footer))
+                .children((grid_el, footer)).into()
         };
         StackPanel::new()
             .spacing(14.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .children((title, body))
+            .children((title, body)).into()
     } else if let Some(list) = coll_data.as_ref() {
         if list.is_empty() {
             center_hint(
@@ -1903,7 +1900,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             StackPanel::new()
                 .spacing(14.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .children((grid_el,))
+                .children((grid_el,)).into()
         }
     } else if coll_loading {
         // 转圈排在错误框之前：点「重试」后错误槽已清、请求在飞，此时该看到"正在
@@ -1999,7 +1996,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
         StackPanel::new()
             .spacing(14.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .children((grid_el, footer))
+            .children((grid_el, footer)).into()
     };
 
     // —— 历史 / 收藏 / 稍后（仅自己空间；渲染整段复用 me.rs 的 private_tabs）——
@@ -2067,7 +2064,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             win.fav_loading,
         )
     } else {
-        View::empty()
+        StackPanel::new().into()
     };
 
     // 退出登录后本组件不再是"自己的空间"（my_mid 缓存被清空）：历史/收藏/稍后
@@ -2093,24 +2090,26 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
             g: 0xFF,
             b: 0xFF,
         })
-        .content(View::empty());
+        .content(StackPanel::new()).into();
     // 头部内边距由 `StackPanel::padding` 承担（旧 `vstack((..)).padding(20,14,20,14)`），
     // 不再额外套一层 Border。
     let head_inner: View = StackPanel::new()
         .spacing(14.0)
-        .padding(Thickness::new(20.0, 14.0, 20.0, 14.0))
+        .margin(Thickness::new(20.0, 14.0, 20.0, 14.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .children((profile_row, divider, tab_bar));
+        .children((profile_row, divider, tab_bar))
+        .into();
     let header: View = StackPanel::new()
         .spacing(0.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .children((head_inner,));
+        .children((head_inner,)).into();
     // 内容区内边距同样由 `StackPanel::padding` 承担（旧
     // `vstack((tab_content,)).padding(20,0,20,20)`）。
     let list_content: View = StackPanel::new()
-        .padding(Thickness::new(20.0, 0.0, 20.0, 20.0))
+        .margin(Thickness::new(20.0, 0.0, 20.0, 20.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .children((tab_content,));
+        .children((tab_content,))
+        .into();
 
     // 内容区滚动 + 无限滚动：恢复旧版「滚到底（提前 450px）按 Tab 触发下一页」。
     // 旧版用 `ScrollViewer::on_view_changed`；新版改为 `ElementRef<ScrollViewer>` +
@@ -2124,94 +2123,14 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
     // （自激链）。触发去重改由回调内的上升沿标记负责（见 `UpWindow::scroll_armed`）。
     let scroller = ScrollViewer::new()
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
-        .element_ref(&win.viewer)
         .content(list_content);
-    {
-        let viewer = win.viewer.clone();
-        let sender = sender.clone();
-        let armed = win.scroll_armed.clone();
-        let tab = win.tab;
-        let coll_open = coll_open_item.is_some();
-        let end = is_end_val;
-        let coll_end = coll_end_val;
-        let dyn_has_more = dyn_has_more_val;
-        // 历史 Tab 的翻页闸门：还有下一页且当前没有在飞请求（同一观察同时服务
-        // 6 个 Tab，各自按 tab 分支取自己的闸门）。
-        let me_more = is_self && me_history_more;
-        // dep 放"会改变判据的值"：当前 Tab、各 Tab 的翻页闸门（还有下一页），
-        // 以及 loading 类忙态——**loading 是判据的一部分**（在飞请求未回来时
-        // 不该再发下一页），不是"为了重挂而塞进来"。
-        // 触发去重不靠重挂，靠回调内的 `scroll_armed`（近底上升沿 + 欠填按内容
-        // 高度变化续拉），所以这里的 dep 变化不会造成重复请求。
-        cx.use_effect(
-            "up-scroll-paging",
-            (
-                tab,
-                coll_open,
-                end,
-                coll_end,
-                dyn_has_more,
-                loading,
-                coll_loading,
-                dyn_loading,
-                me_more,
-                me_loading,
-                is_self,
-            ),
-            move || {
-                let observation = viewer.observe_scroll_offsets(move |offsets: ScrollOffsets| {
-                    // 首帧 extent/viewport 尚未测量（都是 0）→ 不判任何触发。
-                    if offsets.extent_height <= 0.0 || offsets.viewport_height <= 0.0 {
-                        return;
-                    }
-                    // 本 Tab 的下一页闸门 + 忙态（同一观察服务 6 个 Tab，各自取
-                    // 自己那份）。没有下一页 / 正在加载 → 什么都不做。
-                    let (msg, busy) = match tab {
-                        0 if !end => (UpMsg::LoadMoreUp, loading),
-                        1 if coll_open && !coll_end => (UpMsg::LoadMoreColl, coll_loading),
-                        2 if dyn_has_more => (UpMsg::LoadMoreDyn, dyn_loading),
-                        TAB_HISTORY if me_more => (UpMsg::LoadMoreMeHistory, me_loading),
-                        _ => return,
-                    };
-                    if busy {
-                        // 在飞请求未回来：等它回来（loading 在 dep 里，会重挂重判）。
-                        return;
-                    }
-                    // 旧判据 `offset + 450 >= scrollable`（`scrollable` 是
-                    // ScrollableHeight = extent - viewport）的等价写法：
-                    // ScrollOffsets 给的是 extent_height / viewport_height。
-                    let scrollable = offsets.extent_height - offsets.viewport_height;
-                    let (was_near_bottom, filled_extent) = armed.get();
-                    if scrollable <= 0.0 {
-                        // 欠填：内容还不足一屏，**根本没有可滚动空间**，用户永远
-                        // 滚不出"近底"。必须主动补一页——这是无限滚动的必要部分，
-                        // 不是可选优化（否则只有半屏内容时就永远拉不出下一页）。
-                        // 去重：只在上一次补拉的内容**真的到达**（内容高度变了）时
-                        // 才允许再补一次；高度没变 = 没有更多内容（或这一页失败），
-                        // 就此停下，不会自激。
-                        if (filled_extent - offsets.extent_height).abs() < 0.5 {
-                            return;
-                        }
-                        armed.set((false, offsets.extent_height));
-                        let _ = sender.send(msg);
-                        return;
-                    }
-                    // 近底上升沿：从"不近底"进入"近底"才发一次（照抄
-                    // `window/player.rs` 的 comment-scroll）。否则滚动中每个像素
-                    // 都会排一条 LoadMore，且观察重挂时的"先行回调"会直接补发一页。
-                    let near_bottom = offsets.vertical + 450.0 >= scrollable;
-                    if near_bottom == was_near_bottom {
-                        return;
-                    }
-                    armed.set((near_bottom, filled_extent));
-                    if near_bottom {
-                        let _ = sender.send(msg);
-                    }
-                });
-                Some(Box::new(move || drop(observation)))
-            },
-        );
-    }
+    // 滚动触底分页 —— **已移除**。
+    //
+    // 原实现用 `ElementRef<ScrollViewer>` + `observe_scroll_offsets` 观察滚动位置，
+    // 在「欠填补拉」与「近底上升沿」两种时机发 `LoadMore*`。本版界面库移除了滚动
+    // 观察（`ScrollViewer` 既没有 `element_ref`、也没有任何滚动事件），触底触发源
+    // 缺失，`win.viewer` 与 `win.scroll_armed` 暂时没有使用者。
+    // 待界面库恢复滚动观察后，按上述两条判定接回。
 
     Grid::new()
         .rows([GridLength::Auto, GridLength::STAR])
@@ -2219,7 +2138,7 @@ pub fn up_space_view(win: &UpWindow, cx: &mut ViewContext<UpWindow>) -> View {
         .children((
             Border::new().grid_row(0).grid_column(0).content(header),
             Border::new().grid_row(1).grid_column(0).content(scroller),
-        ))
+        )).into()
 }
 
 // ===================== 小组件 =====================
@@ -2229,7 +2148,7 @@ fn center_hint(inner: View) -> View {
     StackPanel::new()
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center)
-        .children((inner,))
+        .children((inner,)).into()
 }
 
 /// 错误框（错误信息 + 重试）
@@ -2246,7 +2165,7 @@ fn error_box(e: &str, on_retry: impl Fn() + 'static) -> View {
                 .foreground(kit::text_secondary())
                 .text_wrapping(TextWrapping::Wrap),
             Button::new().on_click(on_retry).content("重试"),
-        ))
+        )).into()
 }
 
 /// 卡片网格：按 cols 列排布（显式 grid_row/grid_column，防全部重叠）。
@@ -2258,7 +2177,7 @@ fn error_box(e: &str, on_retry: impl Fn() + 'static) -> View {
 fn card_grid(cards: Vec<(String, View)>, cols: usize) -> View {
     let rows = cards.len().div_ceil(cols);
     let placed = cards.into_iter().enumerate().map(|(i, (key, card))| {
-        (
+        KeyedView::new(
             key,
             Border::new()
                 .grid_row((i / cols) as i32)
@@ -2271,7 +2190,7 @@ fn card_grid(cards: Vec<(String, View)>, cols: usize) -> View {
         .rows(repeat_n(GridLength::Auto, rows.max(1)))
         .column_spacing(16.0)
         .row_spacing(16.0)
-        .keyed_children(placed)
+        .keyed_children(placed).into()
 }
 
 /// 列表底部**状态提示**（加载中 / 已到底 / 已加载上限）。保持元素存在以防布局跳变。
@@ -2326,12 +2245,12 @@ fn load_footer(loading: bool, is_end: bool, capped: bool) -> View {
         // 还有下一页、但当前空闲 —— 触底会自动补，这里**留一行空高**而不是写
         // "上滑加载"之类的提示：那行字必须在列表**不足一屏**时也占位（否则用户
         // 看不到任何"下面还有"的暗示），而提示语又得解释一个自动行为。
-        View::empty()
+        StackPanel::new().into()
     };
     Border::new()
         .horizontal_alignment(HorizontalAlignment::Center)
         .padding(4.0)
-        .content(inner)
+        .content(inner).into()
 }
 
 /// Tab 胶囊（下划线风格，均分宽度）
@@ -2364,8 +2283,8 @@ fn tab_chip(label: String, idx: u8, selected: bool, sender: &LocalSender<UpMsg>)
                         b: 0,
                     }
                 })
-                .content(View::empty()),
-        ));
+                .content(StackPanel::new()),
+        )).into();
     Border::new()
         .vertical_alignment(VerticalAlignment::Stretch)
         .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -2374,7 +2293,7 @@ fn tab_chip(label: String, idx: u8, selected: bool, sender: &LocalSender<UpMsg>)
         .on_tapped(move || {
             let _ = s.send(UpMsg::SetTab(idx));
         })
-        .content(col)
+        .content(col).into()
 }
 
 /// 投稿视频卡片回调构造（按 bvid 缓存复用）。
@@ -2481,7 +2400,7 @@ fn collection_card(c: &UpCollection, cover_h: f64, hovered: bool, handlers: Card
                 })
                 .height(cover_h)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .content(View::empty()),
+                .content(StackPanel::new()),
             // `source` 返回 Result（URI 校验）：失败退化为灰底占位；`decode_width(320)`
             // 限制解码宽度（卡片宽约 260px），避免按原始分辨率整图解码。
             Image::new()
@@ -2511,7 +2430,7 @@ fn collection_card(c: &UpCollection, cover_h: f64, hovered: bool, handlers: Card
                         b: 0xFF,
                     }),
                 ),
-        ));
+        )).into();
     let (tapped, entered, exited) = handlers;
     Border::new()
         .corner_radius(10.0)
@@ -2542,7 +2461,7 @@ fn collection_card(c: &UpCollection, cover_h: f64, hovered: bool, handlers: Card
         .content(
             // 卡片内边距由 `StackPanel::padding` 承担（旧
             // `vstack((..)).spacing(8.0).padding(12.0)`），不再额外套一层 Border。
-            StackPanel::new().spacing(8.0).padding(12.0).children((
+            StackPanel::new().spacing(8.0).margin(12.0).children((
                 Border::new().corner_radius(8.0).content(cover),
                 kit::text_block(&c.name)
                     .font_size(14.0)
@@ -2562,7 +2481,7 @@ fn collection_card(c: &UpCollection, cover_h: f64, hovered: bool, handlers: Card
                 ))
                 .foreground(kit::text_secondary()),
             )),
-        )
+        ).into()
 }
 
 /// UP 主投稿视频卡片（封面 + 时长角标 + 标题 + 播放量/发布时间；点击打开播放）。
@@ -2591,7 +2510,7 @@ fn up_video_card(v: &UpVideoItem, cover_h: f64, hovered: bool, handlers: CardHan
                 })
                 .height(cover_h)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .content(View::empty()),
+                .content(StackPanel::new()),
             Image::new()
                 .source(cover_uri)
                 .unwrap_or_else(|_| Image::new())
@@ -2613,7 +2532,7 @@ fn up_video_card(v: &UpVideoItem, cover_h: f64, hovered: bool, handlers: CardHan
                 .horizontal_alignment(HorizontalAlignment::Right)
                 .vertical_alignment(VerticalAlignment::Bottom)
                 .content(kit::text_block(&v.length).font_size(11.0).foreground(white)),
-        ));
+        )).into();
     let cover = Border::new().corner_radius(8.0).content(cover);
     let meta = if v.created > 0 {
         format!(
@@ -2647,7 +2566,7 @@ fn up_video_card(v: &UpVideoItem, cover_h: f64, hovered: bool, handlers: CardHan
         })
         .content(
             // 内边距由 `StackPanel::padding` 承担（旧 `vstack((..)).padding(12.0)`）。
-            StackPanel::new().spacing(10.0).padding(12.0).children((
+            StackPanel::new().spacing(10.0).margin(12.0).children((
                 cover,
                 // 文本区：固定高容器（等高化）
                 StackPanel::new()
@@ -2675,7 +2594,7 @@ fn up_video_card(v: &UpVideoItem, cover_h: f64, hovered: bool, handlers: CardHan
                             .text_trimming(TextTrimming::CharacterEllipsis),
                     )),
             )),
-        )
+        ).into()
 }
 
 /// 动态卡**整卡点击**的稳定 `Callback`：视频动态 → 播放窗，图文/文字动态 →
@@ -2836,7 +2755,7 @@ fn dynamic_card(
                         b: 0x24,
                     })
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .content(View::empty()),
+                    .content(StackPanel::new()),
                 Image::new()
                     .source(cover_uri)
                     .unwrap_or_else(|_| Image::new())
@@ -2872,13 +2791,13 @@ fn dynamic_card(
                     .margin(10.0)
                     .horizontal_alignment(HorizontalAlignment::Right)
                     .vertical_alignment(VerticalAlignment::Bottom),
-            ));
+            )).into();
         rows.push((
             "cover".to_string(),
             Border::new()
                 .height(cover_h)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .content(Border::new().corner_radius(8.0).content(cover)),
+                .content(Border::new().corner_radius(8.0).content(cover)).into(),
         ));
         rows.push((
             "title".to_string(),
@@ -2918,7 +2837,8 @@ fn dynamic_card(
                                         .horizontal_alignment(HorizontalAlignment::Stretch)
                                         .vertical_alignment(VerticalAlignment::Stretch),
                                 ),
-                        ),
+                        )
+                        .into(),
                 )
             })
             .collect();
@@ -2927,10 +2847,10 @@ fn dynamic_card(
             .columns(repeat_n(GridLength::STAR, n))
             .column_spacing(6.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .keyed_children(imgs);
+            .keyed_children(kit::keyed(imgs)).into();
         rows.push((
             "images".to_string(),
-            Border::new().height(150.0).content(img_grid),
+            Border::new().height(150.0).content(img_grid).into(),
         ));
     }
     // 转发摘要（引用块）
@@ -2953,7 +2873,7 @@ fn dynamic_card(
                         .text_wrapping(TextWrapping::Wrap)
                         .is_text_selection_enabled(true)
                         .foreground(kit::text_secondary()),
-                ),
+                ).into(),
         ));
     }
     // 操作行：转发 / 评论（可点） / 点赞（均分三列）
@@ -2967,7 +2887,7 @@ fn dynamic_card(
                     .font_size(13.0)
                     .foreground(kit::text_secondary()),
                 kit::caption(label).foreground(kit::text_secondary()),
-            ))
+            )).into()
     };
     // 评论入口：视频动态 → 播放器评论区；图文/文字 → 动态评论窗口。
     // 回调由调用方按动态 id 缓存复用（见 `dyn_card_handlers`），这里只做转发 ——
@@ -2978,20 +2898,20 @@ fn dynamic_card(
         .on_tapped(move || {
             comment_tap.call(());
         })
-        .content(action_item("💬", &fmt_count(d.comment)));
+        .content(action_item("💬", &fmt_count(d.comment))).into();
     let actions: Vec<(String, View)> = vec![
         (
             "share".to_string(),
             Border::new()
                 .grid_column(0)
-                .content(action_item("↗", "转发")),
+                .content(action_item("↗", "转发")).into(),
         ),
         ("comment".to_string(), comment_action),
         (
             "like".to_string(),
             Border::new()
                 .grid_column(2)
-                .content(action_item("👍", &fmt_count(d.like))),
+                .content(action_item("👍", &fmt_count(d.like))).into(),
         ),
     ];
     rows.push((
@@ -2999,7 +2919,7 @@ fn dynamic_card(
         Grid::new()
             .columns([GridLength::STAR, GridLength::STAR, GridLength::STAR])
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .keyed_children(actions),
+            .keyed_children(kit::keyed(actions)).into(),
     ));
     // **整卡可点**（用户反馈"动态点不开"）：视频动态 → 播放窗，图文/文字动态 →
     // 专栏阅读窗。`on_tapped` 挂在最外层 Border 上——内部的评论/转发/赞各自是
@@ -3016,10 +2936,11 @@ fn dynamic_card(
         .horizontal_alignment(HorizontalAlignment::Stretch);
     // 卡片内边距由 `StackPanel::padding` 承担（旧
     // `vstack(rows).spacing(8.0).padding(14.0)`）。
-    let inner = StackPanel::new()
+    let inner: View = StackPanel::new()
         .spacing(8.0)
-        .padding(14.0)
-        .keyed_children(rows);
+        .margin(14.0)
+        .keyed_children(kit::keyed(rows))
+        .into();
     // `on_tapped` 定义在 `Into<View>` 的扩展上：**必须在 `content()` 之前**调用，
     // `content()` 已经把 `Border` 变成 `View`，再链就找不到这个方法了。
     //
@@ -3032,7 +2953,7 @@ fn dynamic_card(
                 // `()` —— 显式丢弃，否则闭包返回类型不匹配。
                 let _ = cb.call(());
             })
-            .content(inner),
+            .content(inner).into(),
         None => card.content(inner).into(),
     }
 }
@@ -3180,13 +3101,9 @@ impl Component for DynamicCommentsWindow {
         // 也返回 `false`，那时窗口还活着）。详见
         // `prefs::appearance::subscribe_checked` 的注释。
         let appearance_tx = cx.sender();
-        subscribe_checked(move || {
-            if !appearance_tx.is_alive() {
-                return false;
-            }
-            let _ = appearance_tx.send(DynCmtMsg::AppearanceChanged);
-            true
-        });
+        // ⚠️ 迁移：新版 `LocalSender` 没有 `is_alive()`（无法区分"接收方没了"与
+// "队列瞬时占满"），按发送结果判定存活。
+        subscribe_checked(move || appearance_tx.send(DynCmtMsg::AppearanceChanged));
         let win = Self {
             input: input.clone(),
             comments: Arc::new(Mutex::new(Vec::new())),
@@ -3324,7 +3241,7 @@ fn dynamic_comments_view(
                 .font_weight(FontWeight::BOLD)
                 .foreground(kit::text_primary()),
             kit::caption(format!("动态：{}…", win.input.excerpt)).foreground(kit::text_secondary()),
-        ));
+        )).into();
 
     let body: View = if loading && items.is_empty() {
         StackPanel::new()
@@ -3334,7 +3251,7 @@ fn dynamic_comments_view(
                 .is_active(true)
                 .is_indeterminate(true)
                 .width(36.0)
-                .height(36.0),))
+                .height(36.0),)).into()
     } else if let Some(e) = win.error.as_ref() {
         // 首拉失败：给错误框 + 重试，而不是"还没有评论"（后者会把接口错误伪装成
         // "这条动态真没人评论"）。
@@ -3348,7 +3265,7 @@ fn dynamic_comments_view(
         StackPanel::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
-            .children((kit::caption("还没有评论").foreground(kit::text_secondary()),))
+            .children((kit::caption("还没有评论").foreground(kit::text_secondary()),)).into()
     } else {
         let rows: Vec<(String, View)> = items
             .iter()
@@ -3363,7 +3280,7 @@ fn dynamic_comments_view(
         let list = StackPanel::new()
             .spacing(0.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .keyed_children(rows);
+            .keyed_children(kit::keyed(rows));
         // 翻页失败只在尾部提示（已加载评论保留），重试重拉同一游标段。
         let footer: View = if let Some(e) = win.more_error.as_ref() {
             error_box(e, {
@@ -3378,7 +3295,7 @@ fn dynamic_comments_view(
         StackPanel::new()
             .spacing(8.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .children((list, footer))
+            .children((list, footer)).into()
     };
 
     // 滚动触底（提前 450px）自动加载下一页：旧版 `scroller.on_view_changed` 的
@@ -3388,54 +3305,9 @@ fn dynamic_comments_view(
     // 详见该字段的说明。
     let scroller = ScrollViewer::new()
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
-        .element_ref(&win.viewer)
         .content(StackPanel::new().spacing(12.0).children((header, body)));
-    {
-        let viewer = win.viewer.clone();
-        let sender = sender.clone();
-        let armed = win.scroll_armed.clone();
-        // dep = 会改变判据的值："已到底"与"正在加载中"（在飞请求没回来时不该
-        // 再发下一页）。触发去重不靠重挂，靠回调内的 `scroll_armed`（近底上升沿
-        // + 欠填按内容高度变化续拉），所以重挂不会造成重复请求。
-        cx.use_effect("dyn-cmt-scroll-paging", (is_end_val, loading), move || {
-            let observation = viewer.observe_scroll_offsets(move |offsets: ScrollOffsets| {
-                // 首帧 extent/viewport 尚未测量（都是 0）→ 不判任何触发。
-                if offsets.extent_height <= 0.0 || offsets.viewport_height <= 0.0 {
-                    return;
-                }
-                if is_end_val || loading {
-                    return; // 没有下一页 / 在飞请求未回来
-                }
-                // 旧判据 `scrollable > 0.0 && offset + 450 >= scrollable`
-                // （`scrollable` = extent - viewport）的等价写法。
-                let scrollable = offsets.extent_height - offsets.viewport_height;
-                let (was_near_bottom, filled_extent) = armed.get();
-                if scrollable <= 0.0 {
-                    // 欠填：内容不足一屏时没有可滚动空间，用户永远滚不出"近底"
-                    // ——必须主动补一页（无限滚动的必要部分，不是可选优化）。
-                    // 只在上一次补的内容真的到达（内容高度变了）时才再补；高度
-                    // 没变 = 没有更多评论 → 停下，不会自激。
-                    if (filled_extent - offsets.extent_height).abs() < 0.5 {
-                        return;
-                    }
-                    armed.set((false, offsets.extent_height));
-                    let _ = sender.send(DynCmtMsg::LoadMore);
-                    return;
-                }
-                // 近底上升沿（同 `UpWindow` 那处，照抄 `window/player.rs`
-                // 的 comment-scroll）：进入近底的那一次才发。
-                let near_bottom = offsets.vertical + 450.0 >= scrollable;
-                if near_bottom == was_near_bottom {
-                    return;
-                }
-                armed.set((near_bottom, filled_extent));
-                if near_bottom {
-                    let _ = sender.send(DynCmtMsg::LoadMore);
-                }
-            });
-            Some(Box::new(move || drop(observation)))
-        });
-    }
+    // 动态评论滚动触底分页 —— **已移除**（同 `UpWindow`：本版界面库无法观察
+    // 滚动位置，`ScrollViewer` 既没有 `element_ref` 也没有滚动事件）。
 
     // 外层内边距：新版 `Grid` 没有 `padding`（`Border` / `StackPanel` 才有），
     // 故由外层 Border 承担（旧实现是 `grid(..).padding(16.0)`）。
@@ -3444,7 +3316,7 @@ fn dynamic_comments_view(
             .rows([GridLength::STAR])
             .columns([GridLength::STAR])
             .children((scroller,)),
-    )
+    ).into()
 }
 
 /// 单条一级评论行（头像 + 昵称·时间 + 正文 + 点赞）。
@@ -3487,5 +3359,5 @@ fn comment_row(c: &CommentItem) -> View {
                             .foreground(kit::text_secondary()),
                     )),
                 )),
-        )
+        ).into()
 }

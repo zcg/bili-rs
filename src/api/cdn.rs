@@ -466,6 +466,54 @@ pub fn custom_host() -> Option<String> {
         .clone()
 }
 
+/// 用户挑的区域节点 host（**独立的第 4 个候选槽**）。
+static NODE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn node_path() -> std::path::PathBuf {
+    crate::core::storage::data_dir().join("cdn_node.json")
+}
+
+fn load_node() -> Option<String> {
+    let raw = read_to_string(node_path()).ok()?;
+    let val: String = serde_json::from_str(raw.trim()).ok()?;
+    // 读时即校验（文件可能被手改）：非法 host 当作未设置。
+    node_host_of(&node_name(val.trim())).map(str::to_string)
+}
+
+fn node_inner() -> &'static Mutex<Option<String>> {
+    NODE.get_or_init(|| Mutex::new(load_node()))
+}
+
+/// 当前选中的区域节点 host（未选 → `None`）。
+///
+/// 它是**独立的第 4 个候选槽**，与枚举名单（[`MAX_CDN`] 条）互不挤占：
+/// [`current_names`] 会把 `node:<host>` 追加到名单末尾，于是**无论当前是自适应
+/// 还是手动模式**，这个节点都参与候选链竞优（用户原话："下面选择之后自动加入
+/// 到上面，一起用、一起优化；上面选自适应或手动都无所谓"）。
+pub fn selected_node_host() -> Option<String> {
+    node_inner()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+/// 选中 / 清除区域节点。**不改变选路模式**（2026-10-16 重构）。
+///
+/// 旧实现把节点塞进枚举名单再调 [`select_multi`]，两个后果都直接伤到用户：
+/// 1. `select_multi` 里有 `.take(MAX_CDN)` 截断，而节点排在最后 → **被静默丢掉**，
+///    现象正是"选了显示不出来、也选不上"；
+/// 2. `select_multi` 会顺带把模式切成「手动」→ 用户觉得"没要求联动却被联动"。
+pub fn select_node(host: Option<&str>) {
+    let normalized = host.and_then(|h| node_host_of(&node_name(h.trim())).map(str::to_string));
+    *node_inner().lock().unwrap_or_else(|p| p.into_inner()) = normalized.clone();
+    if let Ok(json) = serde_json::to_string(&normalized.unwrap_or_default()) {
+        let _ = std::fs::write(node_path(), json);
+    }
+    // 名单变了 = 候选链要重排（同 [`write_enum_file`] 的理由：不作废就会
+    // "改了线路但下次开播还是老顺序"）。
+    invalidate_candidates();
+}
+
 fn load_names() -> Vec<String> {
     if let Some(s) = read_to_string(config_path()).ok() {
         let s = s.trim();
@@ -540,10 +588,21 @@ fn current_inner() -> &'static Mutex<Vec<String>> {
 /// 自适应还没测出任何数据时，`ranked_names_now()` 会退回 `["default"]`：不确定
 /// 的时候走 B 站官方直链，绝不随机挑一条。
 pub fn current_names() -> Vec<String> {
-    if is_auto() {
-        return ranked_names_now();
+    let mut names = if is_auto() {
+        ranked_names_now()
+    } else {
+        manual_names()
+    };
+    // 区域节点 = **独立的第 4 个槽**（见 [`selected_node_host`]）：不论自适应还是
+    // 手动模式，它都参与候选链竞优。放末尾不影响优先级——候选链自己会实测排序。
+    if let Some(host) = selected_node_host() {
+        let name = node_name(&host);
+        if !names.iter().any(|n| n == &name) {
+            names.push(name);
+        }
     }
-    manual_names()
+    names.truncate(MAX_CDN + 1);
+    names
 }
 
 /// **用户手动指定的线路名单**（原始持久化值；自适应模式下它是"上次的手动选择"）。
@@ -656,13 +715,29 @@ pub fn select_multi(names: &[String]) {
     if custom_host().is_some() {
         clear_custom();
     }
+    // 名单里若混进区域节点 → 转到**独立槽**（[`select_node`]），枚举名单只留非
+    // 节点项。这样"节点参与候选池"的语义不变，而它不再挤占 `MAX_CDN` 名额、
+    // 也不会被下面的 `.take` 截断丢掉（旧实现正是这么丢掉用户选的节点的）。
+    let mut migrated_node = false;
+    for name in &list {
+        if let Some(host) = node_host_of(name) {
+            select_node(Some(host));
+            migrated_node = true;
+        }
+    }
     let mut valid: Vec<String> = list
         .iter()
+        .filter(|n| node_host_of(n).is_none())
         .filter(|n| is_selectable(n))
         .take(MAX_CDN)
         .cloned()
         .collect();
     if valid.is_empty() {
+        // 名单里**只有**区域节点（旧写法的残留）：枚举名单保持原样，别把它
+        // 清成 `default`——用户并没有要求改枚举选择。
+        if migrated_node {
+            return;
+        }
         valid.push("default".to_string());
     }
     write_enum_file(&valid);

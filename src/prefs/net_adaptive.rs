@@ -255,13 +255,14 @@ pub const EMA_ALPHA: f64 = 0.35;
 
 /// 相对门槛：挑战者分数必须 ≥ 当前线路 ×(1+本值)。
 ///
-/// **取值 0.15 的理由（按用户真机反馈调整，原为 0.25）**：评分封顶 1.0，而实测
-/// 常见的高分线路就在 0.7 量级；0.25 意味着挑战者要 ≥ 0.88 分才够格，等于
-/// "明明有更快的线路却一直不换"——面板上会长期显示"保持当前线路"。0.15 仍能
-/// 挡住"两条都很好时的无意义折腾"（0.90 → 0.92 依然不切），但让"确实快一截"
-/// 的线路有机会上位。防抖主力始终是 [`CONFIRM_ROUNDS`]（连续 2 轮）+
-/// [`SWITCH_COOLDOWN_MS`]（120s 冷却），本值只决定"快多少才算快"。
-pub const SWITCH_MARGIN_REL: f64 = 0.15;
+/// **取值 0.10 的理由（2026-10-16 按用户要求从 0.15 下调）**：评分封顶 1.0，而
+/// 实测常见的高分线路就在 0.7 量级；门槛越高，"明明有更快的线路却一直不换"越
+/// 常见——面板上会长期显示"保持当前线路"。用户原话："保持竞争，大家都有机会"。
+/// 0.10 让"确实快一截"的线路更容易上位（0.80 → 0.88 即可挑战），同时仍挡住
+/// "两条都很好时的无意义折腾"（0.90 → 0.92 依然不切）。
+/// 防抖主力始终是 [`CONFIRM_ROUNDS`]（连续 2 轮）+ [`SWITCH_COOLDOWN_MS`]
+/// （120s 冷却），本值只决定"快多少才算快"。
+pub const SWITCH_MARGIN_REL: f64 = 0.10;
 /// 绝对门槛：分差还必须 ≥ 本值。
 pub const SWITCH_MARGIN_ABS: f64 = 0.05;
 /// 连续多少次评估都满足门槛才算数（防抖本体）。
@@ -720,9 +721,30 @@ fn cmp_f64(a: f64, b: f64) -> cmp::Ordering {
 }
 
 /// 把测量表排成名次（纯函数）：分数降序 → 吞吐降序 → 名字升序（确定性）。
+/// 这条统计记录是否是**垃圾线路**（PCDN / MCDN / 第三方 edge 域 / 裸 IP）。
+///
+/// 判据来自 [`crate::api::video::is_junk_media_host`]（与播放候选链同一套口径）。
+/// 先看记录里实际观测到的 host，没有再看名字里的 `node:<host>`。
+fn is_junk_line(name: &str, s: &LinkStats) -> bool {
+    if !s.host.is_empty() {
+        return crate::api::video::is_junk_media_host(&s.host);
+    }
+    match cdn::node_host_of(name) {
+        Some(h) => crate::api::video::is_junk_media_host(h),
+        None => false,
+    }
+}
+
 pub fn rank_all(stats: &HashMap<String, LinkStats>, now_ms: u64) -> Vec<RankedRow> {
     let mut rows: Vec<RankedRow> = stats
         .iter()
+        // ⚠️ **垃圾线路在这里被最终拦下**（2026-10-18，第三次补漏）。
+        //
+        // 统计表是**持久化**的：旧版本写进去的 PCDN/edge 线路，升级后照样被
+        // 加载回来 —— 只在"入口"过滤挡不住存量数据（实测：修完入口后诊断面板
+        // 仍显示 `grv231b.edge.mountaintoys.cn` 是当前线路）。`rank_all` 是排名、
+        // 选路与诊断面板的**唯一读侧收口**，在这里滤掉才算真的干净。
+        .filter(|(name, s)| !is_junk_line(name, s))
         .map(|(name, s)| RankedRow {
             name: name.clone(),
             host: s.host.clone(),
@@ -1518,7 +1540,15 @@ impl Engine {
         active_host: Option<&str>,
     ) -> Option<ProbePlan> {
         // 正在生效的 host 一定要进统计表（它至少是"当前实际在用"的证据）
+        //
+        // ⚠️ **但垃圾节点绝不进池**（2026-10-18）：`active_host` 是 Erika 报的
+        // "当前实际在用哪个 host"，而 B 站下发的直链里常常就是 PCDN/MCDN/第三方
+        // edge 域。不拦的话，这类节点会因为"正在用"而被 seed 进统计池、再被选成
+        // "当前线路"（实测：自适应模式下当前线路 =
+        // `grv231b.edge.mountaintoys.cn`，772ms 延迟、评分 0.29）。
+        // 判据见 `api::video::is_junk_media_host`（与播放候选链同一套口径）。
         if let Some(h) = active_host
+            && !crate::api::video::is_junk_media_host(h)
             && let Some(name) = route_of_host(h)
         {
             self.stats.entry(name.clone()).or_default().seed_host(h);
@@ -1528,11 +1558,40 @@ impl Engine {
                 self.pool.push(name);
             }
         }
+        // **自动模式的候选池必须够大**（2026-10-18 用户实测："只评估了 1 条"）。
+        //
+        // 之前池子只有两个种子来源：`active_host`（当前恰好在用的那一条）和手动
+        // 名单。自适应模式下手动名单是空的 → 池子里只剩 1 条 → 系统只能把"当前
+        // 正好在用的那条"当成第一名（诊断面板显示"已评估 1 条线路 · 当前第 1 名"），
+        // 根本没有比较。这里用**内置 CDN 枚举**打底：它们都是不分地区的国内镜像，
+        // 正是用户要求的"常见源"。海外节点一并纳入也没关系（测不出速度自然沉底）。
+        if mode == Mode::Auto {
+            for entry in crate::api::cdn::CDN_LIST {
+                if self.pool.len() >= POOL_MAX {
+                    break;
+                }
+                // 无 host 的（`default` / `backup`）不参与换 host 比较
+                if entry.host.is_empty() {
+                    continue;
+                }
+                let n = entry.name.to_string();
+                if !self.pool.contains(&n) {
+                    self.pool.push(n);
+                }
+            }
+        }
         // 用户手动列表里的线路（含自定义节点）：作为候选种子进池——它们是用户
         // 表达过的偏好，实测更好时自适应会用它们，实测差时自然沉底。
         for n in cdn::manual_names() {
             if self.pool.len() >= POOL_MAX {
                 break;
+            }
+            // 垃圾节点**永不进池**（与上面 `active_host` 那条同口径）：
+            // 手动名单里可能残留旧版本写入的 `node:<垃圾域>`，或用户手填过垃圾 host。
+            if let Some(h) = cdn::node_host_of(&n)
+                && crate::api::video::is_junk_media_host(h)
+            {
+                continue;
             }
             if n != cdn::AUTO_NAME && !self.pool.contains(&n) {
                 self.pool.push(n);
@@ -2106,7 +2165,21 @@ pub fn ranked_names_now() -> Vec<String> {
     let ranked = rank_all(&e.stats, now);
     let pinned = e.pinned.clone();
     drop(e);
-    ranked_names(pinned.as_deref(), &ranked, cdn::MAX_CDN)
+    let mut names = ranked_names(pinned.as_deref(), &ranked, cdn::MAX_CDN);
+    // 全量扫描（`api::node_speed`）测出的**最优区域节点**也进候选池 ——
+    // 用户原话："所有的都可以成为用户的候选池，始终使用最优的"。
+    //
+    // 只取一条：候选链会对名单逐条实测选优，多塞几条会把开播前探测拖慢，
+    // 而"当前最快的那个节点"本来就是这份名单里最该出现的一个。
+    // 只读内存（`all_speeds` 不探测、不阻塞），符合本函数的既有约束。
+    if let Some(best) = crate::api::node_speed::all_speeds().first() {
+        let name = cdn::node_name(&best.host);
+        if !names.iter().any(|n| n == &name) {
+            names.insert(0, name);
+            names.truncate(cdn::MAX_CDN);
+        }
+    }
+    names
 }
 
 /// 诊断浮窗/设置页共用的名次表（前 `n` 名，含过期标记）。
@@ -2569,7 +2642,7 @@ mod tests {
         let now = 1_000_000;
         let cur = fresh_stats(5.0, 40.0, now);
 
-        // —— 用例 1：领先约 17% → 新门槛（15%）够、旧门槛（25%）不够 ——
+        // —— 用例 1：领先约 17% → 新门槛（10%）够、旧门槛（25%）不够 ——
         let best = fresh_stats(12.0, 40.0, now);
         let ratio = score_of(&best) / score_of(&cur);
         assert!(
@@ -2599,8 +2672,12 @@ mod tests {
             (ratio - 1.0) * 100.0
         );
 
-        // —— 用例 2：领先约 11% → 仍然不切（放宽有度，不是形同虚设）——
-        let mild = fresh_stats(10.0, 40.0, now);
+        // —— 用例 2：小幅优势（约 5%）→ 仍然不切（放宽有度，不是形同虚设）——
+        //
+        // ⚠️ 故意不用"刚好卡在门槛下方"的比值：门槛是用户可调的（15% → 10% 调过
+        // 一次），写死"门槛 − ε"会让每次调门槛都要改测试。这里用一个明显够不上
+        // 任何合理门槛的小优势，于是它对门槛调整免疫。
+        let mild = fresh_stats(7.0, 40.0, now);
         let ratio2 = score_of(&mild) / score_of(&cur);
         assert!(
             ratio2 < 1.0 + SWITCH_MARGIN_REL,

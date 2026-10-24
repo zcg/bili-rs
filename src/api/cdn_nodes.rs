@@ -206,6 +206,16 @@ pub fn is_valid_node_host(host: &str) -> bool {
         return false;
     }
     let lower = host.to_ascii_lowercase();
+    // ⚠️ **PCDN / MCDN / 第三方 edge 调度域一律不算合法节点**（2026-10-18）。
+    //
+    // 后缀白名单只保证"不是外域"，但 B 站自己的 PCDN 域（`*.mcdn.bilivideo.cn`）
+    // 与 `edge*` 前缀的调度域**后缀完全吻合**——它们正是"能连上但极差"的那一类
+    // （实测 `edge.mountaintoys.cn`：延迟 772ms、评分 0.29，还被选成了当前线路）。
+    // 必须在这一层拒掉：节点表 / 节点下拉 / 自适应候选池全部只认这一份校验。
+    let first = lower.split('.').next().unwrap_or("");
+    if lower.contains(".mcdn.") || first.starts_with("edge") {
+        return false;
+    }
     ALLOWED_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
 }
 
@@ -318,6 +328,16 @@ pub fn region_of(host: &str) -> Option<String> {
         .iter()
         .find(|(_, hosts)| hosts.iter().any(|h| h == host))
         .map(|(region, _)| region.clone())
+}
+
+/// 某地区下的全部 host（地区不存在 / 表未加载 → 空表）。
+///
+/// 给 `api::node_speed::start_refresh` 用："只重测最快区域"这条增量路径需要
+/// 把区域展开成 host 列表。
+pub fn hosts_of_region(region: &str) -> Vec<String> {
+    nodes()
+        .and_then(|n| n.get(region).cloned())
+        .unwrap_or_default()
 }
 
 /// 表内全部 host（编辑/展示用；顺序 = 地区顺序 + 表内原序）。

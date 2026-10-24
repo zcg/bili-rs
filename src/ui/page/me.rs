@@ -328,7 +328,7 @@ pub fn login_prompt(on_login: impl Fn() + Clone + 'static) -> View {
                 .padding(16.0)
                 .on_click(on_login)
                 .content("扫码登录"),
-        ))
+        )).into()
 }
 
 /// 概览页：头像 + 身份 + 功能入口卡 + 设置。
@@ -354,7 +354,7 @@ fn overview(
                 .stretch(Stretch::UniformToFill)
                 .width(64.0)
                 .height(64.0),
-        ),
+        ).into(),
         _ => Border::new()
             .width(64.0)
             .height(64.0)
@@ -365,7 +365,8 @@ fn overview(
                 b: 0xB0,
             })
             .corner_radius(32.0)
-            .content(View::empty()),
+            .content(StackPanel::new())
+            .into(),
     };
 
     let identity = StackPanel::new()
@@ -458,7 +459,7 @@ fn overview(
         // 已登录：整页交给注入的内嵌空间视图（其内部按 `embedded` 跳过窗口装饰）
         (Some(_), Some(space)) => space,
         // 未登录 / 调用方没能提供空间视图：登录引导（点击弹登录窗，密码 / 扫码二选一）
-        _ => identity_card,
+        _ => identity_card.into(),
     }
 }
 
@@ -488,7 +489,7 @@ fn feature_card(
                         .foreground(kit::text_primary()),
                     kit::caption(subtitle).foreground(kit::text_secondary()),
                 )),
-        )
+        ).into()
 }
 
 /// 子页顶部返回栏：‹ 返回按钮 + 标题（历史 / 收藏 / 稍后再看共用）
@@ -518,7 +519,7 @@ fn sub_header(title: &str, on_back: impl Fn() + Clone + 'static) -> View {
                 .font_size(20.0)
                 .font_weight(FontWeight::BOLD)
                 .foreground(kit::text_primary()),
-        ))
+        )).into()
 }
 
 /// 子页骨架：顶部返回 + 标题 + 列表（scroll_viewer），含加载/空/错误态
@@ -544,7 +545,7 @@ fn sub_page(
                     .is_indeterminate(true)
                     .width(40.0)
                     .height(40.0),
-            )
+            ).into()
     } else if let Some(err) = &error {
         StackPanel::new()
             .spacing(12.0)
@@ -563,17 +564,17 @@ fn sub_page(
                         move || on_retry()
                     })
                     .content("重试"),
-            ))
+            )).into()
     } else if rows.is_empty() {
         Border::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
-            .content(kit::text_block(empty_text).foreground(kit::text_secondary()))
+            .content(kit::text_block(empty_text).foreground(kit::text_secondary())).into()
     } else {
         StackPanel::new()
             .spacing(10.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .keyed_children(rows.into_iter().map(|(k, v)| KeyedView::new(k, v)))
+            .keyed_children(rows.into_iter().map(|(k, v)| KeyedView::new(k, v))).into()
     };
 
     // ScrollViewer 没有 padding：整页内边距由外层 Border 提供
@@ -581,7 +582,7 @@ fn sub_page(
         ScrollViewer::new()
             .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
             .content(StackPanel::new().spacing(16.0).children((header, body))),
-    )
+    ).into()
 }
 
 /// 视频卡片网格页骨架：返回栏 + 卡片网格（等高，首页卡片同款）。
@@ -613,7 +614,7 @@ fn card_page(
                     .is_indeterminate(true)
                     .width(40.0)
                     .height(40.0),
-            )
+            ).into()
     } else if let Some(err) = &error {
         StackPanel::new()
             .spacing(12.0)
@@ -627,12 +628,12 @@ fn card_page(
                     .foreground(kit::text_secondary())
                     .text_wrapping(TextWrapping::Wrap),
                 Button::new().on_click(on_retry).content("重试"),
-            ))
+            )).into()
     } else if cards.is_empty() {
         Border::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
-            .content(kit::text_block(empty_text).foreground(kit::text_secondary()))
+            .content(kit::text_block(empty_text).foreground(kit::text_secondary())).into()
     } else {
         // 每个卡片必须显式设置 grid_column/grid_row：WinUI Grid 中未指定位置
         // 的子元素默认全落在 (0,0) 单元格 → 所有卡片重叠（"只剩一个 + 文字
@@ -654,7 +655,7 @@ fn card_page(
                         .content(card),
                 )
             }));
-        let mut sections: Vec<(String, View)> = vec![("grid".to_string(), grid_el)];
+        let mut sections: Vec<(String, View)> = vec![("grid".to_string(), grid_el.into())];
         if has_more {
             sections.push((
                 "load-more".to_string(),
@@ -665,13 +666,13 @@ fn card_page(
                     .is_enabled(!is_loading)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .on_click(on_load_more)
-                    .content("加载更多"),
+                    .content("加载更多").into(),
             ));
         }
         StackPanel::new()
             .spacing(16.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .keyed_children(sections.into_iter().map(|(k, v)| KeyedView::new(k, v)))
+            .keyed_children(sections.into_iter().map(|(k, v)| KeyedView::new(k, v))).into()
     };
 
     // ScrollViewer 没有 padding：整页内边距由外层 Border 提供
@@ -679,7 +680,7 @@ fn card_page(
         ScrollViewer::new()
             .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
             .content(StackPanel::new().spacing(16.0).children((header, body))),
-    )
+    ).into()
 }
 
 /// 视频行（封面 + 时长角标 + 标题 + 元信息；点击打开播放）
@@ -710,7 +711,7 @@ fn folder_row(
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(14.0)
-                .padding(12.0)
+                .margin(12.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .children((
                     Border::new()
@@ -742,5 +743,5 @@ fn folder_row(
                                 .foreground(kit::text_secondary()),
                         )),
                 )),
-        )
+        ).into()
 }

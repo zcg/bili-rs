@@ -263,6 +263,23 @@ fn main() -> windows_core::Result<()> {
     prefs::sponsorblock::load();
     // 首页推荐模式（web/APP）
     prefs::feed_mode::load();
+    // ★ **必须在任何 HTTP 客户端构造之前**：rustls 0.23 要求"恰好一个" crypto
+    // provider。本仓库的依赖图里两套都被编译进来（reqwest 0.13 启 `aws-lc-rs`，
+    // Erika 的 reqwest 0.12 启 `ring`），rustls 无法自动判定 → **首次 TLS 握手
+    // 直接 panic**，整个进程退出（2026-10-18 实测：播放中途自己没了，panic 日志
+    // 里是 `Could not automatically determine the process-level CryptoProvider`）。
+    //
+    // 显式选定 `aws-lc-rs`（reqwest 0.13 主路径用的那套），从此不再依赖
+    // "依赖图恰好只启用一个 provider" 这种脆弱的隐式前提。
+    // 重复调用返回 `Err`（已装过），忽略即可。
+    if rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .is_err()
+    {
+        diag("[tls] rustls provider 已被安装（忽略重复安装）");
+    } else {
+        diag("[tls] rustls provider = aws-lc-rs（显式安装）");
+    }
     api::Service::init();
     // 封面图片磁盘缓存：建目录 + 启动清理过期文件（使用过程中保留）
     image_cache::init();

@@ -47,12 +47,16 @@ const EP_GAP: f64 = 10.0;
 /// 运行时才知道的子元素必须走 `keyed_fragment`（搜索结果列表也是这么做的）。
 /// key 用"前缀 + 下标"：这些列表在一次加载完成后就不再变化，位置即身份。
 fn frag(prefix: &str, items: Vec<View>) -> View {
-    View::keyed_fragment(
-        items
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| KeyedView::new(format!("{prefix}-{i}"), v)),
-    )
+    // ⚠️ 迁移：新版没有 `View::keyed_fragment`，改由 StackPanel 承载 —— 这些列表
+    // 都是垂直堆叠的段落/行，包一层 StackPanel 与原"展平进父容器"的视觉一致。
+    StackPanel::new()
+        .keyed_children(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| KeyedView::new(format!("{prefix}-{i}"), v)),
+        )
+        .into()
 }
 
 /// 剧集网格列数：按内容区宽度自适应（3~8 列）。
@@ -130,13 +134,9 @@ impl Component for PgcWindow {
         // 外观变更广播（与 UP 空间窗口同一套：设置页改完，靠这条消息把窗口叫醒重绘）。
         // 判活用 `is_alive()`，不能用 `send()` 的返回值（队列瞬时占满 != 窗口已死）。
         let appearance_tx = cx.sender();
-        subscribe_checked(move || {
-            if !appearance_tx.is_alive() {
-                return false;
-            }
-            let _ = appearance_tx.send(PgcMsg::AppearanceChanged);
-            true
-        });
+        // ⚠️ 迁移：新版 `LocalSender` 没有 `is_alive()`（无法区分"接收方没了"与
+// "队列瞬时占满"），按发送结果判定存活。
+        subscribe_checked(move || appearance_tx.send(PgcMsg::AppearanceChanged));
         let win = Self {
             season_id: *input,
             detail: Arc::new(Mutex::new(None)),
@@ -562,7 +562,7 @@ fn detail_body(d: &PgcDetailModel, st: PgcViewState<'_>, sender: &LocalSender<Pg
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
         .content(
             StackPanel::new()
-                .padding(Thickness::new(20.0, 16.0, 20.0, 24.0))
+                .margin(Thickness::new(20.0, 16.0, 20.0, 24.0))
                 .spacing(16.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .children((header, frag("card", cards))),
@@ -590,7 +590,7 @@ fn section_card(title: &str, rows: Vec<View>) -> View {
                         .foreground(kit::text_primary()),
                     frag("row", rows),
                 )),
-        )
+        ).into()
 }
 
 /// 剧集分组：标题 + 网格（列数按内容宽自适应）
@@ -679,7 +679,7 @@ fn episode_card(ep: &PgcEpisodeModel, main: &str, sub: &str) -> View {
             .corner_radius(8.0)
             .padding(Thickness::new(10.0, 8.0, 10.0, 8.0))
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .content(content);
+            .content(content).into();
     }
     let bvid = ep.bvid.clone();
     let label = format!("{main} {sub}").trim().to_string();
@@ -690,7 +690,7 @@ fn episode_card(ep: &PgcEpisodeModel, main: &str, sub: &str) -> View {
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .automation_name(format!("播放 {label}"))
         .on_click(move || request_player(bvid.clone(), label.clone()))
-        .content(content)
+        .content(content).into()
 }
 
 /// 关联季 / 剧场版小卡
@@ -725,7 +725,7 @@ fn season_tile(s: &PgcSeasonBrief) -> View {
         .padding(8.0)
         .automation_name(format!("打开 {}", s.title))
         .on_click(move || open_pgc_window(season_id))
-        .content(body)
+        .content(body).into()
 }
 
 /// 居中提示容器（加载中 / 失败）
@@ -742,7 +742,7 @@ fn center_hint(inner: View) -> View {
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
                     .content(inner),)),
-        )
+        ).into()
 }
 
 /// 秒 → "m:ss" / "h:mm:ss"（直接走全站同一实现，不另写一份换算）

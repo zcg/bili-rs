@@ -81,10 +81,9 @@ pub fn pgc_ui(
     // `busy_more`：翻页加载中（只在**已有内容**时才画底部转圈，首屏转圈走
     // 上面的三态）。
     busy_more: bool,
-    // `viewer`：PGC 页 ScrollViewer 的滚动观察锚点（触底翻页用）。与首页
-    // `viewer` 同一套机制：由 `app.rs` 持有并在 `use_effect` 里注册
-    // `observe_scroll_offsets`。
-    viewer: &ElementRef<ScrollViewer>,
+    // ⚠️ 死参数已删（2026-10-24）：原为 PGC 页 ScrollViewer 的滚动观察锚点
+    // （触底翻页用），与首页 `viewer` 同一套机制。界面库移除
+    // `observe_scroll_offsets` 且无替代，参数已无读取方（见 `app.rs` 里的记录）。
     on_open: impl Fn(u64) + Clone + 'static,
 ) -> View {
     let name = crate::api::season_rank::season_type_name(season_type);
@@ -105,7 +104,7 @@ pub fn pgc_ui(
             format!("{name}加载失败：{err}"),
             None::<fn()>,
         ),
-        None => View::empty(),
+        None => StackPanel::new().into(),
     };
 
     // 一把 `Vec<KeyedView>` 装下整页各段（而不是每段套一层 StackPanel）：
@@ -135,7 +134,7 @@ pub fn pgc_ui(
         pgc_grid(cards, available, on_open.clone()),
     ));
     // 底部状态：还有下一页 → 转圈（触底时 app.rs 会自动续拉）；到底了 → 一行
-    // 结束语。**两者都不占位**（`View::empty()` 高度 0），所以内容少的时候
+    // 结束语。**两者都不占位**（`StackPanel::new().into()` 高度 0），所以内容少的时候
     // 不会在底部吊一块空白。
     rows.push(KeyedView::new(
         "foot",
@@ -143,15 +142,16 @@ pub fn pgc_ui(
             centered_note("正在加载更多…".to_string(), true)
         } else if has_more {
             // 还没到底但暂时没在拉：什么都不画（触底由滚动驱动）。
-            View::empty()
+            StackPanel::new().into()
         } else if cards.len() > PGC_FOOT_MIN_CARDS {
             // 只有内容够多才画"到底了"——两三条内容时写"已经到底了"很怪。
             Border::new()
                 .padding(Thickness::new(0.0, 12.0, 0.0, 4.0))
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .content(kit::caption("已经到底了").foreground(kit::text_secondary()))
+                .into()
         } else {
-            View::empty()
+            StackPanel::new().into()
         },
     ));
 
@@ -160,7 +160,7 @@ pub fn pgc_ui(
         .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
         // 滚动观察锚点：`app.rs` 侧用同一个 `ElementRef` 注册
         // `observe_scroll_offsets`，触底时续拉下一页（见 `RootMsg::SeasonScroll`）。
-        .element_ref(viewer)
+            // ⚠️ 新版 `ScrollViewer` 不支持 `element_ref`（滚动观察已移除）。
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
         .content(
@@ -174,6 +174,7 @@ pub fn pgc_ui(
                         .keyed_children(rows),
                 ),
         )
+        .into()
 }
 
 /// 内容条数少于这个值时，底部不写"已经到底了"（几条内容说"到底"很怪）。
@@ -205,7 +206,7 @@ pub fn zone_pgc_grid(
     busy: bool,
     requested: bool,
     has_more: bool,
-    viewer: &ElementRef<ScrollViewer>,
+    // ⚠️ 死参数已删（2026-10-24）：同上，滚动观察锚点已随界面库 API 移除失效。
 ) -> View {
     let name = crate::api::season_rank::season_type_name(season_type);
 
@@ -252,7 +253,7 @@ pub fn zone_pgc_grid(
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
         .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
         // 滚动观察锚点：触底翻页（见 `RootMsg::ZonePgcScroll`）。
-        .element_ref(viewer)
+            // ⚠️ 新版 `ScrollViewer` 不支持 `element_ref`（滚动观察已移除）。
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
         .content(
@@ -266,6 +267,7 @@ pub fn zone_pgc_grid(
                         .keyed_children(rows),
                 ),
         )
+        .into()
 }
 
 /// 追番时间表条：日期头 + 那一整天的封面网格。
@@ -282,7 +284,7 @@ fn timeline_strip(
     on_open: impl Fn(u64) + Clone + 'static,
 ) -> View {
     let Some(day) = days.first() else {
-        return View::empty();
+        return StackPanel::new().into();
     };
     let head_label = format!(
         "{} {}",
@@ -313,7 +315,7 @@ fn timeline_strip(
                         .content(head),
                     timeline_grid(&day.episodes, available, on_open),
                 )),
-        )
+        ).into()
 }
 
 /// 时间表单日网格：方形卡，按可用宽算列数。
@@ -356,7 +358,7 @@ fn timeline_grid(
     StackPanel::new()
         .spacing(TIMELINE_FOOT_GAP)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .keyed_children(row_views)
+        .keyed_children(row_views).into()
 }
 
 /// 时间表卡间距（DIP）。与 [`PGC_CARD_GAP`] 分开：时间表是"辅助信息条"，
@@ -383,7 +385,7 @@ fn timeline_ep_card(
             .width(cover_px)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .into(),
-        Err(_) => View::empty(),
+        Err(_) => StackPanel::new().into(),
     };
     // 「更新至第12话」——`pub_index` 是纯数字（如 "12"），补上"更新至…话"才
     // 读得懂；没有集数信息时退回更新时刻。
@@ -415,7 +417,7 @@ fn timeline_ep_card(
                             kit::caption(sub).max_lines(1),
                         )),
                 ),
-        )
+        ).into()
 }
 
 /// 索引库网格（竖版封面，自适应列数）。
@@ -490,7 +492,7 @@ fn grid_with_open(
     StackPanel::new()
         .spacing(PGC_CARD_GAP)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .keyed_children(row_views)
+        .keyed_children(row_views).into()
 }
 
 /// 自适应列数：每列至少 `card_w` 宽，上限 [`MAX_COLS`]。
@@ -546,7 +548,7 @@ fn pgc_card(
             .height(cover_h)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .into(),
-        Err(_) => View::empty(),
+        Err(_) => StackPanel::new().into(),
     };
     let cover = Border::new()
         .corner_radius(8.0)
@@ -565,8 +567,8 @@ fn pgc_card(
             .horizontal_alignment(HorizontalAlignment::Right)
             .vertical_alignment(VerticalAlignment::Bottom)
             .margin(4.0)
-            .content(badge_pill(t, kit::accent())),
-        None => View::empty(),
+            .content(badge_pill(t, kit::accent())).into(),
+        None => StackPanel::new().into(),
     };
 
     // `View` 挂不了网格位置（builder 已被 `content()` 消费）→ 包一层 `Border`
@@ -584,7 +586,7 @@ fn pgc_card(
         .columns([GridLength::Star(1.0)])
         .rows([GridLength::Auto])
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .children((overlay(cover), overlay(badge)));
+        .children((overlay(cover.into()), overlay(badge)));
 
     // 副行：优先「更新至第 N 话」，没有就用追番数文本。两者都是**现成文本**
     // （B站已在服务端格式化），不要再做一次 `fmt_count`。
@@ -617,7 +619,7 @@ fn pgc_card(
         .border_brush(kit::card_border())
         .border_thickness(Thickness::uniform(1.0))
         .on_tapped(on_click)
-        .content(Border::new().padding(8.0).content(inner))
+        .content(Border::new().padding(8.0).content(inner)).into()
 }
 
 /// 小圆角标签（角标 / 更新信息）。
@@ -631,7 +633,7 @@ fn badge_pill(text: &str, fg: Color) -> View {
                 .font_size(11.0)
                 .foreground(fg)
                 .max_lines(1),
-        )
+        ).into()
 }
 
 /// 叠在**彩色/封面**上的文字色（纯白、不随主题变）。
@@ -675,7 +677,7 @@ fn centered_note(text: String, spinning: bool) -> View {
         .padding(Thickness::new(0.0, 24.0, 0.0, 24.0))
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center)
-        .content(inner)
+        .content(inner).into()
 }
 
 #[cfg(test)]

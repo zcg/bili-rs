@@ -24,6 +24,10 @@ use tokio::time;
 
 pub mod auth;
 pub mod cdn;
+/// 「点测」成绩缓存：设置页线路表唯一的数据源（见模块头）。
+pub mod cdn_speed;
+/// 区域节点测速：全量后台扫描 + 结果缓存 + 区域聚合（见模块头）。
+pub mod node_speed;
 /// 专栏文章详情 + 正文块解析（`/x/article/view`）：搜索页「专栏」结果点开后的
 /// 阅读窗口全部走这里。
 pub mod article;
@@ -90,37 +94,10 @@ fn shared_runtime() -> &'static Runtime {
     })
 }
 
-/// 兜底 runtime：**只为"在 runtime 内部调用 `block_on`"这条错误路径存在**。
-///
-/// 为什么需要一个独立的：
-/// - `shared_runtime().handle().block_on()` 在 runtime 工作线程上会 panic；
-/// - 退到 `futures` 的 executor 也不行——它不驱动 IO/定时器，网络 future
-///   在那里会永远 pending（把 panic 换成静默挂死，更糟）；
-/// - 起一个完全独立的 multi_thread runtime 是唯一既不再 panic、又能真正
-///   跑完请求的做法。
-///
-/// 代价说清楚：这条路径下 HTTP 连接池与 `shared_runtime` 不共享（多一份空闲
-/// 连接、多一份工作线程）。但正常调用点全是 UI 线程或 `thread::spawn` 出来的
-/// 普通线程——`Handle::try_current()` 返回 `Err`，走共享 runtime，根本不碰
-/// 这里；只有"在 `async` 块里图省事调了同步封装"这种写法才会掉进来。
-///
-/// 工作线程给 1 个足够：这条路径本来就是"同步等待一个请求"，不需要并发。
-static FALLBACK_RUNTIME: OnceLock<Runtime> = OnceLock::new();
-
-fn fallback_runtime() -> &'static Runtime {
-    FALLBACK_RUNTIME.get_or_init(|| {
-        diag(
-            "[service] 检测到在 tokio runtime 内部调用 block_on：已切换到兜底 runtime",
-        );
-        Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("tokio fallback runtime")
-    })
-}
-
 /// 当前线程已经在一个 tokio runtime 里（工作线程或 `block_on` 的调用线程）。
+///
+/// 判断它的唯一目的是**选路**：在 runtime 里就必须借独立线程跑，不能在本线程
+/// `block_on`（理由见 [`Service::block_on`]）。
 fn inside_runtime() -> bool {
     Handle::try_current().is_ok()
 }
@@ -236,29 +213,49 @@ impl Service {
         &self.client
     }
 
-    /// 在服务层同步执行 async 任务（供后台线程 fetcher 调用）
+    /// 在服务层同步执行 async 任务（供后台线程 fetcher 调用）。
     ///
-    /// 与旧实现（每调用新建 current-thread runtime）不同，这里复用共享的
-    /// multi_thread runtime：`Handle::block_on` 允许**多个不同的 OS 线程并发**
-    /// 调用——future 在各自调用线程上被 poll，IO / 定时器由 runtime 的工作
-    /// 线程驱动。因此"多线程并发调用安全"这一点依然成立，不需要任何全局
-    /// 锁，同时连接池得以跨调用存活（见 [`shared_runtime`]）。
-    /// reqwest::Client 跨 runtime 共享安全（连接池本身线程安全）。
+    /// 复用共享的 multi_thread runtime：`Handle::block_on` 允许**多个不同的 OS
+    /// 线程并发**调用——future 在各自调用线程上被 poll，IO / 定时器由 runtime 的
+    /// 工作线程驱动。所以"多线程并发调用安全"成立，不需要全局锁，连接池也得以
+    /// 跨调用存活（见 [`shared_runtime`]）。
     ///
     /// **会阻塞当前线程**：这是同步封装的本意，调用方必须自己在后台线程上。
     /// 正常调用点是 UI 线程的 fetcher（reactor 的 `use_resource`）或
     /// `thread::spawn` 出来的普通工作线程。
     ///
-    /// 嵌套调用（在 async 块 / runtime 工作线程里调本函数）不会 panic：
-    /// 检测到已在 runtime 内时改走 [`fallback_runtime`]。这是**兜底而非推荐
-    /// 写法**——兜底 runtime 的连接池与共享 runtime 不共享。
-    /// （旧实现直接 `Handle::block_on`，嵌套时 tokio 会 panic 整个进程。）
-    pub fn block_on<F: Future>(&self, f: F) -> F::Output {
-        if inside_runtime() {
-            fallback_runtime().handle().block_on(f)
-        } else {
-            shared_runtime().handle().block_on(f)
+    /// # 在 runtime 内被调用时（治本写法，2026-10-16 重写）
+    ///
+    /// tokio 的 `Handle::block_on` **只要当前线程处于任何 runtime context 就
+    /// panic**（`Cannot start a runtime from within a runtime`）——换哪个 handle
+    /// 都一样。于是：
+    ///
+    /// - 旧实现退到"另一个 runtime 的 handle"是**无效兜底**：那个 handle 的
+    ///   `block_on` 照样 panic。2026-10-16 的两次线上 abort 都栽在这条死路上
+    ///   （第二次的栈里连 `fallback_runtime` 的兜底分支都进去了，照样 abort）。
+    /// - 现在改为**借一条干净线程**跑：新线程没有 runtime context，
+    ///   `Handle::block_on` 正常工作，IO / 定时器仍由共享 runtime 驱动。
+    ///   用 `thread::scope` 而非 `thread::spawn`，因此只需要 `Send`、
+    ///   **不需要 `'static`**，调用方不必把参数克隆成 owned。
+    ///
+    /// 所以本函数要求 `F: Send + F::Output: Send` —— **这是诚实的签名**：它可能
+    /// 真的在另一条线程上跑。写调用方时优先用 async 版本；确需同步就保证 future
+    /// 不捕获 `Rc` / `RefCell` 这类非 `Send` 状态。
+    pub fn block_on<F>(&self, f: F) -> F::Output
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        let handle = shared_runtime().handle();
+        if !inside_runtime() {
+            return handle.block_on(f);
         }
+        // 已在 runtime 内：借独立线程（见上面"治本写法"）。
+        std::thread::scope(|s| {
+            s.spawn(|| handle.block_on(f))
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+        })
     }
 
     /// ★ **所有打 B 站接口的同步调用点的唯一收口**：`block_on` + `guarded` 一步到位。
@@ -282,8 +279,11 @@ impl Service {
         request: F,
     ) -> Result<T, String>
     where
-        F: Fn() -> Fut,
-        Fut: Future<Output = Result<T, bpi_rs::BpiError>>,
+        // 这三条 `Send` 由 [`Self::block_on`] 的"在 runtime 内借独立线程"决定
+        // （见那里的说明）：future 可能真的在另一条线程上跑。
+        T: Send,
+        F: Fn() -> Fut + Send,
+        Fut: Future<Output = Result<T, bpi_rs::BpiError>> + Send,
     {
         self.block_on(risk_control::guarded(operation, request))
             .map_err(|e| friendly(&e, operation))
@@ -299,7 +299,11 @@ impl Service {
     ///
     /// 新增调用点时**不要**图省事用这个 —— 「这个接口不会触发风控」几乎总是
     /// 事后才成立。默认走 [`Self::guarded_block_on`]。
-    pub fn raw_block_on<F: Future>(&self, f: F) -> F::Output {
+    pub fn raw_block_on<F>(&self, f: F) -> F::Output
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
         self.block_on(f)
     }
 
@@ -313,11 +317,11 @@ impl Service {
     ///
     /// 超时后**不**保证 future 里的清理逻辑已执行：future 被 drop，代码停在
     /// 第一个 `.await` 点。调用方要按"这次尝试失败"处理（移除在途标记等）。
-    pub fn block_on_timeout<F: Future>(
-        &self,
-        f: F,
-        timeout: Duration,
-    ) -> Option<F::Output> {
+    pub fn block_on_timeout<F>(&self, f: F, timeout: Duration) -> Option<F::Output>
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
         self.block_on(async move { time::timeout(timeout, f).await.ok() })
     }
 }

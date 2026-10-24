@@ -22,7 +22,7 @@ use crate::prefs::theme;
 ///
 /// `family_for_display()` 返回 `None` 时**不调** `font_family`：留空让元素走主题
 /// 继承，比塞一个空字体名稳 —— 后者是"设成空字体族"，找不到字体就静默退回默认。
-fn new_text(text: impl Into<String>) -> TextBlock {
+fn new_text(text: impl Into<String> + AsRef<str>) -> TextBlock {
     let tb = TextBlock::new().text(text);
     match family_for_display() {
         Some(f) => tb.font_family(f),
@@ -41,43 +41,55 @@ fn new_text(text: impl Into<String>) -> TextBlock {
 /// - **该用这里却用了 [`text_block`]** → 数字列先套上用户字体、再被后面那行
 ///   `.font_family(DIAG_NUM_FONT)` 覆盖（声明式属性后写的赢），所以**结果**仍等宽；
 ///   但正确性依赖"覆盖顺序"这个隐式事实，很脆。
-pub fn text_block_monospace(text: impl Into<String>) -> TextBlock {
+pub fn text_block_monospace(text: impl Into<String> + AsRef<str>) -> TextBlock {
     TextBlock::new().text(text)
 }
 
+/// `Vec<(key, 视图)>` → `Vec<KeyedView>`。
+///
+/// ⚠️ 迁移：新版 `keyed_children` 的条目类型是 `KeyedView`（不再是 `(key, view)`
+/// 元组），而全站大量动态列表仍以元组组织。这里统一转换，避免在每个调用点重复
+/// 写 `into_iter().map(..)`。
+pub fn keyed(items: Vec<(String, View)>) -> Vec<KeyedView> {
+    items
+        .into_iter()
+        .map(|(k, v)| KeyedView::new(k, v))
+        .collect()
+}
+
 /// 14px Normal —— 与旧 `text_block(s)` 完全一致（WinUI TextBlock 默认字号即 14）。
-pub fn text_block(text: impl Into<String>) -> TextBlock {
+pub fn text_block(text: impl Into<String> + AsRef<str>) -> TextBlock {
     new_text(text)
 }
 
 /// 28px Semibold —— 页面/分区标题（旧 `title(s)`）。
-pub fn title(text: impl Into<String>) -> TextBlock {
+pub fn title(text: impl Into<String> + AsRef<str>) -> TextBlock {
     new_text(text)
         .font_size(28.0)
         .font_weight(FontWeight::SEMI_BOLD)
 }
 
 /// 20px Semibold —— 次级标题（旧 `subtitle(s)`）。
-pub fn subtitle(text: impl Into<String>) -> TextBlock {
+pub fn subtitle(text: impl Into<String> + AsRef<str>) -> TextBlock {
     new_text(text)
         .font_size(20.0)
         .font_weight(FontWeight::SEMI_BOLD)
 }
 
 /// 18px Normal —— 大号正文（旧 `body_large(s)`）。
-pub fn body_large(text: impl Into<String>) -> TextBlock {
+pub fn body_large(text: impl Into<String> + AsRef<str>) -> TextBlock {
     new_text(text).font_size(18.0)
 }
 
 /// 14px Semibold —— 强调正文（旧 `body_strong(s)`）。
-pub fn body_strong(text: impl Into<String>) -> TextBlock {
+pub fn body_strong(text: impl Into<String> + AsRef<str>) -> TextBlock {
     new_text(text)
         .font_size(14.0)
         .font_weight(FontWeight::SEMI_BOLD)
 }
 
 /// 14px Normal —— 标准正文（旧 `body(s)`）。
-pub fn body(text: impl Into<String>) -> TextBlock {
+pub fn body(text: impl Into<String> + AsRef<str>) -> TextBlock {
     new_text(text).font_size(14.0)
 }
 
@@ -85,7 +97,7 @@ pub fn body(text: impl Into<String>) -> TextBlock {
 ///
 /// 全站播放量/弹幕数/时长角标等小字都走这里，迁移时务必认准 12px
 /// ——旧实现就是这个值，改成 13/14 会让整站小字变粗。
-pub fn caption(text: impl Into<String>) -> TextBlock {
+pub fn caption(text: impl Into<String> + AsRef<str>) -> TextBlock {
     new_text(text).font_size(12.0)
 }
 
@@ -469,7 +481,7 @@ pub fn chip(label: impl Into<String>, selected: bool, on_click: impl Fn() + Clon
                 .max_lines(1)
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .horizontal_alignment(HorizontalAlignment::Center),
-        )
+        ).into()
 }
 
 /// 轻度错误条底色：深色是带一丝粉调的近黑（与卡片/浮层同色系），浅色是极浅粉白
@@ -525,7 +537,9 @@ fn inline_error_border() -> Color {
 /// （`RootMsg::SetRegion` 里 rid 变化会重新触发 `FeedFire` / `ZonePgcFire`）。那条
 /// 路径拿到的是**全新一次**请求，比同分区原地重试更接近「重新获取」。
 pub fn inline_error(
-    text: impl Into<String>,
+    // ⚠️ 迁移：新版 `TextBlock::text` 收 `AsRef<str>`（不再收 `Into<String>`），
+    // 这里的形参要同时满足两边的约束。
+    text: impl Into<String> + AsRef<str>,
     on_retry: Option<impl Fn() + Clone + 'static>,
 ) -> View {
     Border::new()
@@ -561,18 +575,22 @@ pub fn inline_error(
                                 .text_trimming(TextTrimming::CharacterEllipsis),
                         ),
                     match on_retry {
-                        Some(on_retry) => Border::new()
-                            .grid_column(1)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .content(Button::new().on_click(on_retry).content(
+                        // 显式 `View::from`：两个分支都写 `.into()` 时目标类型无从推断
+                        // （元组元素类型未知），给出一个分支的确定类型即可。
+                        Some(on_retry) => View::from(
+                            Border::new()
+                                .grid_column(1)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .content(Button::new().on_click(on_retry).content(
 "
 重试
 "
 )),
-                        None => View::empty(),
+                        ),
+                        None => StackPanel::new().into(),
                     },
                 )),
-        )
+        ).into()
 }
 
 // ===================== 动画真源（时长与开关） =====================

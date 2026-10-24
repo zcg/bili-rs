@@ -81,25 +81,107 @@ const SPEED_TEST_CID: u64 = 196_018_899;
 ///
 /// 分页约定（bpi-rs）：`fresh_idx` 每次 +12（与 page_size 相同），
 /// `fetch_row` 每次 +1。首页 fresh_idx=1, fetch_row=1。
+///
+/// # 三种来源（`prefs::feed_mode`，0/1/2）
+///
+/// * `0` 网页版 → [`feed_page_web`]
+/// * `1` 移动端 → [`feed_page_app`]
+/// * `2` **两个一起用** → [`feed_page_both`]：两路各拉一份，按 bvid 去重后交错合并
 pub fn feed_page(
     fresh_idx: u32,
     fetch_row: u32,
     is_refresh: bool,
 ) -> Result<Vec<FeedItem>, String> {
-    // 推荐模式：app 接口走独立通道
-    if mode_u8() == 1 {
-        // APP 接口：pull=true 拉新内容；idx 用时间戳（毫秒）保证每次不同
-        let idx = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let payload = feed_index_app_raw(idx, is_refresh)?;
-        let items = app_feed_items(&payload);
-        if items.is_empty() {
-            return Err("APP 推荐流为空".to_string());
-        }
-        return Ok(items);
+    match mode_u8() {
+        1 => feed_page_app(is_refresh),
+        2 => feed_page_both(fresh_idx, fetch_row, is_refresh),
+        _ => feed_page_web(fresh_idx, fetch_row),
     }
+}
+
+/// 移动端（APP）推荐通道。
+fn feed_page_app(is_refresh: bool) -> Result<Vec<FeedItem>, String> {
+    // APP 接口：pull=true 拉新内容；idx 用时间戳（毫秒）保证每次不同
+    let idx = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let payload = feed_index_app_raw(idx, is_refresh)?;
+    let items = app_feed_items(&payload);
+    if items.is_empty() {
+        return Err("APP 推荐流为空".to_string());
+    }
+    Ok(items)
+}
+
+/// **两个一起用**：web 与 APP 各拉一页，按 `bvid` 去重后**交错**合并。
+///
+/// 为什么交错而不是拼接：拼接会让"第一屏全是网页版、第二屏全是移动端"，
+/// 那和单选没有区别；交错之后每一屏都是两种来源混排，才真的叫"一起用"。
+///
+/// 单边失败**不算失败**：另一个通道的内容照样能看，只在诊断里留一条记录；
+/// 两边都失败才返回错误（否则用户看到的会是"刷新不出内容"却毫无提示）。
+fn feed_page_both(
+    fresh_idx: u32,
+    fetch_row: u32,
+    is_refresh: bool,
+) -> Result<Vec<FeedItem>, String> {
+    let web = feed_page_web(fresh_idx, fetch_row);
+    let app = feed_page_app(is_refresh);
+    match (web, app) {
+        (Ok(web), Ok(app)) => Ok(interleave_dedup(web, app)),
+        (Ok(web), Err(e)) => {
+            diag(format!(
+                "[feed] 两个一起用：移动端通道失败（{e}），本次只用网页版"
+            ));
+            Ok(web)
+        }
+        (Err(e), Ok(app)) => {
+            diag(format!(
+                "[feed] 两个一起用：网页版通道失败（{e}），本次只用移动端"
+            ));
+            Ok(app)
+        }
+        (Err(web_err), Err(app_err)) => Err(format!(
+            "网页版与移动端都失败：网页版 {web_err} / 移动端 {app_err}"
+        )),
+    }
+}
+
+/// 交错合并两路结果（web, app, web, app…），并按 `bvid` 去重。
+///
+/// 去重是必须的：同一个稿件两个通道都可能给，用户会看到两张一样的卡。
+fn interleave_dedup(web: Vec<FeedItem>, app: Vec<FeedItem>) -> Vec<FeedItem> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out: Vec<FeedItem> = Vec::with_capacity(web.len() + app.len());
+    let mut w = web.into_iter();
+    let mut a = app.into_iter();
+    loop {
+        let mut alive = false;
+        for src in [
+            &mut w as &mut dyn Iterator<Item = FeedItem>,
+            &mut a as &mut dyn Iterator<Item = FeedItem>,
+        ] {
+            // `&mut dyn Iterator` 本身就是 Iterator，但**不能**对它调 `by_ref()`
+            // （那是 trait 上的方法、trait object 上不可调用）——用 `&mut *src` 走
+            // 「按引用迭代」，语义相同。
+            for item in &mut *src {
+                alive = true;
+                if seen.insert(item.bvid.clone()) {
+                    out.push(item);
+                    break;
+                }
+            }
+        }
+        if !alive {
+            break;
+        }
+    }
+    out
+}
+
+/// 网页版推荐通道（WBI 签名的 `homepage_recommendations`）。
+fn feed_page_web(fresh_idx: u32, fetch_row: u32) -> Result<Vec<FeedItem>, String> {
     let service = Service::get();
     service.block_on(async {
         let params = VideoHomepageRecommendationsParams::new()
@@ -3024,9 +3106,15 @@ async fn fetch_play_stream(
                     // 镜像模式下主源已是用户镜像重写，备用再重写等于同一镜像
                     // 换参数——毫无多样性；B站原配直链才是真正的异源退路。
                     // 原样 PCDN 候选由播放窗口候选链的"PCDN 垫底"排序兜住。
+                    // ⚠️ 备用源**同样绝不 PCDN**（2026-10-16 修）：原实现只 `strip_bw`，
+                    // 而 `ranked[1]` 完全可能是 PCDN/MCDN 候选（排序只是把它排到后面，
+                    // 并没有剔除）→ 主源一旦失败，自愈会**切到垃圾节点**。
+                    // 用 `no_pcdn_url` 而非 `finish_video_url`：后者在镜像模式下会把
+                    // 备用也重写成同一个用户镜像（等于没有异源退路），而这里只要
+                    // "剔除 PCDN + 保留异源"这两件事。
                     stream.alt_video_url = ranked
                         .get(1)
-                        .map(|(_, _, _, _, u)| strip_bw(u))
+                        .map(|(_, _, _, _, u)| no_pcdn_url(u))
                         .filter(|a| a.as_str() != primary.as_str());
                     if let Some(alt) = stream.alt_video_url.clone() {
                         diag(format!(
@@ -3553,16 +3641,54 @@ fn finish_video_url_with(url: &str, mirror_host: Option<&str>, force_official: b
 ///
 /// `cdn_name` 可以是内置枚举名、[`cdn::CUSTOM_NAME`] 或 `node:<host>`
 /// ——后者是 PiliNara 的区域节点表选路（`cdn::resolve_host` 统一解析）。
+/// 这个 host 是否属于"**绝不用于播放**"的垃圾节点（PCDN / MCDN / 第三方 edge 域 / 裸 IP）。
+///
+/// 与 [`is_pcdn_url`] 是同一套意图，但**只看 host**。为什么必须单独有这个函数：
+/// 自适应选路是从 Erika 的 `active_host`（"当前实际在用哪个 host"）**反推**线路名
+/// 再塞进统计池的（见 `prefs::net_adaptive::Engine::plan`），那条路径拿到的是裸
+/// host、**不经过任何 URL 过滤**。于是 B 站下发的 PCDN/edge 节点会从那里漏进候选池，
+/// 甚至被选成"当前线路"（2026-10-18 实测：自适应模式下当前线路是
+/// `grv231b.edge.mountaintoys.cn`，延迟 772ms、评分 0.29，却"保持当前线路"）。
+pub(crate) fn is_junk_media_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        // 空 host 不是"垃圾"，是"这条选路不替换 host"（`default` / `backup`）——
+        // 它们必须留下，否则官方直链这条最后的退路会被误杀。
+        return false;
+    }
+    // 裸 IP：PCDN 调度常见形态
+    if h.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    // 任何一级标签是 `mcdn` / `edge` 的都是 B 站的分发调度域：
+    // `xy112.mcdn.bilivideo.cn`、`edge.mountaintoys.cn`、
+    // `grv231b.edge.mountaintoys.cn` 都在这里被拦下。
+    //
+    // ⚠️ **刻意不在这里做"后缀白名单"**：自定义节点允许用户填任意第三方镜像域
+    // （见 `api::cdn::normalize_custom_host` 的说明），拿白名单在这里过滤会把它
+    // 误杀。白名单只用于**不受信来源**——节点表解析那条路径（`cdn_nodes`）。
+    h.split('.').any(|l| l == "mcdn" || l == "edge")
+}
+
 pub(crate) fn cdn_candidate_url(base: &str, cdn_name: &str) -> String {
     match resolve_host(cdn_name) {
         Some(host) => replace_mirror_host(base, &host),
-        None => base.to_string(),
+        // ⚠️ 没有 host 覆盖的选项（「自动选择（B站调度）」/「官方备用地址」等）
+        // **同样必须绝不 PCDN**。原实现直接 `base.to_string()`，而 B 站下发的
+        // base 经常就是 PCDN/MCDN 节点（`*.mcdn.bilivideo.cn` / 裸 IP / 非标端口）
+        // —— 于是最常用的"官方自己决定"选路反而把垃圾节点**原样送进候选链**，
+        // 实测开播前探测最终就选中了 mcdn（2026-10-16 用户反馈：坚决不要 PCDN/MCDN）。
+        None => no_pcdn_url(base),
     }
 }
 
-/// 音频 URL 绝不 PCDN 后处理：音频不走用户镜像（官方直链策略），仅当
-/// 候选本身是 PCDN/MCDN 时强制替换为兜底镜像；TF 直链走官方代理转发。
-fn finish_audio_url(url: &str) -> String {
+/// **绝不 PCDN** 的最小后处理：PCDN/MCDN → 兜底镜像；其余仅去 bw。
+///
+/// 与 [`finish_video_url`] 的区别是**不读全局镜像设置**（不做用户镜像重写）。
+/// 用在两类位置：
+/// - 必须剔除 PCDN、但要**保留异源多样性**的候选（自愈备用源、无 host 覆盖的选路）；
+/// - 音频直链（音频不走用户镜像，走官方直链策略）。
+fn no_pcdn_url(url: &str) -> String {
     if is_tf_direct(url) {
         return wrap_tf_proxy(url);
     }
@@ -3571,6 +3697,12 @@ fn finish_audio_url(url: &str) -> String {
     } else {
         strip_bw(url)
     }
+}
+
+/// 音频 URL 绝不 PCDN 后处理：音频不走用户镜像（官方直链策略），仅当
+/// 候选本身是 PCDN/MCDN 时强制替换为兜底镜像；TF 直链走官方代理转发。
+fn finish_audio_url(url: &str) -> String {
+    no_pcdn_url(url)
 }
 
 /// 自愈第三跳候选：把 upgcxcode 直链 host 换成 PCDN 兜底镜像。仅当重写后
@@ -4027,10 +4159,27 @@ pub struct CdnSpeedTest {
     pub audio_mbs: f64,
 }
 
-pub fn cdn_speed_test(cdn: &Cdn) -> Result<CdnSpeedTest, String> {
+/// 样本直链（视频 + 音频，低画质 DASH）——**同步包装**。
+///
+/// 只给"自有线程、不在 runtime 里"的调用方用（`api::node_speed` 的扫描线程）。
+/// **已经在 async 上下文里的调用方必须用 [`sample_stream_urls_async`]**，否则会在
+/// runtime 里再 `block_on` 一次 → tokio panic（见那个函数的说明）。
+pub fn sample_stream_urls() -> Result<(String, Option<String>), String> {
+    Service::get().block_on(sample_stream_urls_async())
+}
+
+/// 样本直链（视频 + 音频，低画质 DASH）——**async 版本**。
+///
+/// 抽出来的两个理由：
+/// 1. **区域节点全量扫描**要对几百个 host 复用同一条样本直链 —— 每个 host 都重新
+///    拉一次 `play_url`，等于把测速变成"对 B 站 API 压测"，也慢得多；
+/// 2. **必须提供 async 版本**：`cdn_speed_test` 自己的 async 块里若调同步包装，就会
+///    在 runtime 里再 `block_on` 一次 → `Cannot start a runtime from within a
+///    runtime`，而那条路径跑在界面库的线程上 → **整个进程 abort**
+///    （2026-10-16 用户实测："点开始测速就崩，转两下就没了"）。
+async fn sample_stream_urls_async() -> Result<(String, Option<String>), String> {
     let service = Service::get();
-    service.block_on(async {
-        // 1. 拉取样本播放地址（DASH 流，低画质）
+    async move {
         let bvid: Bvid = SPEED_TEST_BVID
             .parse()
             .map_err(|e: bpi_rs::BpiError| e.to_string())?;
@@ -4051,50 +4200,140 @@ pub fn cdn_speed_test(cdn: &Cdn) -> Result<CdnSpeedTest, String> {
             .into_iter()
             .filter(|s| !s.base_url.is_empty())
             .map(|s| s.base_url)
-            .next();
+            .next()
+            .ok_or_else(|| "样本视频无 DASH 视频流".to_string())?;
         let audio_base = dash
             .audio
             .into_iter()
             .filter(|s| !s.base_url.is_empty())
             .map(|s| s.base_url)
             .next();
+        Ok((video_base, audio_base))
+    }
+    .await
+}
 
-        // 2. 应用 CDN host（无 host 的选路直接测原地址）+ 去掉 bw 带宽限速参数
-        //    （bw 不在 uparams 签名校验列表，删除不破坏签名；否则测速被 B站限速）
+#[cfg(test)]
+mod sample_url_tests {
+    use super::*;
+
+    /// 复刻 `main.rs` 的启动序列（数据目录 → `Service::init`）。
+    ///
+    /// 测试进程不会走 `main`，而 `Service::get()` 在未初始化时会 panic
+    /// （`"Service::init() not called"`）—— 那是**测试环境问题**，不是被测逻辑的
+    /// 问题，所以这里显式补上。`Once` 保证多测试并行时只跑一次。
+    fn ensure_service() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            crate::core::storage::init();
+            Service::init();
+        });
+    }
+
+    /// 回归测试：**在 runtime 内的 async 块里取样本直链不得 panic**。
+    ///
+    /// 2026-10-16 的真事故：`cdn_speed_test` 的 async 块里调了**同步**包装（其内部
+    /// 再 `block_on` 一次）→ tokio 抛 `Cannot start a runtime from within a runtime`
+    /// → 那条路径跑在界面库线程上 → **整个进程 abort**（用户侧现象："点开始测速
+    /// 就崩，动画转两下就没了"）。
+    ///
+    /// 网络失败（未登录 / 无网 / 风控）是**允许**的 —— 本测试唯一断言的是"不 panic"。
+    #[test]
+    fn sample_urls_from_inside_runtime_does_not_panic() {
+        ensure_service();
+        let r = Service::get().block_on(async { sample_stream_urls_async().await });
+        // 能走到这里就说明没 panic；结果本身（Ok/Err）不计较。
+        let _ = r;
+    }
+
+    /// 对照：自有线程（无 runtime context）调同步包装必须可用 ——
+    /// `api::node_speed` 的全量扫描线程走的就是这条。
+    #[test]
+    fn sync_sample_urls_works_on_a_plain_thread() {
+        ensure_service();
+        let h = std::thread::spawn(|| sample_stream_urls().is_ok());
+        assert!(
+            h.join().is_ok(),
+            "自有线程里调同步包装不应 panic（否则说明又出现了嵌套 block_on）"
+        );
+    }
+
+    /// **治本验证**：在 runtime 内的 async 块里调**同步**包装，**不再 panic**。
+    ///
+    /// 这条替换掉了原先的 `#[should_panic]` 版本 —— 那个版本锁的是"嵌套
+    /// `block_on` 必炸"的**旧缺陷**。2026-10-16 把 `Service::block_on` 改成
+    /// "在 runtime 内就借一条干净线程跑"之后，这个形状从"必炸"变成了"能跑通"，
+    /// 所以断言也跟着反过来：**它必须能返回**。
+    ///
+    /// 锁住的行为：即使有人再写出"在 async 块里图省事调同步封装"，也不会再把
+    /// 整个进程 abort 掉（当天的两次线上崩溃正是这么来的）。
+    #[test]
+    fn sync_wrapper_inside_runtime_works_after_root_fix() {
+        ensure_service();
+        let r = Service::get().block_on(async { sample_stream_urls() });
+        // 不 panic 即通过；网络失败（Err）是允许的。
+        let _ = r;
+    }
+}
+
+pub fn cdn_speed_test(cdn: &Cdn) -> Result<CdnSpeedTest, String> {
+    let service = Service::get();
+    service.block_on(async {
+        // 1. 取样本播放地址（DASH 流，低画质）
+        //    ⚠️ 必须用 **async 版本**：这里是 async 块内部，调同步包装会在 runtime
+        //    里再 `block_on` 一次 → tokio panic → 整进程 abort（见其函数说明）。
+        let (video_base, audio_base) = sample_stream_urls_async().await?;
+
+        // 2. 组装被测直链：**与播放路径同源**的后处理（TF 代理 / 绝不 PCDN / 去 bw），
+        //    再叠加"被测 CDN"的 host 覆盖。
+        //
+        //    ⚠️ 这里原实现只做 `u.set_host(被测 host)` + 去 bw，**漏了 PCDN 判定**。
+        //    而样本直链经常就是 PCDN/MCDN 节点（`*.mcdn.bilivideo.cn` / 裸 IP /
+        //    非标端口），这类节点**不对非播放器请求服务** —— 于是视频流测速恒为
+        //    `0.00 MB/s`，而音频因为恰好不是 PCDN 一直正常（2026-10-16 实测：
+        //    UI 上整列"视 0 KB/s"配"音 14.9 MB/s"）。复用播放路径的两个后处理
+        //    函数，测速与播放看到的 URL 就永远同源。
         //
         //    host 走 `resolve_host`：内置枚举 / 自定义节点 / 区域节点三种选路
-        //    都能测（早期读 `cdn.host` 会把后两种测成"官方直链速度"）
+        //    都能测（早期读 `cdn.host` 会把后两种测成"官方直链速度"）。
         let target_host = resolve_host(cdn.name);
-        let apply_cdn = |base: &str| -> String {
-            let mut test_url = base.to_string();
-            if let Ok(mut u) = Url::parse(&test_url) {
-                if let Some(host) = target_host.as_deref() {
-                    let _ = u.set_host(Some(host));
-                }
-                let filtered: Vec<(String, String)> = u
-                    .query_pairs()
-                    .filter(|(k, _)| k != "bw")
-                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                    .collect();
-                u.query_pairs_mut().clear().extend_pairs(filtered);
-                test_url = u.to_string();
-            }
-            test_url
-        };
-        let video_url = video_base.as_deref().map(&apply_cdn);
-        let audio_url = audio_base.as_deref().map(&apply_cdn);
+        let video_url: Option<String> = Some(match target_host.as_deref() {
+            Some(host) => finish_video_url_with(&video_base, Some(host), false),
+            None => finish_video_url(&video_base),
+        });
+        let audio_url = audio_base.as_deref().map(|base| match target_host.as_deref() {
+            Some(host) => replace_mirror_host(&finish_audio_url(base), host),
+            None => finish_audio_url(base),
+        });
 
         // 3. 视频流 + 音频流并行测速（音频也是关键路径，不能只看视频）
+        //
+        // ⚠️ 失败必须**留痕**：原实现 `unwrap_or(0.0)` 把原因吞掉，UI 上只看到
+        // `视 0 KB/s`，分不清是"节点不可用"还是"URL 组装错了" —— 2026-10-16 那次
+        // 整列视频测速恒为 0 的真因（测速 URL 用了 PCDN 直链）就是被这一点掩盖的。
+        // 测速只在设置页手动触发，每次留一行不会刷屏。
         let (video_mbs, audio_mbs) = tokio::join!(
             async {
                 match &video_url {
-                    Some(u) => measure_speed(u).await.unwrap_or(0.0),
+                    Some(u) => match measure_speed(u).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            diag(format!("[cdn-speed] 视频流测速失败: {e}"));
+                            0.0
+                        }
+                    },
                     None => 0.0,
                 }
             },
             async {
                 match &audio_url {
-                    Some(u) => measure_speed(u).await.unwrap_or(0.0),
+                    Some(u) => match measure_speed(u).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            diag(format!("[cdn-speed] 音频流测速失败: {e}"));
+                            0.0
+                        }
+                    },
                     None => 0.0,
                 }
             },
@@ -4119,9 +4358,12 @@ async fn measure_speed(test_url: &str) -> Result<f64, String> {
         return Err(format!("HTTP {status}"));
     }
 
-    // 测速上限：3MB 足够评估带宽（音频流本身小，配合并行测速整体可控）
-    const MAX_BYTES: u64 = 3 * 1024 * 1024;
-    const MAX_DURATION: Duration = Duration::from_secs(6);
+    // 测速上限：**1.5MB / 3 秒**。整表测速是串行的，单条时限直接决定总时长
+    // （旧值 3MB/6s 让"点一次测速"最坏要等两分多钟，体感就是"点了没反应"）。
+    // 1.5MB 足够区分带宽档位（本机实测主流节点 10~15MB/s，约 0.1 秒即刷满），
+    // 慢节点在 3 秒窗口内也能给出可比较的读数。
+    const MAX_BYTES: u64 = 3 * 1024 * 1024 / 2;
+    const MAX_DURATION: Duration = Duration::from_secs(3);
     let start = Instant::now();
     let mut downloaded: u64 = 0;
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {

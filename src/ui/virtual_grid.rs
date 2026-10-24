@@ -82,18 +82,18 @@ pub fn build_layout(
     }
 }
 
-/// 可见窗口 `[top, bottom]`：由滚动偏移与视口高得出，视口上下各扩展 **0.25 屏**
-/// buffer（掩盖估算高度误差导致的边缘提前/延后出现；滚动惯性下 ViewChanged 每帧
-/// 触发重渲染，能跟上）。buffer 过大 → 挂载更多卡（Debug 布局 ~2ms/卡，12-20 卡
-/// 即 24-40ms/帧 = 卡顿）。
+/// 可见窗口 `[top, bottom]`。
 ///
-/// ⚠️ 这里的两个系数（`- 0.25` / `+ 1.25`）是**滚动体感**的一部分：可见范围一变，
-/// 卡片出现的时机、挂载数量与帧耗时都会跟着变。本模块是纯重构（两份同构实现合一），
-/// **不要顺手调优这两个数**。
-pub fn visible_bounds(offset: f64, viewport_h: f64) -> (f64, f64) {
-    let top = (offset - viewport_h * 0.25).max(0.0);
-    let bottom = offset + 1.25 * viewport_h;
-    (top, bottom)
+/// ⚠️ **界面库大版本升级后滚动位置不再可观察**：原 `observe_scroll_offsets`
+/// 已从 `windows-reactor` 移除，且没有等价替代物（`ScrollViewer` 在这版里既没有
+/// `element_ref` 也没有任何滚动事件）。窗口跟随因此失去输入源，这里退化为
+/// **覆盖全部内容**：滚动不会出现空白，代价是失去"只挂载可见十几张卡"的裁剪
+/// （每页 20 条量级、几十张卡时实测可接受）。
+///
+/// 原先的 0.25 屏 buffer 语义保留在注释里，待界面库恢复滚动观察后改回按
+/// `offset` / `viewport_h` 计算：`top = (offset - 0.25*vp).max(0)`、`bottom = offset + 1.25*vp`。
+pub fn visible_bounds(_offset: f64, _viewport_h: f64) -> (f64, f64) {
+    (0.0, f64::INFINITY)
 }
 
 /// 该列可见卡片索引范围 `[start, end)`：cum 单调递增（卡底位置），
@@ -113,7 +113,8 @@ pub fn spacer(h: f64) -> View {
     Border::new()
         .height(h)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .content(View::empty())
+        .content(StackPanel::new())
+        .into()
 }
 
 /// 单列的虚拟化内容：`[顶部占位 spacer] + [可见卡片] + [底部占位 spacer]`，
@@ -126,27 +127,29 @@ pub fn spacer(h: f64) -> View {
 /// 本模块不猜业务标识。
 ///
 /// ⚠️ 迁移：新版 `children()` 只接受静态形状（`()` / 元组 / 定长数组），Vec 与
-/// 迭代器一律走 `keyed_children((key, view))`。
+/// 迭代器一律走 `keyed_children`，且 `keyed_children` 的条目类型是
+/// `KeyedView`（不是 `(key, view)` 元组）——所以这里直接产出 `KeyedView`。
 pub fn column_children(
     layout: &GridLayout,
     col: usize,
     top: f64,
     bottom: f64,
     card: impl Fn(usize) -> (String, View),
-) -> (Vec<(String, View)>, usize) {
+) -> (Vec<KeyedView>, usize) {
     let cum = &layout.col_cum[col];
     let idxs = &layout.col_indices[col];
     let (start, end) = visible_range(cum, top, bottom);
     let visible = end.saturating_sub(start);
-    let mut children: Vec<(String, View)> = Vec::new();
+    let mut children: Vec<KeyedView> = Vec::new();
     // 顶部占位：该列可见区之前的累积估算高度
     let top_h = if start > 0 { cum[start - 1] } else { 0.0 };
     if top_h > 0.5 {
-        children.push((format!("col{col}_top"), spacer(top_h)));
+        children.push(KeyedView::new(format!("col{col}_top"), spacer(top_h)));
     }
     // 可见卡片（真实布局堆叠，卡间 spacing 精确、无错位）
     for &i in &idxs[start..end] {
-        children.push(card(i));
+        let (key, view) = card(i);
+        children.push(KeyedView::new(key, view));
     }
     // 底部占位：使该列底对齐估算总高（后面还有卡时才有）
     let bottom_h = if end == 0 {
@@ -157,7 +160,7 @@ pub fn column_children(
         0.0 // 已到列底
     };
     if bottom_h > 0.5 {
-        children.push((format!("col{col}_bottom"), spacer(bottom_h)));
+        children.push(KeyedView::new(format!("col{col}_bottom"), spacer(bottom_h)));
     }
     (children, visible)
 }

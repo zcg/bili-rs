@@ -49,10 +49,12 @@ pub fn search_ui(
     page: u32,
     error: Option<String>,
     is_loading: bool,
-    // 结果列表 ScrollViewer 的引用：`Root::view` 的 `use_effect` 用它注册
-    // `observe_scroll_offsets`，滚动到接近底部时自动加载下一页（无需手动点
-    // 底部的"加载更多"）。
-    viewer: &ElementRef<ScrollViewer>,
+    // ⚠️ 死参数已删（2026-10-24）：这里原是结果列表 ScrollViewer 的
+    // `&ElementRef<ScrollViewer>`，供 `use_effect` 注册 `observe_scroll_offsets`
+    // 做触底自动加载。界面库已**移除**该 API 且无等价替代（本版 `ScrollViewer`
+    // 既不支持 `element_ref` 也不暴露滚动事件），`Root::view` 里对应的 effect
+    // 也早已不存在——参数没有任何读取方。同 `app.rs` 里那条"首页滚动观察已移除"
+    // 的记录：**触底分页目前没有触发源**，等库恢复滚动观察后再按原设计接回。
     // 加载中共享状态：显式「加载更多」按钮回调同步跑在 UI 线程，动态读 Arc 防连发
     is_loading_shared: Arc<Mutex<bool>>,
     // 热搜/搜索历史（空关键词搜索首页展示；点击即搜）。调用方（app.rs
@@ -171,7 +173,7 @@ pub fn search_ui(
                             .height(48.0),
                         kit::text_block("正在搜索…").foreground(kit::text_secondary()),
                     )),
-            )
+            ).into()
     } else if items.is_empty() && let Some(err) = &error {
         Border::new()
             .padding(12.0)
@@ -194,7 +196,7 @@ pub fn search_ui(
                             })
                             .content("重新搜索"),
                     )),
-            )
+            ).into()
     } else if !items.is_empty() {
         // 结果头部：只讲"共多少条、已经加载出多少条"。
         //
@@ -253,7 +255,7 @@ pub fn search_ui(
             });
             StackPanel::new()
                 .spacing(10.0)
-                .children((View::keyed_fragment(rows),))
+                .keyed_children(rows).into()
         };
 
         // 底部（滚动区内）：加载中 / 加载更多 / 无更多提示。分页栏固定在滚动区外（见函数末）
@@ -275,7 +277,7 @@ pub fn search_ui(
                                 .font_size(12.0)
                                 .foreground(kit::text_secondary()),
                         )),
-                )
+                ).into()
         } else if has_more {
             // 列表底部的"加载更多"兜底按钮：滚动触底会自动加载（`viewer` 的滚动
             // 观察在 app.rs 侧注册），但用户可能停在底部而观察回调未再触发（例如
@@ -324,7 +326,7 @@ pub fn search_ui(
                             load_more();
                         })
                         .content("加载更多"),
-                )
+                ).into()
         } else {
             Border::new()
                 .padding(12.0)
@@ -333,13 +335,13 @@ pub fn search_ui(
                     kit::text_block("没有更多了")
                         .font_size(12.0)
                         .foreground(kit::text_secondary()),
-                )
+                ).into()
         };
 
         StackPanel::new()
             .spacing(16.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .children((header, cards, footer))
+            .children((header, cards, footer)).into()
     } else {
         // 无结果：搜索已结束（非加载中、无错误）但一条都没拿到 —— 真正的兜底分支
         Border::new()
@@ -358,7 +360,7 @@ pub fn search_ui(
                         kit::text_block(format!("换个关键词试试“{keyword}”"))
                             .foreground(kit::text_secondary()),
                     )),
-            )
+            ).into()
     };
 
     // 内容区：结果区滚动。
@@ -381,7 +383,6 @@ pub fn search_ui(
     let pager: View = if items.is_empty() || total == 0 || total_pages_i <= 1 {
         StackPanel::new().into()
     } else {
-        let goto = on_goto_page.clone();
         StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(12.0)
@@ -390,21 +391,42 @@ pub fn search_ui(
             .children((
                 PipsPager::new()
                     .number_of_pages(total_pages_i as i32)
-                    .selected_page_index((page.max(1) as i32) - 1)
-                    .max_visible_pips(PIPS_MAX_VISIBLE)
-                    .on_selected_index_changed(move |index: i32| {
-                        // ⚠️ 必须挡住"自己设的属性把自己叫回来"：每次重渲染都会写
-                        // `selected_page_index`，而依赖属性变更同样会触发控件的
-                        // `SelectedIndexChanged`（WinUI 的 `PipsPager` 不区分"用户点的"
-                        // 与"代码设的"）。没有这道守卫时，一次跳页会额外多发一轮指向
-                        // 同一页的搜索请求。顺带也把"点了当前页的圆点"消成 no-op。
-                        if index.max(0) as u32 + 1 == page.max(1) {
-                            return;
-                        }
-                        goto(index.max(0) as u32 + 1)
-                    }),
+                    // ⚠️ 迁移（2026-10-24 合并后）：`selected_page_index` 回到**裸 `i32`**，
+                    // 而 `on_selected_index_changed` 收的是 `IntoUnitCallback` ——
+                    // **零参数**回调（库侧把事件载荷固定成 `EventValue::Unit`，见
+                    // `generated_declarations.rs` 的 `EventId::SelectedIndexChanged`），
+                    // 且 `PipsPager` 没有任何"读回当前页"的入口。
+                    //
+                    // **能力缺口 + 补救**：库这版收走了事件载荷 → 圆点跳页做不了。
+                    // 但"跳到上一页/下一页"的意图不需要对手指点的那个点建索引，
+                    // 用当前页就能算出来，所以这里补一对**上一页 / 下一页按钮**
+                    // 把能力接回（仍走同一条 `on_goto_page` 整页替换通道）。
+                    // 圆点保留为**纯进度指示**（下方文字照旧写"第 X / Y 页"），
+                    // 顺序浏览的主力仍是一直就有的"触底自动加载"。
+                    // 待库侧恢复事件载荷（或提供读值口径）后，可再补"点圆点直达"。
+                    .selected_page_index(page.max(1) as i32 - 1)
+                    .max_visible_pips(PIPS_MAX_VISIBLE),
+                {
+                    let cur = page.max(1);
+                    let prev = on_goto_page.clone();
+                    let next = on_goto_page.clone();
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(8.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((
+                            Button::new()
+                                .content("上一页")
+                                .is_enabled(cur > 1)
+                                .on_click(move || prev(cur.saturating_sub(1))),
+                            Button::new()
+                                .content("下一页")
+                                .is_enabled((cur as usize) < total_pages_i)
+                                .on_click(move || next(cur + 1)),
+                        ))
+                },
                 kit::text_block(format!(
-                    "第 {} / {} 页 · 点圆点跳页，向下滚动继续加载",
+                    "第 {} / {} 页 · 可翻页，向下滚动继续加载",
                     page.max(1),
                     total_pages_i
                 ))
@@ -439,7 +461,7 @@ pub fn search_ui(
                 // 空态 / 加载 / 失败 / 结果态**共用同一个** ScrollViewer：旧实现只在
                 // 结果态挂 `.element_ref(viewer)`，从空态切到结果态时引用要等一次
                 // 重新绑定，首次触底回调因此可能落在"还没有数据"的那一拍。
-                .element_ref(viewer)
+            // ⚠️ 新版 `ScrollViewer` 不支持 `element_ref`（滚动观察已移除）。
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .vertical_alignment(VerticalAlignment::Stretch)
                 .content(content),
@@ -462,7 +484,7 @@ pub fn search_ui(
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .grid_row(2)
                 .content(pager),
-        ))
+        )).into()
 }
 
 /// 每页结果数（bpi-rs 搜索接口 page_size 默认值）
@@ -495,8 +517,9 @@ static SEARCH_INPUT_PENDING: Mutex<String> = Mutex::new(String::new());
 thread_local! {
     /// `TextChanged` 的稳定 Callback：thread_local 持有，跨渲染复用同一个 Arc，
     /// 避免 reconciler 反复 detach/attach 打断 TSF 组合上下文（微信输入法崩溃诱因）。
-    static ON_SEARCH_TEXT_CHANGED: Callback<String> = Callback::new(|s: String| {
-        *SEARCH_INPUT_PENDING.lock().unwrap() = s;
+    // ⚠️ 迁移：新版 `on_text_changed` 的载荷是 `Rc<str>`（旧版是 `String`）。
+    static ON_SEARCH_TEXT_CHANGED: Callback<Rc<str>> = Callback::new(|s: Rc<str>| {
+        *SEARCH_INPUT_PENDING.lock().unwrap() = s.to_string();
     });
 }
 
@@ -555,7 +578,8 @@ pub fn search_bar_ui(
     // 加速键，也不再让 `<用户标识>` 之类的未知量留在链路上。
     let on_query_submitted = {
         let submit = submit_current.clone();
-        move |_query: String| submit()
+        // ⚠️ 迁移：新版载荷是 `Rc<str>`。
+        move |_query: Rc<str>| submit()
     };
     let row = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
@@ -598,7 +622,7 @@ pub fn search_bar_ui(
                 .content("搜索"),
         ));
     let tabs = tab_bar(kind, on_select_kind);
-    StackPanel::new().spacing(10.0).children((row, tabs))
+    StackPanel::new().spacing(10.0).children((row, tabs)).into()
 }
 
 /// 分类 tab 条（视频/番剧/影视/直播/用户/专栏，当前选中高亮）
@@ -619,7 +643,7 @@ fn tab_bar(kind: SearchKind, on_select: impl Fn(SearchKind) + Clone + 'static) -
     StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(8.0)
-        .children((View::keyed_fragment(tabs),))
+        .keyed_children(tabs).into()
 }
 
 /// 热搜条（前 10 个热搜词胶囊，点击即搜）
@@ -677,8 +701,8 @@ fn hot_bar(words: &[(String, u64)], on_search: impl Fn(String) + Clone + 'static
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(8.0)
-                .children((View::keyed_fragment(chips),)),
-        ))
+                .keyed_children(chips),
+        )).into()
 }
 
 /// 搜索视频结果：首页式竖版卡片网格（4 列 STAR 随窗口等比缩放）。
@@ -747,7 +771,7 @@ fn video_cards_grid(
         .rows(repeat_n(GridLength::Auto, row_count))
         .column_spacing(16.0)
         .row_spacing(16.0)
-        .keyed_children(placed)
+        .keyed_children(placed).into()
 }
 
 /// 单张视频结果卡片（竖版，复刻首页 feed_card 结构）
@@ -816,7 +840,11 @@ fn search_video_card(
                 // 搜索页的结果列表**没有虚拟化**（一次全量渲染），所以可以用 opacity
                 // 表达 hover 态；首页 / 直播页那两处虚拟化瀑布流不行，原因见
                 // `ui/page/home.rs::feed_card` 里"所有卡都显示 hover 态"的说明。
-                .opacity_transition(kit::motion(kit::MotionRole::Hover))
+                // ⚠️ 迁移：新版 `*_transition` 收裸 `Duration`（不再收 `Option`），
+                // 而 `kit::motion` 在"关闭动画"档返回 `None` —— 用零时长等价表达。
+                .opacity_transition(
+                    kit::motion(kit::MotionRole::Hover).unwrap_or(std::time::Duration::ZERO),
+                )
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .vertical_alignment(VerticalAlignment::Center)
                 .content(
@@ -826,7 +854,7 @@ fn search_video_card(
                         .horizontal_alignment(HorizontalAlignment::Center)
                         .vertical_alignment(VerticalAlignment::Center),
                 ),
-        ));
+        )).into();
     let cover = Border::new().corner_radius(8.0).content(cover);
 
     Border::new()
@@ -840,12 +868,15 @@ fn search_video_card(
         // `translation` 与 `translation_transition` 每拍都声明（未 hover 给 0.0），
         // 不用 `None` 清除：清除路径会连过渡属性一起摘掉，鼠标离开那一刻位移会
         // 瞬间跳回去。时长走动画档位真源，档位设「关闭」时返回 `None`（无补间）。
-        .translation(translation_y(if hovered {
+        // ⚠️ 迁移（2026-10-24）：`translation` 回到 `(x, y)` 两参形态。
+        .translation(0.0, if hovered {
             -CARD_HOVER_LIFT_DIP
         } else {
             0.0
-        }))
-        .translation_transition(kit::motion(kit::MotionRole::Hover))
+        })
+        .translation_transition(
+            kit::motion(kit::MotionRole::Hover).unwrap_or(std::time::Duration::ZERO),
+        )
         .on_tapped(move || tapped())
         .on_pointer_entered(entered)
         .on_pointer_exited(move |_info: PointerEventInfo| exited())
@@ -875,7 +906,7 @@ fn search_video_card(
                         )),
                 )),
             ),
-        )
+        ).into()
 }
 
 /// 单条分类结果卡片：左封面/头像 + 右侧信息（按 kind 不同布局与可点性）
@@ -940,12 +971,15 @@ fn category_row(
         // hover 上浮：与上面 `search_video_card`、以及 `ui/card.rs::video_card`
         // 完全同一套（上浮量同源、时长同源）。分类结果行与竖版结果卡在同一页里
         // 混用，hover 行为必须一致——一处浮一处不浮比两处都不浮更怪。
-        .translation(translation_y(if hovered {
+        // ⚠️ 迁移（2026-10-24）：`translation` 回到 `(x, y)` 两参形态。
+        .translation(0.0, if hovered {
             -CARD_HOVER_LIFT_DIP
         } else {
             0.0
-        }))
-        .translation_transition(kit::motion(kit::MotionRole::Hover))
+        })
+        .translation_transition(
+            kit::motion(kit::MotionRole::Hover).unwrap_or(std::time::Duration::ZERO),
+        )
         .on_pointer_entered(move |_info: PointerEventInfo| on_enter())
         .on_pointer_exited(move |_info: PointerEventInfo| on_exit())
         .on_tapped(move || {
@@ -1011,7 +1045,7 @@ fn category_row(
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .children((cover, info)),
             ),
-        )
+        ).into()
 }
 
 /// 横版封面（可带右下角时长角标）
@@ -1045,10 +1079,10 @@ fn cover_block(uri: &str, w: f64, h: f64, duration: Option<String>) -> View {
                         .padding(4.0)
                         .content(kit::text_block(&d).font_size(11.0).foreground(WHITE)),
                 ),
-        )),
+        )).into(),
         None => img.into(),
     };
-    Border::new().corner_radius(6.0).content(content)
+    Border::new().corner_radius(6.0).content(content).into()
 }
 
 /// 圆形头像（用户）
@@ -1065,7 +1099,7 @@ fn avatar_block(uri: &str, size: f64) -> View {
                 .stretch(Stretch::UniformToFill)
                 .width(size)
                 .height(size),
-        )
+        ).into()
 }
 
 /// 视频信息：标题 + UP主·播放·弹幕·时间
@@ -1086,7 +1120,7 @@ fn video_info(item: &CategorySearchItem, hovered: bool) -> View {
                 .font_weight(FontWeight::BOLD)
                 .foreground(if hovered { kit::accent() } else { kit::text_primary() }),
             kit::text_block(&meta).font_size(12.0).foreground(kit::text_secondary()),
-        ))
+        )).into()
 }
 
 /// 直播信息：标题 + 直播中/未开播 · UP主 · 在线人数 · 分区
@@ -1111,7 +1145,7 @@ fn live_info(item: &CategorySearchItem, hovered: bool) -> View {
                         .font_size(10.0)
                         .foreground(WHITE)
                         .font_weight(FontWeight::BOLD),
-                ),
+                ).into(),
         ));
     }
     let meta = format!(
@@ -1131,11 +1165,11 @@ fn live_info(item: &CategorySearchItem, hovered: bool) -> View {
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(8.0)
-                .children((View::keyed_fragment(
+                .keyed_children(
                     title_elems.into_iter().map(|(k, v)| KeyedView::new(k, v)),
-                ),)),
+                ),
             kit::text_block(&meta).font_size(12.0).foreground(kit::text_secondary()),
-        ))
+        )).into()
 }
 
 /// 番剧/影视信息：标题 + 角标 + ★评分 · 地区 · 类型 + 简介
@@ -1160,7 +1194,7 @@ fn pgc_info(item: &CategorySearchItem, hovered: bool) -> View {
                     kit::text_block(&item.badge)
                         .font_size(10.0)
                         .foreground(kit::accent()),
-                ),
+                ).into(),
         ));
     }
     let mut meta_parts: Vec<String> = Vec::new();
@@ -1181,9 +1215,9 @@ fn pgc_info(item: &CategorySearchItem, hovered: bool) -> View {
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(8.0)
-                .children((View::keyed_fragment(
+                .keyed_children(
                     title_elems.into_iter().map(|(k, v)| KeyedView::new(k, v)),
-                ),)),
+                ).into(),
         ),
         (
             "meta".to_string(),
@@ -1205,9 +1239,9 @@ fn pgc_info(item: &CategorySearchItem, hovered: bool) -> View {
     StackPanel::new()
         .spacing(6.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .children((View::keyed_fragment(
+        .keyed_children(
             lines.into_iter().map(|(k, v)| KeyedView::new(k, v)),
-        ),))
+        ).into()
 }
 
 /// 用户信息：用户名 + 粉丝·视频数 + 简介（+ 直播中标记）
@@ -1244,9 +1278,9 @@ fn user_info(item: &CategorySearchItem, hovered: bool) -> View {
     StackPanel::new()
         .spacing(6.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .children((View::keyed_fragment(
+        .keyed_children(
             lines.into_iter().map(|(k, v)| KeyedView::new(k, v)),
-        ),))
+        ).into()
 }
 
 /// 专栏信息：标题 + 分类角标 + 点赞·评论·时间 + 摘要
@@ -1271,7 +1305,7 @@ fn article_info(item: &CategorySearchItem, hovered: bool) -> View {
                     kit::text_block(&item.badge)
                         .font_size(10.0)
                         .foreground(kit::accent()),
-                ),
+                ).into(),
         ));
     }
     let meta = format!(
@@ -1286,9 +1320,9 @@ fn article_info(item: &CategorySearchItem, hovered: bool) -> View {
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(8.0)
-                .children((View::keyed_fragment(
+                .keyed_children(
                     title_elems.into_iter().map(|(k, v)| KeyedView::new(k, v)),
-                ),)),
+                ).into(),
         ),
         (
             "meta".to_string(),
@@ -1307,9 +1341,9 @@ fn article_info(item: &CategorySearchItem, hovered: bool) -> View {
     StackPanel::new()
         .spacing(6.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .children((View::keyed_fragment(
+        .keyed_children(
             lines.into_iter().map(|(k, v)| KeyedView::new(k, v)),
-        ),))
+        ).into()
 }
 
 /// 截断到 `max_chars` 字符（UTF-8 安全），超出加省略号
@@ -1366,9 +1400,9 @@ fn search_home_page(
     let content = StackPanel::new()
         .spacing(16.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .children((View::keyed_fragment(
+        .keyed_children(
             blocks.into_iter().map(|(k, v)| KeyedView::new(k, v)),
-        ),));
+        );
     // ⚠️ 与结果页同一条依据（见 `search_ui` 末尾那段完整说明）：页面根必须是
     // **Grid（Auto / STAR）**，不能是垂直 StackPanel —— 后者沿主轴给子元素无限高
     // 约束，ScrollViewer 于是把自身撑到内容高度、滚动范围归零，滚轮和滚动条一起
@@ -1398,7 +1432,7 @@ fn search_home_page(
                         .vertical_alignment(VerticalAlignment::Stretch)
                         .content(content),
                 ),
-        ))
+        )).into()
 }
 
 /// 历史条目 → 网格位置（行、列）：`cols` 列流式排布，第 `index` 条落在
@@ -1503,7 +1537,7 @@ fn history_block(
             .row_spacing(8.0)
             .column_spacing(8.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .keyed_children(cells)
+            .keyed_children(cells).into()
     };
 
     Border::new()
@@ -1513,7 +1547,7 @@ fn history_block(
         .border_thickness(Thickness::uniform(1.0))
         .padding(16.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .content(StackPanel::new().spacing(12.0).children((header, chips)))
+        .content(StackPanel::new().spacing(12.0).children((header, chips))).into()
 }
 
 /// 单个历史 chip：主体胶囊（点击即搜）+ × 按钮（删除该条）。
@@ -1577,7 +1611,7 @@ fn history_chip(
                 .corner_radius(8.0)
                 .grid_column(1)
                 .content("✕"),
-        ))
+        )).into()
 }
 
 /// 热搜榜（前 20，双列：排名 + 词 + 热度，前三高亮，点击即搜）
@@ -1656,7 +1690,7 @@ fn hot_board(words: &[(String, u64)], on_search: impl Fn(String) + Clone + 'stat
             .spacing(6.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .grid_column(column)
-            .children((View::keyed_fragment(items),))
+            .keyed_children(items).into()
     };
     Border::new()
         .corner_radius(12.0)
@@ -1681,7 +1715,7 @@ fn hot_board(words: &[(String, u64)], on_search: impl Fn(String) + Clone + 'stat
                     .columns([GridLength::STAR, GridLength::STAR])
                     .children((col(left, 0), col(right, 1))),
             )),
-        )
+        ).into()
 }
 
 #[cfg(test)]

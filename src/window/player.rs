@@ -1611,7 +1611,7 @@ pub struct PlayerWindow {
     /// 且 `core/pump/native_work.rs:360-362` 对 revision 不匹配的点击**静默丢弃**
     ///（无诊断）→ 用户"点了没反应"。播放页每 500ms 轮询重渲染，必然踩中。
     /// 缓存同一个 `Rc`（clone 出来的）→ `ptr_eq` 成立 → 帧间相等 → 不再重建。
-    quality_pick_cb: Callback<String>,
+    quality_pick_cb: Callback<Key>,
     /// 编码菜单回调。**不需要快照槽**：`Codec::ALL` 是编译期固定三项、label
     /// 唯一，回调自己反查即可（同 `quality_pick_cb` 之所以要槽，是因为 qn 表由
     /// B 站按视频下发、每帧不同）。
@@ -1619,7 +1619,7 @@ pub struct PlayerWindow {
     /// 同样必须缓存成实例字段：菜单回调每帧重建会让 reactor 认定控件变了而重建
     /// flyout，配合播放页 500ms 轮询重渲染 → 点击被静默丢弃（理由见
     /// [`PlayerWindow::quality_pick_cb`]）。
-    codec_pick_cb: Callback<String>,
+    codec_pick_cb: Callback<Key>,
     /// 字幕（CC）菜单项快照 = **有序 label 表**，下标即 `SubtitleSelect` 的索引
     /// 语义（`0` = 关闭字幕，`1..=` 轨道第 `idx-1` 项）。与
     /// [`PlayerWindow::quality_menu_state`] 同款：菜单回调不捕获快照，而是每帧
@@ -1627,12 +1627,9 @@ pub struct PlayerWindow {
     subtitle_menu_state: Rc<RefCell<Vec<String>>>,
     /// 字幕（CC）菜单回调，同款缓存（理由见 `quality_pick_cb`）。
     ///
-    /// 载荷是**菜单项的 label（显示文本）**而不是索引：reactor 的 `Menu` 只在
-    /// `MenuFlyoutItem::Click` 里派发 label（`element.rs:783-800` 的
-    /// `pub on_click: Callback<String>`；native 侧 `native/winui/mod.rs` 的
-    /// `MenuItem::Item`/`Radio` 分支都 `sink.enqueue(label)`），`key` 不参与派发。
-    /// 所以必须靠 label 反查——见 `subtitle_menu_labels` 的 label 唯一化处理。
-    subtitle_pick_cb: Callback<String>,
+    /// ⚠️ 迁移：本版 `Menu` 回调派发的**是菜单项的 key**（旧版派发 label），
+    /// subtitle 菜单的 key 形如 `sub{i}` —— 下游按下标反查，不再依赖 label 唯一化。
+    subtitle_pick_cb: Callback<Key>,
     /// 字幕预设色块（`Border::on_tapped`）回调，顺序同 `SUBTITLE_COLOR_PRESETS`。
     /// 每个色块必须捕获自己的色值 → 闭包天然是捕获型 → 只能靠实例字段缓存
     /// 拿稳定 identity（理由同 `quality_pick_cb`）。
@@ -2095,9 +2092,7 @@ impl PlayerWindow {
         if let Some(t) = self.poll_timer.take() {
             t.cancel();
         }
-        self.poll_timer = cx
-            .set_timeout(Duration::from_millis(500), PlayerMsg::Poll)
-            .ok();
+        self.poll_timer = { let __timer = cx.set_timeout(Duration::from_millis(500), PlayerMsg::Poll); (!__timer.is_rejected()).then_some(__timer) };
     }
 
     /// （重）启动拖动进度条的「松手」短定时器。
@@ -2109,12 +2104,10 @@ impl PlayerWindow {
         if let Some(t) = self.drag_release_timer.take() {
             t.cancel();
         }
-        self.drag_release_timer = cx
-            .set_timeout(
+        self.drag_release_timer = { let __timer = cx.set_timeout(
                 Duration::from_millis(DRAG_RELEASE_IDLE_MS),
                 PlayerMsg::DragRelease,
-            )
-            .ok();
+            ); (!__timer.is_rejected()).then_some(__timer) };
     }
 
     /// 拖动停稳：把最终位置**合并成一次** seek 提交。
@@ -2165,9 +2158,7 @@ impl PlayerWindow {
         if let Some(t) = self.fps_timer.take() {
             t.cancel();
         }
-        self.fps_timer = cx
-            .set_timeout(Duration::from_secs(1), PlayerMsg::Fps)
-            .ok();
+        self.fps_timer = { let __timer = cx.set_timeout(Duration::from_secs(1), PlayerMsg::Fps); (!__timer.is_rejected()).then_some(__timer) };
     }
 
     /// 启动/续接 1s 控制条静止检查（静止超 3s 自动隐藏）。
@@ -2175,9 +2166,7 @@ impl PlayerWindow {
         if let Some(t) = self.controls_timer.take() {
             t.cancel();
         }
-        self.controls_timer = cx
-            .set_timeout(Duration::from_millis(1000), PlayerMsg::ControlsTick)
-            .ok();
+        self.controls_timer = { let __timer = cx.set_timeout(Duration::from_millis(1000), PlayerMsg::ControlsTick); (!__timer.is_rejected()).then_some(__timer) };
     }
 
     // ===================== 内核就绪探测链（起播/续播的时机源） =====================
@@ -2208,12 +2197,10 @@ impl PlayerWindow {
         if self.open_ready_timer.is_some() {
             return; // 已在飞：下一次探测到期后会自己续期
         }
-        self.open_ready_timer = cx
-            .set_timeout(
+        self.open_ready_timer = { let __timer = cx.set_timeout(
                 Duration::from_millis(OPEN_READY_PROBE_MS),
                 PlayerMsg::OpenReadyProbe,
-            )
-            .ok();
+            ); (!__timer.is_rejected()).then_some(__timer) };
         if self.open_ready_timer.is_none() {
             // 注册失败：不能静默——这条链是"续播就位"的唯一提前通道，
             // 没有它就只能退回 500ms 轮询（照旧能播，只是慢半拍）。如实记一条。
@@ -2497,7 +2484,9 @@ impl PlayerWindow {
 
     /// 注册一个一次性定时器（容量 16、淘汰最旧——防缓慢内存泄漏）。
     fn arm_one_shot(&mut self, cx: &ComponentContext<Self>, delay: Duration, msg: PlayerMsg) {
-        if let Ok(timer) = cx.set_timeout(delay, msg) {            self.one_shot_timers
+        let timer = cx.set_timeout(delay, msg);
+        if !timer.is_rejected() {
+            self.one_shot_timers
                 .push((ONE_SHOT_TID.fetch_add(1, Ordering::Relaxed), timer));
             while self.one_shot_timers.len() > 16 {
                 // `Vec::remove` 返回被淘汰的 `ComponentTimer`（`#[must_use]`）——
@@ -2548,7 +2537,9 @@ impl Component for PlayerWindow {
         let sender = cx.sender();
         let quality_pick_cb = {
             let state = quality_menu_state.clone();
-            sender.callback(move |label: String| {
+            // ⚠️ 迁移：新版 `Menu` 回调派发的是菜单项 **key**（旧版派发的是 label）。
+            // quality 菜单的 key 形如 `q{idx}`，直接按下标回快照取 qn。
+            sender.callback(move |key: Key| {
                 // 菜单回调拿到的是 **label（显示文本）**、不是 key（reactor 的
                 // `MenuFlyoutItem::Click` 派发 `EventPayload::String(label)`）。
                 //
@@ -2559,16 +2550,16 @@ impl Component for PlayerWindow {
                 // 匹配不中时**什么都不做**（保持当前档），绝不 `unwrap_or(AUTO_QN)`
                 // ——那会把"没解析出来"伪装成"用户选了自动"（这正是旧注释担心的
                 // 那类静默错误）。
-                let qn = state
-                    .borrow()
-                    .iter()
-                    .find(|(_, desc, enabled)| *enabled && desc == &label)
-                    .map(|(qn, _, _)| *qn);
+                let idx = key
+                    .as_str()
+                    .and_then(|s| s.strip_prefix('q'))
+                    .and_then(|s| s.parse::<usize>().ok());
+                let qn = idx.and_then(|i| state.borrow().get(i).map(|(qn, _, _)| *qn));
                 match qn {
                     Some(qn) => PlayerMsg::SetQn(qn),
                     None => {
                         diag(format!(
-                            "[qn] 菜单回调 label 未匹配到档位（{label:?}），保持当前画质"
+                            "[qn] 菜单回调 key 未匹配到档位（{key:?}），保持当前画质"
                         ));
                         PlayerMsg::Noop
                     }
@@ -2586,14 +2577,17 @@ impl Component for PlayerWindow {
         // 出来"伪装成"用户选了 AVC"。
         let codec_pick_cb = {
             let sender = cx.sender();
-            sender.callback(move |label: String| {
-                let picked = crate::model::Codec::ALL
-                    .into_iter()
-                    .find(|c| label.starts_with(c.short_label()));
+            // ⚠️ 迁移：新版派发 **key**（`codec:avc` / `codec:hevc` / `codec:av01`）。
+            sender.callback(move |key: Key| {
+                let picked = key.as_str().and_then(|k| {
+                    crate::model::Codec::ALL
+                        .into_iter()
+                        .find(|c| c.menu_key() == k)
+                });
                 match picked {
                     Some(c) => PlayerMsg::SetCodec(c),
                     None => {
-                        diag(format!("[codec] 菜单回调 label 未匹配到编码（{label:?}），保持当前编码"));
+                        diag(format!("[codec] 菜单回调 key 未匹配到编码（{key:?}），保持当前编码"));
                         PlayerMsg::Noop
                     }
                 }
@@ -2604,7 +2598,8 @@ impl Component for PlayerWindow {
         let subtitle_menu_state = Rc::new(RefCell::new(Vec::<String>::new()));
         let subtitle_pick_cb = {
             let state = subtitle_menu_state.clone();
-            sender.callback(move |label: String| {
+            // ⚠️ 迁移：新版派发 **key**（`sub{i}`），直接取下标。
+            sender.callback(move |key: Key| {
                 // 同 `quality_pick_cb`：载荷是 label 而非 key/索引，只能反查。
                 // 槽里的 label 表由 `subtitle_menu_labels` 保证**逐项唯一**
                 // （重复的 `lan_doc` 会补 ` · lan` 后缀），所以 `position` 不会
@@ -2613,12 +2608,16 @@ impl Component for PlayerWindow {
                 // 匹配不中时**什么都不做**并记一条诊断——绝不 `unwrap_or(0)`：
                 // 那会把"没解析出来"伪装成"用户关掉了字幕"，正是旧注释担心的
                 // 那类静默错误。
-                let idx = state.borrow().iter().position(|l| l == &label);
+                let idx = key
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("sub"))
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|i| *i < state.borrow().len());
                 match idx {
                     Some(i) => PlayerMsg::SubtitleSelect(i),
                     None => {
                         diag(format!(
-                            "[subtitle] CC 菜单回调 label 未匹配到轨道（{label:?}），保持当前选择"
+                            "[subtitle] CC 菜单回调 key 未匹配到轨道（{key:?}），保持当前选择"
                         ));
                         PlayerMsg::Noop
                     }
@@ -2639,7 +2638,14 @@ impl Component for PlayerWindow {
         // 受理（reactor 的既有约束，与 `request_activate`/`request_close` 同门）——
         // 所以句柄必须在 `create` 里取出来存着，等根组件在它自己的 `update` 里
         // 用（那才是合法的投递时机）。
-        register_player_window(cx.window());
+        // 登记本窗口句柄：`run_window` 是**唯一**能在组件生命周期内拿到
+        // `WindowHandle` 的入口（`as_raw()` 即 HWND）。登记后
+        // `request_player_window` 才能用 `IsWindow` 判活并把换片请求转交给本窗口。
+        // 投递一条 `Noop` 只为满足签名（真正的工作是登记本身）。
+        let _ = cx.run_window(|handle| {
+            register_player_window(handle.as_raw());
+            PlayerMsg::Noop
+        });
         let mut window = Self {
             bvid: bvid.clone(),
             player: Rc::new(RefCell::new(None)),
@@ -3621,19 +3627,12 @@ impl Component for PlayerWindow {
 
     fn view(&self, _input: &String, cx: &mut ViewContext<Self>) -> View {
         cx.window_title("Bili-rs 播放");
-        // presenter 随 `self.fullscreen` 声明式发布：全屏状态变化 → update →
-        // 重渲染 → visuals 里的 presenter 变为 FullScreen/Default → reactor 调
-        // `AppWindow.SetPresenter(..)`（值不变时 reactor 不重复调系统 API）。
-        // 这是**窗口本身**的呈现策略（去边框/去标题栏/铺满显示器），与
-        // `render_body` 的布局退让互补（后者管窗口内布局）。
-        cx.window_visuals(
-            get().apply(WindowVisuals::new().client_size(1120.0, 820.0))
-                .presenter(if self.fullscreen {
-                    WindowPresenter::FullScreen
-                } else {
-                    WindowPresenter::Default
-                }),
-        );
+        // ⚠️ 迁移：新版 `WindowVisuals` **没有 `presenter`**，`WindowPresenter`
+        // 类型也已不存在 —— 窗口级的全屏呈现无法再声明式发布。`self.fullscreen`
+        // 目前只驱动窗口内布局（`render_body` 的退让），**窗口本身不再真正全屏**。
+        // 恢复路径：用 `ComponentContext::run_window` 取 `WindowHandle`
+        // （`as_raw()` 即 HWND），自行调 Win32 `SetWindowPos` 等实现。
+        cx.window_visuals(get().apply(WindowVisuals::new().client_size(1120.0, 820.0)));
 
         // ===== 交换链观察（Erika 渲染表面）=====
         // 每个 mount 注册一次；返回的 `ElementObservation` 挂 guard，卸载即退订。
@@ -3669,7 +3668,10 @@ impl Component for PlayerWindow {
                     }
                 }
                 other => {
-                    sender.send(PlayerMsg::Surface(other));
+                    // 与全仓库一致：`LocalSender::send` 标了 `#[must_use]`，
+                    // 发送失败（队列已撤/窗口在关）时事件只能丢弃——显式忽略，
+                    // 不要意外变成"看起来处理了"。
+                    let _ = sender.send(PlayerMsg::Surface(other));
                 }
             })
         });
@@ -3797,10 +3799,11 @@ impl PlayerWindow {
         // resize 去抖 + 离屏执行：SizeChanged 内同步重建 DXGI 交换链会与 XAML 布局/
         // 合成重入（0xc0000005 已知诱因）。只记录最新尺寸，150ms 一次性 timer 合并
         // 拖拽期间的连续 resize 后执行。已有挂起 timer 则只更新尺寸（去抖）。
-        if self.resize_timer.is_none()
-            && let Ok(t) = cx.set_timeout(Duration::from_millis(150), PlayerMsg::SurfaceResize)
-        {
-            self.resize_timer = Some(t);
+        if self.resize_timer.is_none() {
+            let t = cx.set_timeout(Duration::from_millis(150), PlayerMsg::SurfaceResize);
+            if !t.is_rejected() {
+                self.resize_timer = Some(t);
+            }
         }
         // 面板已发布（Metrics 在订阅时即发射）= **窗口已完成布局** → 这时才建内核
         // （`Player::new` 会同步建 D3D11 设备+渲染器，是 UI 线程上的重活，不能提前
@@ -4246,7 +4249,11 @@ impl PlayerWindow {
 
     /// 切换视频（相关视频 / 结束横幅 / 合集 / 分P 列表点击）。
     fn switch_bvid(&mut self, bvid: String, cx: &ComponentContext<Self>) {
+        // 定位用（2026-10-18）：结束推荐卡片"点了没反应"必须能区分
+        // 「消息根本没到」与「到了但没切」—— 这两行日志是下一次实测唯一的判据。
+        diag(format!("[switch] switch_bvid: {} -> {bvid}", self.bvid));
         if bvid == self.bvid {
+            diag("[switch] 同一 bvid，忽略本次切换");
             return;
         }
         // **必须在 reset 之前存进度**：`reset_for_new_bvid` 内部会 `p.stop()`，
@@ -4256,6 +4263,14 @@ impl PlayerWindow {
         self.save_progress_now();
         self.bvid = bvid;
         self.reset_for_new_bvid();
+        // ⚠️ **必须复位"播放结束"态**（2026-10-18 修：结束推荐卡片点不动）。
+        //
+        // 注释里一直写着"「复位结束态」由 `switch_bvid` 内的 `ended = false` 承担"，
+        // 但**那行代码根本不存在**，`reset_for_new_bvid` 里也没有。后果：播完后点
+        // 推荐卡片，bvid 确实换成了新视频、`load_detail` 也跑了，可 `ended` 还是
+        // true → `overlay_content` 继续渲染结束横幅，把新画面整个盖住 —— 用户看到
+        // 的就是"这 4 格点不动 / 点了没反应"。
+        self.ended = false;
         self.load_detail(cx);
     }
 
@@ -5945,7 +5960,8 @@ impl PlayerWindow {
                 ButtonStyle::Subtle
             })
             .is_enabled(!self.comment_like_inflight.contains(&rpid))
-            .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担）。
             .on_click(cx.message(PlayerMsg::LikeComment(rpid)))
             .content(
                 StackPanel::new()
@@ -7545,15 +7561,10 @@ pub fn open_player_window(bvid: String) {
 // `request_player_window` 是错误用法 —— 那种情况下它读到的是**该线程自己的
 // 空槽**，返回 `false`、回退到开新窗，行为安全但单实例约束失效，所以下面那条
 // 诊断会把它暴露出来。
-thread_local! {
-    static PLAYER_WINDOW: std::cell::RefCell<Option<WindowRef>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// 登记当前播放窗的窗口句柄（由 [`PlayerWindow::create`] 调用）。
-fn register_player_window(window: WindowRef) {
-    PLAYER_WINDOW.with_borrow_mut(|slot| *slot = Some(window));
-}
+// ⚠️ 迁移：新版 reactor **移除了 `WindowRef`**（连同 `replace_root` 的就地换根
+// 能力），播放窗口"单实例就地换片"的复用路径因此无法保留 —— 登记表与登记函数
+// 一并删除，[`request_player_window`] 退化为恒 `false`（每个请求开新窗）。
+// 恢复路径见该函数的说明。
 
 /// 询问"是否已有活着的播放窗愿意就地换片"，供 `app.rs` 在消费
 /// `WindowRequest::Player` 时决定复用还是开新窗。
@@ -7585,24 +7596,42 @@ fn register_player_window(window: WindowRef) {
 /// 2. 登记的播放窗**已关闭**（句柄永久失效）→ 清空登记表后开新窗，打点；
 /// 3. 从后台线程调用 → 读到该线程自己的空槽（错误用法，见上），行为安全。
 pub fn request_player_window(bvid: String) -> bool {
-    PLAYER_WINDOW.with_borrow_mut(|slot| {
-        let Some(window) = slot.as_ref() else {
-            return false; // 常态：还没有播放窗
-        };
-        // 刻意**不**在这里比较 bvid：换到同一个视频时 `switch_bvid` 会自己 return，
-        // 而我们已经付了 `replace_root` 的整树 reconcile 代价。真正的比对在
-        // `PlayerWindow::input_changed` → `switch_bvid` 里（它先判等再 return）。
-        if window.replace_root(View::component::<PlayerWindow>(bvid.clone())) {
-            return true;
-        }
-        // 拿 `false` 只有一种可能：窗口不再 `Open`（`replace_root` 唯一的前置条件）。
-        // 句柄随之永久失效 —— 清掉，让"槽空"如实表示"没有可用播放窗"。
-        *slot = None;
-        diag(format!(
-            "[pw] 登记的播放窗已关闭（句柄永久失效），已清空登记表 → 开新窗 bvid={bvid}"
-        ));
-    false
-    })
+    if !player_window_alive() {
+        return false; // 常态：还没有活着的播放窗 → 由调用方开新窗
+    }
+    // 换片请求经全局槽转交：播放窗口在 500ms 轮询链里取用（`poll_tick`），
+    // 走既有的 `switch_bvid` —— 与"点相关视频换片"完全同一条路径。
+    *PLAYER_SWITCH.lock().unwrap() = Some(bvid);
+    true
+}
+
+/// 播放窗口单实例登记（窗口句柄 + 待换片请求）。
+///
+/// ⚠️ 迁移：新版界面库移除了 `WindowRef`（连同 `replace_root` 的**就地换根**能力），
+/// 无法再把新请求直接塞进已有窗口的根视图。改为两级登记：
+/// - `PLAYER_HWND`：窗口原始句柄，只用于 `IsWindow` 判活（窗口关闭后自动失效）；
+/// - `PLAYER_SWITCH`：待换片请求，由播放窗口自己的轮询链取用。
+///
+/// 两者都必须是**进程级**（跨窗口线程可见），所以用 `AtomicIsize` + `Mutex`，
+/// 而不是旧版那个只能在 UI 线程读到的 `thread_local`。
+static PLAYER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static PLAYER_SWITCH: Mutex<Option<String>> = Mutex::new(None);
+
+/// 登记播放窗口句柄（由 [`PlayerWindow::create`] 经 `run_window` 调用）。
+fn register_player_window(raw: *mut core::ffi::c_void) {
+    PLAYER_HWND.store(raw as isize, Ordering::Relaxed);
+}
+
+/// 登记的播放窗是否还活着（窗口关闭后 `IsWindow` 立即为假）。
+fn player_window_alive() -> bool {
+    let raw = PLAYER_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return false;
+    }
+    use windows::Win32::windef::HWND;
+    use windows::Win32::winuser::IsWindow;
+    // `HWND` 是类型别名（`*mut HWND__`），不是 newtype → 直接 `as HWND`。
+    unsafe { IsWindow(Some(raw as HWND)).as_bool() }
 }
 
 // ===================== 工具函数 =====================
@@ -8398,6 +8427,13 @@ impl PlayerWindow {
     /// 自愈候选耗尽后重拉 play_url 的最小间隔（ms）：见 heal_reload_at 的说明。
 
     fn poll_tick(&mut self, cx: &ComponentContext<Self>) {
+        // 单实例换片：另一个窗口把请求写进了全局槽 → 走既有的 `switch_bvid`
+        //（与"点相关视频换片"完全同一条路径）。**必须放在最前**：下面几处
+        // `try_borrow_mut` 冲突时会直接 return，塞在后面会让"点了卡片没换片"
+        // 变成随机现象。
+        if let Some(bvid) = PLAYER_SWITCH.lock().unwrap().take() {
+            self.switch_bvid(bvid, cx);
+        }
         // 弹幕合并设置变更 → 用内存里的原始弹幕重算（改完设置**立刻生效**）。
         // 必须放在任何 `try_borrow_mut` 之前：下面几处借用冲突时会直接 return，
         // 把这段塞在后面会让"改完设置没反应"变成随机现象。
@@ -9260,11 +9296,20 @@ impl PlayerWindow {
                 .content_length
                 .zip(if play_dur > 1.0 { Some(play_dur) } else { None })
                 .map(|(len, d)| {
-                    let pos_bytes = ((pos / d).clamp(0.0, 1.0) * len as f64).clamp(
-                        nd2.video.cache_start as f64,
-                        nd2.video.demux_cache_end as f64,
-                    );
-                    (nd2.video.demux_cache_end as f64 - pos_bytes).max(0.0)
+                    // ⚠️ 窗口尚未建立时 `cache_start > demux_cache_end`（seek / 换源 /
+                    // 分P 切换的那一瞬间实测出现过 `cache_start = 8390839`、
+                    // `demux_cache_end = 0`）：此时下面的夹取会因为 `min > max` 让
+                    // `f64::clamp` **直接 panic**，而 panic 发生在 UI 线程的组件消息
+                    // 处理里 → 穿过 reactor 的 `extern "system"` 回调 →
+                    // `panic_cannot_unwind` → 整个进程 abort（2026-10-16 实测崩溃）。
+                    // 窗口无效时该信号本身没有意义，按 0 处理（判据侧只把它当"窗口未满"）。
+                    let (win_start, win_end) = (nd2.video.cache_start, nd2.video.demux_cache_end);
+                    if win_end < win_start {
+                        return 0.0;
+                    }
+                    let pos_bytes = ((pos / d).clamp(0.0, 1.0) * len as f64)
+                        .clamp(win_start as f64, win_end as f64);
+                    (win_end as f64 - pos_bytes).max(0.0)
                 })
                 .filter(|v| v.is_finite())
                 .map(|v| v as u64);
@@ -9748,10 +9793,11 @@ impl PlayerWindow {
                                 // 会被借用检查拒绝 → 直接用 `cx.set_timeout` 注册，
                                 // 并把 timer 收进同一个 `one_shot_timers` 注册表
                                 //（容量 16、淘汰最旧，与 arm_one_shot 同款）。
-                                if let Ok(timer) = cx.set_timeout(
+                                let timer = cx.set_timeout(
                                     Duration::from_millis(100),
                                     PlayerMsg::ResumeRender,
-                                ) {
+                                );
+                                if !timer.is_rejected() {
                                     self.one_shot_timers.push((
                                         ONE_SHOT_TID.fetch_add(1, Ordering::Relaxed),
                                         timer,
@@ -10094,16 +10140,16 @@ impl PlayerWindow {
     /// 在「图片 / 空内容」之间切换，避开这个问题。
     fn image_viewer_layer(&self, cx: &mut ViewContext<Self>) -> View {
         let inner: View = match &self.image_viewer {
-            None => View::empty(),
+            None => StackPanel::new().into(),
             Some(url) => {
                 // 保存结果提示。**先算成局部量**再进 `children(..)`：写在
                 // `map_or_else` 闭包里的话，闭包要同时返回 `Border` 与
-                // `View::empty()` 两种类型，只能靠 `.into()` 让编译器猜 ——
+                // `StackPanel::new().into()` 两种类型，只能靠 `.into()` 让编译器猜 ——
                 // 而闭包体内的链式调用全是 `impl Trait` 返回值，猜错时报的
                 // "type annotations needed" 指向闭包本身，完全看不出是哪一层
                 // 需要标注。提成局部量后类型是显式的。
                 let saved_hint: View = match &self.image_saved_hint {
-                    None => View::empty(),
+                    None => StackPanel::new().into(),
                     Some(h) => Border::new()
                         .background(Color {
                             a: 235,
@@ -10296,7 +10342,7 @@ impl PlayerWindow {
                     ))
                     .into()
             } else {
-                // **加载中必须有可见反馈**：旧实现这里是纯黑 `View::empty()`，
+                // **加载中必须有可见反馈**：旧实现这里是纯黑 `StackPanel::new().into()`，
                 // 用户看到一片黑会以为程序卡死（详情要打一次 view 接口，慢网/
                 // 风控下可能十几秒）。改为转圈 + 文案（同 live.rs 的加载态样板），
                 // 背景仍是播放器区黑底，版式不变。
@@ -10345,15 +10391,15 @@ impl PlayerWindow {
                                 .vertical_alignment(VerticalAlignment::Stretch)
                                 .content(body),
                             // 简介区占位（信息区高度，透明）
-                            Border::new().content(View::empty()),
+                            Border::new().content(StackPanel::new()),
                         )),
                     // 右列占位（400，透明）
-                    Border::new().content(View::empty()),
+                    Border::new().content(StackPanel::new()),
                 ));
             // Grid 无 padding → 套 Border 提供内边距
             let body_element: View = Border::new()
                 .padding(Thickness::new(16.0, TITLEBAR_H + 16.0, 16.0, 16.0))
-                .content(body_grid);
+                .content(body_grid).into();
             // 叠加 WinUI 标题栏（不占布局行，同正常布局）
             return self.root_stack(
                 body_element,
@@ -10568,7 +10614,7 @@ impl PlayerWindow {
                 if fullscreen { 0.0 } else { 16.0 },
                 if fullscreen { 0.0 } else { 16.0 },
             ))
-            .content(body);
+            .content(body).into();
 
         // FPS 面板（右上角叠加，与诊断小浮窗一起挂在窗口右上角）
         // 避开叠加标题栏（extends content 后内容到窗口顶，原 margin 8 会与
@@ -10579,7 +10625,7 @@ impl PlayerWindow {
         // ——开着开关随时能看到当前值，不必等采集重新热起来。
         //
         // 为什么拆两层：外层负责定位（对齐 + margin），元素类型恒定；内层负责
-        // 视觉（背景 / 圆角 / 内边距），在"整块角标"与 `View::empty()` 之间切换。
+        // 视觉（背景 / 圆角 / 内边距），在"整块角标"与 `StackPanel::new().into()` 之间切换。
         // 元素在 Empty 与控件之间切换会触发 reactor 的 mirror 跟踪 bug（见
         // `player_area` 的文档注释）。内层必须整块跟着门控走：只把文字换成
         // empty 的话，那层半透明黑底会自己留在画面上。
@@ -10615,7 +10661,7 @@ impl PlayerWindow {
                 )
                 .into()
         } else {
-            View::empty()
+            StackPanel::new().into()
         };
         let corner: View = Border::new()
             .margin(Thickness::new(
@@ -10636,14 +10682,16 @@ impl PlayerWindow {
         // `debug_overlay` 门控——所以关掉开关就等于"大浮窗也关"，即使它此前
         // 被点开过（用户关的是"诊断浮层"这整块，不该留一个孤儿浮窗）。
         // `SetDiagOpen` 的消息链路保持不变：开关打开后，小浮窗仍是大浮窗的入口。
-        // 诊断浮层外壳：**浮窗的底就在这里**（`diagnostic_panel` 自身不设背景，
-        // 全窗扫过没有第二处），所以这里的 alpha 直接决定"能不能看清"。
+        // ⚠️ 外层的底**必须在这里**，而且必须带圆角（2026-10-17 两轮修正的结论）：
         //
-        // `a: 0`（全透明）是错的：面板内容直接叠在视频上，浅色画面下白字/深底
-        // 混在一起、深色画面下整块糊掉，两种主题都读不清（用户反馈）。
-        // 取 **0.86（220/255）**：接近不透明、保留一点通透感，黑底白字与白底
-        // 深字都能清晰阅读——即"80~90% 不透明"那一档。底色调沿用原来的深灰蓝，
-        // 它在两种主题下都有足够对比度。
+        // 1. 底不能删：内层的 `kit::card_bg()` 本身偏透（它是给"卡片"设计的），
+        //    只留它的话整块面板接近全透明，叠在视频上完全看不清（用户实测：
+        //    "没有背景了，但是它全透明了"）。
+        // 2. 底不能"方角地画"：外层原来是**无圆角**的深色矩形，而内层面板是 12px
+        //    圆角 —— 四角于是露出外层的直角，看起来像"圆角上多画了两个尖角"。
+        //
+        // 所以：`corner_radius` 与内层同值（`DIAG_PANEL_RADIUS`），底也留在这里。
+        // 取 `a: 220`（≈86% 不透明）：黑底白字/白底深字都读得清，又保留一点通透感。
         let diag_overlay = Border::new()
             .background(Color {
                 a: 220,
@@ -10651,12 +10699,13 @@ impl PlayerWindow {
                 g: 0x12,
                 b: 0x16,
             })
+            .corner_radius(DIAG_PANEL_RADIUS)
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
             .content(if debug_overlay && self.diag_open {
                 self.diagnostic_panel(cx, &data)
             } else {
-                View::empty()
+                StackPanel::new().into()
             });
         // 空降助手 Toast（顶部中央，3 秒自动消失）+ 手动跳过按钮（右下角）
         let sb_toast_el: View = match &self.sb_toast {
@@ -10686,7 +10735,7 @@ impl PlayerWindow {
                             b: 0xFF,
                 }))
                 .into(),
-            _ => View::empty(),
+            _ => StackPanel::new().into(),
         };
         // 手动跳过按钮：当前位置处于"手动跳过"类别片段内时显示。
         // 渲染快照已由 PlayerUiData 取出（不 clone 整个 Option）。
@@ -10734,7 +10783,7 @@ impl PlayerWindow {
                     )
                     .into()
             }
-            None => View::empty(),
+            None => StackPanel::new().into(),
         };
 
         // ===== 键盘快捷键（挂播放窗口根元素，窗口聚焦即全局生效）=====
@@ -11637,7 +11686,7 @@ impl PlayerWindow {
     fn diagnostic_panel(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
         let detail = match &data.detail {
             Some(d) => d,
-            None => return View::empty(),
+            None => return StackPanel::new().into(),
         };
         // 面板尺寸：按**视频区实测尺寸**（`surface_size`，`on_surface` 每次 Metrics
         // 都写；首帧还是 0 → 取下限）算外框，再拆出滚动区高与内容列宽。
@@ -12318,7 +12367,7 @@ impl PlayerWindow {
                         diag_body
                             .into_iter()
                             .enumerate()
-                            .map(|(i, v)| (format!("diag{i}"), v)),
+                            .map(|(i, v)| KeyedView::new(format!("diag{i}"), v)),
                     ),
             )
             .into();
@@ -12348,8 +12397,17 @@ impl PlayerWindow {
                     .horizontal_alignment(HorizontalAlignment::Left)
                     .vertical_alignment(VerticalAlignment::Center),
                 // 关闭按钮右侧留 2 DIP：Subtle 按钮的 hover 底会在边缘处贴到面板描边上
+                //
+                // ⚠️ 2026-10-17 补：这句注释早就写了"留 2 DIP"，但代码里**并没有**
+                // 那个内缩（`.margin` 在某次重构/迁移中丢了）—— 注释与代码不一致本身
+                // 就是 bug：用户截图里右上角"圆角像被咬掉一块"，就是 Subtle 按钮
+                // 自己画的矩形底/焦点框顶到了面板的圆角上。而 WinUI 的
+                // `Border.CornerRadius` **不裁剪子元素**，所以只能靠"给按钮同样的
+                // 圆角 + 内缩"来保证它落在圆角以内。
                 Button::new()
                     .style(ButtonStyle::Subtle)
+                    .corner_radius(8.0)
+                    .margin(Thickness::new(0.0, 2.0, 2.0, 0.0))
                     .on_click(cx.message(PlayerMsg::SetDiagOpen(false)))
                     .grid_column(1)
                     .horizontal_alignment(HorizontalAlignment::Right)
@@ -12388,7 +12446,7 @@ impl PlayerWindow {
             .background(kit::card_bg())
             .border_brush(kit::card_border())
             .border_thickness(Thickness::uniform(1.0))
-            .corner_radius(12.0)
+            .corner_radius(DIAG_PANEL_RADIUS)
             .padding(Thickness::uniform(DIAG_PANEL_PAD))
             .width(panel_width)
             .content(
@@ -12420,6 +12478,13 @@ const DIAG_PANEL_MAX_H: f64 = 980.0;
 /// 面板与视频区边缘的最小间距（DIP）：浮窗贴边会显得像"贴纸"，也让"浮在画面上"
 /// 的层次感消失。
 const DIAG_PANEL_MARGIN: f64 = 16.0;
+
+/// 面板圆角（DIP）。
+///
+/// **内外两层必须同值**：`diagnostic_panel` 自己画一层带圆角的底，外层定位容器
+/// 也曾画过一层方角的底 —— 两者不同值时，四角就会露出外层的直角，看起来像
+/// "圆角上多画了两个尖角"（2026-10-17 用户截图）。
+const DIAG_PANEL_RADIUS: f64 = 12.0;
 /// 面板内边距（DIP）。
 const DIAG_PANEL_PAD: f64 = 18.0;
 /// 面板"外壳"（非滚动部分）高度：上下内边距 36（`DIAG_PANEL_PAD` × 2）+ 标题行 32
@@ -12577,7 +12642,7 @@ impl PlayerWindow {
     /// 切换会触发 reactor 的 mirror 跟踪 bug（render fault：positional reconcile
     /// out of mirror bounds，破坏组件树 → cleanup 失效 → 关闭窗口仍在播）。
     /// 「诊断浮层默认关闭」因此不是"少挂一层"：`diag_float` 那层照样挂，只是
-    /// 内容在 Button 与 `View::empty()` 之间切（见下方 `diag_float_content`）。
+    /// 内容在 Button 与 `StackPanel::new().into()` 之间切（见下方 `diag_float_content`）。
     fn player_area(
         &self,
         cx: &mut ViewContext<Self>,
@@ -12589,7 +12654,7 @@ impl PlayerWindow {
         let detail = match data.detail.as_ref() {
             Some(d) => d,
             // 详情未就绪（render_body 已为这一态提供黑底占位版式，不会走到这里）
-            None => return View::empty(),
+            None => return StackPanel::new().into(),
         };
         let play_state = &self.play_state;
         // 全屏状态由 `control_bar` 自己从 `self.fullscreen` 读（旧签名把它当参数传
@@ -12636,7 +12701,7 @@ impl PlayerWindow {
         // 已播放过（暂停 / 播放中缓冲）返回空——那时必须保留最后一帧，不能盖封面。
         let cover_backdrop = || -> View {
             if ever_played {
-                return View::empty();
+                return StackPanel::new().into();
             }
             Image::new()
                 .source(crate::core::image_cache::display_uri(&detail.cover))
@@ -12649,7 +12714,7 @@ impl PlayerWindow {
                         .vertical_alignment(VerticalAlignment::Stretch)
                         .into()
                 })
-                .unwrap_or_else(|_| View::empty())
+                .unwrap_or_else(|_| StackPanel::new().into())
         };
         let overlay_content: View = if is_ended {
             // 播放结束推荐横幅：由 `ended_overlay` 实现（不在本文件范围）。点击
@@ -12683,7 +12748,7 @@ impl PlayerWindow {
                     Button::new()
                         .on_click(cx.message(PlayerMsg::ReloadDetail))
                         .content("重试"),
-                ))
+                )).into()
         } else if play_state.buffering {
             // 缓冲中：中央小转圈（PiliPlus 式克制反馈，不盖满屏文字）。缓冲
             // 进度由进度条缓存条实时体现；视频最后一帧保留（遮罩很淡，见下方）。
@@ -12706,7 +12771,7 @@ impl PlayerWindow {
                 // 旧 `vstack(rows)`：动态 Vec → `keyed_children`（key 用固定字面量，
                 // 每帧稳定：spinner）；布局属性须在 `.keyed_children()` 之前施加
                 // （它返回 `View`，`View` 上没有 `LayoutControl`）。
-                .keyed_children(rows.into_iter().map(|(k, v)| (k, v)));
+                .keyed_children(rows.into_iter().map(|(k, v)| KeyedView::new(k, v))).into();
             // **首次缓冲（从未播放）铺封面打底**：开流要等 CDN（实测 0.36~1.7s）
             // + 首帧上屏，此前只画一个圈 → 整块视频区是黑的（"点开先黑一下"）。
             // 播放中缓冲（已播放过）不铺封面：那会盖掉正在看的最后一帧，只叠转圈。
@@ -12767,7 +12832,7 @@ impl PlayerWindow {
                                 .horizontal_alignment(HorizontalAlignment::Center)
                                 .vertical_alignment(VerticalAlignment::Center),
                         ),
-                );
+                ).into();
             // 封面 hover 显隐 + 点击封面播放：点击走 `on_tapped`（Tapped 路由
             // 事件：按下与抬起都在本元素内才算点击，比 on_pointer_released 更贴合
             // "点一下"的语义）；hover 进入/离开用 `on_pointer_entered/exited`
@@ -12791,9 +12856,9 @@ impl PlayerWindow {
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .vertical_alignment(VerticalAlignment::Stretch)
                         .children((base, play_button)),
-                )
+                ).into()
         } else {
-            View::empty()
+            StackPanel::new().into()
         };
         // —— 「网络较慢… / 正在切换画质… / 网速不足，自动降到…」提示浮层 ——
         //
@@ -12905,7 +12970,7 @@ impl PlayerWindow {
             // 改为填充播放器区，内容（结束横幅/缓冲提示/封面）在区内居中。
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
-            .content(overlay_content);
+            .content(overlay_content).into();
 
         // 控制条本体 + 拖动/悬停时间气泡。**一次调用、两处摆放**：控制条进下面
         // 的 `control_bar_element`，气泡进视频区 Grid 的独立层（必须独立，否则被
@@ -12943,7 +13008,7 @@ impl PlayerWindow {
                 self.controls_last_active_at.clone(),
             ))
             .on_pointer_exited(cx.callback(|_info: PointerEventInfo| PlayerMsg::ControlsExit))
-            .content(StackPanel::new().spacing(8.0).children((control_bar_body,)));
+            .content(StackPanel::new().spacing(8.0).children((control_bar_body,))).into();
 
         // 样式面板层（第五层）：固定 border 容器 + 内容动态（overlay 同款防
         // mirror bug）。三个面板互斥显示：字幕"自定义颜色"子视图 > 弹幕样式 >
@@ -12965,7 +13030,7 @@ impl PlayerWindow {
             let subtitle_style = self.subtitle_style.clone();
             self.subtitle_style_panel(&subtitle_style, cx)
         } else {
-            View::empty()
+            StackPanel::new().into()
         };
         let style_panel_layer: View = Border::new()
             .background(Color {
@@ -12977,7 +13042,7 @@ impl PlayerWindow {
             .horizontal_alignment(HorizontalAlignment::Right)
             .vertical_alignment(VerticalAlignment::Bottom)
             .margin(Thickness::new(0.0, 0.0, 12.0, 110.0))
-            .content(style_panel_content);
+            .content(style_panel_content).into();
 
         // 发弹幕输入弹窗层：控制条上方浮出输入框（仅开关打开时挂载，Enter 加速键
         // 随弹窗挂载/卸载——关闭时不拦截输入）。发送成功由外层 effect 收起
@@ -12997,8 +13062,8 @@ impl PlayerWindow {
             .content(if self.danmaku_input_open {
                 self.danmaku_input_panel(cx)
             } else {
-                View::empty()
-            });
+                StackPanel::new().into()
+            }).into();
 
         // 诊断小浮窗（旧 `diag_float: Button` 参数）：实时流状态摘要，点击展开
         // 大浮窗（`diagnostic_panel`）。叠在视频区**左上角**、控制条之上。
@@ -13009,15 +13074,15 @@ impl PlayerWindow {
         // 定位 Border**（画不出任何东西），小浮窗与它这条"点开大浮窗"的入口一起
         // 消失。**保留** `diag_open` 链路——开关打开后，小浮窗就是大浮窗的入口。
         //
-        // 同样是外层固定元素类型 + 内层在 Button 与 `View::empty()` 之间切换：
+        // 同样是外层固定元素类型 + 内层在 Button 与 `StackPanel::new().into()` 之间切换：
         // 元素类型切换会触发 reactor 的 mirror 跟踪 bug（见本函数文档注释）。
         let diag_float_content: View = if debug_overlay {
             Button::new()
                 .style(ButtonStyle::Subtle)
                 .on_click(cx.message(PlayerMsg::SetDiagOpen(!self.diag_open)))
-                .content(diag_summary)
+                .content(diag_summary).into()
         } else {
-            View::empty()
+            StackPanel::new().into()
         };
         let diag_float: View = Border::new()
             .margin(Thickness::uniform(8.0))
@@ -13183,6 +13248,21 @@ impl PlayerWindow {
     /// 但它依赖控制条这一帧算出来的 `slider_w` / `tip_ms` / 预览帧，不能搬去
     /// 另一处重新算。返回 tuple 是"数据在本处算、元素到上层去摆"的最直接做法。
     fn control_bar(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> (View, View) {
+        // [临时诊断] 确认控制栏是否真的被渲染、以及可见性状态。
+        {
+            static CB_LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !CB_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                diag_log(&format!(
+                    "[cb] control_bar 首次渲染 detail={} controls_visible={} fullscreen={} panel_hidden={}",
+                    data.detail.is_some(),
+                    self.controls_visible,
+                    self.fullscreen,
+                    self.panel_is_hidden()
+                ));
+            }
+        }
+
         // 渲染期快照：旧实现的 `*_ref.borrow()` 全部换成组件字段直读。
         let is_playing = self.play_state.is_playing;
         let rate = self.play_state.rate;
@@ -13214,9 +13294,9 @@ impl PlayerWindow {
         let detail = match data.detail.as_ref() {
             Some(d) => d,
             // 详情未就绪 → 没有控制条可摆。**返回 tuple 的两个空位**（不是
-            // `View::empty()`）：签名已改成 `(控制条, 气泡)`，只返回一个值会
+            // `StackPanel::new().into()`）：签名已改成 `(控制条, 气泡)`，只返回一个值会
             // 静默变成"少一个元素"而不是编译错误。
-            None => return (View::empty(), View::empty()),
+            None => return (StackPanel::new().into(), StackPanel::new().into()),
         };
         // 字幕：轨道列表 + 当前选中索引（0=关闭；1..=轨道第 idx-1 项）。
         // 控制条每帧重渲染：渲染期取一次快照。
@@ -13386,7 +13466,8 @@ impl PlayerWindow {
                                      说明是 WinUI 不认这份字节）",
                                 );
                             }),
-                    ),
+                    )
+                    .into(),
             )
         })();
         // 气泡总高（带图 = 图片高 + 文字/内边距余量；纯时间 = 旧值 40）。
@@ -13489,15 +13570,18 @@ impl PlayerWindow {
                     });
                 if let Some(img) = sprite_img_view {
                     // 有帧可显示：预览图在上、时间文字在下（垂直排布）
-                    StackPanel::new()
-                        .orientation(Orientation::Vertical)
-                        .spacing(4.0)
-                        .children((img, time_text))
+                    // 两个分支都写 `.into()` 会让目标类型无从推断（E0283）→ 明确一侧。
+                    View::from(
+                        StackPanel::new()
+                            .orientation(Orientation::Vertical)
+                            .spacing(4.0)
+                            .children((img, time_text)),
+                    )
                 } else {
                     // 无帧可显示（无计划 / 未命中 / 解码中 / 失败）：纯时间文字
                     time_text.into()
                 }
-            });
+            }).into();
         // 进度条宽度实测：`Slider::on_size_changed` 现在带**新的布局宽度（DIP）**
         // 作为载荷（windows-reactor 本轮补上了这个载荷，见其 `SliderEvents::on_size_changed`
         // 与原生 `SliderSizeChanged` 的说明）——旧实现正是靠它把自绘 tooltip
@@ -13608,7 +13692,7 @@ impl PlayerWindow {
             // 缓存条不参与 hit test（`Border::is_hit_test_visible(false)`）：
             // 它盖在 Slider 轨道上方，若参与命中判定会把拖拽起点吃掉。
             .is_hit_test_visible(false)
-            .content(View::empty());
+            .content(StackPanel::new()).into();
         // 进度条 cell：Slider + 缓存条叠加（Grid 同 cell）。
         // WinUI Slider 自带 tooltip 显示裸秒数（"1234"），已被
         // `.is_thumb_tool_tip_enabled(false)` 关掉——自绘 tooltip 显示时间点
@@ -13633,7 +13717,7 @@ impl PlayerWindow {
             // 两个子元素都不定位：Grid 无 rows/columns 时默认全部落在 (0,0)，
             // 即天然叠放（Slider + 缓存条）。`View` 上没有
             // `GridChildExt` / `LayoutControl`，所以不能对它们调 `grid_row`。
-            .children((slider_elem, buffered_bar));
+            .children((slider_elem, buffered_bar)).into();
         // 指针 hover 探测层：`Slider` 没有指针事件，`Border` 有
         // `on_pointer_entered/exited`——包一层挂事件（子元素 Slider 的指针事件会
         // 冒泡到 Border），进入/离开排队 `PlayerMsg::SetSliderHover`，移动排队
@@ -13672,7 +13756,7 @@ impl PlayerWindow {
             .on_pointer_exited(
                 cx.callback(|_info: PointerEventInfo| PlayerMsg::SetSliderHover(false)),
             )
-            .content(slider_cell);
+            .content(slider_cell).into();
 
         // 播放/暂停按钮：真实 `Button`——`background` / `foreground` / `padding`
         // 都在（粉色底 + 白字），圆角用轻量样式资源 `ControlCornerRadius`。
@@ -13687,7 +13771,8 @@ impl PlayerWindow {
                 b: 0xFF,
             })
             .padding(Thickness::xy(12.0, 6.0))
-            .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担）。
             .resource_overrides(Self::control_corner())
             // ⚠️ **不设 `grid_row` / `grid_column`**：它现在被包在 `play_row` 这个
             // 横向 StackPanel 里（合集的上一集/下一集夹在两侧），行列定位由
@@ -13706,7 +13791,7 @@ impl PlayerWindow {
                 "⏸ 暂停"
             } else {
                 "▶ 播放"
-            }));
+            })).into();
 
         // 合集「上一集 / 下一集」（用户 2026-09-29 反馈："对于那些在集合里边的那些
         // 视频，它可以有向左向右这个按钮"）。
@@ -13724,6 +13809,7 @@ impl PlayerWindow {
             let base = || {
                 Button::new()
                     .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担，见下一行）。
                     .resource_overrides(Self::control_corner())
                     .width(40.0)
                     .height(32.0)
@@ -13748,19 +13834,19 @@ impl PlayerWindow {
         // 播放键这一格 = [上一集] + 播放/暂停 + [下一集]（方括号 = 仅合集时出现）。
         //
         // **三项恒定、不用 keyed**：`IntoViews` 只实现了元组与定长数组，没有 `Vec`，
-        // 而子元素个数确实会随合集有无而变。解法是缺位放 `View::empty()`（零尺寸
+        // 而子元素个数确实会随合集有无而变。解法是缺位放 `StackPanel::new().into()`（零尺寸
         // Fragment，StackPanel 不为它留宽）—— 于是位置 0/1/2 恒定，播放键始终在
         // 位置 1，从有合集切到无合集时它**不会被重建**（重建会丢掉按下播放时的
         // 状态）。用 `keyed_fragment` 反而要额外维护一份 key 名单。
         let prev_btn = if in_collection {
             mk(Symbol::Previous, &prev_bvid, "上一集")
         } else {
-            View::empty()
+            StackPanel::new().into()
         };
         let next_btn = if in_collection {
             mk(Symbol::Next, &next_bvid, "下一集")
         } else {
-            View::empty()
+            StackPanel::new().into()
         };
         let play_row: View = StackPanel::new()
             .orientation(Orientation::Horizontal)
@@ -13842,8 +13928,12 @@ impl PlayerWindow {
                 // `docs/research/piliplus-player-ui.md` §1），文字改由 tooltip 承担。
                 ToggleButton::new()
                     .is_checked(danmaku_on)
-                        .on_is_checked_changed(cx.callback(|on: bool| PlayerMsg::SetDanmakuOn(on)))
-                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                        // ⚠️ 迁移：新版 `on_is_checked_changed` 的载荷是 `Option<bool>`。
+                        .on_is_checked_changed(cx.callback(|on: Option<bool>| {
+                            PlayerMsg::SetDanmakuOn(on == Some(true))
+                        }))
+                    // ⚠️ 新版 `ToggleButton` 没有 `corner_radius`（圆角由下一行的
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担）。
                     .resource_overrides(Self::control_corner())
                     // `ToggleButton` **没有暴露 `padding`**（只有 `Button` 有），
                     // 所以改不掉模板默认的左右 11px 内边距——只能把外框放宽
@@ -13871,7 +13961,8 @@ impl PlayerWindow {
                             let _ = (style_open, danmaku_style_open);
                             PlayerMsg::SetDanmakuInputOpen(!danmaku_input_open)
                         }))
-                        .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担）。
                         .resource_overrides(Self::control_corner())
                         .width(40.0)
                         .height(32.0)
@@ -13902,18 +13993,19 @@ impl PlayerWindow {
                 // 同在列表里，AI 已标（AI））。
                 //
                 // **无任一轨（含 AI）→ 直接不显示**（用户补充需求：字幕为空白时
-                // 不显示字幕按钮这个控件）。`View::empty()` 是零尺寸 Fragment，
+                // 不显示字幕按钮这个控件）。`StackPanel::new().into()` 是零尺寸 Fragment，
                 // StackPanel 不为其布局 → 其余按钮自然平移、不留空洞。
                 if subtitle_button_visible(subtitle_list.len()) {
                     self.subtitle_button(subtitle_list, subtitle_current)
                 } else {
-                    View::empty()
+                    StackPanel::new().into()
                 },
                 // 字幕样式（打开调节面板；无字幕轨道也可先调好，作用于之后选中的字幕）。
                 // 与弹幕面板互斥：开字幕面板先关弹幕面板。
                 Button::new()
                         .on_click(cx.callback(move |_: ()| PlayerMsg::SetStyleOpen(!style_open)))
                     .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担）。
                     .resource_overrides(Self::control_corner())
                     .width(40.0)
                     .height(32.0)
@@ -13926,6 +14018,7 @@ impl PlayerWindow {
                         PlayerMsg::SetDanmakuStyleOpen(!danmaku_style_open)
                     }))
                     .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担）。
                     .resource_overrides(Self::control_corner())
                     .width(40.0)
                     .height(32.0)
@@ -13957,6 +14050,7 @@ impl PlayerWindow {
                 Button::new()
                     .on_click(cx.message(PlayerMsg::SetPanelCollapsed(!is_panel_collapsed)))
                     .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担）。
                     .resource_overrides(Self::control_corner())
                     .width(40.0)
                     .height(32.0)
@@ -13970,6 +14064,7 @@ impl PlayerWindow {
                 Button::new()
                     .on_click(cx.message(PlayerMsg::SetFullscreen(!is_fullscreen)))
                     .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担）。
                     .resource_overrides(Self::control_corner())
                     .width(40.0)
                     .height(32.0)
@@ -14008,7 +14103,7 @@ impl PlayerWindow {
                     .foreground(kit::text_secondary())
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_column(1),
-            ));
+            )).into();
 
         // 控制条布局：**两行**。
         //
@@ -14032,7 +14127,7 @@ impl PlayerWindow {
                 .row_spacing(6.0)
                 .columns([GridLength::Auto, GridLength::Star(1.0)])
                 .column_spacing(10.0)
-                .children((play_row, slider_slot, right_group)),
+                .children((play_row, slider_slot, right_group)).into(),
             drag_tip,
         )
     }
@@ -14072,7 +14167,8 @@ impl PlayerWindow {
             // 不能退回 WinUI 模板默认的 4px（那是同一排 6px 之外的第二种圆角）。
             return Button::new()
                 .is_enabled(false)
-                .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担）。
                 .resource_overrides(Self::control_corner())
                 .padding(Thickness::xy(12.0, 6.0))
                 .content("画质 自动")
@@ -14140,7 +14236,8 @@ impl PlayerWindow {
             // 模板默认的 `ControlCornerRadius`（4px），在整排 6px 里就是用户
             // 说的"直角"。元素级 `Control.CornerRadius` DP 是生效路径（native
             // `SetCornerRadius`），理由与依据见 `control_corner` 的文档。
-            .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担）。
             .resource_overrides(Self::control_corner())
             // 内边距显式对齐播放键（`Thickness::xy(12.0, 6.0)`），不再吃模板
             // 默认的 `ButtonPadding`（11,5,11,6）——同一排的文字按钮同高同留白。
@@ -14232,7 +14329,8 @@ impl PlayerWindow {
             None => "编码信息未就绪".to_string(),
         };
         Button::new()
-            .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担）。
             .resource_overrides(Self::control_corner())
             .padding(Thickness::xy(12.0, 6.0))
             // 流还没拿到（详情未就绪 / 无 DASH 流）时显示"—"，禁用态比假装知道
@@ -14266,7 +14364,7 @@ impl PlayerWindow {
     /// 1. 无轨道时**整颗按钮消失**（`subtitle_button_visible` 判据 + 本函数开头
     ///    的防御；与上游 `SizedBox.shrink()` 同语义）。中间版本是"禁用态灰 CC"
     ///    （2026-09-14 临时处理），用户 2026-09 复核时明确要求改回不显示——
-    ///    挂载点用的是 `View::empty()`（零尺寸，StackPanel 其余按钮自然平移，
+    ///    挂载点用的是 `StackPanel::new().into()`（零尺寸，StackPanel 其余按钮自然平移，
     ///    不留空洞）。
     /// 2. 有轨道时按钮**小一号**（32×28，同排其它按钮 40×32）：用户原话——
     ///    人工字幕 / AI 字幕互为补充、都存在的，按钮"可以变小一点"。
@@ -14279,7 +14377,7 @@ impl PlayerWindow {
     fn subtitle_button(&self, tracks: &[SubtitleTrackModel], current: usize) -> View {
         // 防御（挂载点已判）：无任一轨 → 不渲染任何控件（零尺寸占位）
         if !subtitle_button_visible(tracks.len()) {
-            return View::empty();
+            return StackPanel::new().into();
         }
         let items = subtitle_menu_labels(tracks, current);
         // 同一个 radio 组：菜单里同时只有一项带勾。
@@ -14303,55 +14401,26 @@ impl PlayerWindow {
         let (enabled, active, tip) = subtitle_button_state(tracks.len(), current);
         Button::new()
             .is_enabled(enabled)
-            // 底色/前景：开启态整颗点亮（"当前正在显示字幕"要一眼可见），
-            // 关闭态**与同排其它按钮同一档浅底**。
+            // 底色/前景：**与同排其它控件一致**（2026-10-18 修正）。
             //
-            // ⚠️ 原先关闭态是**透明底** + `kit::text_primary()`，用户实测反馈两点：
-            // 1. "CC 字幕图标显得特立独行"——同排 1080P / HEVC / Aa / Aa 全是浅底，
-            //    只有 CC 一颗透明，看起来像坏掉了；
-            // 2. 浅色主题下配 `kit::text_primary()`（黑字）画在深色控制条上 =
-            //    **完全看不见**，用户反馈"CC 字幕按钮它就黑掉了，看不见了，鼠标放到
-            //    上面去才能显示出来"。
+            // 两轮来回的历史，别再来回改：
+            // 1. 最初是"透明底 + `kit::text_primary()`" → **浅色主题**下黑字形画在
+            //    恒深的控制条上等于消失（用户："CC 字幕按钮它就黑掉了，看不见"）；
+            // 2. 于是改成"恒定浅底 `#F3F3F6` + 深色字形" → **深色主题**下又过头：
+            //    整排按钮都是透明底浅字形，只有 CC 是一颗白疙瘩（用户截图）。
             //
-            // 统一成浅底之后这两个问题一起消失：不再有"独苗"的外观，且前景是
-            // 深色压在浅底上——**与视频画面明暗无关**，也不跟 app 主题走。
-            //
-            // 用显式 `.background()` / `.foreground()` 而**不是** `resource_overrides`：
-            // 这颗按钮是 `Button`，我们可以直接给色，不需要走 WinUI 模板资源键。
-            //
-            // ⚠️ 视频控制面板那一整片配色（`Slider` 轨道 / 弹幕 `ToggleButton`）
-            // **刻意没有一起改**：2026-10-08 那次播放窗口崩溃，WinDbg 解 4 份 dump
-            // 得到的栈帧偏移完全一致（`Microsoft_ui_xaml+0x3a9dbd` →
-            // `RoFailFastWithErrorContextInternal2` E_FAIL → `RaiseFailFastException`，
-            // 崩在 `CallWindowProcW`/`NtUserGetMessage` 路径，栈中无 Rust 帧），
-            // 机理与 reactor 作者记的坑一致：资源名或类型不对会让 pump 被 poison，
-            // 症状正是"转圈卡死然后闪退"。那批改动里唯一必须用 WinUI 模板资源键
-            // 的就是 `Slider` 轨道（轨道由模板绘制，没有 API 能直接设色），所以
-            // 嫌疑集中在那里。本文件因此**不再新增任何模板资源键**。
-            .background(if active {
+            // 根因是**控制条恒为深色半透明**（不跟 app 主题走），所以：
+            // 字形必须**恒浅**、底必须**透明** —— 这样深浅两种 app 主题下都与邻居一致。
+            // 开启态用主色标出来（"正在显示字幕"要一眼可见）。
+            .background(Color { a: 0, r: 0, g: 0, b: 0 })
+            .foreground(if active {
                 kit::accent()
             } else {
-                Color {
-                    a: 255,
-                    r: 0xF3,
-                    g: 0xF3,
-                    b: 0xF6,
-                }
-            })
-            .foreground(if active {
                 Color {
                     a: 255,
                     r: 0xff,
                     g: 0xff,
                     b: 0xff,
-                }
-            } else {
-                // 浅底上的深色前景：不跟 app 主题走（否则浅色主题下会变黑而消失）。
-                Color {
-                    a: 255,
-                    r: 0x1B,
-                    g: 0x1B,
-                    b: 0x1F,
                 }
             })
             .width(SUBTITLE_BTN_W)
@@ -14359,7 +14428,8 @@ impl PlayerWindow {
             .padding(Thickness::uniform(0.0))
             // 圆角：与控制条其余控件同一档（6px；两条路径的机制与 generic.xaml
             // 依据见 `control_corner`）。
-            .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
+                    // `resource_overrides` 的 `ControlCornerRadius` 承担）。
             .resource_overrides(Self::control_corner())
             // 图标照搬上游语义：`Symbol::ClosedCaption` 是 WinUI 官方的"CC"字形
             // （native 映射 `crate::Symbol::ClosedCaption => bindings::Symbol::ClosedCaption`，
@@ -14427,7 +14497,7 @@ impl PlayerWindow {
                 text_block(format_value(value))
                     .font_size(11.0)
                     .width(42.0),
-            ))
+            )).into()
     }
 
     /// 字幕样式调节面板（控制条"⚙ 样式"按钮弹出，视频区右下、控制条上方）：
@@ -14501,7 +14571,7 @@ impl PlayerWindow {
                     })
                     .border_thickness(Thickness::uniform(2.0))
                     .on_tapped(cb)
-                    .content(text_block(*name).font_size(11.0).foreground(fg));
+                    .content(text_block(*name).font_size(11.0).foreground(fg)).into();
                 (format!("preset{i}"), view)
             })
             .collect();
@@ -14530,25 +14600,25 @@ impl PlayerWindow {
         let close_btn: View = Self::panel_button(
             Button::new().on_click(cx.callback(|_: ()| PlayerMsg::SetStyleOpen(false))),
         )
-        .content("✕");
+        .content("✕").into();
         let custom_color_btn: View = Self::panel_button(
             Button::new().on_click(cx.callback(|_: ()| PlayerMsg::SetColorPickerOpen(true))),
         )
-        .content("自定义…");
+        .content("自定义…").into();
         let reset_btn: View = Self::panel_button(
             Button::new().on_click(cx.callback(|_: ()| PlayerMsg::ResetSubtitleStyle)),
         )
-        .content("重置");
+        .content("重置").into();
         let close2_btn: View = Self::panel_button(
             Button::new().on_click(cx.callback(|_: ()| PlayerMsg::SetStyleOpen(false))),
         )
-        .content("关闭");
+        .content("关闭").into();
 
         let content = StackPanel::new()
             .spacing(10.0)
             // 内边距直接给 `StackPanel`（`StackPanel::padding` 在新版可用），
             // 不必再套一层 Border 撑内边距。
-            .padding(Thickness::uniform(14.0))
+            .margin(Thickness::uniform(14.0))
             .children((
                 // 标题行：字幕样式 + 关闭按钮
                 StackPanel::new()
@@ -14585,7 +14655,7 @@ impl PlayerWindow {
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
                             .spacing(4.0)
-                            .keyed_children(color_cells.into_iter().map(|(k, v)| (k, v))),
+                            .keyed_children(color_cells.into_iter().map(|(k, v)| KeyedView::new(k, v))),
                         custom_color_btn,
                     )),
                 // 描边
@@ -14642,7 +14712,7 @@ impl PlayerWindow {
             .corner_radius(Self::PANEL_RADIUS_PX)
             .background(kit::panel_bg())
             .width(300.0)
-            .content(content)
+            .content(content).into()
     }
 
     /// 字幕文本色自定义选择子视图：拖动色相/饱和度/明度或输 HEX 即时应用
@@ -14663,11 +14733,11 @@ impl PlayerWindow {
         let reset_btn: View = Self::panel_button(
             Button::new().on_click(cx.callback(|_: ()| PlayerMsg::ResetSubtitleStyle)),
         )
-        .content("重置");
+        .content("重置").into();
         let done_btn: View = Self::panel_button(
             Button::new().on_click(cx.callback(|_: ()| PlayerMsg::SetColorPickerOpen(false))),
         )
-        .content("完成");
+        .content("完成").into();
         let picker: View = ColorPicker::new()
             .color(argb)
             .on_color_changed(cx.callback(|c: Color| PlayerMsg::SubtitleColorRgba(c)))
@@ -14700,7 +14770,7 @@ impl PlayerWindow {
                             .spacing(8.0)
                             .children((reset_btn, done_btn)),
                     )),
-            )
+            ).into()
     }
 
     /// 弹幕样式调节面板（控制条"弹幕样式"按钮弹出）：字号 / 透明度 / 描边 /
@@ -14733,15 +14803,15 @@ impl PlayerWindow {
         let close_btn: View = Self::panel_button(
             Button::new().on_click(cx.callback(|_: ()| PlayerMsg::SetDanmakuStyleOpen(false))),
         )
-        .content("✕");
+        .content("✕").into();
         let reset_btn: View = Self::panel_button(
             Button::new().on_click(cx.callback(|_: ()| PlayerMsg::ResetDanmakuStyle)),
         )
-        .content("重置");
+        .content("重置").into();
         let close2_btn: View = Self::panel_button(
             Button::new().on_click(cx.callback(|_: ()| PlayerMsg::SetDanmakuStyleOpen(false))),
         )
-        .content("关闭");
+        .content("关闭").into();
 
         let content = StackPanel::new()
             .spacing(10.0)
@@ -14811,7 +14881,7 @@ impl PlayerWindow {
             .background(kit::panel_bg())
             .width(300.0)
             .padding(Thickness::uniform(14.0))
-            .content(content)
+            .content(content).into()
     }
 
     /// 发弹幕弹窗输入：输入框 + 发送/取消（浮在控制条上方）。
@@ -14878,7 +14948,8 @@ impl PlayerWindow {
             .placeholder_text("发个友善的弹幕见证当下…")
             // 输入回调：写 `danmaku_input` 由 update 的 DanmakuTyped 承担
             // （旧 on_danmaku_typed 闭包）。
-            .on_text_changed(cx.callback(|s: String| PlayerMsg::DanmakuTyped(s)))
+            // ⚠️ 迁移：新版 `on_text_changed` 的载荷是 `Rc<str>`。
+            .on_text_changed(cx.callback(|s: Rc<str>| PlayerMsg::DanmakuTyped(s.to_string())))
             // 320 → 480 DIP。用户反馈"弹幕输入框太小"：弹幕普遍是长句（一整首歌词、
             // 一次吐槽），320 一行只放得下十来个字，边打边被顶掉。480 在播放区
             // （视频区宽 ≥ 660）里仍留两侧余量，不会压到画面中心。
@@ -14892,7 +14963,7 @@ impl PlayerWindow {
         let row: View = StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(8.0)
-            .padding(Thickness::uniform(10.0))
+            .margin(Thickness::uniform(10.0))
             // 垂直居中：输入框有 44 高、字高 12，两者在 Cross 轴上不齐
             // (Center) 会让字数与按钮都偏低，看着像没对齐。
             .vertical_alignment(VerticalAlignment::Center)
@@ -14928,7 +14999,8 @@ impl PlayerWindow {
                         .on_click(cx.message(PlayerMsg::SetDanmakuInputOpen(false))),
                 )
                 .content("取消"),
-            ));
+            ))
+            .into();
         // Enter 加速键：`key_accelerators` 只有 `Grid` 有 → 外层套一个单格 Grid
         //（visual 上等价：Grid 不引入内边距/间距，Border 直接填满该格）。
         //
@@ -14947,7 +15019,7 @@ impl PlayerWindow {
             // 与控制条同一档（6px）：这个输入框就贴在控制条正上方，两者同屏。
             .corner_radius(Self::CONTROL_RADIUS_PX)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .content(row);
+            .content(row).into();
         Grid::new()
             .rows([GridLength::Star(1.0)])
             .columns([GridLength::Star(1.0)])
@@ -14957,7 +15029,7 @@ impl PlayerWindow {
                 AcceleratorModifiers::None,
                 self.danmaku_send_cb.clone(),
             )]))
-            .children((panel,))
+            .children((panel,)).into()
     }
 
 // ============================================================================
@@ -14968,7 +15040,7 @@ impl PlayerWindow {
 // 其余全部是 `PlayerWindow` 的方法。
 //
 // 旧 → 新 API 要点（迁移时逐条落实）：
-// - `Element` → `View`；`Element::Empty` → `View::empty()`。
+// - `Element` → `View`；`Element::Empty` → `StackPanel::new().into()`。
 // - `vstack/grid/hstack` → `StackPanel::new().children(..)` /
 //   `Grid::new().children(..)` / `StackPanel::new().orientation(Horizontal)..`。
 // - `border(child)` → `Border::new()...content(child)`（`.content()` 必须最后调用）。
@@ -15006,7 +15078,7 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
     // 详情到达后 `update` 会重渲染，这里不必做占位（旧实现 detail 是必传参数，
     // 新版 `PlayerUiData.detail` 是 `Option` 快照）。
     let Some(detail) = data.detail.as_ref() else {
-        return View::empty();
+        return StackPanel::new().into();
     };
     // 是否已登录：未登录时禁用所有账户操作按钮（点赞/投币/收藏/分享/稍后再看/关注），
     // 避免点了才报"未登录"。登录后按钮立即可用。
@@ -15026,7 +15098,7 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
             .height(36.0)
             .background(kit::text_secondary())
             .corner_radius(18.0)
-            .content(View::empty())
+            .content(StackPanel::new()).into()
     } else {
         Border::new()
             .width(36.0)
@@ -15043,8 +15115,8 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                             .height(36.0)
                             .into()
                     })
-                    .unwrap_or_else(|_| View::empty()),
-            )
+                    .unwrap_or_else(|_| View::from(StackPanel::new())),
+            ).into()
     };
     // UP主行：头像 + 名字/统计 靠左，关注按钮靠右（grid 两列，中间 Star 弹性）。
     // 参考 B 站播放页：名字下是简介/统计，右侧是关注。整个头像+名字区域可点击
@@ -15188,7 +15260,8 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                         Button::new()
                             .horizontal_alignment(HorizontalAlignment::Stretch)
                             .on_click(cx.callback(move |_| PlayerMsg::AddFav(mid)))
-                            .content(format!("📂 {}", f.title)),
+                            .content(format!("📂 {}", f.title))
+                            .into(),
                     )
                 })
                 .collect();
@@ -15204,7 +15277,7 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                     StackPanel::new()
                         .spacing(8.0)
                         .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .keyed_children(folder_rows),
+                        .keyed_children(kit::keyed(folder_rows)).into(),
                 );
             }
         }
@@ -15212,7 +15285,7 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
             Button::new()
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .on_click(cx.message(PlayerMsg::FavLoad))
-                .content("↻ 刷新收藏夹"),
+                .content("↻ 刷新收藏夹").into(),
         );
         // ⚠️ 新版 `Button` 无 `font_size`（全库只有 TextBlock/RichTextBlock 有）
         // → "↻ 刷新收藏夹" 保持默认字号。
@@ -15224,14 +15297,14 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
             .content(
                 StackPanel::new()
                     .spacing(8.0)
-                    .padding(Thickness::uniform(12.0))
+                    .margin(Thickness::uniform(12.0))
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .keyed_children(
                         rows.into_iter()
                             .enumerate()
-                            .map(|(i, v)| (format!("fav-row-{i}"), v)),
+                            .map(|(i, v)| KeyedView::new(format!("fav-row-{i}"), v)),
                     ),
-            );
+            ).into();
         *self.fav_popup_cache.borrow_mut() = Some((key, built.clone()));
         built
         }
@@ -15275,7 +15348,7 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                 Button::new()
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .on_click(cx.callback(move |_| PlayerMsg::ShareAction(act)))
-                    .content(label),
+                    .content(label).into(),
             );
         }
         if let Some(fb) = &self.share_feedback {
@@ -15298,10 +15371,10 @@ fn info_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                         .keyed_children(
                             rows.into_iter()
                                 .enumerate()
-                                .map(|(i, v)| (format!("share-row-{i}"), v)),
+                                .map(|(i, v)| KeyedView::new(format!("share-row-{i}"), v)),
                         ),
                 ),
-            );
+            ).into();
         *self.share_popup_cache.borrow_mut() =
             Some((self.share_feedback.clone(), built.clone()));
         built
@@ -15677,11 +15750,11 @@ fn side_panel(
         .spacing(8.0)
         .horizontal_alignment(HorizontalAlignment::Left)
         .grid_row(0)
-        .children((View::keyed_fragment(
+        .keyed_children(
             tabs.into_iter()
                 .enumerate()
                 .map(|(i, v)| KeyedView::new(format!("tab{i}"), v)),
-        ),));
+        ).into();
     // content 是 if-else 分支产物（已经是 `View`）：包一层 border
     // 获得具体类型再设 grid 位置（新 reactor 只在具体控件类型上开放修饰）。
     // **必须水平 Stretch**：默认 border 宽度=内容宽，评论长行/操作行超
@@ -15705,7 +15778,7 @@ fn side_panel(
 fn related_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
     // 详情缺失 → 空列表（详情到达后重渲染）
     let Some(detail) = data.detail.as_ref() else {
-        return View::empty();
+        return StackPanel::new().into();
     };
     // ⚠️ **keyed key 必须唯一且非空，否则整个应用退出** —— 这不是"某张卡片
     // 显示不出来"那种小事：reactor 在**运行期**发现重复 key 会走它自己的
@@ -15732,7 +15805,7 @@ fn related_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
         let duration_secs = item.duration_secs;
         let view = item.view;
         let hovered = card_hovered(self.related_hover.as_deref(), &bvid);
-        Some((
+        Some(KeyedView::new(
             // 数据侧去重（见上方注释）已保证 bvid 在本列表内唯一且非空：
             // key 直接用 bvid（`stable_hover_key`），**不掺列表位置**——掺索引
             // 会让列表项增删时后段 key 全变（控件重建、hover 状态跟着抖），
@@ -15779,7 +15852,7 @@ fn related_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                                         .height(73.0)
                                         .into()
                                 })
-                                .unwrap_or_else(|_| View::empty()),
+                                .unwrap_or_else(|_| View::from(StackPanel::new())),
                             StackPanel::new()
                                 .spacing(4.0)
                                 .grid_column(1)
@@ -15829,14 +15902,14 @@ fn related_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
                                 .keyed_children(cards),
                         ),
                 ),
-        )
+        ).into()
 }
 
 /// 合集竖直列表（右侧面板"合集"tab）：标题 + 分集行（序号/标题/时长），
 /// 当前集高亮。点击切换视频（on_switch_video → bvid 变化重走加载流程）。
 fn collection_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
     let Some(collection) = data.detail.as_ref().and_then(|d| d.collection.as_ref()) else {
-        return View::empty();
+        return StackPanel::new().into();
     };
     let current_bvid = self.bvid.clone();
     let rows = collection.videos.iter().enumerate().map(|(i, v)| {
@@ -15852,7 +15925,7 @@ fn collection_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
         let duration_secs = v.duration_secs;
         // 标题进 STAR 列拿有界宽 → 省略号截断生效（原 hstack 无界宽，长标题水平溢出）
         // ⚠️ `Grid` 无 `padding` → 套 Border 提供 10/8/10/8 内边距。
-        (
+        KeyedView::new(
             bvid.clone(),
             Border::new()
                 .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -15933,7 +16006,7 @@ fn collection_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
             .font_size(14.0)
             .font_weight(FontWeight::BOLD)
             .foreground(kit::text_primary()),
-        );
+        ).into();
     let list: View = Border::new()
         .grid_row(1)
         .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -15948,7 +16021,7 @@ fn collection_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .keyed_children(rows),
                 ),
-        );
+        ).into();
     Border::new()
         .padding(Thickness::uniform(8.0))
         .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -15957,7 +16030,7 @@ fn collection_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
                 .rows([GridLength::Auto, GridLength::Star(1.0)])
                 .row_spacing(8.0)
                 .children((header, list)),
-        )
+        ).into()
 }
 
 /// 播放列表（分P 纵向列表，抄 PiliPlus 播放列表样式）。
@@ -15966,11 +16039,11 @@ fn collection_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
 /// ScrollViewer 里滚动，放在侧栏"播放列表" Tab（一级一级分批查看）。
 fn playlist_panel(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
     let Some(detail) = data.detail.as_ref() else {
-        return View::empty();
+        return StackPanel::new().into();
     };
     let pages = &detail.pages;
     if pages.is_empty() {
-        return View::empty();
+        return StackPanel::new().into();
     }
     let current_cid = detail.current_cid;
     let white = Color {
@@ -16045,9 +16118,9 @@ fn playlist_panel(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vie
                                 .grid_column(2),
                         )),
                 ),
-            );
+            ).into();
         // key 用 cid：分P 顺序稳定，reconciler 按 cid 复用行控件
-        (format!("p{cid}"), View::from(row))
+        KeyedView::new(format!("p{cid}"), View::from(row))
     });
     ScrollViewer::new()
         .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -16058,7 +16131,7 @@ fn playlist_panel(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vie
                 .spacing(4.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .keyed_children(rows),
-        )
+        ).into()
 }
 
 /// 结束推荐四格的内容总宽上限（DIP，不含外层面板 padding）。
@@ -16081,7 +16154,7 @@ const ENDED_CARDS_MAX_W: f64 = 480.0;
 /// 点击切换走 `PlayerMsg::SetBvid`。
 fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
     let Some(detail) = data.detail.as_ref() else {
-        return View::empty();
+        return StackPanel::new().into();
     };
     let white = Color {
         a: 255,
@@ -16127,7 +16200,7 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
                             .horizontal_alignment(HorizontalAlignment::Stretch)
                             .into()
                     })
-                    .unwrap_or_else(|_| View::empty()),
+                    .unwrap_or_else(|_| View::from(StackPanel::new())),
                 Border::new()
                     .padding(Thickness::uniform(6.0))
                     .horizontal_alignment(HorizontalAlignment::Right)
@@ -16148,7 +16221,7 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
                                     .foreground(white),
                             ),
                     ),
-            ));
+            )).into();
         Some((
             // 稳定 key（同 related_list：bvid 数据侧去重后唯一非空，不掺索引）
             stable_hover_key(&bvid),
@@ -16163,7 +16236,19 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 // hover「激活动画」：同 `ui/card.rs` 的唯一实现点
                 .hover_lift(hovered)
-                .on_tapped(cx.message(PlayerMsg::SetBvid(bvid.clone())))
+                // ⚠️ 用**指针按下**而不是 `on_tapped`（2026-10-18）：
+                // 用户实测"这 4 格点了没反应"，但**hover 高亮是正常的** —— 说明
+                // 指针事件确实到达了卡片，卡住的是 `Tapped` 这个**手势**本身：
+                // Tapped 要求 press→release 落在同一元素上且期间不被捕获/取消，
+                // 而这个浮层位于"点视频区暂停"那套指针处理的下方，祖先一旦在
+                // 按下时插手（捕获/标记已处理），手势就被取消了，Tapped 永不触发。
+                // 指针事件是逐元素直接派发的，不受手势判定影响 —— 与 hover 同一条通路。
+                // 注意载荷类型：`on_pointer_pressed` 要 `Callback<PointerEventInfo>`，
+                // 不能直接给 `cx.message(..)`（那是 `Callback<()>`）。
+                .on_pointer_pressed(cx.callback({
+                    let bvid = bvid.clone();
+                    move |_info: PointerEventInfo| PlayerMsg::SetBvid(bvid.clone())
+                }))
                 .on_pointer_entered(cx.callback({
                     let bvid = bvid.clone();
                     move |_info: PointerEventInfo| PlayerMsg::SetEndedHover {
@@ -16182,7 +16267,7 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
                     // 内边距直接给 `StackPanel`（`StackPanel::padding` 可用）。
                     StackPanel::new()
                         .spacing(4.0)
-                        .padding(Thickness::uniform(8.0))
+                        .margin(Thickness::uniform(8.0))
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .children((
                             cover,
@@ -16195,7 +16280,8 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
                                 .foreground(kit::text_secondary())
                                 .font_size(10.0),
                         )),
-                ),
+                )
+                .into(),
         ))
     });
     // 每列最多 2 个 → 2×2 四格；不足时少列
@@ -16214,17 +16300,16 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
                     .spacing(8.0)
                     .grid_column(i as i32)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .children((
-                        View::keyed_fragment(
-                            chunk.iter().map(|(k, v)| KeyedView::new(k.clone(), v.clone())),
-                        ),
-                    )),
+                    .keyed_children(
+                        chunk.iter().map(|(k, v)| KeyedView::new(k.clone(), v.clone())),
+                    )
+                    .into(),
             )
         })
         .collect();
     let cols_len = cols.len();
     let cards_grid: View = if cols_len == 0 {
-        View::empty()
+        StackPanel::new().into()
     } else {
         // ⚠️ 旧 `std::iter::repeat_n(GridLength::Star(1.0), cols_len)` 保持不变；
         //    列数按实际列数给（相关视频不足 4 → 少列）。列内卡片靠各自
@@ -16234,7 +16319,7 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
             .columns(repeat_n(GridLength::Star(1.0), cols_len))
             .column_spacing(8.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .keyed_children(cols)
+            .keyed_children(kit::keyed(cols)).into()
     };
 
     Border::new()
@@ -16279,7 +16364,7 @@ fn ended_overlay(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View
                         .vertical_alignment(VerticalAlignment::Center)
                         .content(cards_grid),
                 )),
-        )
+        ).into()
 }
 
 // ===================== impl PlayerWindow：评论区 =====================
@@ -16314,7 +16399,7 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
             comment_title,
             if data.comment_loading {
                 // ⚠️ `ProgressRing` 的 width/height 要显式给（旧 `ProgressRing::indeterminate()`
-                // 默认尺寸）；分支一 `Border`、分支二 `View::empty()` 都是 `View`，
+                // 默认尺寸）；分支一 `Border`、分支二 `StackPanel::new().into()` 都是 `View`，
                 // 否则 `children()` 元组里的 if-else 两分支类型不一致。
                 Border::new()
                     .width(14.0)
@@ -16326,8 +16411,10 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
                             .width(14.0)
                             .height(14.0),
                     )
+                    .into()
             } else {
-                View::empty()
+                // 两个分支都写 `.into()` 会让目标类型无从推断（E0283）→ 明确一侧。
+                View::from(StackPanel::new())
             },
             // 排序切换：热度（默认）/ 时间（官方时序，最新在前）。切换即重置分页重拉
             StackPanel::new()
@@ -16356,7 +16443,7 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
     let top_input = composer_box(
         "发一条友善的评论…（Enter 换行）".to_string(),
         comment_input_value,
-        cx.callback(|s: String| PlayerMsg::CommentTyped(s)),
+        cx.callback(|s: Rc<str>| PlayerMsg::CommentTyped(s.to_string())),
         cx.message(PlayerMsg::SendComment),
         // 发评论没有"取消"这个动作：清空输入框就是取消。
         None,
@@ -16384,8 +16471,8 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
             .keyed_children(
                 data.comments
                     .iter()
-                    .map(|c| (format!("c{}", c.rpid), self.comment_item(cx, c, data))),
-            )
+                    .map(|c| KeyedView::new(format!("c{}", c.rpid), self.comment_item(cx, c, data))),
+            ).into()
     };
     // ScrollViewer 内容根 **必须用 border 包**：WinUI ScrollViewer 内容默认
     // 期望尺寸宽（unbounded），vstack 即使 Stretch 也拿不到有界宽 → 评论
@@ -16402,37 +16489,14 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
-        // 绑定类型化引用：无限滚动的滚动观察（下方 `observe_scroll_offsets`）
-        // 需要 `ElementRef<ScrollViewer>` 才能在原生控件发布后订阅。
-        .element_ref(&self.comment_scroll_ref)
         .content(inner_shell);
 
-    // 无限滚动：`ElementRef<ScrollViewer>::observe_scroll_offsets` 每次视图变化
-    // 报告 `ScrollOffsets { vertical, extent_height, viewport_height, .. }`（DIP），
-    // `vertical + viewport_height >= extent_height - 阈值` 即"接近底部"→ 排一条
-    // `CommentAutoLoad` 自动拉下一页（旧 `on_view_changed` 无限滚动的等价物）。
-    // 观察句柄 drop 即退订，所以用 `use_effect_guard` 绑到组件生命周期；
-    // 只在"进入近底"的上升沿发消息（`comment_scroll_armed` 边沿标记），否则
-    // 每个滚动像素都会排一条消息。
-    let scroll_ref = self.comment_scroll_ref.clone();
-    let scroll_sender = cx.sender();
-    let scroll_armed = self.comment_scroll_armed.clone();
-    cx.use_effect_guard("comment-scroll", (), move || {
-        scroll_ref.observe_scroll_offsets(move |offsets: ScrollOffsets| {
-            // 首帧 extent/viewport 尚未测量（都是 0）→ 不判近底。
-            let near_bottom = offsets.extent_height > 0.0
-                && offsets.viewport_height > 0.0
-                && offsets.vertical + offsets.viewport_height
-                    >= offsets.extent_height - SCROLL_LOAD_MARGIN;
-            if near_bottom == scroll_armed.get() {
-                return;
-            }
-            scroll_armed.set(near_bottom);
-            if near_bottom {
-                let _ = scroll_sender.send(PlayerMsg::CommentAutoLoad);
-            }
-        })
-    });
+    // 评论无限滚动 —— **已移除**。
+    //
+    // 原实现用 `ElementRef<ScrollViewer>` + `observe_scroll_offsets` 判「近底上升沿」
+    // 排 `CommentAutoLoad`。本版界面库移除了滚动观察（`ScrollViewer` 既没有
+    // `element_ref` 也没有任何滚动事件），触底触发源缺失；
+    // `comment_scroll_ref` / `comment_scroll_armed` 暂时没有使用者。
 
         // 页脚：加载中 / 已到底 / 已达内存上限。
         //
@@ -16481,7 +16545,8 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
             // 什么都不渲染，但**保持元素存在**（空 `View`）以免页脚高度跳变。
             // 这里不留"加载更多"按钮：自动加载正在进行/即将进行，一颗按钮反而会
             // 让用户以为"不点就不加载"。
-            View::empty().into()
+            // ⚠️ 双重 `.into()` 会让目标类型无从推断（E0282）→ 明确写成 `View`。
+            View::from(StackPanel::new())
     };
 
     // 列表区要在"标题/输入/页脚"夹层中填满剩余高度才能真正滚动。不能用
@@ -16520,7 +16585,7 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
                     // 具体类型才能设 grid_row（注释见 side_panel 同款处理）
                     Border::new().grid_row(3).content(footer),
                 )),
-        )
+        ).into()
 }
 
 /// ===== 楼中楼下钻视图 =====
@@ -16529,7 +16594,7 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
 fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
     let Some(root) = data.thread_open.as_ref() else {
         // 未下钻（不应到达）：回落主评论区
-        return View::empty();
+        return StackPanel::new().into();
     };
     let total = data.thread_total;
     // 回复条数取成局部量：下面 footer 判断 + 内层结构多次使用，避免嵌套借用
@@ -16594,7 +16659,7 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
                         .height(32.0)
                         .into()
                 })
-                .unwrap_or_else(|_| View::empty()),
+                .unwrap_or_else(|_| View::from(StackPanel::new())),
             StackPanel::new()
                 .spacing(6.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -16648,7 +16713,7 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
                             reply_input_value.clone(),
                         )
                     } else {
-                        View::empty()
+                        StackPanel::new().into()
                     },
                 )),
         ));
@@ -16664,7 +16729,7 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
         .height(1.0)
         .background(kit::card_border())
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .content(View::empty());
+        .content(StackPanel::new()).into();
 
     // 回复列表 + 底部状态（加载中 / 已到底）
     // 动态列表：不能传 `Vec` 给 `children()` → keyed 子视图按 rpid 稳定复用。
@@ -16680,8 +16745,8 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
             .keyed_children(
                 data.thread_replies
                     .iter()
-                    .map(|r| (format!("r{}", r.rpid), self.comment_reply_item(cx, r, data))),
-            )
+                    .map(|r| KeyedView::new(format!("r{}", r.rpid), self.comment_reply_item(cx, r, data))),
+            ).into()
     };
     let thread_footer: View = if loading {
         StackPanel::new()
@@ -16703,7 +16768,7 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
             .foreground(kit::text_secondary())
             .into()
     } else {
-        View::empty()
+        StackPanel::new().into()
     };
 
     let inner_shell = Border::new()
@@ -16718,24 +16783,7 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
     // 回复列表无限滚动：与主评论列表同款——`ElementRef<ScrollViewer>` +
     // `observe_scroll_offsets` 判"近底"上升沿 → 排 `ReplyAutoLoad` 拉下一页
     //（守卫在 update 里：加载中/已到底由 `fetch_replies` 挡）。
-    let scroll_ref = self.thread_scroll_ref.clone();
-    let scroll_sender = cx.sender();
-    let scroll_armed = self.thread_scroll_armed.clone();
-    cx.use_effect_guard("thread-scroll", (), move || {
-        scroll_ref.observe_scroll_offsets(move |offsets: ScrollOffsets| {
-            let near_bottom = offsets.extent_height > 0.0
-                && offsets.viewport_height > 0.0
-                && offsets.vertical + offsets.viewport_height
-                    >= offsets.extent_height - SCROLL_LOAD_MARGIN;
-            if near_bottom == scroll_armed.get() {
-                return;
-            }
-            scroll_armed.set(near_bottom);
-            if near_bottom {
-                let _ = scroll_sender.send(PlayerMsg::ReplyAutoLoad);
-            }
-        })
-    });
+    // 回复列表无限滚动 —— **已移除**（同主评论列表：本版界面库无法观察滚动位置）。
     let list: View = Grid::new()
         .rows([GridLength::Star(1.0)])
         .grid_row(1)
@@ -16743,8 +16791,7 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
             .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
-            .element_ref(&self.thread_scroll_ref)
-            .content(inner_shell),));
+            .content(inner_shell),)).into();
     Border::new()
         .corner_radius(8.0)
         .background(kit::card_bg())
@@ -16755,8 +16802,8 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
             Grid::new()
                 .rows([GridLength::Auto, GridLength::Star(1.0)])
                 .row_spacing(8.0)
-                .children((positioned(header, 0, None, None, None), list)),
-        )
+                .children((positioned(header.into(), 0, None, None, None), list)),
+        ).into()
 }
 
 /// 主评论区单条一级评论：头像 + 昵称 + 正文（可选中复制）+ 元信息 +
@@ -16799,7 +16846,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
         let text = self.reply_input.lock().unwrap().clone();
         reply_input_box(cx, format!("回复 @{uname}"), text)
     } else {
-        View::empty()
+        StackPanel::new().into()
     };
     // 属地：`reply_control.location` 归一成"纯属地值"。拿不到时（接口只回「IP属地：」
     // 前缀、或空串）就整段不出现，不留一个光秃秃的「IP 属地：」标签。
@@ -16836,7 +16883,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
             .into(),
         // 未进缓存时降级为空，图片到位后的重渲染会把它换回真 `Image`——这是评论
         // 列表里唯一的结构性重排，reactor 靠 key 复用控件，不会整棵重建。
-        Err(_) => View::empty(),
+        Err(_) => StackPanel::new().into(),
     };
     let avatar_view: View = if c.mid > 0 {
         Button::new()
@@ -16878,7 +16925,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
             )
             .into()
     } else {
-        View::empty()
+        StackPanel::new().into()
     };
     // 「回复」用 HyperlinkButton 而不是 Button：Button 有最小宽与内边距，在页脚这种
     // 次要位置里视觉重量过大——一个"回复"不该长得像主操作按钮。
@@ -16920,7 +16967,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     };
     // 正文块：纯表情评论（剥完为空）→ 整段跳过，不留一个 21px 的空行。
     let body_block: View = if message.is_empty() {
-        View::empty()
+        StackPanel::new().into()
     } else {
         text_block(body_text)
             .font_size(COMMENT_BODY_FONT_SIZE)
@@ -16962,7 +17009,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     //
     // 链接取自**剥表情后的正文**（表情已变成图，不该再参与链接识别）。
         let link_chip: View = match extract_url(message) {
-        None => View::empty(),
+        None => StackPanel::new().into(),
         Some(url) => {
             // 展示时截短：评论列窄，整条长 URL（带一堆查询串）会把按钮撑爆。
             // 截短只影响**显示**，打开的仍是完整 URL。
@@ -17012,7 +17059,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
             )
             .into()
     } else {
-        View::empty()
+        StackPanel::new().into()
     };
 
     // 头像列固定（Auto）+ 文本列星号（STAR 有界宽 → message text_block 的 wrap
@@ -17055,7 +17102,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
                             StackPanel::new()
                                 .orientation(Orientation::Horizontal)
                                 .spacing(4.0)
-                                .children((View::keyed_fragment(
+                                .keyed_children(
                                     once(KeyedView::new(
                                         "uname",
                                         text_block(&uname)
@@ -17071,7 +17118,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
                                             up_badge_view(c.mid != 0 && c.mid == up_mid)
                                                 .map(|v| KeyedView::new("up", v)),
                                         ),
-                                ),)),
+                                ),
                             // 正文：**14px = 全站正文标准**（`kit::body`）。原来这里
                             // 是 13px，和昵称 13px 撞在一起 → 正文没有比"谁发的"
                             // 更大，层级塌了，读起来是一片同质的小字。
@@ -17115,7 +17162,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
                                             caption(fmt_comment_time(ctime))
                                                 .foreground(kit::text_secondary()),
                                             // 拿不到属地就整段不出现（不留空标签）
-                                            location.as_ref().map_or_else(View::empty, |v| {
+                                            location.as_ref().map_or_else(|| View::from(StackPanel::new()), |v| {
                                                 caption(v.clone())
                                                     .foreground(kit::text_secondary())
                                                     .into()
@@ -17165,7 +17212,7 @@ fn comment_reply_item(
         let text = self.reply_input.lock().unwrap().clone();
         reply_input_box(cx, format!("回复 @{uname}"), text)
     } else {
-        View::empty()
+        StackPanel::new().into()
     };
     // 属地：与主评论同款（剥前缀 → 判空 → 只写地名）。拿不到就整段不出现。
     let location = normalize_comment_location(&r.location).map(str::to_string);
@@ -17194,7 +17241,7 @@ fn comment_reply_item(
                                 .width(28.0)
                                 .height(28.0)
                                 .into(),
-                            Err(_) => View::empty(),
+                            Err(_) => StackPanel::new().into(),
                         };
                         if r.mid > 0 {
                             Button::new()
@@ -17224,7 +17271,7 @@ fn comment_reply_item(
                             StackPanel::new()
                                 .orientation(Orientation::Horizontal)
                                 .spacing(4.0)
-                                .children((View::keyed_fragment(
+                                .keyed_children(
                                     once(KeyedView::new(
                                         "uname",
                                         text_block(&uname)
@@ -17235,7 +17282,7 @@ fn comment_reply_item(
                                     .chain(
                                         level_badge_view(r.level).map(|v| KeyedView::new("lv", v)),
                                     ),
-                                ),)),
+                                ),
                             // 表情（子回复也能发表情）：同样先剥转义串再折行，
                             // 剥完为空（纯表情回复）→ 正文整段不出现，只留图带。
                             // 附图只在一级评论有（接口不给子回复图片），故不渲染。
@@ -17243,7 +17290,7 @@ fn comment_reply_item(
                                 let text =
                                     strip_emote_tokens(&message, &r.emotes).unwrap_or_default();
                                 let wrapped = if text.is_empty() {
-                                    View::empty()
+                                    View::from(StackPanel::new())
                                 } else {
                                     text_block(soft_wrap_column(&text, comment_text_columns()))
                                     .font_size(COMMENT_BODY_FONT_SIZE)
@@ -17256,7 +17303,7 @@ fn comment_reply_item(
                                 if text.is_empty() && r.emotes.is_empty() {
                                     // 理论上到不了（message 为空且无表情），但返回一个
                                     // 空 View 而不是 21px 空行，比让空 TextBlock 占位好。
-                                    View::empty()
+                                    StackPanel::new().into()
                                 } else {
                                     View::from(
                                         StackPanel::new()
@@ -17292,7 +17339,7 @@ fn comment_reply_item(
                                             .foreground(kit::text_secondary()),
                                     ),
                                     // 拿不到属地就整段不出现
-                                    location.map_or_else(View::empty, |v| {
+                                    location.map_or_else(|| StackPanel::new().into(), |v| {
                                         View::from(caption(v).foreground(kit::text_secondary()))
                                     }),
                                     View::from(
@@ -17333,7 +17380,7 @@ fn tab_button(&self, cx: &mut ViewContext<Self>, idx: u32, label: &str, active: 
             ButtonStyle::Subtle
         })
         .on_click(cx.callback(move |_| PlayerMsg::SetActiveTab(idx)))
-        .content(label.to_string())
+        .content(label.to_string()).into()
 }
 }
 
@@ -17380,7 +17427,7 @@ fn comment_len_label(text: &str) -> String {
 fn composer_box(
     placeholder: String,
     value: String,
-    on_type: Callback<String>,
+    on_type: Callback<Rc<str>>,
     on_send: Callback<()>,
     on_cancel: Option<Callback<()>>,
     send_text: String,
@@ -17427,7 +17474,7 @@ fn composer_box(
                                 .spacing(8.0)
                                 .grid_column(1)
                                 .children((
-                                    on_cancel.map_or_else(View::empty, |cb| {
+                                    on_cancel.map_or_else(|| StackPanel::new().into(), |cb| {
                                         View::from(
                                             Button::new()
                                                 .style(ButtonStyle::Subtle)
@@ -17454,7 +17501,7 @@ fn reply_input_box(cx: &mut ViewContext<PlayerWindow>, placeholder: String, valu
     composer_box(
         placeholder,
         value,
-        cx.callback(|s: String| PlayerMsg::ReplyTyped(s)),
+        cx.callback(|s: Rc<str>| PlayerMsg::ReplyTyped(s.to_string())),
         cx.message(PlayerMsg::SendReply),
         Some(cx.message(PlayerMsg::CancelReply)),
         "发送".to_string(),
@@ -18238,13 +18285,13 @@ pub(crate) fn strip_emote_tokens<'a>(
     (!trimmed.is_empty()).then(|| Cow::Owned(trimmed.to_string()))
 }
 
-/// 表情图带（一行单色小图）。`emotes` 为空时返回 `View::empty()`，调用方不必判。
+/// 表情图带（一行单色小图）。`emotes` 为空时返回 `StackPanel::new().into()`，调用方不必判。
 ///
 /// 不给点击：表情没有可打开的独立页面（`jump_title` 只是个名字），点它没有官方
 /// 对应行为，做个"点了弹个 tooltip"的假交互比不做更糟。
 pub(crate) fn comment_emote_strip(emotes: &[CommentEmote]) -> View {
     if emotes.is_empty() {
-        return View::empty();
+        return StackPanel::new().into();
     }
     let shown = emotes.len().min(MAX_COMMENT_EMOTES);
     let children: Vec<View> = emotes
@@ -18269,12 +18316,12 @@ pub(crate) fn comment_emote_strip(emotes: &[CommentEmote]) -> View {
         .orientation(Orientation::Horizontal)
         .spacing(4.0)
         .horizontal_alignment(HorizontalAlignment::Left)
-        .children((View::keyed_fragment(
+        .keyed_children(
             children
                 .into_iter()
                 .enumerate()
                 .map(|(i, v)| KeyedView::new(format!("emote-{i}"), v)),
-        ),))
+        )
         .into()
 }
 
@@ -18295,7 +18342,7 @@ pub(crate) fn comment_picture_row(
     on_open: Option<&dyn Fn(&str) -> Callback<()>>,
 ) -> View {
     if pictures.is_empty() {
-        return View::empty();
+        return StackPanel::new().into();
     }
     let shown = pictures.len().min(MAX_COMMENT_PICTURES);
     let children: Vec<View> = pictures
@@ -18354,12 +18401,12 @@ pub(crate) fn comment_picture_row(
         .orientation(Orientation::Horizontal)
         .spacing(6.0)
         .horizontal_alignment(HorizontalAlignment::Left)
-        .children((View::keyed_fragment(
+        .keyed_children(
             children
                 .into_iter()
                 .enumerate()
                 .map(|(i, v)| KeyedView::new(format!("pic-{i}"), v)),
-        ),))
+        )
         .into()
 }
 
@@ -18393,7 +18440,7 @@ fn sort_chip(cx: &mut ViewContext<PlayerWindow>, label: &str, selected: bool, id
                     }
                 } else {
                     kit::text_secondary()
-        }))
+        })).into()
 }
 
 /// 评论时间：<7 天显示相对时间，否则 "MM-DD"。

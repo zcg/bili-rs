@@ -11,6 +11,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -487,7 +488,9 @@ pub struct LiveWindow {
     danmaku_input: Arc<Mutex<String>>,
     /// 与输入框绑定的稳定回调实例（`create` 建一次；跨渲染 clone 同一个 Rc，
     /// 重复新建会打断输入法 TSF 组合 → 中文上不了屏）
-    danmaku_input_cb: Callback<String>,
+    ///
+    /// ⚠️ 迁移：新版 `on_text_changed` 的载荷是 `Rc<str>`（旧版 `String`）。
+    danmaku_input_cb: Callback<Rc<str>>,
     /// 弹幕面板可见性（弹幕行 💬 按钮切换；隐藏时宽度 0 但仍收集弹幕，重开即恢复）
     danmaku_visible: bool,
     /// 弹幕面板背景透明度（0-1，控制条滑块调节 + 持久化）
@@ -596,9 +599,13 @@ impl LiveWindow {
         msg: LiveMsg,
     ) {
         *slot = None;
-        match cx.set_timeout(delay, msg) {
-            Ok(t) => *slot = Some(t),
-            Err(e) => diag(format!("[live_window] set_timeout 失败: {e}")),
+        // ⚠️ 迁移：新版 `set_timeout` 返回 `ComponentTimer`（不再是 `Result`），
+        // 失败用 `is_rejected()` 判。
+        let timer = cx.set_timeout(delay, msg);
+        if timer.is_rejected() {
+            diag("[live_window] set_timeout 失败");
+        } else {
+            *slot = Some(timer);
         }
     }
 
@@ -938,13 +945,9 @@ impl Component for LiveWindow {
         // 判死会让它此后再也不响应外观变更。详见
         // `prefs::appearance::subscribe_checked` 的注释。
         let appearance_tx = cx.sender();
-        subscribe_checked(move || {
-            if !appearance_tx.is_alive() {
-                return false;
-            }
-            let _ = appearance_tx.send(LiveMsg::AppearanceChanged);
-            true
-        });
+        // ⚠️ 迁移：新版 `LocalSender` 没有 `is_alive()`（无法区分"接收方没了"与
+// "队列瞬时占满"），按发送结果判定存活。
+        subscribe_checked(move || appearance_tx.send(LiveMsg::AppearanceChanged));
         // 弹幕输入框的非受控文本缓存 + 其稳定回调实例：都必须是**本窗口实例**
         // （曾用进程级 static，多窗口同开会串输入，见文件顶部说明）。
         let danmaku_input = Arc::new(Mutex::new(String::new()));
@@ -969,7 +972,8 @@ impl Component for LiveWindow {
             danmaku_items: Arc::new(Mutex::new(VecDeque::new())),
             danmaku_version: 0,
             danmaku_input: danmaku_input.clone(),
-            danmaku_input_cb: Callback::new(move |s: String| {
+            // ⚠️ 迁移：`on_text_changed` 的载荷由 `String` 改为 `Rc<str>`。
+            danmaku_input_cb: Callback::new(move |s: Rc<str>| {
                 // 诊断：这条回调**能到达**就证明原生 `TextChanged` 绑上了、事件
                 // 没被 revision 检查丢掉（用户 2026-09-29 反馈直播页"弹幕输不进
                 // 字、也点不了发送"）。日志里有 → 事件通；日志空 → 事件没上来。
@@ -982,7 +986,7 @@ impl Component for LiveWindow {
                     ));
                 }
                 // 只写本窗口的 cell：不重渲染、不打断 IME 组合（见文件顶部说明）
-                *danmaku_input.lock().unwrap() = s;
+                *danmaku_input.lock().unwrap() = s.to_string();
             }),
             danmaku_visible: true,
             danmaku_alpha: danmaku_alpha(),
@@ -1183,7 +1187,7 @@ impl Component for LiveWindow {
             }
             LiveMsg::Exit => {
                 // 旧实现关闭 thread_local 窗口句柄；新版关闭自身窗口
-                let _ = cx.window().request_close();
+                let _ = cx.close_window(); // 新版 `ComponentContext::close_window`
             }
             LiveMsg::Retry => {
                 // 重试 / 重新连接：**重新拉详情 + 重新 open**。
@@ -1419,7 +1423,7 @@ impl Component for LiveWindow {
                     Button::new()
                         .on_click(cx.message(LiveMsg::Retry))
                         .content("重试"),
-                ))
+                )).into()
         } else if self.disconnected {
             // 自动重连尚未放弃（pending 排队中 或 本轮次数未达上限 且 **跨轮预算
             // 未耗尽**）→ 提示"重连中"；放弃后才显示"直播已断开 + 重新连接"。
@@ -1441,7 +1445,7 @@ impl Component for LiveWindow {
                             .is_indeterminate(true)
                             .width(28.0)
                             .height(28.0),
-                    ))
+                    )).into()
             } else {
                 StackPanel::new()
                     .spacing(12.0)
@@ -1462,7 +1466,7 @@ impl Component for LiveWindow {
                         Button::new()
                             .on_click(cx.message(LiveMsg::Retry))
                             .content("重新连接"),
-                    ))
+                    )).into()
             }
         } else if let Some(err) = &detail_err_text {
             StackPanel::new()
@@ -1480,7 +1484,7 @@ impl Component for LiveWindow {
                     Button::new()
                         .on_click(cx.message(LiveMsg::Retry))
                         .content("重试"),
-                ))
+                )).into()
         } else if self.detail_loading {
             // 详情加载中：视频区中央加载提示（转圈 + "正在加载直播…"文字）。
             // 用户反馈纯黑无字难看——恢复带文字提示，背景透明透出材质。
@@ -1497,9 +1501,9 @@ impl Component for LiveWindow {
                     kit::text_block("正在加载直播…")
                         .font_size(14.0)
                         .foreground(kit::text_secondary()),
-                ))
+                )).into()
         } else {
-            View::empty()
+            StackPanel::new().into()
         };
         let overlay: View = Border::new()
             .background(Color {
@@ -1523,7 +1527,7 @@ impl Component for LiveWindow {
             .corner_radius(0.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
-            .content(overlay_content);
+            .content(overlay_content).into();
 
         // 弹幕面板：叠加在视频区**右侧**（grid 第二层，overlay 之下），贴近全透明的
         // 浅暗背景（透明度用户可调，见 danmaku_alpha 滑块），不把画面压黑；新弹幕在头部，保留最近
@@ -1562,7 +1566,7 @@ impl Component for LiveWindow {
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .vertical_alignment(VerticalAlignment::Stretch)
                     .content(danmaku_list),
-            );
+            ).into();
         let video_area = Grid::new()
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
@@ -1614,7 +1618,7 @@ impl Component for LiveWindow {
         // 发送状态文本。
         //
         // ⚠️ **刻意包一层 `keyed_fragment` + 固定 key**：原来是
-        // `Some(..) => View::from(TextBlock)` / `None => View::empty()` 直接进
+        // `Some(..) => View::from(TextBlock)` / `None => StackPanel::new().into()` 直接进
         // `danmaku_input_row` 的 `children`。那意味着这一格的 `ViewKind` 在
         // 「Empty ↔ Children」之间来回切，而它**和输入框是同一行 StackPanel 的兄弟**
         // ——本文件多处注释都记着"元素类型切换会触发 reactor 的 mirror 跟踪问题"
@@ -1622,20 +1626,25 @@ impl Component for LiveWindow {
         //
         // 固定 key 之后，这一格永远是一个 Fragment，只有它的**内层**在三种内容之间
         // 变，输入框那一格的子树完全不参与这次切换。
-        let send_status_text: View = View::keyed_fragment([KeyedView::new(
-            "live-danmaku-send-status",
-            match &self.send_status {
-                Some(Ok(_)) => kit::text_block("已发送")
-                    .font_size(12.0)
-                    .foreground(kit::text_secondary())
-                    .into(),
-                Some(Err(e)) => kit::text_block(e.clone())
-                    .font_size(12.0)
-                    .foreground(kit::accent())
-                    .into(),
-                None => View::empty(),
-            },
-        )]);
+        // ⚠️ 迁移：新版没有 `View::keyed_fragment`，改由 StackPanel 承载 ——
+        // 外层元素类型依然固定（永远是 StackPanel），"内层动态"的既有约束不变。
+        let send_status_text: View = StackPanel::new()
+            .keyed_children([KeyedView::new(
+                "live-danmaku-send-status",
+                match &self.send_status {
+                    Some(Ok(_)) => kit::text_block("已发送")
+                        .font_size(12.0)
+                        .foreground(kit::text_secondary())
+                        .into(),
+                    Some(Err(e)) => kit::text_block(e.clone())
+                        .font_size(12.0)
+                        .foreground(kit::accent())
+                        .into(),
+                    // 显式 `View::from`：各分支都写 `.into()` 时目标类型无从推断。
+                    None => View::from(StackPanel::new()),
+                },
+            )])
+            .into();
         // ⚠️⚠️ **`.text(..)` 是这个输入框能不能用的关键,不能删**。
         //
         // 症状与播放页同源（用户 2026-09-29："直播的发弹幕也是输不进字"）：字会
@@ -1726,7 +1735,7 @@ impl Component for LiveWindow {
         let root: View = Grid::new()
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
-            .children((title_bar, content));
+            .children((title_bar, content)).into();
 
         root
     }
@@ -1820,8 +1829,8 @@ impl DanmakuPanel {
             return;
         };
         self.wake_in_flight = true;
-        cx.spawn_background_with_rejection(
-            move |cancel| {
+        // ⚠️ 迁移：新版只有 `spawn_background`（拒绝时不再投递兜底消息）。
+        cx.spawn_background(move |cancel| {
                 if !s.wait_for_events(|| cancel.is_cancelled()) {
                     // 窗口卸载（作用域取消）或弹幕流已停：不再排下一次。
                     return DanmakuPanelMsg::Noop;
@@ -1829,9 +1838,7 @@ impl DanmakuPanel {
                 // 合并窗口：等这一波到达的弹幕攒齐一起搬，避免逐条重渲染。
                 sleep(DANMAKU_BATCH_WINDOW);
                 DanmakuPanelMsg::Batch(s.drain())
-            },
-            DanmakuPanelMsg::WakeRejected,
-        );
+            });
     }
 
     /// 把一批事件头插进列表（保留最近 [`MAX_DANMAKU_LINES`] 条），返回新增条数。
@@ -1931,7 +1938,8 @@ impl Component for DanmakuPanel {
                                 .foreground(danmaku_color(*color))
                                 .text_wrapping(TextWrapping::Wrap)
                                 .grid_column(1),
-                        )),
+                        ))
+                        .into(),
                 ),
                 DanmakuItem::System { id, text } => (
                     format!("s{id}"),
@@ -1946,8 +1954,8 @@ impl Component for DanmakuPanel {
         StackPanel::new()
             .spacing(4.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .children((View::keyed_fragment(
+            .keyed_children(
                 rows.into_iter().map(|(k, v)| KeyedView::new(k, v)),
-            ),))
+            ).into()
     }
 }

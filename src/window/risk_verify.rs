@@ -30,6 +30,7 @@
 //!   `about:blank`（不受信）→ 必须在文档创建时注入 [`BRIDGE_SCRIPT`] 钉住目标源。
 //! - `about:blank` 页面拉 `api.geetest.com` 会被 CSP 拦 → 页面自带放宽的 CSP meta。
 
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 // 与 `ui/kit.rs` 同款：`LayoutControl` / `ContentControl` / `ChildrenControl` 等
@@ -136,9 +137,20 @@ pub struct RiskVerifyWindow {
     resolved: bool,
 }
 
+thread_local! {
+    /// WebView2 实例暂存槽。
+    ///
+    /// ⚠️ 迁移：本版 `ComponentContext` 的通用 impl 要求 `C::Message: Send`，而
+    /// `WebView` 不是 `Send` —— 实例不能再随消息传递。改由这里在"创建它的那一拍"
+    /// 暂存，`update` 收到信号后再取用（两者都在 UI 线程，语义不变）。
+    static WEBVIEW_SLOT: RefCell<Option<WebView>> = const { RefCell::new(None) };
+}
+
 pub enum RiskVerifyMsg {
-    /// WebView2 初始化完成（或失败）。
-    Initialized(Result<WebView, IntegrationError>),
+    /// WebView2 初始化完成（实例已放进 [`WEBVIEW_SLOT`]）。
+    Initialized,
+    /// WebView2 初始化失败（内核缺失等）。
+    InitFailed(IntegrationError),
     /// 页面回传消息（`name:payload`）；空串表示"仅重绘"（外观变更复用）。
     PageMessage(String),
     /// 轮询一拍：检查后台提交结果。
@@ -155,13 +167,9 @@ impl Component for RiskVerifyWindow {
         let appearance_tx = cx.sender();
         // 存活判据用 `is_alive()` 而非 `send()` 的返回值：队列瞬时占满时窗口还活着，
         // 据此判死会让本窗口此后再也不响应外观变更。详见 prefs::appearance 注释。
-        subscribe_checked(move || {
-            if !appearance_tx.is_alive() {
-                return false;
-            }
-            let _ = appearance_tx.send(RiskVerifyMsg::PageMessage(String::new()));
-            true
-        });
+        // ⚠️ 迁移：新版 `LocalSender` 没有 `is_alive()`（无法区分"接收方没了"与
+// "队列瞬时占满"），按发送结果判定存活。
+        subscribe_checked(move || appearance_tx.send(RiskVerifyMsg::PageMessage(String::new())));
         Self {
             challenge: input.clone(),
             webview: None,
@@ -181,14 +189,20 @@ impl Component for RiskVerifyWindow {
 
     fn update(&mut self, m: RiskVerifyMsg, cx: &ComponentContext<Self>) {
         match m {
-            RiskVerifyMsg::Initialized(Ok(webview)) => {
-                if let Err(e) = self.on_webview_ready(&webview, cx) {
-                    diag(format!("[risk] 验证页初始化失败：{e}"));
-                    self.host_error = Some(format!("验证环境初始化失败：{e}"));
-                    self.fail_and_close(cx);
-                }
+            RiskVerifyMsg::Initialized => {
+                WEBVIEW_SLOT.with(|slot| {
+                    let guard = slot.borrow();
+                    let Some(webview) = guard.as_ref() else {
+                        return;
+                    };
+                    if let Err(e) = self.on_webview_ready(webview, cx) {
+                        diag(format!("[risk] 验证页初始化失败：{e}"));
+                        self.host_error = Some(format!("验证环境初始化失败：{e}"));
+                        self.fail_and_close(cx);
+                    }
+                });
             }
-            RiskVerifyMsg::Initialized(Err(e)) => {
+            RiskVerifyMsg::InitFailed(e) => {
                 // WebView2 内核缺失（机器未装 Evergreen Runtime）→ 降级，绝不 panic。
                 diag(format!("[risk] WebView2 不可用：{e:?}"));
                 self.host_error = Some(
@@ -210,7 +224,7 @@ impl Component for RiskVerifyWindow {
                     SubmitState::Done => {
                         diag("[risk] 验证完成，关闭窗口");
                         self.resolved = true;
-                        let _ = cx.window().request_close();
+                        let _ = cx.close_window(); // 新版 `ComponentContext::close_window`
                     }
                     SubmitState::Failed(err) => {
                         diag(format!("[risk] 验证提交失败：{err}"));
@@ -226,7 +240,7 @@ impl Component for RiskVerifyWindow {
                 diag("[risk] 用户取消安全验证");
                 self.resolved = true;
                 complete_challenge(None);
-                let _ = cx.window().request_close();
+                let _ = cx.close_window();
             }
         }
     }
@@ -251,7 +265,16 @@ impl Component for RiskVerifyWindow {
         let webview_slot = Border::new()
             .height(320.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .content(webview_result(cx.callback(RiskVerifyMsg::Initialized)));
+            // 实例进 [`WEBVIEW_SLOT`]（`WebView` 非 `Send`，不能随消息传）。
+            .content(webview_result(cx.callback(
+                |result: Result<WebView, IntegrationError>| match result {
+                    Ok(webview) => {
+                        WEBVIEW_SLOT.with(|slot| *slot.borrow_mut() = Some(webview));
+                        RiskVerifyMsg::Initialized
+                    }
+                    Err(e) => RiskVerifyMsg::InitFailed(e),
+                },
+            )));
 
         let status_line = kit::text_block(self.status.as_str())
             .text_wrapping(TextWrapping::Wrap)
@@ -285,13 +308,13 @@ impl Component for RiskVerifyWindow {
                 .foreground(kit::text_secondary())
                 .text_wrapping(TextWrapping::Wrap)
                 .into(),
-            None => View::empty(),
+            None => StackPanel::new().into(),
         };
 
         StackPanel::new()
             .spacing(12.0)
             .margin(Thickness::uniform(16.0))
-            .children((header, hint, webview_slot, status_line, error_line, cancel))
+            .children((header, hint, webview_slot, status_line, error_line, cancel)).into()
     }
 }
 
@@ -402,12 +425,16 @@ impl RiskVerifyWindow {
         if let Some(t) = self.poll_timer.take() {
             t.cancel();
         }
-        match cx.set_timeout(
+        // ⚠️ 迁移：新版 `set_timeout` 返回 `ComponentTimer`（不再是 `Result`），
+        // 失败用 `is_rejected()` 判。
+        let timer = cx.set_timeout(
             Duration::from_millis(SUBMIT_POLL_MS),
             RiskVerifyMsg::PollSubmit,
-        ) {
-            Ok(t) => self.poll_timer = Some(t),
-            Err(e) => diag(format!("[risk] 轮询定时器启动失败：{e:?}")),
+        );
+        if timer.is_rejected() {
+            diag("[risk] 轮询定时器启动失败");
+        } else {
+            self.poll_timer = Some(timer);
         }
     }
 
@@ -415,7 +442,7 @@ impl RiskVerifyWindow {
     fn fail_and_close(&mut self, cx: &ComponentContext<Self>) {
         self.resolved = true;
         complete_challenge(None);
-        let _ = cx.window().request_close();
+        let _ = cx.close_window();
     }
 }
 

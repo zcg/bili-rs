@@ -74,7 +74,9 @@ pub fn live_list_ui(
     on_tab: impl Fn(i32) + Clone + 'static,
     hover: Option<u64>,
     handlers: impl Fn(u64) -> LiveHandlers + Clone + 'static,
-    viewer: &ElementRef<ScrollViewer>,
+    // ⚠️ 死参数已删（2026-10-24）：原为 `&ElementRef<ScrollViewer>`，理由同
+    // `home.rs::home_ui`——界面库移除 `observe_scroll_offsets` 且无替代，
+    // 该参数已无任何读取方（见 `app.rs` 里"首页滚动观察 —— 已移除"的记录）。
     scroll_offset: f64,
     viewport_h: f64,
     on_retry: impl Fn() + Clone + 'static,
@@ -99,7 +101,7 @@ pub fn live_list_ui(
             },
         )
     } else {
-        View::empty()
+        StackPanel::new().into()
     };
 
     // 内容区（滚动虚拟网格）
@@ -119,7 +121,7 @@ pub fn live_list_ui(
                     .width(48.0)
                     .height(48.0),
                 kit::text_block("正在加载直播…").foreground(kit::text_secondary()),
-            ))
+            )).into()
     } else if items.is_empty() && let Some(err) = &error {
         // 首屏失败（如分区直播未登录）；数据侧把"分区真 0 条"也写成错误文案
         //（`spawn_live` 的首屏空表分支），所以空分区也落在这一档。
@@ -142,7 +144,7 @@ pub fn live_list_ui(
                         move || fire()
                     })
                     .content("重新加载"),
-            ))
+            )).into()
     } else if items.is_empty() {
         // 请求已结束（不忙）、没有错误、也没有内容：中性引导 + 刷新入口。
         // 旧实现把这一档并进了上面的"加载中"分支（判据 `items.is_empty() &&
@@ -165,7 +167,7 @@ pub fn live_list_ui(
                         move || fire()
                     })
                     .content("刷新"),
-            ))
+            )).into()
     } else {
         virtual_live_grid(
             cols,
@@ -198,7 +200,7 @@ pub fn live_list_ui(
     let sv = ScrollViewer::new()
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
         // 滚动观察锚点（`Root` 侧注册 observe_scroll_offsets）
-        .element_ref(viewer)
+            // ⚠️ 新版 `ScrollViewer` 不支持 `element_ref`（滚动观察已移除）。
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
         .content(inner);
@@ -207,7 +209,7 @@ pub fn live_list_ui(
     // 高度=内容 → 永不滚动（用户反馈直播页滚不动）；STAR 行给有界高度。
     // 行 1（Auto）= 「已有内容时失败」的紧凑错误条：只在列表非空且失败时有高度
     //（插在 tab 栏下方、列表**上方**——翻页失败时用户正停在列表底部，插进滚动
-    // 内容顶部的提示他根本看不到），其余时候是 `View::empty()`，整行高度为 0。
+    // 内容顶部的提示他根本看不到），其余时候是 `StackPanel::new().into()`，整行高度为 0。
     Grid::new()
         .rows([
             GridLength::Auto,
@@ -221,7 +223,7 @@ pub fn live_list_ui(
             Border::new().grid_row(0).grid_column(0).content(tab_bar),
             Border::new().grid_row(1).grid_column(0).content(error_bar),
             Border::new().grid_row(2).grid_column(0).content(sv),
-        ))
+        )).into()
 }
 
 /// 顶部父分区 tab 栏：横向滚动（13 个 tab 窄窗口一行放不下）。选中 tab 粉色
@@ -259,9 +261,9 @@ fn live_tab_bar(
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(8.0)
-                .padding(Thickness::new(16.0, 10.0, 16.0, 6.0))
+                .margin(Thickness::new(16.0, 10.0, 16.0, 6.0))
                 .keyed_children(children),
-        )
+        ).into()
 }
 
 /// 单个分区 tab（选中态 accent 实心胶囊）。
@@ -300,7 +302,7 @@ where
     F: Fn(u64) -> LiveHandlers + Clone + 'static,
 {
     if items.is_empty() {
-        return View::empty();
+        return StackPanel::new().into();
     }
     let layout = virtual_grid::build_layout(cols, ROW_SPACING, items.len(), |_| {
         estimate_live_card_height(cover_height)
@@ -352,7 +354,7 @@ where
     Grid::new()
         .columns(repeat_n(GridLength::STAR, cols))
         .column_spacing(16.0)
-        .keyed_children(col_elems)
+        .keyed_children(col_elems).into()
 }
 
 /// 单张直播卡片高度（虚拟化行分配用）：封面 cover_height（16:9）+ 间距 +
@@ -392,7 +394,7 @@ fn live_card(
             .height(cover_height)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .into(),
-        Err(_) => View::empty(),
+        Err(_) => StackPanel::new().into(),
     };
     let cover: View = Grid::new()
         .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -406,7 +408,7 @@ fn live_card(
                 })
                 .height(cover_height)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .content(View::empty()),
+                .content(StackPanel::new()),
             cover_img,
             Border::new()
                 .background(kit::accent())
@@ -420,7 +422,7 @@ fn live_card(
                         .font_size(11.0)
                         .foreground(white),
                 ),
-        ));
+        )).into();
     let cover = Border::new().corner_radius(8.0).content(cover);
 
     Border::new()
@@ -455,7 +457,7 @@ fn live_card(
         .content(
             StackPanel::new()
                 .spacing(ROW_SPACING)
-                .padding(12.0)
+                .margin(12.0)
                 .children((
                     cover,
                     // 文本区：固定高容器（与首页 feed_card 等高化一致）。高度
@@ -506,5 +508,5 @@ fn live_card(
                                 .text_wrapping(TextWrapping::Wrap),
                         )),
                 )),
-        )
+        ).into()
 }

@@ -8,6 +8,7 @@
 //! 登录成功：cookie 已由 api::auth 持久化并注入运行时 client，
 //! 通过 `on_logged_in` 通知 app 刷新登录态，随后自动关闭弹窗。
 
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -198,14 +199,14 @@ impl LoginDialog {
             t.cancel();
         }
         self.fade = 0.0;
-        match cx.set_timeout(Duration::from_millis(DIALOG_FADE_DELAY_MS), LoginMsg::FadeIn) {
-            Ok(t) => self.fade_timer = Some(t),
+        let timer = cx.set_timeout(Duration::from_millis(DIALOG_FADE_DELAY_MS), LoginMsg::FadeIn);
+        if timer.is_rejected() {
             // 定时器创不出来（拿不到 DispatcherQueue）：宁可弹窗直接出现，也不能让
             // 它停在全透明上——那就是"点了登录按钮什么都没发生"。
-            Err(e) => {
-                diag(format!("[login] 入场定时器创建失败，弹窗直接显示: {e}"));
-                self.fade = 1.0;
-            }
+            diag("[login] 入场定时器创建失败，弹窗直接显示");
+            self.fade = 1.0;
+        } else {
+            self.fade_timer = Some(timer);
         }
     }
 
@@ -247,14 +248,14 @@ impl LoginDialog {
             self.sms_timer = None;
             return;
         }
-        match cx.set_timeout(Duration::from_secs(1), LoginMsg::SmsCooldownTick) {
-            Ok(timer) => self.sms_timer = Some(timer),
+        let timer = cx.set_timeout(Duration::from_secs(1), LoginMsg::SmsCooldownTick);
+        if timer.is_rejected() {
             // 定时器创建失败（拿不到 DispatcherQueue）：宁可把冷却直接归零放行
             // 重发，也不能让按钮永远卡在"xx 秒后可重发"的禁用态上。
-            Err(_) => {
-                self.sms_cooldown = 0;
-                self.sms_timer = None;
-            }
+            self.sms_cooldown = 0;
+            self.sms_timer = None;
+        } else {
+            self.sms_timer = Some(timer);
         }
     }
 
@@ -491,7 +492,7 @@ impl Component for LoginDialog {
     fn view(&self, input: &LoginInput, cx: &mut ViewContext<Self>) -> View {
         // 弹窗关闭 → 渲染空视图（组件仍在树里，消息照常可达）
         if !input.open {
-            return View::empty();
+            return StackPanel::new().into();
         }
 
         // ===================== 短信登录（APP 接口 + AppSigner 签名） =====================
@@ -548,7 +549,8 @@ impl Component for LoginDialog {
                     .placeholder_text("手机号")
                     .on_text_changed({
                         let input = Arc::clone(&self.sms_phone);
-                        move |s: String| *input.lock().unwrap() = s
+                        // ⚠️ 新版 `on_text_changed` 的载荷是 `Rc<str>`（不再是 `String`）。
+                        move |s: Rc<str>| *input.lock().unwrap() = s.to_string()
                     }),
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
@@ -559,7 +561,7 @@ impl Component for LoginDialog {
                             .placeholder_text("验证码")
                             .on_text_changed({
                                 let input = Arc::clone(&self.sms_code);
-                                move |s: String| *input.lock().unwrap() = s
+                                move |s: Rc<str>| *input.lock().unwrap() = s.to_string()
                             })
                             .horizontal_alignment(HorizontalAlignment::Stretch),
                         Button::new()
@@ -574,11 +576,13 @@ impl Component for LoginDialog {
                     .content(sms_login_btn),
                 // 状态提示（发送成功 / 错误）
                 match sms_err {
-                    Some(e) => kit::text_block(e)
-                        .font_size(12.0)
-                        .foreground(kit::accent())
-                        .text_wrapping(TextWrapping::Wrap)
-                        .into(),
+                    // 显式 `View::from`：所有分支都写 `.into()` 时目标类型无从推断（E0283）。
+                    Some(e) => View::from(
+                        kit::text_block(e)
+                            .font_size(12.0)
+                            .foreground(kit::accent())
+                            .text_wrapping(TextWrapping::Wrap),
+                    ),
                     None => {
                         if matches!(self.sms_send, SmsState::Success) {
                             // 只说能确认的事：码发出去了、去哪儿看、多久能重发
@@ -590,11 +594,11 @@ impl Component for LoginDialog {
                                 .foreground(kit::text_secondary())
                                 .into()
                         } else {
-                            View::empty()
+                            StackPanel::new().into()
                         }
                     }
                 },
-            ));
+            )).into();
 
         // ===================== 弹窗内容 =====================
         // 二维码 body（扫码 tab）或 短信 body（短信 tab）
@@ -602,7 +606,7 @@ impl Component for LoginDialog {
             sms_body
         } else {
             match &self.phase {
-                Phase::Closed => View::empty(),
+                Phase::Closed => StackPanel::new().into(),
                 Phase::Generating => StackPanel::new()
                     .spacing(12.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
@@ -613,7 +617,8 @@ impl Component for LoginDialog {
                             .width(48.0)
                             .height(48.0),
                         kit::text_block("正在生成二维码…").foreground(kit::text_secondary()),
-                    )),
+                    ))
+                    .into(),
                 Phase::Show { png, .. } => qr_body(png, "请使用哔哩哔哩客户端扫码登录", false),
                 Phase::Scanned { png, .. } => qr_body(png, "扫码成功，请在手机上确认登录", true),
                 Phase::Expired { png, .. } => StackPanel::new()
@@ -628,7 +633,8 @@ impl Component for LoginDialog {
                         Button::new()
                             .on_click(cx.message(LoginMsg::Regenerate))
                             .content("刷新二维码"),
-                    )),
+                    ))
+                    .into(),
                 Phase::Success => StackPanel::new()
                     .spacing(8.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
@@ -640,7 +646,8 @@ impl Component for LoginDialog {
                             .font_size(16.0)
                             .font_weight(FontWeight::BOLD)
                             .foreground(kit::text_primary()),
-                    )),
+                    ))
+                    .into(),
                 // 二维码没生成出来：标题说"二维码"，不要写成"登录失败"（见 Phase 说明）
                 Phase::QrFailed(e) => StackPanel::new()
                     .spacing(12.0)
@@ -657,7 +664,8 @@ impl Component for LoginDialog {
                         Button::new()
                             .on_click(cx.message(LoginMsg::Regenerate))
                             .content("重试"),
-                    )),
+                    ))
+                    .into(),
                 Phase::Error(e) => StackPanel::new()
                     .spacing(12.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
@@ -673,7 +681,8 @@ impl Component for LoginDialog {
                         Button::new()
                             .on_click(cx.message(LoginMsg::Regenerate))
                             .content("重试"),
-                    )),
+                    ))
+                    .into(),
             }
         };
 
@@ -696,10 +705,12 @@ impl Component for LoginDialog {
                 b: 0,
             })
             .opacity(self.fade)
-            .opacity_transition(kit::motion(kit::MotionRole::Overlay))
+            // ⚠️ 迁移：新版 `*_transition` 收裸 `Duration`（不再收 `Option`），而
+            // `kit::motion` 在"关闭动画"档返回 `None` —— 用零时长等价表达"无过渡"。
+            .opacity_transition(kit::motion(kit::MotionRole::Overlay).unwrap_or(Duration::ZERO))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
-            .content(View::empty());
+            .content(StackPanel::new()).into();
         let card: View = Border::new()
             .background(kit::panel_bg())
             .border_brush(kit::card_border())
@@ -720,8 +731,9 @@ impl Component for LoginDialog {
             // `fade` 到 1 时归零。刻意不用 `scale` —— Border 的 `scale` 由 native
             // 侧按 `ActualWidth/Height` 反算中心点，而挂载首帧元素还没测量、
             // 尺寸是 0，缩放会从左上角展开而不是从中心展开。
-            .translation(translation_y((1.0 - self.fade) * DIALOG_RISE_DIP))
-            .translation_transition(kit::motion(kit::MotionRole::Overlay))
+            // ⚠️ 迁移（2026-10-24）：`translation` 回到 `(x, y)` 两参形态。
+            .translation(0.0, (1.0 - self.fade) * DIALOG_RISE_DIP)
+            .translation_transition(kit::motion(kit::MotionRole::Overlay).unwrap_or(Duration::ZERO))
             .padding(24.0)
             .content(StackPanel::new().spacing(18.0).children((
                 StackPanel::new()
@@ -758,8 +770,8 @@ impl Component for LoginDialog {
                 kit::caption("登录后可观看 1080P 高清视频")
                     .foreground(kit::text_secondary())
                     .font_size(11.0),
-            )));
-        Grid::new().children((mask, card))
+            ))).into();
+        Grid::new().children((mask, card)).into()
     }
 }
 
@@ -790,7 +802,7 @@ fn qr_image(png: &str, size: f64, opacity: f64, stretch: Stretch) -> View {
         .source_file(png)
     {
         Ok(img) => img.into(),
-        Err(_) => View::empty(),
+        Err(_) => StackPanel::new().into(),
     }
 }
 
@@ -812,7 +824,7 @@ fn qr_body(png: &str, hint: &str, confirm: bool) -> View {
             kit::text_block(hint)
                 .font_size(13.0)
                 .foreground(if confirm { kit::accent() } else { kit::text_secondary() }),
-        ))
+        )).into()
 }
 
 // ===================== 图标字形 =====================

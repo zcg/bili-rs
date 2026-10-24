@@ -1,0 +1,65 @@
+# 构建与工程配置
+.cargo/config.toml
+Cargo.lock
+Cargo.toml
+build.rs
+
+# 内部调查笔记与工具产物
+.commandcode/**
+.investigation/**
+
+# 开发过程文档（研究/设计/规划，不是产品事实）
+CONTEXT.md
+MIGRATION_GUIDE.md
+docs/**
+design_*.md
+research_*.md
+
+# 打包与美术资源
+packaging/**
+resources/**
+
+# 基础设施实现（不作为功能证据）
+src/api/http.rs
+src/api/mod.rs
+src/core/datetime.rs
+src/core/diag.rs
+src/core/mod.rs
+src/core/shell.rs
+src/core/window_bus.rs
+src/main.rs
+src/model/mod.rs
+src/prefs/mod.rs
+src/ui/kit.rs
+src/ui/mod.rs
+src/ui/page/mod.rs
+src/ui/private_tabs.rs
+src/window/mod.rs
+
+# 重构前的历史路径（已移动或删除）
+AppxManifest.xml
+src/appearance.rs
+src/audio_pref.rs
+src/cdn.rs
+src/danmaku_settings.rs
+src/feed_mode.rs
+src/img_cache.rs
+src/live_window.rs
+src/model.rs
+src/perf_log.rs
+src/playback_pref.rs
+src/player/**
+src/player_window.rs
+src/service/**
+src/sponsorblock.rs
+src/storage.rs
+src/subtitle_settings.rs
+src/theme.rs
+src/ui/home.rs
+src/ui/live.rs
+src/ui/login.rs
+src/ui/me.rs
+src/ui/search.rs
+src/ui/settings.rs
+src/up_window.rs
+src/window_bus.rs

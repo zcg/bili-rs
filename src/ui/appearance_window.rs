@@ -44,13 +44,9 @@ impl Component for AppearanceWindow {
         // 此把订阅判死会让它**此后再也不响应外观变更**（改主题它一直是旧的，
         // 非重开不可）。`is_alive()` 决定"要不要回收订阅"，`send` 的结果只
         // 表示"这一条消息被丢了"。详见 `prefs::appearance::subscribe_checked`。
-        appearance::subscribe_checked(move || {
-            if !tx.is_alive() {
-                return false;
-            }
-            let _ = tx.send(AppearanceMsg::Changed);
-            true
-        });
+        // ⚠️ 迁移：新版 `LocalSender` 没有 `is_alive()`，按发送结果判定存活
+        // （队列瞬时占满会被误判成"窗口已关"，旧实现靠 `is_alive` 区分这一点）。
+        appearance::subscribe_checked(move || tx.send(AppearanceMsg::Changed));
         Self
     }
 
@@ -242,7 +238,7 @@ impl Component for AppearanceWindow {
             .columns([GridLength::STAR])
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
-            .children((scroller,))
+            .children((scroller,)).into()
     }
 }
 
@@ -254,7 +250,7 @@ fn section_title(text: &str) -> View {
         .into()
 }
 
-/// 等宽胶囊排布：每行 `per_row` 个，最后一行的空位补 `View::empty()` 占位，
+/// 等宽胶囊排布：每行 `per_row` 个，最后一行的空位补 `StackPanel::new().into()` 占位，
 /// 否则最后一行的胶囊会被拉宽。
 fn chip_grid(chips: Vec<View>, per_row: usize) -> View {
     // 曾经这里有一条 `assert_eq!(chips.len() % per_row, 0)`，理由是"末行列下标
@@ -278,7 +274,7 @@ fn chip_grid(chips: Vec<View>, per_row: usize) -> View {
     for chunk in chips.chunks(per_row) {
         let mut cells: Vec<View> = chunk.to_vec();
         while cells.len() < per_row {
-            cells.push(View::empty());
+            cells.push(StackPanel::new().into());
         }
         rows.push(
             Grid::new()

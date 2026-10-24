@@ -67,16 +67,27 @@ pub trait CardHover {
 
 impl CardHover for Border {
     fn hover_lift(self, hovered: bool) -> Self {
-        self.translation(hover_lift_offset(hovered))
-            .translation_transition(kit::motion(kit::MotionRole::Hover))
+        // ⚠️ 迁移：新版 `*_transition` 收裸 `Duration`（不再收 `Option`），而
+        // `kit::motion` 在"关闭动画"档返回 `None` —— 用零时长等价表达"无过渡"。
+        let motion = kit::motion(kit::MotionRole::Hover).unwrap_or(std::time::Duration::ZERO);
+        // ⚠️ 迁移（2026-10-24 合并后）：`Border::translation` **又回到两个 f64 参数**
+        //（`(x, y)`，DIP），不再收 `Vector3` —— 旧的 `translation_y()` 辅助随之作废。
+        let (dx, dy) = hover_lift_offset(hovered);
+        self.translation(dx, dy)
+            .translation_transition(motion)
             .scale(hover_scale(hovered))
-            .scale_transition(kit::motion(kit::MotionRole::Hover))
+            .scale_transition(motion)
     }
 }
 
-/// hover 位移终值：上浮 [`CARD_HOVER_LIFT_DIP`]；未 hover 显式回 0（**不是**清除）。
-fn hover_lift_offset(hovered: bool) -> Vector3 {
-    translation_y(if hovered { -CARD_HOVER_LIFT_DIP } else { 0.0 })
+/// hover 位移终值（DIP）：上浮 [`CARD_HOVER_LIFT_DIP`]；未 hover 显式回 0
+/// （**不是**清除）。
+///
+/// 返回 `(x, y)` 而不是 `Vector3`：`translation` 现在就是两参形态，多造一个
+/// `Vector3` 再拆回两个 `f64` 纯属绕路。当年引入 `translation_y` 是为了省掉
+/// `Vector3` 分量是 `f32` 带来的 `as f32`——那个理由现在不存在了。
+fn hover_lift_offset(hovered: bool) -> (f64, f64) {
+    (0.0, if hovered { -CARD_HOVER_LIFT_DIP } else { 0.0 })
 }
 
 /// hover 缩放终值：放大 [`CARD_HOVER_SCALE`]；未 hover 显式回 1.0（**不是**清除）。
@@ -169,7 +180,7 @@ pub fn video_card(
                 })
                 .height(cover_h)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .content(View::empty()),
+                .content(StackPanel::new()),
             // `Image::source` 返回 `Result`（URI 校验可能失败）：失败时回退为空
             // Image，只留灰底占位，不让整张卡片渲染失败。`decode_width` 限制解码
             // 宽度，避免按原始分辨率解码整张封面。
@@ -247,7 +258,7 @@ pub fn video_card(
         })
         .content(
             // 卡片内边距由 StackPanel 自己承担（`StackPanel::padding`）
-            StackPanel::new().spacing(10.0).padding(12.0).children((
+            StackPanel::new().spacing(10.0).margin(12.0).children((
                 cover,
                 // 文本区：固定高度（等高化，根治文字重叠）。标题(2行截断) + UP主 + 元信息
                 StackPanel::new()
@@ -277,7 +288,7 @@ pub fn video_card(
                             .text_trimming(TextTrimming::CharacterEllipsis),
                     )),
             )),
-        )
+        ).into()
 }
 
 /// 观看时间格式化所需的"时间上下文"：本地时区对象 + "现在"的本地时间。
@@ -355,15 +366,15 @@ mod hover_tests {
     /// 声明位移会让"离开"那一刻瞬间跳回，比没有动画更生硬（见 [`CardHover`]）。
     #[test]
     fn hover_lift_offset_is_the_shared_source() {
-        let lifted = hover_lift_offset(true);
-        assert_eq!(lifted.y, -(CARD_HOVER_LIFT_DIP as f32));
-        assert_eq!(lifted.x, 0.0);
-        assert_eq!(lifted.z, 0.0);
+        // `translation` 是 `(x, y)` 两参形态，辅助函数直接返回这一对：
+        // 水平恒 0、垂直 hover 时上浮、未 hover 显式回 0。
+        let (dx, dy) = hover_lift_offset(true);
+        assert_eq!(dx, 0.0);
+        assert_eq!(dy, -CARD_HOVER_LIFT_DIP);
 
-        let rest = hover_lift_offset(false);
-        assert_eq!(rest.y, 0.0);
-        assert_eq!(rest.x, 0.0);
-        assert_eq!(rest.z, 0.0);
+        let (rx, ry) = hover_lift_offset(false);
+        assert_eq!(rx, 0.0);
+        assert_eq!(ry, 0.0);
     }
 
     /// 缩放与位移受同一套约束：hover 放大 [`CARD_HOVER_SCALE`]、未 hover 显式
@@ -380,6 +391,7 @@ mod hover_tests {
     #[test]
     fn hover_lift_is_upward() {
         assert!(CARD_HOVER_LIFT_DIP > 0.0);
-        assert!(hover_lift_offset(true).y < 0.0);
+        // `translation` 是 `(x, y)`，向上是负 Y —— 取第 2 个分量。
+        assert!(hover_lift_offset(true).1 < 0.0);
     }
 }

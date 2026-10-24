@@ -59,7 +59,7 @@ pub fn private_tabs(
             Some(e) => kit::caption(format!("加载失败：{e}"))
                 .foreground(kit::text_secondary())
                 .into(),
-            None => View::empty(),
+            None => StackPanel::new().into(),
         }
     };
     // 卡片网格：新版 `children()` 只接受静态形状（元组 / 定长数组），动态列表
@@ -81,7 +81,7 @@ pub fn private_tabs(
                         .grid_column((i % cols) as i32)
                         .content(card),
                 )
-            }))
+            })).into()
     };
     let loading_row = move || -> View {
         if is_loading {
@@ -95,9 +95,9 @@ pub fn private_tabs(
                         .width(12.0)
                         .height(12.0),
                     kit::caption("加载中…").foreground(kit::text_secondary()),
-                ))
+                )).into()
         } else {
-            View::empty()
+            StackPanel::new().into()
         }
     };
 
@@ -106,7 +106,7 @@ pub fn private_tabs(
         StackPanel::new().spacing(8.0).children((
             err_note(),
             kit::caption("还没有观看记录").foreground(kit::text_secondary()),
-        ))
+        )).into()
     } else {
         // 观看时间格式化上下文（时区 + "现在"）：每帧只算一次，循环里逐卡复用
         let clock = ViewClock::new();
@@ -173,7 +173,7 @@ pub fn private_tabs(
         StackPanel::new()
             .spacing(14.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .keyed_children(sections.into_iter().map(|(k, v)| KeyedView::new(k, v)))
+            .keyed_children(sections.into_iter().map(|(k, v)| KeyedView::new(k, v))).into()
     };
 
     // —— 收藏夹：大卡片（合集卡同款形式，横向排列自动换行）+ 点击展开该夹视频 ——
@@ -218,7 +218,7 @@ pub fn private_tabs(
             })
             .content(
                 // 内边距由 StackPanel 自己承担（`StackPanel::padding`）。
-                StackPanel::new().spacing(6.0).padding(10.0).children((
+                StackPanel::new().spacing(6.0).margin(10.0).children((
                     // "封面"区：粉色浅底 + 大图标居中（收藏夹无封面字段）
                     Border::new()
                         .background(Color {
@@ -253,13 +253,13 @@ pub fn private_tabs(
                     ))
                     .foreground(kit::text_secondary()),
                 )),
-            )
+            ).into()
     };
     let fav_tab: View = if folders.is_empty() {
         StackPanel::new().spacing(8.0).children((
             err_note(),
             kit::caption("还没有收藏夹").foreground(kit::text_secondary()),
-        ))
+        )).into()
     } else {
         let cards: Vec<(String, View)> = folders
             .iter()
@@ -283,7 +283,7 @@ pub fn private_tabs(
                             .grid_column((i % cols) as i32)
                             .content(el),
                     )
-                })),
+                })).into(),
         )];
         // 列表非空也要能看到错误（同历史：错误只挂在空列表分支上会彻底失声）
         sections.push(("err".to_string(), err_note()));
@@ -300,7 +300,7 @@ pub fn private_tabs(
                             .width(14.0)
                             .height(14.0),
                         kit::caption("加载收藏夹视频…").foreground(kit::text_secondary()),
-                    ))
+                    )).into()
             } else if fav_videos.is_empty() {
                 kit::caption("该收藏夹还没有视频")
                     .foreground(kit::text_secondary())
@@ -340,7 +340,7 @@ pub fn private_tabs(
         StackPanel::new()
             .spacing(12.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .keyed_children(sections.into_iter().map(|(k, v)| KeyedView::new(k, v)))
+            .keyed_children(sections.into_iter().map(|(k, v)| KeyedView::new(k, v))).into()
     };
 
     // —— 稍后再看 ——
@@ -348,7 +348,7 @@ pub fn private_tabs(
         StackPanel::new().spacing(8.0).children((
             err_note(),
             kit::caption("稍后再看还是空的").foreground(kit::text_secondary()),
-        ))
+        )).into()
     } else {
         let cards: Vec<(String, View)> = toview
             .iter()
@@ -387,7 +387,7 @@ pub fn private_tabs(
             .spacing(14.0)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             // 错误行与卡片网格并存（列表非空时错误此前完全不可见）
-            .children((grid_of(cards), err_note(), loading_row()))
+            .children((grid_of(cards), err_note(), loading_row())).into()
     };
 
     // **只交出被点中的那一个**（理由见 `tab` 参数的注释）。越界值走兜底文案，
@@ -413,5 +413,5 @@ fn divider_line() -> View {
             g: 0xFF,
             b: 0xFF,
         })
-        .content(View::empty())
+        .content(StackPanel::new()).into()
 }

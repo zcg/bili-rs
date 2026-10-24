@@ -77,12 +77,11 @@ use windows_reactor::*;
 use crate::prefs::appearance::{Appearance, Motion, ThemeMode};
 use crate::api::cdn;
 use crate::api::cdn_nodes;
+use crate::api::node_speed;
 use crate::prefs::net_adaptive;
 use crate::ui::kit;
 use crate::api::cdn::clear_custom;
-use crate::api::cdn::node_name;
 use crate::api::cdn::select_custom;
-use crate::api::cdn::select_multi;
 use crate::api::risk_control;
 use crate::core::diag;
 use crate::core::window_bus::RiskChallenge;
@@ -228,7 +227,7 @@ fn row(label: &str, desc: &str, control: impl Into<View>) -> View {
                 .grid_column(1)
                 .vertical_alignment(VerticalAlignment::Center)
                 .content(control),
-        ))
+        )).into()
 }
 
 /// 行尾开关：右对齐，使其右边缘与同列的下拉框对齐成一条控制列。
@@ -238,7 +237,7 @@ fn row(label: &str, desc: &str, control: impl Into<View>) -> View {
 /// 本文件的 `ToggleSwitch` 只在本函数里构造一次，所以这一处覆盖全页所有开关行。
 fn switch(is_on: bool, on_toggled: impl Fn(bool) + Clone + 'static) -> ToggleSwitch {
     ToggleSwitch::new()
-        .corner_radius(CARD_RADIUS)
+        // ⚠️ 新版 `ToggleSwitch` 没有 `corner_radius`（控件圆角不可定制）。
         .is_on(is_on)
         .on_toggled(on_toggled)
         .horizontal_alignment(HorizontalAlignment::Right)
@@ -412,7 +411,7 @@ fn row_button_enabled(
 
 /// 组内说明段落：12px 次要色、随列宽换行。组首的"这组是干什么的"用它，
 /// 不要在调用点重复写字号/颜色（改造前本页有 5 处逐字重复这段排版三连）。
-fn hint(text: impl Into<String>) -> View {
+fn hint(text: impl Into<String> + AsRef<str>) -> View {
     kit::caption(text)
         .font_size(ROW_DESC_SIZE)
         .foreground(kit::text_secondary())
@@ -427,7 +426,7 @@ fn hint(text: impl Into<String>) -> View {
 ///
 /// 配色只用 `kit` 真源：中性底（`card_bg_hover`）+ 常态描边 + accent 文字。
 /// accent **只出现在文字上**：拿它铺底或描边会与同页卡片抢视觉权重。
-fn note_bar(text: impl Into<String>) -> View {
+fn note_bar(text: impl Into<String> + AsRef<str>) -> View {
     Border::new()
         .corner_radius(CARD_RADIUS)
         .background(kit::card_bg_hover())
@@ -446,7 +445,7 @@ fn note_bar(text: impl Into<String>) -> View {
 
 /// 组内**小节**标题：一张卡片里再分段时用（诊断区把"关于"与"诊断信息"分开）。
 /// 14px 半粗正文色，与行标题同档但更粗，不再引入新字号。
-fn sub_title(text: impl Into<String>) -> View {
+fn sub_title(text: impl Into<String> + AsRef<str>) -> View {
     kit::body_strong(text).foreground(kit::text_primary()).into()
 }
 
@@ -511,7 +510,7 @@ fn group(title: &str, summary: &str, rows: Vec<View>) -> View {
                     .enumerate()
                     .map(|(i, v)| KeyedView::new(i as u64, v)),
             ),
-        )
+        ).into()
 }
 
 // ============ 区域节点 / 自定义节点：页内两处跨拍状态 + 重绘桥 ============
@@ -615,8 +614,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// [`NODE_DDL_CACHE`] 里的一项：`(节点表版本, 实测统计代际, 标签列表)`。
-type NodeDdlCache = (u64, u64, Rc<Vec<String>>);
+/// [`NODE_DDL_CACHE`] 里的一项：`(节点表版本, 自适应统计代际, 全量扫描代际, 标签列表)`。
+type NodeDdlCache = (u64, u64, u64, Rc<Vec<String>>);
 
 /// 节点下拉的展开标签（见 `NODE_DDL_CACHE` 的说明）。
 ///
@@ -631,34 +630,58 @@ type NodeDdlCache = (u64, u64, Rc<Vec<String>>);
 /// 比构造它们本身还贵。
 fn node_dropdown_labels(items: &[(String, String, String)], nodes_version: u64) -> Rc<Vec<String>> {
     let net_gen = net_adaptive::stats_generation();
-    // 命中路径：一次 `thread_local` 读 + 两次整数比较 + 克隆一个 Rc。
+    // 全量扫描（`api::node_speed`）的成绩也参与标签 → 它的代际同样要进失效判据。
+    let scan_gen = node_speed::generation();
+    // 命中路径：一次 `thread_local` 读 + 三次整数比较 + 克隆一个 Rc。
     if let Some(hit) = NODE_DDL_CACHE.with(|c| {
         let b = c.borrow();
         match &*b {
-            Some((v, g, labels)) if *v == nodes_version && *g == net_gen => Some(labels.clone()),
+            Some((v, g, sg, labels))
+                if *v == nodes_version && *g == net_gen && *sg == scan_gen =>
+            {
+                Some(labels.clone())
+            }
             _ => None,
         }
     }) {
         return hit;
     }
-    // 最快节点也要一次全局锁 + 一次 `rank_all` 排序，留在缓存内部算。
-    let best_probed_node = net_adaptive::top_rows(1)
+    // 最快节点：**全量扫描优先**（它覆盖几百条，比自适应循环采过的那几条全得多），
+    // 还没扫过时退回自适应采样的最优。
+    let best_probed_node = node_speed::all_speeds()
         .first()
-        .and_then(|r| cdn::node_host_of(&r.name).map(str::to_string));
+        .map(|s| s.host.clone())
+        .or_else(|| {
+            net_adaptive::top_rows(1)
+                .first()
+                .and_then(|r| cdn::node_host_of(&r.name).map(str::to_string))
+        });
     let labels: Rc<Vec<String>> = Rc::new(
         items
             .iter()
             .map(|(region, host, title)| {
-                let metric = net_adaptive::route_stats(&cdn::node_name(host))
-                    .filter(|s| s.samples > 0 && s.mbps > 0.0)
-                    .map(|s| {
-                        format!(
-                            " · {} {}",
-                            net_adaptive::fmt_mbps(s.mbps),
-                            net_adaptive::fmt_ms(s.ttfb_ms)
-                        )
-                    })
-                    .unwrap_or_default();
+                // 三级优先：全量扫描成绩（覆盖全部节点）→ 扫描失败**原因**（回答
+                // "这条为什么没数字"）→ 自适应循环采过的实测值。
+                let metric = if let Some(s) = node_speed::speed_of(host) {
+                    format!(
+                        " · {} {}",
+                        net_adaptive::fmt_mbps(s.mbps),
+                        net_adaptive::fmt_ms(s.latency_ms)
+                    )
+                } else if let Some((reason, _)) = node_speed::failure_of(host) {
+                    format!(" · {reason}")
+                } else {
+                    net_adaptive::route_stats(&cdn::node_name(host))
+                        .filter(|s| s.samples > 0 && s.mbps > 0.0)
+                        .map(|s| {
+                            format!(
+                                " · {} {}",
+                                net_adaptive::fmt_mbps(s.mbps),
+                                net_adaptive::fmt_ms(s.ttfb_ms)
+                            )
+                        })
+                        .unwrap_or_default()
+                };
                 let star = if best_probed_node.as_deref() == Some(host.as_str()) {
                     "★ 实测最快 · "
                 } else {
@@ -668,7 +691,9 @@ fn node_dropdown_labels(items: &[(String, String, String)], nodes_version: u64) 
             })
             .collect(),
     );
-    NODE_DDL_CACHE.with(|c| *c.borrow_mut() = Some((nodes_version, net_gen, labels.clone())));
+    NODE_DDL_CACHE.with(|c| {
+        *c.borrow_mut() = Some((nodes_version, net_gen, scan_gen, labels.clone()))
+    });
     labels
 }
 
@@ -899,18 +924,15 @@ const ROUTE_MODE_OPTIONS: &[(cdn::Mode, &str)] = &[
 ///
 /// **自适应模式下返回空表**：列表只在手动模式渲染——自适应不参与测速/排序，
 /// 用户什么都不选（用户产品决定），列表的数据源为空就一行都不会渲染。
-fn ordered_cdn_entries(speeds: &[(String, f64, f64)], manual_mode: bool) -> Vec<&'static cdn::Cdn> {
+fn ordered_cdn_entries(manual_mode: bool) -> Vec<&'static cdn::Cdn> {
     let mut rows: Vec<(Option<f64>, &'static cdn::Cdn)> = if manual_mode {
         cdn::CDN_LIST
             .iter()
             .map(|c| {
-                // 手动测速的口径是"视 / 音分开"，排序取两者较好的那个（任一被限速
-                // 都说明这条线路有问题，取 max 而不是 min：min 会把"音频本来就小"
-                // 变成劣势）
-                let manual_mbs = speeds
-                    .iter()
-                    .find(|(n, _, _)| n == c.name)
-                    .map(|(_, v, a)| v.max(*a))
+                // 排序取点测成绩里较好的那一路（任一被限速都说明这条线路有问题）。
+                // 取 max 而不是 min：min 会把"音频本来就小"变成劣势。
+                let manual_mbs = crate::api::cdn_speed::get(c.name)
+                    .map(|s| s.video_mbs.max(s.audio_mbs))
                     .unwrap_or(0.0);
                 (net_adaptive::display_score(c.name, manual_mbs), c)
             })
@@ -929,32 +951,28 @@ fn ordered_cdn_entries(speeds: &[(String, f64, f64)], manual_mode: bool) -> Vec<
 
 /// 线路行的右侧实测值（**真实测量**；测不到就明说，绝不显示空的 `-`）。
 ///
-/// 旧版这里一律显示 `-`（用户截图反馈："让用户选，却不给他任何依据"），
-/// 现在按产品要求给出真实测量值：引擎实测（速度 + 延迟 + 评分）优先，
-/// 其次手动测速的视/音，最后明写"尚未测出"。
-fn cdn_row_metrics(name: &str, speeds: &[(String, f64, f64)]) -> String {
-    if let Some(s) = net_adaptive::route_stats(name)
-        && s.samples > 0
-        && s.mbps > 0.0
-    {
-        return format!(
-            "{} · 延迟 {} · 评分 {:.2}",
-            net_adaptive::fmt_mbps(s.mbps),
-            net_adaptive::fmt_ms(s.ttfb_ms),
-            net_adaptive::score_of(&s)
-        );
-    }
-    match speeds.iter().find(|(n, _, _)| n == name) {
-        Some((_, v, a)) if *v > 0.0 || *a > 0.0 => {
-            format!("视 {} / 音 {}（手动测速）", fmt_speed(*v), fmt_speed(*a))
-        }
-        _ => "尚未测出（后台正在测）".to_string(),
+/// 历史：旧版这里一律显示 `-`（用户截图反馈："让用户选，却不给他任何依据"），
+/// 后来改成"引擎评分优先、点测兜底" —— 那一步引入了新问题（见下）。
+///
+/// **现在只有一种样子、只有一个来源**：数据源就是**点测成绩**
+/// （见 `api::cdn_speed` 的模块头）。混排两套口径正是用户投诉的"前后不一"：
+/// 点测是 1.5MB 突发下载、自适应循环是小样本复测，同一条线路能差 2~3 倍，而旧
+/// 实现还把后台复测**排在点测前面**，于是"刚测出 15 MB/s，勾选一下再看就变成
+/// 5 MB/s"。后台复测不在这里显示 —— 它服务选路，要看它去诊断浮层。
+fn cdn_row_metrics(name: &str) -> String {
+    match crate::api::cdn_speed::get(name) {
+        Some(s) if s.video_mbs > 0.0 || s.audio_mbs > 0.0 => format!(
+            "视 {} / 音 {} · {}",
+            fmt_speed(s.video_mbs),
+            fmt_speed(s.audio_mbs),
+            fmt_age(s.measured_ms)
+        ),
+        _ => "未测 · 点「重新测速」".to_string(),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn settings_ui(
-    speeds: &[(String, f64, f64)],
     testing: bool,
     on_multi_select: impl Fn(Vec<String>) + Clone + 'static,
     on_test: impl Fn() + Clone + 'static,
@@ -1303,27 +1321,31 @@ pub fn settings_ui(
             .font_size(ROW_LABEL_SIZE)
             .foreground(kit::text_primary()),
         hint(rules_desc),
+        // ⚠️ 迁移（2026-10-24 合并后）：`TextBox` **又回到** `new()` 无参 +
+        // `.text(初值)` setter 的形态（上一轮曾是 `new(初值)` + `.text()` 已移除，
+        // 那条注释现在正好相反——留着会误导下一次迁移，所以直接改写）。
         TextBox::new()
+            .text(rules_text.clone())
             // ⚠️ 多行：`accepts_return(true)` 才能输入换行，`NoWrap` 让每条规则
             // 各占一行显示（规则里出现 `/`、`:` 都是常态，不必按词折行）。
             .accepts_return(true)
             .text_wrapping(TextWrapping::NoWrap)
-            .text(rules_text.clone())
             .font_size(ROW_DESC_SIZE)
             .height(120.0)
             .placeholder_text(DANMAKU_RULE_PLACEHOLDER)
             .on_text_changed({
                 let declared = rules_text.clone();
-                move |text: String| {
+                // ⚠️ 新版 `on_text_changed` 的载荷是 `Rc<str>`。
+                move |text: Rc<str>| {
                     // ⚠️ 受控属性回弹：`text` 每拍都声明，组件重建/属性回写会再送
                     // 一次**同值** TextChanged（`MANUAL_INPUT` 那条链同样的判值）。
-                    if text == declared {
+                    if text.as_ref() == declared.as_str() {
                         return;
                     }
                     // 只写槽、不重绘：逐字符重绘会重建整页，也会反复
                     // detach/attach TextChanged（打断输入法组合）。
                     RULES_SEEDED.store(true, Ordering::Relaxed);
-                    *input_lock(&RULES_INPUT) = text;
+                    *input_lock(&RULES_INPUT) = text.to_string();
                 }
             }),
         Button::new()
@@ -1335,7 +1357,7 @@ pub fn settings_ui(
             .horizontal_alignment(HorizontalAlignment::Right)
             .content("应用"),
     ));
-    rows_dm.push(rules_editor);
+    rows_dm.push(rules_editor.into());
     rows_dm.push(hint(
         "直接写文字 = 关键词（如「广告」）；ci:文字 = 忽略英文大小写；re:表达式 = 正则（如 re:\\d+）；\
          type:scroll / type:top / type:repeat = 按类型屏蔽（另有 type:bottom / type:reverse / type:color）。",
@@ -1534,7 +1556,7 @@ pub fn settings_ui(
                                 }
                             })
                             .horizontal_alignment(HorizontalAlignment::Stretch),
-                    )),
+                    )).into(),
             );
         }
         let row_count = CATEGORIES.len().div_ceil(2);
@@ -1550,7 +1572,7 @@ pub fn settings_ui(
                     .map(|(i, v)| KeyedView::new(i as u64, v)),
             )
     };
-    rows_assist.push(cat_grid);
+    rows_assist.push(cat_grid.into());
 
     // ===================== 4. 外观与个性化 =====================
     let mut rows_look: Vec<View> = Vec::new();
@@ -1600,7 +1622,7 @@ pub fn settings_ui(
                             }),
                         kit::caption(*name).foreground(if selected { kit::accent() } else { kit::text_secondary() }),
                     )),
-            )
+            ).into()
     };
     let mut accent_block: Vec<View> = Vec::with_capacity(4);
     accent_block.push(
@@ -1627,7 +1649,7 @@ pub fn settings_ui(
                     .iter()
                     .enumerate()
                     .map(|(i, p)| KeyedView::new(i as u64, preset_swatch(p))),
-            ),
+            ).into(),
     );
     // 选色盘：弹窗（点"自定义颜色…"按钮打开，避免大色盘占满设置页）。
     // 圆角与同组其它按钮统一（旧版漏了这条，会掉回按钮模板的 4px）。
@@ -1641,7 +1663,7 @@ pub fn settings_ui(
             .horizontal_alignment(HorizontalAlignment::Left)
             // 文案不带 emoji：旧版是"🎨 自定义颜色…"。emoji 不是图标体系的一部分，
             // 字体缺字时直接变方框，而且它与同一张卡片里的色板按钮（纯色块）不同源。
-            .content("自定义颜色…"),
+            .content("自定义颜色…").into(),
     );
     rows_look.push(
         StackPanel::new()
@@ -1651,7 +1673,7 @@ pub fn settings_ui(
                     .into_iter()
                     .enumerate()
                     .map(|(i, v)| KeyedView::new(i as u64, v)),
-            ),
+            ).into(),
     );
     // 动画档位：**直接摆在设置页**，不跟材质 / 圆角一起藏进「外观」窗口。
     //
@@ -1714,7 +1736,7 @@ pub fn settings_ui(
                         .into_iter()
                         .enumerate()
                         .map(|(i, v)| KeyedView::new(i as u64, v)),
-                ),
+                ).into(),
         );
         rows_look.push(
             StackPanel::new()
@@ -1724,7 +1746,7 @@ pub fn settings_ui(
                         .into_iter()
                         .enumerate()
                         .map(|(i, v)| KeyedView::new(i as u64, v)),
-                ),
+                ).into(),
         );
     }
     // ---- 字体：字体族下拉 + 字号滑块 ----
@@ -1837,9 +1859,10 @@ pub fn settings_ui(
                                 .minimum(SCALE_MIN * 100.0)
                                 .maximum(SCALE_MAX * 100.0)
                                 // 2.5 = 2.5%：方向键 / 滚轮一档，与鼠标拖动一格同量。
-                                .small_change(SCALE_KEY_STEP * 100.0)
+                                // ⚠️ 新版 `Slider` 没有 `small_change`（方向键步长
+                                // 不可定制，退回系统默认）。
                                 // PageUp/PageDown 一大步（10%）。
-                                .large_change(10.0)
+                                // ⚠️ 新版 `Slider` 没有 large_change（大步长退回系统默认）。
                                 .step_frequency(SCALE_KEY_STEP * 100.0)
                                 .is_thumb_tool_tip_enabled(true)
                                 .value(scale_now * 100.0)
@@ -1873,7 +1896,7 @@ pub fn settings_ui(
                             .into();
                         large
                     }),
-                )),
+                )).into(),
         );
         rows_look.push(
             StackPanel::new()
@@ -1883,7 +1906,7 @@ pub fn settings_ui(
                         .into_iter()
                         .enumerate()
                         .map(|(i, v)| KeyedView::new(i as u64, v)),
-                ),
+                ).into(),
         );
 
         // 「恢复默认」：只在这两个值真的偏离默认时才出现。
@@ -1932,12 +1955,15 @@ pub fn settings_ui(
         .map(|(i, (_, label))| match i {
             0 => "网页版".to_string(),
             1 => "移动端".to_string(),
+            2 => "两者一起用".to_string(),
             _ => (*label).to_string(),
         })
         .collect();
     rows_feed.push(row(
         "首页推荐内容来源",
-        "两者是两套不同的推荐结果，可以都试一段时间再选。切换后在首页刷新时生效。",
+        "两套推荐结果内容不同。「两者一起用」会把两路各拉一份、按稿件去重后交错混排\
+         ——每一屏都有两种来源的内容，而不是先看一屏网页版再看一屏移动端。\
+         切换后在首页刷新时生效。",
         ComboBox::new()
             .corner_radius(CARD_RADIUS)
             .items_source(fm_labels)
@@ -2085,7 +2111,7 @@ pub fn settings_ui(
                 ProgressRing::new()
                     .is_active(true)
                     .is_indeterminate(true)
-                    .foreground(kit::accent())
+                    // ⚠️ 新版 `ProgressRing` 没有 `foreground`
                     .width(20.0)
                     .height(20.0)
                     .vertical_alignment(VerticalAlignment::Center)
@@ -2142,15 +2168,15 @@ pub fn settings_ui(
     // **按实测评分排序**（而不是固定顺序）：用户分不清 ali / hw / 08c 的差别，那就
     // 让列表顺序本身替他回答"哪个好"——测得快的排前面。排序口径见
     // [`ordered_cdn_entries`]（引擎实测优先，其次手动测速吞吐，都没测得排最后）。
-    for cdn_entry in ordered_cdn_entries(speeds, manual_mode) {
+    for cdn_entry in ordered_cdn_entries(manual_mode) {
         // 多选：已选列表包含即选中（最多 MAX_CDN 个）。
         // 比较走 `as_str()`：`contains(&cdn.name.to_string())` 会为一次短字符串
         // 比较每行每帧分配一个 String。
         let selected = selected_names.iter().any(|n| n.as_str() == cdn_entry.name);
-        // 右侧实测值：**真实测量**（引擎的吞吐+延迟+评分，或手动测速的视/音），
-        // 测不到就明写"尚未测出"。旧版这里一律显示 `-`——用户的原话是"让用户选，
-        // 却不给他任何依据"，本次按产品要求改成"必须给出真实测量值"。
-        let metric = cdn_row_metrics(cdn_entry.name, speeds);
+        // 右侧实测值：**点测成绩**（视/音 + 测出的时间），未测就明写"未测 · 点
+        // 「重新测速」"。旧版这里一律显示 `-`——用户的原话是"让用户选，却不给他
+        // 任何依据"；后来又混进过引擎评分（两套口径打架，见 `cdn_row_metrics`）。
+        let metric = cdn_row_metrics(cdn_entry.name);
         let on_multi_select = on_multi_select.clone();
         // 名称下方一行：节点标识（`cdn_node_ident`），没有就只显示名称。
         let mut name_texts: Vec<View> = Vec::with_capacity(2);
@@ -2207,9 +2233,11 @@ pub fn settings_ui(
                             let base = Rc::clone(&selected_names);
                             // 命中名字用 `&'static str`（CDN_LIST 里的常量），点击时才分配 String
                             let name = cdn_entry.name;
-                            move |checked: bool| {
+                            // ⚠️ 迁移：新版 `on_is_checked_changed` 的载荷是
+                            // `Option<bool>`（旧版是裸 `bool`）。
+                            move |checked: Option<bool>| {
                                 let mut cur = (*base).clone();
-                                if checked {
+                                if checked == Some(true) {
                                     if !cur.iter().any(|n| n.as_str() == name) && cur.len() < cdn::MAX_CDN {
                                         cur.push(name.to_string());
                                     }
@@ -2239,7 +2267,7 @@ pub fn settings_ui(
                         .foreground(kit::text_secondary())
                         .vertical_alignment(VerticalAlignment::Center)
                         .grid_column(1),
-                )),
+                )).into(),
         );
     }
 
@@ -2277,11 +2305,11 @@ pub fn settings_ui(
     // 回调只按下标取 host，不 clone 整份列表（362 条）：Rc 共享一份。
     let node_hosts: Rc<Vec<String>> =
         Rc::new(node_items.iter().map(|(_, host, _)| host.clone()).collect());
-    // 当前是否正走区域节点（`node:<host>` 的名称里就是 host）——用来预选下拉项，
-    // 表里没有这个 host 时返回 None（回落占位文案）。
-    let sel_node_host: Option<String> = selected_names
-        .iter()
-        .find_map(|n| cdn::node_host_of(n).map(str::to_string));
+    // 当前选中的区域节点：**读独立槽**（`cdn::selected_node_host`）。
+    //
+    // ⚠️ 不能像旧实现那样从 `selected_names` 里找 `node:` 前缀 —— 节点已经不混在
+    // 枚举名单里了，从名单里找永远找不到，这正是"选了却显示不出来"的直接原因。
+    let sel_node_host: Option<String> = cdn::selected_node_host();
     let sel_node_idx = sel_node_host
         .as_deref()
         .and_then(|host| node_items.iter().position(|(_, h, _)| h == host));
@@ -2289,14 +2317,13 @@ pub fn settings_ui(
         "本地还没有节点表，先点下面的「更新节点列表」。".to_string()
     } else {
         format!(
-            "从 {region_count} 个地区里挑一个节点（共 {} 个，按地区排序，测过的会显示实测速度/延迟）。选中后只走这一个节点，取代上面的勾选。",
+            "从 {region_count} 个地区里挑一个节点（共 {} 个，按地区排序；带速度的是已测过的）。\
+             选中的节点会**自动并入候选池**，与上方勾选一起竞优 —— 不改变上方的选择，\
+             也不切换选路模式（上方选自适应或手动都一样）；点「清除节点」可退出。",
             node_items.len()
         )
     };
-    rows_net.push(row(
-        "从节点列表选择",
-        &node_desc,
-        ComboBox::new()
+    let node_combo = ComboBox::new()
             .corner_radius(CARD_RADIUS)
             .items_source(node_labels.iter().cloned())
             .selected_index(sel_node_idx)
@@ -2320,13 +2347,106 @@ pub fn settings_ui(
                     if current.as_deref() == Some(host.as_str()) {
                         return;
                     }
-                    // 名称即 host（`node:<host>`）：与内置枚举共用同一条多源候选链
-                    select_multi(&[node_name(host)]);
+                    // 区域节点走**独立槽**：只挂上这一个节点，**不动**枚举名单、
+                    // **不切**选路模式（用户原话："也许不需要联动吧……上面选择自动
+                    // 也可以，选择手动也可以，无所谓的了"）。
+                    // 它会由 `cdn::current_names()` 自动并进候选池，与上面那几条
+                    // 一起参与实测竞优。
+                    cdn::select_node(Some(host));
                     request_redraw();
                 }
             })
-            .horizontal_alignment(HorizontalAlignment::Stretch),
+            .horizontal_alignment(HorizontalAlignment::Stretch);
+    // 「清除节点」：ComboBox 没有"空选项"，没有它用户一旦选了节点就再也退不出来。
+    let node_picker = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(8.0)
+        .children((
+            node_combo,
+            Button::new()
+                .corner_radius(CARD_RADIUS)
+                .padding(Thickness::new(12.0, 5.0, 12.0, 5.0))
+                .content("清除节点")
+                .is_enabled(sel_node_host.is_some())
+                .on_click(|| {
+                    // 只清独立槽 → 它不再参与候选池；枚举选择与选路模式都不动。
+                    cdn::select_node(None);
+                    request_redraw();
+                }),
+        ));
+    rows_net.push(row("从节点列表选择", &node_desc, node_picker));
+    // ---- 节点全量测速（后台扫描，不占用户等待时间）----
+    //
+    // 为什么不是"用户选哪个地区就测哪个"：那会矮子里拔将军（见 `node_speed`
+    // 模块头）。这里全量扫一遍、逐条落盘，用户不必守着；重测只针对最快区域
+    // + 本机所在地区。
+    let (scan_done, scan_total, scan_running) = node_speed::scan_progress();
+    let measured_count = node_speed::measured_count();
+    let failed_count = node_speed::failure_count();
+    let local = node_speed::local_region();
+    let scan_desc = if scan_running {
+        format!(
+            "正在后台测速：{scan_done}/{scan_total}（已出成绩 {measured_count} 条）。\
+             可以离开本页，测速继续跑；每条测完立即保存。"
+        )
+    } else if measured_count == 0 {
+        "还没测过。点右侧按钮开始：几百个节点在后台逐个测，你不用等，测完自动生效。".to_string()
+    } else {
+        let local_note = local
+            .as_deref()
+            .map(|r| format!("；你所在地区：{r}"))
+            .unwrap_or_default();
+        format!(
+            "已测出 {measured_count} 个节点的速度{local_note}。另有 {failed_count} 条不可用\
+             （节点下拉里标了具体原因：超时 / HTTP 错误 / 连接失败）。\
+             重测只针对「最快区域 + 你所在地区」，不会每次都全量重来。"
+        )
+    };
+    let scan_btn_label = if scan_running { "正在测速…" } else { "开始测速" };
+    rows_net.push(row(
+        "节点测速",
+        &scan_desc,
+        Button::new()
+            .corner_radius(CARD_RADIUS)
+            .padding(Thickness::new(12.0, 5.0, 12.0, 5.0))
+            .content(scan_btn_label)
+            .is_enabled(!scan_running && !node_items.is_empty())
+            .on_click(move || {
+                // 后台线程负责整轮扫描；这里只负责起链与一次重绘。
+                // 进度靠"再次进入本页 / 再点一次"刷新（后台线程无法唤醒 UI，
+                // 见 `request_redraw` 的 ⚠️）。
+                if node_speed::start_scan(None) {
+                    request_redraw();
+                }
+            }),
     ));
+    // 区域速度排名（前三）：直接回答"哪个区域最快、离我多近"。
+    let ranking = node_speed::region_ranking();
+    if !ranking.is_empty() {
+        let top: Vec<String> = ranking
+            .iter()
+            .take(3)
+            .map(|r| {
+                let tail = if local.as_deref() == Some(r.region.as_str()) {
+                    "你的地区".to_string()
+                } else {
+                    format!("已测 {}/{}", r.measured, r.total)
+                };
+                format!(
+                    "{}（最快 {}，{tail}）",
+                    r.region,
+                    net_adaptive::fmt_mbps(r.best_mbps)
+                )
+            })
+            .collect();
+        rows_net.push(row(
+            "最快区域",
+            "按区域实测最快速度排序（取前三）。全量测完后，这里就是「从哪条线路走最快」的直接答案。",
+            kit::text_block(top.join("　|　"))
+                .font_size(12.0)
+                .foreground(kit::text_secondary()),
+        ));
+    }
     // ---- 节点表的刷新入口 ----
     //
     // 文案里的"更新完成后点一次本按钮"是真话而不是托词：后台线程没有唤醒 UI 的
@@ -2420,16 +2540,16 @@ pub fn settings_ui(
                 .placeholder_text("cn-sh-ct-01-01.bilivideo.com")
                 .on_text_changed({
                     let declared = manual_text.clone();
-                    move |text: String| {
+                    move |text: Rc<str>| {
                         // ⚠️ 受控属性回弹：`text` 每拍都声明，组件重建/属性回写会
                         // 再送一次**同值** TextChanged。值相同就什么都不做。
-                        if text == declared {
+                        if text.as_ref() == declared.as_str() {
                             return;
                         }
                         // 文本一改，上一次的失败原因就不再对应当前内容了，清掉
                         // （不重绘：屏幕上那条会在下一次重绘时自然消失）
                         *input_lock(&MANUAL_ERROR) = None;
-                        *input_lock(&MANUAL_INPUT) = text;
+                        *input_lock(&MANUAL_INPUT) = text.to_string();
                     }
                 })
                 // 注：`TextBox` 在 reactor 里没有圆角入口（`winui.toml:391-433` 未
@@ -2690,7 +2810,7 @@ pub fn settings_ui(
                     )),
                 ),
             scroller,
-        ))
+        )).into()
 }
 
 /// 关于页的一张卡片：与设置页的分组卡片同款（8px 圆角 + 常态描边 + `GROUP_PAD`
@@ -2710,7 +2830,7 @@ fn about_card(inner: impl Into<View>) -> View {
 
 /// 关于页的小节标题：与设置页分组标题同档（16px 半粗），不再另立字号。
 /// 旧版这里用 18px BOLD、卡片名用 17px BOLD——同一个文件里三套标题层级。
-fn section_title(text: impl Into<String>) -> View {
+fn section_title(text: impl Into<String> + AsRef<str>) -> View {
     kit::text_block(text)
         .font_size(GROUP_TITLE_SIZE)
         .font_weight(FontWeight::SEMI_BOLD)
@@ -2861,7 +2981,7 @@ pub fn about_ui(on_back: impl Fn() + Clone + 'static) -> View {
                             .horizontal_alignment(HorizontalAlignment::Center),
                     )),
             ),
-    )
+    ).into()
 }
 
 /// 等宽卡片墙：卡片按每行 `PER_ROW` 张铺开（WinUI 没有 `WrapPanel`，这是它在

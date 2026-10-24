@@ -111,12 +111,14 @@ pub fn home_ui(
     requested: bool,
     load_more: impl Fn() + Clone + 'static,
     on_refresh: impl Fn() + Clone + 'static,
-    // 滚动观察锚点：ScrollViewer 的 ElementRef 由 app.rs 持有，并在 `Root::view`
-    // 的 `use_effect` 里注册 `observe_scroll_offsets`（本函数是纯渲染函数、无
-    // hooks）。观察回调把 `ScrollOffsets`（偏移 + 内容高 + 视口高）投给 `Root`，
-    // 由 `Root::update` 同时驱动两件事：更新虚拟窗口 offset（`scroll_offset`）与
-    // 触底分页（`vertical + viewport >= extent - 预取边距` 时拉下一页）。
-    viewer: &ElementRef<ScrollViewer>,
+    // ⚠️ 死参数已删（2026-10-24）：这里原是 `&ElementRef<ScrollViewer>`，供
+    // `Root::view` 的 `use_effect` 注册 `observe_scroll_offsets`（偏移 + 内容高 +
+    // 视口高 → 同时驱动虚拟窗口 offset 与触底分页）。界面库已**移除**该 API 且
+    // 无等价替代——本版 `ScrollViewer` 既不支持 `element_ref`，也不暴露任何滚动
+    // 事件；`Root::view` 里对应的 effect 也早已删除（见 `app.rs` 里那条
+    // "首页滚动观察 —— **已移除**" 的记录）。参数没有任何读取方，留着只会让下
+    // 一次迁移误以为它还在生效。**代价记在这里**：滚动位置不可观察 → 虚拟窗口
+    // 退化为全量渲染、触底分页失去触发源，待库恢复滚动观察后按原设计接回。
     // 虚拟化：当前滚动 offset（`Root` 的 state，由滚动观察写入）驱动虚拟窗口，
     // 只挂载该范围内的卡片，其余用占位 spacer 撑高。
     scroll_offset: f64,
@@ -179,7 +181,7 @@ pub fn home_ui(
     let region_bar = if current_region.is_some() {
         region_chip_row(current_region, on_pick_region, content_w)
     } else {
-        View::empty()
+        StackPanel::new().into()
     };
 
     // ★ PGC 项的就地渲染。
@@ -189,7 +191,7 @@ pub fn home_ui(
     // "正在加载"），右侧闪一下普通分区的转圈，侧栏高亮与内容对不上——正是用户
     // 说的"很奇怪"那种错位。
     if let Some(body) = zone_pgc {
-        return home_shell(region_bar, View::empty(), body);
+        return home_shell(region_bar, StackPanel::new().into(), body);
     }
 
     // 首屏加载中：请求进行中，或**首屏请求还没发起**。
@@ -198,7 +200,7 @@ pub fn home_ui(
     if items.is_empty() && error.is_none() && (busy || !requested) {
         return home_shell(
             region_bar,
-            View::empty(),
+            StackPanel::new().into(),
             StackPanel::new()
                 .spacing(12.0)
                 .horizontal_alignment(HorizontalAlignment::Center)
@@ -210,7 +212,7 @@ pub fn home_ui(
                         .width(48.0)
                         .height(48.0),
                     kit::text_block("正在加载…").foreground(kit::text_secondary()),
-                )),
+                )).into(),
         );
     }
 
@@ -218,7 +220,7 @@ pub fn home_ui(
     if items.is_empty() && let Some(err) = &error {
         return home_shell(
             region_bar,
-            View::empty(),
+            StackPanel::new().into(),
             StackPanel::new()
                 .spacing(12.0)
                 .horizontal_alignment(HorizontalAlignment::Center)
@@ -236,7 +238,7 @@ pub fn home_ui(
                             move || load_more()
                         })
                         .content("重新加载"),
-                )),
+                )).into(),
         );
     }
 
@@ -249,7 +251,7 @@ pub fn home_ui(
     if items.is_empty() {
         return home_shell(
             region_bar,
-            View::empty(),
+            StackPanel::new().into(),
             StackPanel::new()
                 .spacing(12.0)
                 .horizontal_alignment(HorizontalAlignment::Center)
@@ -265,7 +267,7 @@ pub fn home_ui(
                             move || refresh()
                         })
                         .content("刷新"),
-                )),
+                )).into(),
         );
     }
 
@@ -282,7 +284,7 @@ pub fn home_ui(
                 Some(move || load_more())
             },
         ),
-        None => View::empty(),
+        None => StackPanel::new().into(),
     };
 
     // 瀑布流（Masonry）虚拟化：新内容置顶 + 时间轴分隔标记 + 旧内容续尾。
@@ -317,7 +319,7 @@ pub fn home_ui(
             StackPanel::new()
                 .spacing(CARD_SPACING)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .children((new_el, break_el, old_el))
+                .children((new_el, break_el, old_el)).into()
         }
         None => virtual_masonry(
             cols,
@@ -452,7 +454,7 @@ pub fn home_ui(
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Visible)
         // 滚动观察锚点：`Root` 侧用同一个 `ElementRef` 注册
         // `observe_scroll_offsets`，拿到偏移 / 内容高 / 视口高。
-        .element_ref(viewer)
+            // ⚠️ 新版 `ScrollViewer` 不支持 `element_ref`（滚动观察已移除）。
         // ScrollViewer 自身没有 padding，内边距由内层 Border 承担（视觉与滚动条
         // 位置一致）。
         .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -471,7 +473,8 @@ pub fn home_ui(
                 // 每帧拖动都触发一次瀑布流重排，还会扰动静态 spacer 的高度估算
                 // （虚拟化的依据）。`translation_transition` 让每次更新都插值过去：
                 // 拖动跟手而不抖，松手后的弹回/吸附也由它平滑完成。
-                .translation(translation_y(content_shift))
+                // ⚠️ 迁移（2026-10-24）：`translation` 回到 `(x, y)` 两参形态。
+                .translation(0.0, content_shift)
                 .translation_transition(Duration::from_millis(PULL_SNAP_MS))
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .content(inner),
@@ -510,10 +513,10 @@ pub fn home_ui(
             .value(pull_factor.min(1.0) * PULL_PROGRESS_SPAN)
             .width(25.0)
             .height(25.0)
-            .foreground(kit::accent())
+            // ⚠️ 新版 `ProgressRing` 没有 `foreground`（颜色不可定制）
             .into()
     } else {
-        View::empty()
+        StackPanel::new().into()
     };
     let pull_label = if pull_visible {
         "正在刷新…"
@@ -537,7 +540,7 @@ pub fn home_ui(
         .padding(Thickness::new(4.0, 4.0, 14.0, 4.0))
         .opacity(indicator_opacity)
         .opacity_transition(Duration::from_millis(PULL_SNAP_MS))
-        .translation(translation_y(indicator_y))
+        .translation(0.0, indicator_y)
         .translation_transition(Duration::from_millis(PULL_SNAP_MS))
         // 指示器浮在内容之上：绝不能挡住底下的卡片点击，也不能挡住下拉手势本身。
         .is_hit_test_visible(false)
@@ -591,7 +594,7 @@ pub fn home_ui(
         .rows([GridLength::Star(1.0)])
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
-        .children((slot(0, 0, sv), slot(0, 0, indicator)));
+        .children((slot(0, 0, sv.into()), slot(0, 0, indicator.into()))).into();
 
     home_shell(region_bar, error_bar, scroll_area)
 }
@@ -612,7 +615,7 @@ pub fn home_ui(
 /// 行高分工（也是本函数存在的另一半理由）：
 /// - 外层只有**一行** `Star`：分区侧栏与内容区并排，各占满高。
 /// - 内容列内部两行：行 0 `Auto` = "已有内容时失败"的错误条（只在失败时有高度，
-///   其余时候是 `View::empty()`、整行高度为 0）；行 1 `Star` = 可滚动列表。
+///   其余时候是 `StackPanel::new().into()`、整行高度为 0）；行 1 `Star` = 可滚动列表。
 ///   **ScrollViewer 必须在 `Star` 行**：放 `Auto` 行时测量会给它无限高约束，
 ///   滚动范围直接消失（滚轮与滚动条一起失效）。
 ///
@@ -683,9 +686,9 @@ fn home_shell(region_bar: View, error_bar: View, body: View) -> View {
                     .children((
                         Border::new().grid_row(0).grid_column(0).content(error_bar),
                         Border::new().grid_row(1).grid_column(0).content(body),
-                    )),
+                    )).into(),
             ),
-        ))
+        )).into()
 }
 
 /// 侧栏一项：**要么**是普通分区（按 `rid` 取 `ranking/v2`），**要么**是 PGC 榜
@@ -978,10 +981,10 @@ fn region_chip_viewport(children: Vec<KeyedView>) -> View {
             StackPanel::new()
                 .orientation(Orientation::Vertical)
                 .spacing(CHIP_SPACING)
-                .padding(Thickness::new(6.0, CHIP_V_PADDING, 6.0, CHIP_V_PADDING))
+                .margin(Thickness::new(6.0, CHIP_V_PADDING, 6.0, CHIP_V_PADDING))
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .keyed_children(children),
-        )
+        ).into()
 }
 
 /// 瀑布流（Masonry）虚拟化渲染：返回 (虚拟瀑布 Element, 估算总高)。
@@ -1006,7 +1009,7 @@ where
     F: Fn(&str) -> CardHandlers + Clone + 'static,
 {
     if items.is_empty() {
-        return (View::empty(), 0.0);
+        return (StackPanel::new().into(), 0.0);
     }
     let layout =
         virtual_grid::build_layout(cols, CARD_SPACING, items.len(), |i| {
@@ -1037,7 +1040,7 @@ where
                 .spacing(CARD_SPACING)
                 .grid_column(c as i32)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .keyed_children(children),
+                .keyed_children(children).into(),
         ));
     }
     // STAR 列宽：卡片随窗口等比缩放（用户否决固定列宽，缩放中卡片应实时跟随
@@ -1046,7 +1049,7 @@ where
     let grid_el: View = Grid::new()
         .columns(repeat_n(GridLength::Star(1.0), cols))
         .column_spacing(16.0)
-        .keyed_children(col_elems);
+        .keyed_children(kit::keyed(col_elems)).into();
     // 累加（break_at 时 new/old 两段各调用一次，store 会被后段覆盖为 0）
     VIRTUAL_VISIBLE.fetch_add(visible, Ordering::Relaxed);
     (grid_el, layout.total)
@@ -1090,7 +1093,7 @@ fn break_marker(break_time: Option<String>, on_refresh: impl Fn() + Clone + 'sta
             })
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Center)
-            .content(View::empty())
+            .content(StackPanel::new())
     };
     // 中间：文字 + 刷新时间
     let mut label_items: Vec<(String, View)> = vec![(
@@ -1115,7 +1118,7 @@ fn break_marker(break_time: Option<String>, on_refresh: impl Fn() + Clone + 'sta
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center)
         .grid_column(1)
-        .keyed_children(label_items);
+        .keyed_children(kit::keyed(label_items));
     let grid = Grid::new()
         .columns([
             GridLength::Star(1.0),
@@ -1144,7 +1147,7 @@ fn break_marker(break_time: Option<String>, on_refresh: impl Fn() + Clone + 'sta
                 .set("ButtonBorderBrushPointerOver", kit::card_bg_hover())
                 .set("ButtonBorderBrushPressed", kit::card_bg_pressed()),
         )
-        .content(grid)
+        .content(grid).into()
 }
 
 /// 单张视频卡片（点击打开详情；hover 显示播放浮层 + 变粉反馈）。
@@ -1180,7 +1183,7 @@ fn feed_card(
             .height(cover_height)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .into(),
-        Err(_) => View::empty(),
+        Err(_) => StackPanel::new().into(),
     };
     let cover: View = Grid::new()
         .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -1196,7 +1199,7 @@ fn feed_card(
                 })
                 .height(cover_height)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .content(View::empty()),
+                .content(StackPanel::new()),
             cover_image,
             // 时长角标（封面右下角，黑色半透明）
             Border::new()
@@ -1241,10 +1244,12 @@ fn feed_card(
                             .horizontal_alignment(HorizontalAlignment::Center)
                             .vertical_alignment(VerticalAlignment::Center),
                     )
+                    .into()
             } else {
-                View::empty()
+                // 两个分支都写 `.into()` 会让目标类型无从推断（E0283）→ 明确一侧。
+                View::from(StackPanel::new())
             },
-        ));
+        )).into();
     let cover = Border::new().corner_radius(8.0).content(cover);
 
     Border::new()
@@ -1319,7 +1324,7 @@ fn feed_card(
                         )),
                 )),
             ),
-        )
+        ).into()
     // 稳定 key（bvid）：滚动时虚拟窗口平移、顶部 spacer 出现/消失会让每列
     // children 整体平移一位，positional 匹配错位 → 所有卡片 cover 被
     // unmount/mount 重新解码 → 封面统一闪烁。bvid key 让 reconciler 走

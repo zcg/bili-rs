@@ -27,6 +27,11 @@ windows = { path = "D:/Projects/windows-rs/crates/libs/windows", features = [
     "winnt",
     "dwrite",
     "winreg",
+    # 窗口居中要自己查主显示器工作区：`MonitorFromPoint` / `GetMonitorInfoW` /
+    # `GetDpiForSystem`。界面库大版本升级后 `WindowVisuals::centered()` 与
+    # `primary_work_area_dip()` 一起被移除，只剩 `initial_position`（物理像素），
+    # 详见 `app::visuals_from_saved`。
+    "winuser",
     "Networking_Connectivity",
 ] }
 windows-core = { path = "D:/Projects/windows-rs/crates/libs/core" }
@@ -65,6 +70,16 @@ reqwest = { version = "0.13", default-features = false, features = [
 url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# rustls 的 provider 选择（见 main.rs 启动处的 `install_default`）。
+#
+# 为什么必须直接依赖它：本仓库的依赖图里**两套 crypto provider 都被编译进来** ——
+# reqwest 0.13（bili-rs / bpi-rs）启的是 `aws-lc-rs`，而 Erika 的 reqwest 0.12
+# 启的是 `ring`。rustls 0.23 在这种情况下无法"自动判定"，**首次 TLS 握手直接
+# panic**（`Could not automatically determine the process-level CryptoProvider`），
+# 整个进程退出（2026-10-18 实测：跑到一半自己没了）。
+# 只加这一条**不引入新代码**：它已经在依赖图里，这里只是让启动代码能显式选定。
+rustls = { version = "0.23", default-features = false }
 
 # --- QR 扫码登录（二维码渲染 → PNG） ---
 qrcode = { version = "0.14", default-features = false, features = ["image"] }

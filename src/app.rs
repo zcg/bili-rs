@@ -13,7 +13,7 @@ use windows_reactor::*;
 
 use crate::model::{
     CategorySearchItem, FavFolderModel, FavVideoModel, FeedItem, HistoryItemModel, LiveAreaTab,
-    LiveRoomItem, SearchKind, ToViewItemModel,
+    LiveRoomItem, ScrollOffsets, SearchKind, ToViewItemModel,
 };
 use crate::window::player;
 use crate::api;
@@ -162,6 +162,14 @@ const RESIZE_DEBOUNCE_MS: u64 = 250;
 /// `true` = 有封面刚落盘，UI 值得重渲染一次。
 static COVER_READY: AtomicBool = AtomicBool::new(false);
 
+/// CDN 测速进度信号：后台测速线程**每测完一条**置位 → 根组件 tick 消费并
+/// 重渲染一次，于是设置页的测速结果**逐个出现**（而不是最后一次性刷出）。
+///
+/// 为什么需要它：测速跑在自有线程上，而"跨线程唤醒 UI"在本工程只有两条路
+/// —— `COVER_READY` 这种轮询信号，或界面库的消息（`LocalSender` 不是 `Send`，
+/// 塞不进 `thread::spawn`）。复用前者最省，也不新增字段。
+static CDN_TEST_DIRTY: AtomicBool = AtomicBool::new(false);
+
 /// 标记"封面已落盘"（后台线程调用；只做一次原子写，无锁无分配）。
 fn mark_cover_ready() {
     COVER_READY.store(true, Ordering::Relaxed);
@@ -296,15 +304,53 @@ fn save_window_state(width: f64, height: f64) {
 ///   TODO(恢复): 需要主窗口图标时，把解包路径缓存进 `OnceLock<&'static str>`
 ///   （`Box::leak`）后传给 `.icon(..)`；任务栏当前用 exe 资源图标
 ///   （build.rs 已把 resources/bilibili.ico 嵌进 exe）。
+/// 主显示器工作区（物理屏幕像素）：`(x, y, width, height)`，已排除任务栏
+/// （`GetMonitorInfoW.rcWork`）。
+///
+/// 界面库大版本升级后 `primary_work_area_dip()` 与 `WindowVisuals::centered()`
+/// 一起被移除，位置只剩 `initial_position(ScreenPoint)`——它收的是**物理像素**，
+/// 所以这里直接取物理值，DIP 换算交给调用方按当前 DPI 做。
+fn primary_work_area_physical() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::windef::POINT;
+    use windows::Win32::winuser::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY as u32);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let r = info.rcWork;
+            Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+        } else {
+            None
+        }
+    }
+}
+
+/// 系统 DPI 缩放比（96 DPI = 1.0）；取不到时按 1.0（不缩放）。
+fn system_dpi_scale() -> f64 {
+    let dpi = unsafe { windows::Win32::winuser::GetDpiForSystem() };
+    if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
+}
+
 /// 主显示器工作区尺寸（DIP），**会话内缓存一次**。
 ///
-/// `visuals_from_saved` 在 `Root::view` 里**每帧**被调用，而
-/// `primary_work_area_dip()` 内部是 Win32 调用（`GetMonitorInfoW`）——每帧一次
-/// 虽不致命，但完全没必要：主显示器的工作区在会话内不会变（改分辨率/任务栏
-/// 位置后重启应用即可）。取不到时回落 1280×800。
+/// `visuals_from_saved` 在 `Root::view` 里**每帧**被调用，而工作区查询是 Win32
+/// 调用（`GetMonitorInfoW`）——每帧一次虽不致命，但完全没必要：主显示器的工作区
+/// 在会话内不会变（改分辨率/任务栏位置后重启应用即可）。取不到时回落 1280×800。
 fn cached_primary_work_area_dip() -> (f64, f64) {
     static CACHE: OnceLock<(f64, f64)> = OnceLock::new();
-    *CACHE.get_or_init(|| primary_work_area_dip().unwrap_or((1280.0, 800.0)))
+    *CACHE.get_or_init(|| {
+        primary_work_area_physical()
+            .map(|(_, _, w, h)| {
+                let scale = system_dpi_scale();
+                (f64::from(w) / scale, f64::from(h) / scale)
+            })
+            .unwrap_or((1280.0, 800.0))
+    })
 }
 
 fn visuals_from_saved(client_size: (f64, f64)) -> WindowVisuals {
@@ -326,11 +372,26 @@ fn visuals_from_saved(client_size: (f64, f64)) -> WindowVisuals {
     let (work_w, work_h) = cached_primary_work_area_dip();
     let max_w = (work_w - 16.0).max(640.0);
     let max_h = (work_h - 80.0).max(480.0);
-    get().apply(
-        WindowVisuals::new()
-            .client_size(client_size.0.min(max_w), client_size.1.min(max_h))
-            .centered(),
-    )
+    let w = client_size.0.min(max_w);
+    let h = client_size.1.min(max_h);
+    let mut visuals = WindowVisuals::new().client_size(w, h);
+
+    // ⚠️ 迁移（界面库大版本升级）：`WindowVisuals::centered()` 与
+    // `primary_work_area_dip()` 都被移除，位置只剩 `initial_position(ScreenPoint)`
+    // ——物理像素，且只对**尚未显示**的窗口生效（首次提交的声明）。所以居中改为
+    // 自己查工作区后算坐标：语义与 `centered()` 等价（只声明一次初始位置，之后
+    // 每帧重发同一个值不会跟用户拖动较劲）。
+    if let Some((wx, wy, ww, wh)) = primary_work_area_physical() {
+        let scale = system_dpi_scale();
+        // 外框估算 = 客户区 + 同一份 16/80 DIP 余量；只影响居中的几像素偏差。
+        let frame_w = (w + 16.0) * scale;
+        let frame_h = (h + 80.0) * scale;
+        let x = wx + (((f64::from(ww) - frame_w) / 2.0).round() as i32);
+        let y = wy + (((f64::from(wh) - frame_h) / 2.0).round() as i32);
+        visuals = visuals.initial_position(ScreenPoint::new(x.max(wx), y.max(wy)));
+    }
+
+    get().apply(visuals)
 }
 
 /// 虚拟化窗口用的视口高：优先用 ScrollViewer 实测的可见视口高，首帧（还没
@@ -449,7 +510,7 @@ fn home_tab_bar(
     set_tab: &Callback<u8>,
 ) -> View {
     if !matches!(route, Route::Home | Route::Live | Route::Season(_)) {
-        return View::empty();
+        return StackPanel::new().into();
     }
     let is_home = matches!(route, Route::Home);
 
@@ -536,7 +597,7 @@ fn home_tab_bar(
                 .orientation(Orientation::Horizontal)
                 .spacing(4.0)
                 .keyed_children(keyed),
-        )
+        ).into()
 }
 
 /// 单个顶栏 tab 按钮：文字 + 选中时下方一条 accent 短横线（对齐截图）。
@@ -554,7 +615,7 @@ fn tab_item(label: &str, selected: bool, on_click: impl Fn() + Clone + 'static) 
         })
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center);
-    // 指示条只在选中时挂载（`View::empty()` 高度为 0、不占位，所以选中/未选中
+    // 指示条只在选中时挂载（`StackPanel::new().into()` 高度为 0、不占位，所以选中/未选中
     // 两种情况下 tab 高度完全一致，不会让整条 tab 条高度跳动）。
     let underline: View = if selected {
         Border::new()
@@ -562,9 +623,11 @@ fn tab_item(label: &str, selected: bool, on_click: impl Fn() + Clone + 'static) 
             .width(20.0)
             .background(kit::accent())
             .horizontal_alignment(HorizontalAlignment::Center)
-            .content(View::empty())
+            // `content` 收 `impl Into<View>`，这里不用再包一层 `.into()`
+            // （多写会让类型推断失去目标 → E0283）。
+            .content(StackPanel::new()).into()
     } else {
-        View::empty()
+        StackPanel::new().into()
     };
     StackPanel::new()
         .orientation(Orientation::Vertical)
@@ -576,7 +639,7 @@ fn tab_item(label: &str, selected: bool, on_click: impl Fn() + Clone + 'static) 
                 .on_tapped(on_click)
                 .content(text),
             underline,
-        ))
+        )).into()
 }
 
 /// 根组件消息。
@@ -805,16 +868,13 @@ pub struct Root {
     /// 手里的值不会变。0 = 首帧还没收到观察结果，调用处回退 `inner_h`
     /// （见 `virtual_viewport_h`）。
     feed_viewport_h: f64,
-    /// 首页 ScrollViewer 的引用（跨渲染稳定，`ElementRef` 由 reactor 在控件挂载时
-    /// 发布绑定）：`Root::view` 的 `use_effect` 用它注册 `observe_scroll_offsets`，
-    /// 滚动偏移 / 内容高 / 视口高经 `RootMsg::FeedScroll` 回到 `update` 驱动虚拟
-    /// 窗口与触底分页。
-    home_viewer: ElementRef<ScrollViewer>,
+    // ⚠️ `home_viewer` 已删（2026-10-24）：界面库移除 `observe_scroll_offsets`
+    // 且无等价替代（本版 ScrollViewer 不支持 element_ref、无滚动事件），
+    // 该 ref 已无绑定对象、无读取方（详见 `Root::view` 里那段记录）。
     search_keyword: String,
     search_input: String,
     search_page: u32,
-    /// 搜索结果列表 ScrollViewer 的引用（注册滚动观察 → 触底自动翻页）
-    search_viewer: ElementRef<ScrollViewer>,
+    // ⚠️ `search_viewer` 同上已删。
     /// 搜索结果区最近一次滚动观察报来的**内容高 / 视口高**（DIP）。
     ///
     /// 触底判据本身在 `RootMsg::SearchScroll` 里即时算，不存这两格；这里存下来是
@@ -835,8 +895,7 @@ pub struct Root {
     live_scroll: f64,
     /// 直播列表 ScrollViewer 的真实可见视口高（语义同 [`Root::feed_viewport_h`]）。
     live_viewport_h: f64,
-    /// 直播列表 ScrollViewer 的引用（同 `home_viewer`：注册滚动观察用）
-    live_viewer: ElementRef<ScrollViewer>,
+    // ⚠️ `live_viewer` 已删（2026-10-24），理由同 `home_viewer`。
     home_hover: Option<String>,
     search_hover: Option<usize>,
     me_view: MeView,
@@ -908,12 +967,8 @@ pub struct Root {
     /// PGC 页"首屏请求是否已发起"——与 `feed_init` 同款，用来区分"组件首帧"
     /// 与"真加载完了但没内容"。
     season_init: Arc<Mutex<std::collections::HashMap<i32, bool>>>,
-    /// PGC 页 ScrollViewer 的滚动观察锚点（触底翻页用）。
-    ///
-    /// 与 [`Self::feed_viewer`] 同一套机制：`Root::view` 的 `use_effect` 注册
-    /// `observe_scroll_offsets`，回调把 `ScrollOffsets` 投给 `Root`。
-    /// **只观察、不控制**——reactor 的 `ElementRef` 没有程序化滚动接口。
-    season_viewer: ElementRef<ScrollViewer>,
+    // ⚠️ `season_viewer` 已删（2026-10-24），理由同 `home_viewer`：
+    // `observe_scroll_offsets` 已被界面库移除且无替代。
 
     // ----- 分区 tab 里的 PGC 项（就地渲染，不切路由）-----
     //
@@ -931,8 +986,7 @@ pub struct Root {
     zone_pgc_busy: Arc<Mutex<bool>>,
     /// 分区 tab 里 PGC 项的"已拉过"标记。
     zone_pgc_init: Arc<Mutex<bool>>,
-    /// 分区 tab 里 PGC 项滚动观察锚点。
-    zone_pgc_viewer: ElementRef<ScrollViewer>,
+    // ⚠️ `zone_pgc_viewer` 已删（2026-10-24），理由同 `home_viewer`。
     feed_break: Arc<Mutex<Option<usize>>>,
     feed_cursor: Arc<Mutex<(u32, u32)>>,
     feed_refresh: Arc<Mutex<bool>>,
@@ -966,7 +1020,6 @@ pub struct Root {
     me_cur_view: Arc<Mutex<MeView>>,
     me_refresh: Arc<Mutex<u32>>,
     me_handlers: Arc<Mutex<HashMap<String, ui::card::CardHandlers>>>,
-    cdn_speeds: Arc<Mutex<Vec<(String, f64, f64)>>>,
 
     /// 窗口客户区尺寸（DIP）。旧 `cx.use_inner_size()` 已删除，改由
     /// `cx.on_window_size(..)` 事件写入本槽，view 每帧读快照。
@@ -1078,11 +1131,10 @@ impl Component for Root {
         // 详见 `prefs::appearance::subscribe_checked` 的注释。
         let appearance_tx = cx.sender();
         subscribe_checked(move || {
-            if !appearance_tx.is_alive() {
-                return false;
-            }
-            let _ = appearance_tx.send(RootMsg::AppearanceChanged);
-            true
+            // ⚠️ 迁移：新版 `LocalSender` 没有 `is_alive()`（旧实现靠它区分
+            // "窗口已关"与"队列瞬时占满"两种 `send` 失败）。无该 API 后退化为
+            // 按发送结果判定：失败即认为订阅方已消失，让订阅器自行摘除。
+            appearance_tx.send(RootMsg::AppearanceChanged)
         });
         // 窗口尺寸观察回调：构造一次（捕获尺寸共享槽 + 消息发送器），
         // 见 `Root::window_size_cb` 字段说明——每帧新建闭包会让 engine 判定
@@ -1121,11 +1173,9 @@ impl Component for Root {
             pull_start: Rc::new(Cell::new(None)),
             feed_scroll: 0.0,
             feed_viewport_h: 0.0,
-            home_viewer: ElementRef::new(),
             search_keyword: String::new(),
             search_input: String::new(),
             search_page: 1,
-            search_viewer: ElementRef::new(),
             search_extent_h: 0.0,
             search_viewport_h: 0.0,
             search_kind: SearchKind::Video,
@@ -1137,13 +1187,10 @@ impl Component for Root {
             live_cur: 0,
             live_scroll: 0.0,
             live_viewport_h: 0.0,
-            live_viewer: ElementRef::new(),
-            season_viewer: ElementRef::new(),
             zone_pgc_cards: Arc::new(Mutex::new(Vec::new())),
             zone_pgc_page: Arc::new(Mutex::new((1, true))),
             zone_pgc_busy: Arc::new(Mutex::new(false)),
             zone_pgc_init: Arc::new(Mutex::new(false)),
-            zone_pgc_viewer: ElementRef::new(),
             home_hover: None,
             search_hover: None,
             me_view: MeView::Overview,
@@ -1200,7 +1247,6 @@ impl Component for Root {
             me_cur_view: Arc::new(Mutex::new(MeView::Overview)),
             me_refresh: Arc::new(Mutex::new(0)),
             me_handlers: Arc::new(Mutex::new(HashMap::new())),
-            cdn_speeds: Arc::new(Mutex::new(Vec::new())),
             inner_size,
             window_client_size,
             last_saved_window_size: None,
@@ -1595,6 +1641,9 @@ impl Component for Root {
             }
             RootMsg::CdnTest => {
                 *self.cdn_busy.lock().unwrap() = true;
+                // 起拍：测速期间 Tick 链靠 `cdn_busy` 续拍，设置页因此能
+                // **逐条**看到结果（见 `CDN_TEST_DIRTY` 的说明）。
+                self.arm_tick(cx);
                 self.spawn_cdn_test(cx);
             }
             RootMsg::LiveTabsLoad => self.spawn_live_tabs(cx),
@@ -1655,10 +1704,19 @@ impl Component for Root {
                     // 链启动：**只武装，不提交**。提交必须等到去抖真的到期
                     // （`CommitContentW`）——在起链这一拍就提交等于取消去抖。
                     RootMsg::WindowResized => self.arm_resize_debounce(cx),
-                    // 去抖到期且期间确有新尺寸 → 提交，并武装下一拍（拖拽还在继续）。
+                    // 去抖到期：**期间确有新尺寸**才提交，并武装下一拍（拖拽还在继续）；
+                    // 期间没有新事件 → 停链（等价旧 `set_timeout_checked` 的 `None`
+                    // 分支，见 `arm_resize_debounce` 的迁移说明）。
                     RootMsg::CommitContentW => {
-                        self.commit_content_w();
-                        self.arm_resize_debounce(cx);
+                        if self.resize_pending.replace(false) {
+                            self.commit_content_w();
+                            self.arm_resize_debounce(cx);
+                        } else {
+                            // `chained` 必须在这里清掉，否则下一次尺寸事件看到
+                            // "链还在"就不再起链，尺寸事件将永远传不到提交
+                            // （列宽冻在旧值，且再也起不来）。
+                            self.resize_chained.set(false);
+                        }
                     }
                     _ => unreachable!("本分支只合并 WindowResized / CommitContentW"),
                 }
@@ -1691,49 +1749,49 @@ impl Component for Root {
                             if request_player_window(bvid.clone()) {
                                 true
                             } else {
-                                cx.open_window(View::component::<player::PlayerWindow>(bvid))
+                                // ⚠️ 新版 `open_window::<W>(input)` 直接收组件的 `Input`，
+                                // 不再收 `View`（写 `View::component(..)` 会让 `W` 推断失败）。
+                                cx.open_window::<player::PlayerWindow>(bvid)
                             }
                         }
                         WindowRequest::Live { room_id } => {
-                            cx.open_window(View::component::<LiveWindow>(room_id))
+                            cx.open_window::<LiveWindow>(room_id)
                         }
                         WindowRequest::Up { mid } => {
-                            cx.open_window(View::component::<UpWindow>(UpInput {
-                                    mid,
-                                    embedded: false,
-                                    // 独立窗口自己订阅 `on_window_size`，用不到宿主槽。
-                                    host_width_slot: None,
-                            }))
+                            cx.open_window::<UpWindow>(UpInput {
+                                mid,
+                                embedded: false,
+                                // 独立窗口自己订阅 `on_window_size`，用不到宿主槽。
+                                host_width_slot: None,
+                            })
                         }
                         // 番剧 / 影视详情窗口（搜索页「番剧」「影视」结果点开）
                         WindowRequest::Pgc { season_id } => {
-                            cx.open_window(View::component::<PgcWindow>(season_id))
+                            cx.open_window::<PgcWindow>(season_id)
                         }
                         // 专栏阅读窗口（搜索页「专栏」结果点开）
                         WindowRequest::Article { cvid } => {
-                            cx.open_window(View::component::<ArticleWindow>(cvid))
+                            cx.open_window::<ArticleWindow>(cvid)
                         }
                         WindowRequest::DynamicComments {
                             ctype,
                             oid,
                             excerpt,
-                        } => cx.open_window(View::component::<DynamicCommentsWindow>(
-                            DynamicCommentsInput {
-                                ctype,
-                                oid,
-                                excerpt,
-                            },
-                        )),
+                        } => cx.open_window::<DynamicCommentsWindow>(DynamicCommentsInput {
+                            ctype,
+                            oid,
+                            excerpt,
+                        }),
                         WindowRequest::ColorPicker { argb } => {
-                            cx.open_window(View::component::<ColorPickerWindow>(argb))
+                            cx.open_window::<ColorPickerWindow>(argb)
                         }
                         WindowRequest::Appearance => {
-                            cx.open_window(View::component::<AppearanceWindow>(()))
+                            cx.open_window::<AppearanceWindow>(())
                         }
                         // 风控验证窗：唯一会打扰用户的恢复路径。限流类风控一律
                         // 静默退避重放，不会走到这里。
                         WindowRequest::RiskVerify { challenge } => {
-                            cx.open_window(View::component::<RiskVerifyWindow>(challenge))
+                            cx.open_window::<RiskVerifyWindow>(challenge)
                         }
                         // 登录弹窗不是独立窗口：它由主窗口 Root 持有（`login_open`
                         // state + `ui::page::login::login_dialog`），这里只翻状态位。
@@ -1750,10 +1808,14 @@ impl Component for Root {
                 //    home_ui / live_ui 重读 img_cache::local_uri 切本地 file:// URI。
                 //    收到 Tick 本身就会让组件重跑 view，无需再改状态。
                 let cover_ready = COVER_READY.swap(false, Ordering::Relaxed);
-                // 3) 按需续拍：还有封面在途 → 再排一拍；否则**停链**（空闲态零
+                // 2b) CDN 测速进度（后台线程每测完一条置位）：本拍重渲染一次，
+                //     设置页的结果逐个出现（用户明确要的渐进反馈）。
+                let cdn_dirty = CDN_TEST_DIRTY.swap(false, Ordering::Relaxed);
+                let cdn_running = *self.cdn_busy.lock().unwrap();
+                // 3) 按需续拍：还有封面在途 / 测速在跑 → 再排一拍；否则**停链**（空闲态零
                 //    自唤醒）。下一次有事时由 `window_bus` / `image_cache` 的唤醒器
                 //    直接 `send(RootMsg::Tick)`，不需要常驻轮询。
-                if cover_ready || in_flight_count() > 0 {
+                if cover_ready || in_flight_count() > 0 || cdn_dirty || cdn_running {
                     self.arm_tick(cx);
                 }
             }
@@ -1902,21 +1964,13 @@ impl Component for Root {
             }
         });
 
-        // 首页滚动观察（一次注册，跨渲染保持）：`ElementRef` 在 ScrollViewer
-        // 挂载时被 reactor 绑定，观察回调把偏移 / 内容高 / 视口高投给 `Root`，
-        // `update` 的 `FeedScroll` 分支据此更新虚拟窗口并触底分页。
-        // 注册只做一次（key 固定、dep 为空）：控件随路由卸载/重挂时 reactor
-        // 会重新绑定同一个 `ElementRef`，无需重新注册。
-        {
-            let viewer = self.home_viewer.clone();
-            let sender = cx.sender();
-            cx.use_effect("home-scroll-observe", (), move || {
-                let observation = viewer.observe_scroll_offsets(move |offsets| {
-                    let _ = sender.send(RootMsg::FeedScroll(offsets));
-                });
-                Some(Box::new(move || drop(observation)))
-            });
-        }
+        // 首页滚动观察 —— **已移除**。
+        //
+        // 界面库大版本升级后 `observe_scroll_offsets` 被移除，且没有等价替代：
+        // 这版 `ScrollViewer` 既不支持 `element_ref`，也没有暴露任何滚动事件。
+        // 滚动位置在本版**无法观察**，虚拟窗口据此退化为全量渲染
+        // （见 `ui::virtual_grid::visible_bounds`）；触底分页随之失去触发源，
+        // 待界面库恢复滚动观察后再按原设计接回。
 
         // 搜索数据（keyword 驱动；切走再切回保留上次结果）
         // 旧 hooks：cx.use_state(String::new())
@@ -2023,60 +2077,26 @@ impl Component for Root {
         let live_viewport_h = self.live_viewport_h;
         // 直播列表 ScrollViewer 的引用：`Root::view` 的 use_effect 注册
         // observe_scroll_offsets（偏移 → 虚拟窗口 + 触底分页）
-        {
-            let viewer = self.live_viewer.clone();
-            let sender = cx.sender();
-            cx.use_effect("live-scroll-observe", (), move || {
-                let observation = viewer.observe_scroll_offsets(move |offsets| {
-                    let _ = sender.send(RootMsg::LiveScroll(offsets));
-                });
-                Some(Box::new(move || drop(observation)))
-            });
-        }
+        // 直播列表滚动观察 —— 已移除（同首页：本版界面库无法观察滚动位置）。
         // 直播卡片事件回调缓存（key = room_id，同首页 home_handlers）
         // 旧 hooks：cx.use_ref(Arc::new(Mutex::new(HashMap::new())))（跨行未被脚本替换）
         let live_handlers = self.live_handlers.clone();
         // 搜索结果列表 ScrollViewer 的引用：滚动观察 → 触底自动翻页
-        {
-            let viewer = self.search_viewer.clone();
-            let sender = cx.sender();
-            cx.use_effect("search-scroll-observe", (), move || {
-                let observation = viewer.observe_scroll_offsets(move |offsets| {
-                    let _ = sender.send(RootMsg::SearchScroll(offsets));
-                });
-                Some(Box::new(move || drop(observation)))
-            });
-        }
+        // 搜索结果列表滚动观察 —— 已移除（同首页：本版界面库无法观察滚动位置）。
         // PGC 页（番剧/影视）ScrollViewer 的引用：滚动观察 → 触底翻页。
         //
         // 索引接口**能翻页**（全库番剧 4274 部 / 影视 12660 部），所以这里必须
         // 有触底续拉——否则用户只能看到第一页 20 条（这正是早期用榜单接口时的
         // 表现："比他少很多"）。
-        {
-            let viewer = self.season_viewer.clone();
-            let sender = cx.sender();
-            cx.use_effect("season-scroll-observe", (), move || {
-                let observation = viewer.observe_scroll_offsets(move |offsets| {
-                    let _ = sender.send(RootMsg::SeasonScroll(offsets));
-                });
-                Some(Box::new(move || drop(observation)))
-            });
-        }
+        // PGC 页（番剧/影视）滚动观察 —— 已移除（同首页：本版界面库无法观察
+        // 滚动位置）。索引接口仍能翻页，但触底触发源在本版缺失。
         // 分区 tab 里 PGC 项的 ScrollViewer：滚动观察 → 触底翻页。
         //
         // 与上面那个 Season 页的观察是**两个独立的 `ElementRef` + 两条消息**：
         // 两者可能同时存在（分区 tab 里选了番剧，顶栏那个 Season 页的 ref 仍挂
         // 着但没有元素），共用一个 ref 会让其中一个绑到别人的 ScrollViewer 上。
-        {
-            let viewer = self.zone_pgc_viewer.clone();
-            let sender = cx.sender();
-            cx.use_effect("zone-pgc-scroll-observe", (), move || {
-                let observation = viewer.observe_scroll_offsets(move |offsets| {
-                    let _ = sender.send(RootMsg::ZonePgcScroll(offsets));
-                });
-                Some(Box::new(move || drop(observation)))
-            });
-        }
+        // 分区 tab 里 PGC 项的滚动观察 —— 已移除（同首页：本版界面库无法观察
+        // 滚动位置）。
         // 搜索结果的"没填满一屏就继续拉"通道。
         //
         // 触底加载有个结构性前提：**先得有滚动范围**（extent > viewport），否则不会
@@ -2253,9 +2273,7 @@ impl Component for Root {
         let me_history_more = self.me_history_more.clone();
         let set_me_history_more = cx.callback(RootMsg::SetMeHistoryMore);
 
-        // CDN 测速结果 + 请求开关 + 选择版本
-        // 旧 hooks：cx.use_ref(Arc::new(Mutex::new(Vec::<(String, f64, f64)>::new())))
-        let cdn_speeds = self.cdn_speeds.clone();
+        // CDN 测速请求开关 + 选择版本
         // 旧 hooks：cx.use_state(0u32)
         let cdn_test_request = self.cdn_test_request.clone();
         let set_cdn_test_request = cx.callback(RootMsg::SetCdnTestRequest);
@@ -2628,7 +2646,6 @@ impl Component for Root {
                             *self.zone_pgc_busy.lock().unwrap(),
                             *self.zone_pgc_init.lock().unwrap(),
                             zg_has_more,
-                            &self.zone_pgc_viewer,
                         )
                     });
                 // 属性/行列必须在 `.children(..)` 之前挂：新版 builder 的
@@ -2686,9 +2703,10 @@ impl Component for Root {
                                 fire();
                             }
                         },
-                        // 滚动观察锚点（`Root::view` 的 use_effect 已注册
-                        // observe_scroll_offsets：偏移 → 虚拟窗口 + 触底分页）
-                        &self.home_viewer,
+                        // ⚠️ 滚动观察锚点已删（2026-10-24）：`home_viewer` 原本
+                        // 注册在这里做"偏移 → 虚拟窗口 + 触底分页"，但界面库移除
+                        // `observe_scroll_offsets` 且无替代（本版 ScrollViewer 不
+                        // 支持 element_ref、也不暴露滚动事件），effect 早已删除。
                         // 虚拟化：当前滚动 offset 驱动虚拟窗口，只挂载可见窗口
                         // 内的卡片；视口高用 ScrollViewer 报的真实值（首帧回退
                         // 窗口内高）。
@@ -2812,8 +2830,8 @@ impl Component for Root {
                     search_page,
                     search_error.lock().unwrap().clone(),
                     search_busy_now,
-                    // 滚动观察锚点（触底自动翻页）
-                    &self.search_viewer,
+                    // ⚠️ 滚动观察锚点已删（2026-10-24），理由同首页：界面库移除
+                    // `observe_scroll_offsets` 且无替代，触底自动翻页暂无触发源。
                     // 加载中共享状态（"加载更多"按钮回调同步读它防连发）：
                     // 直接用 `search_busy` 本身，不再另立镜像槽。
                     search_busy.clone(),
@@ -3063,8 +3081,7 @@ impl Component for Root {
                         },
                         live_hover,
                         live_card_handlers,
-                        // 滚动观察锚点（use_effect 已注册 observe_scroll_offsets）
-                        &self.live_viewer,
+                        // ⚠️ 滚动观察锚点已删（2026-10-24），理由同首页。
                         live_scroll,
                         // 视口高：ScrollViewer 真实值（首帧回退窗口内高），同首页
                         virtual_viewport_h(live_viewport_h, inner_h),
@@ -3223,11 +3240,7 @@ impl Component for Root {
                 }
             }
             Route::Settings => {
-                // CDN 测速结果持锁借用（不 clone 整表）：设置页重渲染（切换任意
-                // 偏好都会触发）不再深拷贝测速结果列表
-                let cdn_speeds_guard = cdn_speeds.lock().unwrap();
                 ui::page::settings::settings_ui(
-                    &cdn_speeds_guard,
                     *cdn_busy.lock().unwrap(),
                     {
                         let set_version = set_cdn_version.clone();
@@ -3453,9 +3466,8 @@ impl Component for Root {
                     requested,
                     has_more,
                     busy_more,
-                    // 滚动观察锚点（触底翻页）：观察注册在 `view()` 上方那段
-                    // `use_effect("season-scroll-observe")` 里。
-                    &self.season_viewer,
+                    // ⚠️ 滚动观察锚点已删（2026-10-24），理由同首页；那段
+                    // `use_effect("season-scroll-observe")` 也早已不在。
                     {
                         // 点卡片进已有的 PGC 详情窗口（season_id）。
                         move |season_id: u64| {
@@ -3481,20 +3493,30 @@ impl Component for Root {
         // 同 tag 内重渲染时 key 不变、Border 复用、opacity 恒为 1 → 不重放动画。
         // Stretch 必须显式写：NavigationView 的 Content 区只有一层 ContentPresenter，
         // 包裹层一旦收缩到内容尺寸，页面里的 ScrollViewer 就没了有限高约束。
-        let page: View = View::keyed_fragment([KeyedView::new(
-            selected_tag.clone(),
-            Border::new()
-                // ⚠️ **换页淡入暂时停用**（2026-09-14 用户实测：启动后整窗黑屏 +
-                // UI 线程无响应，日志显示首页只渲染了一帧 `render 14.36ms/帧 ×
-                // 1帧/s` 就再无活动，而本轮唯一动到渲染根路径的改动就是这里）。
-                // 现在只声明 `opacity`（值恒为 1，见 `begin_page_fade`），
-                // **不挂 `opacity_transition`** —— 没有隐式过渡就不会出现"元素以
-                // 0 挂载后停在那里"的中间态。等动画专项复核给出安全实现后再恢复。
-                .opacity(self.page_fade)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .vertical_alignment(VerticalAlignment::Stretch)
-                .content(content),
-        )]);
+        // ⚠️ 迁移：新版没有 `View::keyed_fragment`，改由 Grid 承载——**不能用
+        // StackPanel**：它沿垂直方向给子元素无限高约束，Content 区会塌陷、页面里的
+        // ScrollViewer 失去有限高（见下方顶栏 tab 那段的说明）。Grid 的 Star 行
+        // 给的是"填满且有限高"，与原 fragment 的语义等价。
+        let page: View = Grid::new()
+            .columns([GridLength::Star(1.0)])
+            .rows([GridLength::Star(1.0)])
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .keyed_children([KeyedView::new(
+                selected_tag.clone(),
+                Border::new()
+                    // ⚠️ **换页淡入暂时停用**（2026-09-14 用户实测：启动后整窗黑屏 +
+                    // UI 线程无响应，日志显示首页只渲染了一帧 `render 14.36ms/帧 ×
+                    // 1帧/s` 就再无活动，而本轮唯一动到渲染根路径的改动就是这里）。
+                    // 现在只声明 `opacity`（值恒为 1，见 `begin_page_fade`），
+                    // **不挂 `opacity_transition`** —— 没有隐式过渡就不会出现"元素以
+                    // 0 挂载后停在那里"的中间态。等动画专项复核给出安全实现后再恢复。
+                    .opacity(self.page_fade)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .vertical_alignment(VerticalAlignment::Stretch)
+                    .content(content),
+            )])
+            .into();
 
         // ★ 顶栏 tab（直播 / 推荐 / 热门 / 分区 / 番剧 / 影视）。
         //
@@ -3520,7 +3542,7 @@ impl Component for Root {
             .children((
                 Border::new().grid_row(0).grid_column(0).content(tab_bar),
                 Border::new().grid_row(1).grid_column(0).content(page),
-            ));
+            )).into();
 
         // 导航项：新版 `NavViewItem` 已删除 → `NavigationViewItem::new()` +
         // `.slot(NavigationViewItemSlot::Icon, SymbolIcon::new().symbol(..))`；
@@ -3536,7 +3558,7 @@ impl Component for Root {
                     .tag(tag)
                     .is_selected(selected_tag == tag)
                     .content(label)
-                    .icon(SymbolIcon::new().symbol(symbol)),
+                    .icon(Icon::symbol(symbol)),
             )
         };
         let menu_items = vec![
@@ -3589,7 +3611,9 @@ impl Component for Root {
         // 教训：**全局半透明底色是可见度最高的一类改动** —— 它看起来只改了一个
         // 资源键，实际影响窗口里每一个元素。要动它必须实机截图比对，不能只照抄
         // 别的项目的取值。
-        let content_bg_override = get().material_is_live().then(|| {
+        // ⚠️ 新版 `resource_overrides()` 只收 `ResourceOverrides`（不再收 `Option`），
+        // 所以"材质不可用时不覆写"改用**空覆写**表达：没有任何键被改写，等价于不覆写。
+        let content_bg_override = if get().material_is_live() {
             ResourceOverrides::new().set(
                 "NavigationViewContentBackground",
                 Color {
@@ -3599,7 +3623,9 @@ impl Component for Root {
                     b: 0,
                 },
             )
-        });
+        } else {
+            ResourceOverrides::new()
+        };
 
         let main_content: View = Grid::new()
             .columns([GridLength::STAR])
@@ -3642,8 +3668,9 @@ impl Component for Root {
                         // 闭包），**不能**直接把枚举变体当函数传（unit 变体不是
                         // 函数项）——包一层闭包，T 取 `()`（调用点是 `.call(())`）。
                         let set_search_home = cx.callback(|_: ()| RootMsg::SearchHome);
-                        move |tag: Option<String>| {
+                        move |tag: Option<Rc<str>>| {
                             let Some(tag) = tag else { return };
+                            let tag = tag.to_string();
                             diag(format!("[nav] selected {tag}"));
                             match tag.as_str() {
                                 "home" => {
@@ -3672,7 +3699,7 @@ impl Component for Root {
                             }
                         }
                     })
-                    .menu_items(menu_items)
+                    .keyed_menu_items(menu_items)
                     .content(content),
             ))
             .into();
@@ -3752,7 +3779,7 @@ impl Component for Root {
                 .content(inner)
                 .into()
         } else {
-            View::empty()
+            StackPanel::new().into()
         };
         Grid::new()
             .children((
@@ -3986,19 +4013,19 @@ impl Root {
         if let Some(t) = self.tick_timer.take() {
             t.cancel();
         }
-        let result = cx.set_timeout_checked(Duration::from_millis(COVER_POLL_MS), || {
-            let cover_ready = COVER_READY.swap(false, Ordering::Relaxed);
-            if cover_ready || in_flight_count() > 0 {
-                Some(RootMsg::Tick)
-            } else {
-                None
-            }
-        });
-        match result {
-            Ok(t) => self.tick_timer = Some(t),
+        // ⚠️ 迁移：新版没有 `set_timeout_checked`（旧 API 用 `-> Option<Message>`
+        // 表达"到点不投递 = 链自然终止"），`set_timeout` 必须给一条消息，返回
+        // `ComponentTimer`（失败用 `is_rejected()` 判）。于是这里**总是**投
+        // `Tick`：是否续拍由 `RootMsg::Tick` 处理里那段
+        // `cover_ready || in_flight_count() > 0` 决定（判断本来就在那儿），
+        // 语义等价；代价只是链终止那一次多投一拍消息（多一次重渲染）。
+        let timer = cx.set_timeout(Duration::from_millis(COVER_POLL_MS), RootMsg::Tick);
+        if timer.is_rejected() {
             // 定时器创建失败（ThreadPoolTimer 分配失败）：链断在本拍，之后
             // 开窗 / 封面唤醒都收不到 tick —— 留诊断便于定位。
-            Err(e) => diag(format!("[tick] 定时器创建失败，tick 链中断: {e}")),
+            diag("[tick] 定时器创建失败，tick 链中断");
+        } else {
+            self.tick_timer = Some(timer);
         }
     }
 
@@ -4020,33 +4047,27 @@ impl Root {
     fn arm_resize_debounce(&mut self, cx: &ComponentContext<Self>) {
         let live_w = (self.inner_size.lock().unwrap().0 - 244.0).max(220.0);
         self.pending_content_w = Some(live_w);
-        let pending = self.resize_pending.clone();
-        let chained = self.resize_chained.clone();
-        // `move`：两个 `Rc` 句柄要进 `'static` 闭包（各克隆一次，O(1)）。
-        let result = cx.set_timeout_checked(Duration::from_millis(RESIZE_DEBOUNCE_MS), move || {
-            if pending.replace(false) {
-                Some(RootMsg::CommitContentW)
-            } else {
-                // 链到点且期间无新事件：停链，不惊动组件。`chained` 必须
-                // **在这里**清掉，否则下一次尺寸事件看到"链还在"就不再起链，
-                // 尺寸事件将永远传不到提交（列宽冻在旧值）。
-                chained.set(false);
-                None
-            }
-        });
-        match result {
-            Ok(t) => self.resize_timer = Some(t),
+        // ⚠️ 迁移：新版没有 `set_timeout_checked`（旧 API 用 `-> Option<Message>`
+        // 表达"到点不投递 = 链自然终止"），`set_timeout` 必须给一条消息、返回
+        // `ComponentTimer`。于是这里**总是**投 `CommitContentW`，"期间有没有新的
+        // 尺寸事件"改由该消息的处理分支判（`resize_pending` 未置位 → 停链 + 清
+        // `chained`，与旧 `None` 分支等价）。
+        let timer = cx.set_timeout(
+            Duration::from_millis(RESIZE_DEBOUNCE_MS),
+            RootMsg::CommitContentW,
+        );
+        if timer.is_rejected() {
             // 定时器不可用：直接把本次尺寸当"停顿后的最终值"提交，
             // 免得 resize 之后列宽永远停在旧值。
-            Err(e) => {
-                diag(format!("[resize] 去抖定时器创建失败，直接提交: {e}"));
-                self.resize_pending.set(false);
-                // **必须放开 `chained`**：没有定时器就等于没有链，而事件侧看到
-                // `chained == true` 就不会再发消息 —— 尺寸事件将永远传不到提交
-                // （列宽冻在旧值，且再也起不来）。放开后下一个尺寸事件会重新起链。
-                self.resize_chained.set(false);
-                self.commit_content_w();
-            }
+            diag("[resize] 去抖定时器创建失败，直接提交");
+            self.resize_pending.set(false);
+            // **必须放开 `chained`**：没有定时器就等于没有链，而事件侧看到
+            // `chained == true` 就不会再发消息 —— 尺寸事件将永远传不到提交
+            // （列宽冻在旧值，且再也起不来）。放开后下一个尺寸事件会重新起链。
+            self.resize_chained.set(false);
+            self.commit_content_w();
+        } else {
+            self.resize_timer = Some(timer);
         }
     }
 
@@ -4108,7 +4129,7 @@ impl Root {
         more_cell.lock().unwrap().insert(season_type, true);
         cards.lock().unwrap().remove(&season_type);
         busy.lock().unwrap().insert(season_type, true);
-        cx.spawn_background_with_rejection(
+        cx.spawn_background(
             move |_cancel| {
                 // 时间表失败**不**记进错误槽：UI 上时间表与索引库是两块独立内容，
                 // 时间表挂了就该是"那条不画"，而不是让整页顶一条错误条。
@@ -4132,9 +4153,7 @@ impl Root {
                 init.lock().unwrap().insert(season_type, true);
                 busy.lock().unwrap().insert(season_type, false);
                 RootMsg::SeasonDone(season_type)
-            },
-            RootMsg::SeasonDone(season_type),
-        );
+            });
     }
 
     /// PGC 索引**翻页**（触底时调）。
@@ -4177,7 +4196,7 @@ impl Root {
             .copied()
             .unwrap_or(1)
             + 1;
-        cx.spawn_background_with_rejection(
+        cx.spawn_background(
             move |_cancel| {
                 match api::season_rank::index_page(season_type, next) {
                     Ok(list) => {
@@ -4204,9 +4223,7 @@ impl Root {
                 }
                 more_busy.lock().unwrap().insert(season_type, false);
                 RootMsg::SeasonDone(season_type)
-            },
-            RootMsg::SeasonDone(season_type),
-        );
+            });
     }
 
     /// 首页拉取（PiliPlus 式统一通道）：游标指向哪页拉哪页；刷新时新推荐整体
@@ -4221,7 +4238,7 @@ impl Root {
         let region_cell = self.feed_region.clone();
         let hot_cell = Arc::new(Mutex::new(self.home_tab == HOME_TAB_HOT));
         let break_time = self.feed_break_time.clone();
-        cx.spawn_background_with_rejection(
+        cx.spawn_background(
             move |_cancel| {
                 // 刷新标志**读取即消费**：只在成功分支清位的话，`Err(e)` 分支
                 // 漏清 → 标志永久为 true → 之后所有分页/触底都按 refresh 语义
@@ -4414,9 +4431,7 @@ impl Root {
                     }
                 }
                 RootMsg::FeedDone
-            },
-            RootMsg::FeedDone,
-        );
+            });
     }
 
     /// 直播列表拉取：按当前 tab 拉取列表 → 后台并发缓存封面（完成后置
@@ -4432,7 +4447,7 @@ impl Root {
         let page_ref = self.live_page.clone();
         let has_more = self.live_has_more.clone();
         let loading = self.live_loading.clone();
-        cx.spawn_background_with_rejection(
+        cx.spawn_background(
             move |_cancel| {
                 let cur = *cur_ref.lock().unwrap();
                 let page = *page_ref.lock().unwrap();
@@ -4491,9 +4506,7 @@ impl Root {
                     }
                 }
                 RootMsg::LiveDone
-            },
-            RootMsg::LiveDone,
-        );
+            });
     }
 
     /// 分区 tab 里的 PGC 项：**就地**拉一页竖版卡（首屏）。
@@ -4510,7 +4523,7 @@ impl Root {
         page_cell.lock().unwrap().0 = 1;
         { page_cell.lock().unwrap().1 = true; }
         *busy.lock().unwrap() = true;
-        cx.spawn_background_with_rejection(
+        cx.spawn_background(
             move |_cancel| {
                 match api::season_rank::index_page(season_type, 1) {
                     Ok(list) => {
@@ -4525,9 +4538,7 @@ impl Root {
                 *init.lock().unwrap() = true;
                 *busy.lock().unwrap() = false;
                 RootMsg::ZonePgcDone
-            },
-            RootMsg::ZonePgcDone,
-        );
+            });
     }
 
     /// 分区 tab 里的 PGC 项：翻页（触底）。
@@ -4536,7 +4547,8 @@ impl Root {
     fn spawn_zone_pgc_more(&self, cx: &ComponentContext<Self>, season_type: i32) {
         let next;
         {
-            let mut page = self.zone_pgc_page.lock().unwrap();
+            // 只读快照：`page.1` 判有没有下一页、`page.0` 算下一页（不写回）。
+            let page = self.zone_pgc_page.lock().unwrap();
             if !page.1 {
                 return; // 没有下一页
             }
@@ -4553,7 +4565,7 @@ impl Root {
         let page_cell = self.zone_pgc_page.clone();
         let busy = self.zone_pgc_busy.clone();
         let err = self.feed_error.clone();
-        cx.spawn_background_with_rejection(
+        cx.spawn_background(
             move |_cancel| {
                 match api::season_rank::index_page(season_type, next) {
                     Ok(list) => {
@@ -4575,9 +4587,7 @@ impl Root {
                 }
                 *busy.lock().unwrap() = false;
                 RootMsg::ZonePgcDone
-            },
-            RootMsg::ZonePgcDone,
-        );
+            });
     }
 
     /// 直播父分区 tab 懒加载（成功才置 loaded——拉取失败可重试）。
@@ -4629,7 +4639,7 @@ impl Root {
         let items = self.search_items.clone();
         let total = self.search_total.clone();
         let err = self.search_error.clone();
-        cx.spawn_background_with_rejection(
+        cx.spawn_background(
             move |_cancel| {
                 let seq = SEARCH_REQ_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
                 diag(format!(
@@ -4696,9 +4706,7 @@ impl Root {
                     }
                 }
                 RootMsg::SearchDone
-            },
-            RootMsg::SearchDone,
-        );
+            });
     }
 
     /// "我的"页：一次性拉取历史 / 收藏夹 / 稍后再看三套数据（私密 Tab 的后端；
@@ -4709,7 +4717,7 @@ impl Root {
         let history_cursor = self.me_history_cursor.clone();
         let toview = self.me_toview.clone();
         let err = self.me_error.clone();
-        cx.spawn_background_with_rejection(
+        cx.spawn_background(
             move |_cancel| {
                 // 三套独立拉取；单套失败不阻塞其余（错误聚合显示在对应 Tab）
                 if let Err(e) = api::fav::history_list(None).map(|(list, next)| {
@@ -4734,9 +4742,7 @@ impl Root {
                     *err.lock().unwrap() = Some(format!("稍后再看: {e}"));
                 }
                 RootMsg::MeDone
-            },
-            RootMsg::MeDone,
-        );
+            });
     }
 
     /// 历史记录"加载更多"：以游标追加下一页。
@@ -4749,7 +4755,7 @@ impl Root {
         let history = self.me_history.clone();
         let history_cursor = self.me_history_cursor.clone();
         let err = self.me_error.clone();
-        cx.spawn_background_with_rejection(
+        cx.spawn_background(
             move |_cancel| {
                 let cursor = history_cursor.lock().unwrap().clone();
                 match api::fav::history_list(cursor) {
@@ -4794,9 +4800,7 @@ impl Root {
                     }
                 }
                 RootMsg::MeDone
-            },
-            RootMsg::MeDone,
-        );
+            });
     }
 
     /// 收藏夹展开：拉该夹视频（media_id == 0 表示刚收起 → 清空即可，不清忙槽）。
@@ -4808,49 +4812,83 @@ impl Root {
             *self.me_busy.lock().unwrap() = false;
             return;
         }
-        cx.spawn_background_with_rejection(
+        cx.spawn_background(
             move |_cancel| {
                 match api::fav::fav_folder_videos(media_id) {
                     Ok(list) => *fav_videos.lock().unwrap() = list,
                     Err(e) => diag(format!("[me] 收藏夹 {media_id} 视频拉取失败: {e}")),
                 }
                 RootMsg::MeDone
-            },
-            RootMsg::MeDone,
-        );
+            });
     }
 
     /// CDN 测速：串行执行（并行会分薄带宽导致每测速都很慢）。
+    ///
+    /// ⚠️ **必须自己起线程，不能用 `cx.spawn_background`**（2026-10-16 修）：
+    /// 后者跑在界面库的线程池上，而 `cdn_speed_test` 内部走 `Service::block_on`
+    /// —— "在一个 tokio runtime 里再 block_on 另一个 runtime" 会直接 panic
+    /// （`Cannot start a runtime from within a runtime`），而且 panic 发生在
+    /// 非 unwind 的线程回调里 → **整个进程 abort**（用户看到 "bili-rs has stopped
+    /// working"）。`ui/page/settings.rs::start_node_refresh` 早就因为同样的理由
+    /// 自己起线程，这里是漏改的一处。
     fn spawn_cdn_test(&self, cx: &ComponentContext<Self>) {
-        let speeds = self.cdn_speeds.clone();
-        cx.spawn_background_with_rejection(
-            move |_cancel| {
-                for cdn in CDN_LIST {
-                    if cdn.host.is_empty() {
-                        continue;
-                    }
-                    if let Ok(r) = api::video::cdn_speed_test(cdn) {
-                        let mut guard = speeds.lock().unwrap();
-                        if let Some(slot) = guard.iter_mut().find(|(n, _, _)| *n == cdn.name) {
-                            slot.1 = r.video_mbs;
-                            slot.2 = r.audio_mbs;
-                        } else {
-                            guard.push((cdn.name.to_string(), r.video_mbs, r.audio_mbs));
+        let busy = self.cdn_busy.clone();
+        // ⚠️ 界面库的 `spawn_background` 会把 tokio runtime context 带进工作线程，
+        // 而 `cdn_speed_test` 内部走 `Service::block_on` —— "在一个 runtime 里
+        // 再 block_on 另一个" 必然 panic（`Cannot start a runtime from within a
+        // runtime`），而且 panic 落在非 unwind 的线程回调里 → **整个进程 abort**
+        //（2026-10-16 用户侧实测 "bili-rs has stopped working"）。
+        //
+        // 所以这里只让它做**调度**：真正的测速跑在一条**干净的线程**上（没有
+        // runtime context，`block_on` 才正常工作）。
+        //
+        // 忙槽由那条线程自己清（不走消息）：`LocalSender` 不是 `Send`，塞不进
+        // `thread::spawn`；而 `cdn_busy` 是 `Arc<Mutex<bool>>`，跨线程直接写安全。
+        cx.spawn_background(move |_cancel| {
+            // 起一条**干净线程**做测速（界面库的线程带 tokio context，在里面调
+            // `Service::block_on` 会 panic —— 见本函数文档）。
+            let handle = std::thread::Builder::new()
+                .name("cdn-speed-test".to_string())
+                .spawn(move || {
+                    for cdn in CDN_LIST {
+                        if cdn.host.is_empty() {
+                            continue;
                         }
-                        drop(guard);
-                        write(
-                            temp_dir().join("bili-rs-cdn-test.log"),
-                            format!(
+                        if let Ok(r) = api::video::cdn_speed_test(cdn) {
+                            // 落盘 + 内存：设置页线路表**唯一**的数据源
+                            // （见 `api::cdn_speed` 的模块头）。
+                            api::cdn_speed::record(cdn.name, r.video_mbs, r.audio_mbs);
+                            // 进度信号：让设置页本拍就把这条结果显示出来
+                            // （Tick 链在 `cdn_busy` 为真期间持续续拍）。
+                            CDN_TEST_DIRTY.store(true, Ordering::Relaxed);
+                            // 追加写（原来每次覆盖 → 只剩最后一条，失败原因全丢）
+                            let line = format!(
                                 "{} ok V={:.2} A={:.2} MB/s\n",
                                 cdn.name, r.video_mbs, r.audio_mbs
-                            ),
-                        )
-                        .ok();
+                            );
+                            if let Ok(mut f) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(temp_dir().join("bili-rs-cdn-test.log"))
+                            {
+                                use std::io::Write as _;
+                                let _ = f.write_all(line.as_bytes());
+                            }
+                        }
                     }
-                }
-                RootMsg::CdnDone
-            },
-            RootMsg::CdnDone,
-        );
+                })
+                .ok();
+            // ⚠️ **必须等它跑完再返回消息**：这条消息是 UI 唯一的"测速结束"信号，
+            // 也是唯一的跨线程重绘点（后台线程无法唤醒 UI，见
+            // `ui/page/settings.rs::request_redraw` 的 ⚠️）。提前返回会让按钮立刻
+            // 恢复原样、结果永远不刷新（2026-10-16 用户实测："点了之后就恢复原样，
+            // 下面也没有在测速的样子"）。
+            // `join` 阻塞的是界面库的调度线程，与 tokio 无关，安全。
+            if let Some(h) = handle {
+                let _ = h.join();
+            }
+            *busy.lock().unwrap() = false;
+            RootMsg::CdnDone
+        });
     }
 }

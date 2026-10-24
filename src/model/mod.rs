@@ -1,5 +1,20 @@
 //! UI 领域模型（从 bpi-rs 类型映射，服务层与 UI 层之间传递）
 
+/// 滚动观察结果（DIP）：垂直偏移 / 内容总高 / 视口高。
+///
+/// 原先由界面库直接提供（`windows_reactor::ScrollOffsets`）。界面库大版本升级后
+/// 该类型连同"滚动位置观察"能力一起被移除，本 crate 自持一份数据结构，供虚拟
+/// 窗口与触底判定的既有代码继续使用（见 `Root::feed_scroll` 等处）。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ScrollOffsets {
+    /// 垂直滚动偏移（DIP）
+    pub vertical: f64,
+    /// 内容总高（DIP）
+    pub extent_height: f64,
+    /// 可见视口高（DIP）
+    pub viewport_height: f64,
+}
+
 use bpi_rs::video::recommend::RcmdItem;
 use jiff::{Span, SpanRound, Unit};
 use std::time::SystemTime;

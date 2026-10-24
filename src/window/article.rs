@@ -185,13 +185,9 @@ impl Component for ArticleWindow {
 
     fn create(input: &i64, cx: &ComponentContext<Self>) -> Self {
         let appearance_tx = cx.sender();
-        subscribe_checked(move || {
-            if !appearance_tx.is_alive() {
-                return false;
-            }
-            let _ = appearance_tx.send(ArticleMsg::AppearanceChanged);
-            true
-        });
+        // ⚠️ 迁移：新版 `LocalSender` 没有 `is_alive()`（无法区分"接收方没了"与
+// "队列瞬时占满"），按发送结果判定存活。
+        subscribe_checked(move || appearance_tx.send(ArticleMsg::AppearanceChanged));
         let win = Self {
             cvid: *input,
             detail: Arc::new(Mutex::new(None)),
@@ -446,13 +442,13 @@ pub fn article_view(win: &ArticleWindow, cx: &mut ViewContext<ArticleWindow>) ->
 /// 而它此刻只差一个消息类型 —— 不值得为此引入一层间接。
 fn article_image_viewer_layer(win: &ArticleWindow, cx: &mut ViewContext<ArticleWindow>) -> View {
     let inner: View = match &win.image_viewer {
-        None => View::empty(),
+        None => StackPanel::new().into(),
         Some(url) => {
             // 保存结果提示**先算成局部量**（理由同 player.rs 的同名处）：写在
             // `map_or_else` 闭包里只能靠 `.into()` 让编译器猜类型，而闭包体内的
             // 链式调用全是 `impl Trait` 返回值，报错只会指向闭包本身。
             let saved_hint: View = match &win.image_saved_hint {
-                None => View::empty(),
+                None => StackPanel::new().into(),
                 Some(h) => Border::new()
                     .background(Color {
                         a: 235,
@@ -531,7 +527,7 @@ fn article_image_viewer_layer(win: &ArticleWindow, cx: &mut ViewContext<ArticleW
                                     .content(saved_hint),
                                 )),
                     ),
-            ))
+            )).into()
         }
     };
     Border::new()
@@ -762,7 +758,7 @@ fn article_body(d: &ArticleDetailModel, window_width: f64, cvid: i64, comments: 
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
         .content(
             StackPanel::new()
-                .padding(Thickness::new(24.0, 20.0, 24.0, 32.0))
+                .margin(Thickness::new(24.0, 20.0, 24.0, 32.0))
                 .spacing(14.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .children((frag("article", rows),)),
@@ -908,7 +904,7 @@ fn article_comments(win: &ArticleWindow, cx: &mut ViewContext<ArticleWindow>) ->
                 .keyed_children(
                     list.into_iter()
                         .enumerate()
-                        .map(|(i, v)| (format!("c{}:{}", v_key(&items, i), i), v)),
+                        .map(|(i, v)| KeyedView::new(format!("c{}:{}", v_key(&items, i), i), v)),
                 )
                 .into(),
         );
@@ -943,16 +939,16 @@ fn article_comments(win: &ArticleWindow, cx: &mut ViewContext<ArticleWindow>) ->
     } else if !items.is_empty() {
         View::from(kit::caption("· 已到底 ·").foreground(kit::text_secondary()))
     } else {
-        View::empty()
+        StackPanel::new().into()
     };
-    // 无条件挂尾部：`View::empty()` 不可匹配，没法"空就不占位"。空尾部的代价只是
+    // 无条件挂尾部：`StackPanel::new().into()` 不可匹配，没法"空就不占位"。空尾部的代价只是
     // 一次 0 高的 StackPanel spacing（12 DIP），不会在列表末尾留出一道可见的缝。
     rows.push(tail);
 
     StackPanel::new()
         .spacing(12.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
-        .padding(Thickness::new(0.0, 12.0, 0.0, 0.0))
+        .margin(Thickness::new(0.0, 12.0, 0.0, 0.0))
         .children((frag("acm", rows),))
         .into()
 }
@@ -993,7 +989,7 @@ fn article_comment_row(
             .width(COMMENT_AVATAR)
             .height(COMMENT_AVATAR)
             .into(),
-        Err(_) => View::empty(),
+        Err(_) => StackPanel::new().into(),
     };
     // 头像可点进 UP 空间（匿名者 mid=0 不给点击区——点开只会得到一个空空间）。
     let avatar: View = if mid > 0 {
@@ -1027,7 +1023,7 @@ fn article_comment_row(
                             StackPanel::new()
                                 .orientation(Orientation::Horizontal)
                                 .spacing(4.0)
-                                .children((View::keyed_fragment(
+                                .keyed_children(
                                     once(KeyedView::new(
                                         "uname",
                                         kit::text_block(&c.uname)
@@ -1038,9 +1034,11 @@ fn article_comment_row(
                                     .chain(
                                         level_badge_view(c.level).map(|v| KeyedView::new("lv", v)),
                                     ),
-                                ),)),
+                                ),
                             if text.is_empty() {
-                                View::empty()
+                                // 显式 `View::from`：两个分支都写 `.into()` 时目标类型
+                                // 无从推断（E0283）。
+                                View::from(StackPanel::new())
                             } else {
                                 kit::text_block(soft_wrap_column(text, cols))
                                     .font_size(14.0)
@@ -1092,7 +1090,7 @@ fn article_comment_row(
                                         kit::caption(fmt_comment_time(c.ctime))
                                             .foreground(kit::text_secondary()),
                                     ),
-                                    location.map_or_else(View::empty, |v| {
+                                    location.map_or_else(|| StackPanel::new().into(), |v| {
                                         View::from(
                                             kit::caption(v).foreground(kit::text_secondary()),
                                         )
@@ -1190,7 +1188,7 @@ fn render_block(block: &ArticleBlock, content_w: f64) -> Option<View> {
                 .height(1.0)
                 .background(kit::card_border())
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .content(View::empty())
+                .content(StackPanel::new())
                 .into(),
         ),
         ArticleBlock::Image { url, caption } => {
@@ -1245,12 +1243,16 @@ fn format_pub_time(secs: u64) -> String {
 
 /// 动态长度的子视图列表 → 片段视图（reactor 的 `IntoViews` 不含 `Vec`）
 fn frag(prefix: &str, items: Vec<View>) -> View {
-    View::keyed_fragment(
-        items
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| KeyedView::new(format!("{prefix}-{i}"), v)),
-    )
+    // ⚠️ 迁移：新版没有 `View::keyed_fragment`，改由 StackPanel 承载 —— 这些列表
+    // 都是垂直堆叠的段落/行，包一层 StackPanel 与原"展平进父容器"的视觉一致。
+    StackPanel::new()
+        .keyed_children(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| KeyedView::new(format!("{prefix}-{i}"), v)),
+        )
+        .into()
 }
 
 /// 居中提示容器（加载中 / 失败）
@@ -1267,7 +1269,7 @@ fn center_hint(inner: View) -> View {
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
                     .content(inner),)),
-        )
+        ).into()
 }
 
 #[cfg(test)]

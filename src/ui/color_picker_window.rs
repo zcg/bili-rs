@@ -14,9 +14,11 @@
 //! 请求投入 [`crate::core::window_bus`]，由根组件（`app.rs`）的周期 tick 在 `update`
 //! 里 drain 并真正开窗。
 
+// ⚠️ 迁移：新版移除了 `ChildrenControl` / `LayoutControl` 两个 trait（`children()`
+// 等已成为控件自身的方法），导入一并去掉。
 use windows_reactor::{
-    ChildrenControl, Color, ColorPicker, Component, ComponentContext, FontWeight,
-    HorizontalAlignment, LayoutControl, StackPanel, Thickness, View, ViewContext, WindowVisuals,
+    Color, ColorPicker, Component, ComponentContext, FontWeight,
+    HorizontalAlignment, StackPanel, Thickness, View, ViewContext, WindowVisuals,
 };
 
 use crate::prefs::theme::set_accent;
@@ -49,13 +51,8 @@ impl Component for ColorPickerWindow {
         // 此把订阅判死会让它**此后再也不响应外观变更**。`is_alive()` 决定"要
         // 不要回收订阅"，`send` 的结果只表示"这一条消息被丢了"。详见
         // `prefs::appearance::subscribe_checked`。
-        subscribe_checked(move || {
-            if !appearance_tx.is_alive() {
-                return false;
-            }
-            let _ = appearance_tx.send(ColorPickerMsg::AppearanceChanged);
-            true
-        });
+        // ⚠️ 迁移：新版 `LocalSender` 没有 `is_alive()`，按发送结果判定存活。
+        subscribe_checked(move || appearance_tx.send(ColorPickerMsg::AppearanceChanged));
         Self { argb: *input }
     }
 
@@ -105,7 +102,7 @@ impl Component for ColorPickerWindow {
                     .is_color_slider_visible(true)
                     .on_color_changed(cx.callback(ColorPickerMsg::Changed))
                     .horizontal_alignment(HorizontalAlignment::Stretch),
-            ))
+            )).into()
     }
 }
 

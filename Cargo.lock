@@ -196,6 +196,7 @@ dependencies = [
  "pinyin",
  "qrcode",
  "reqwest 0.13.5",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -292,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "bpi-rs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.1",
@@ -931,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "erika"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "ab_glyph",
  "aho-corasick",
@@ -944,6 +945,7 @@ dependencies = [
  "erika_ffmpeg_sys",
  "fontdb",
  "glow",
+ "js-sys",
  "libc",
  "objc2",
  "objc2-core-foundation",
@@ -952,6 +954,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "objc2-quartz-core",
+ "pkg-config",
  "regex",
  "reqwest 0.12.28",
  "rustc-hash",
@@ -962,16 +965,17 @@ dependencies = [
  "thiserror 2.0.19",
  "tokio",
  "tokio-util",
- "ureq",
+ "wasm-bindgen",
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "erika_ffmpeg_sys"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bindgen 0.72.1",
  "libc",
+ "pkg-config",
 ]
 
 [[package]]
@@ -2558,7 +2562,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0283386ce02abc0151e1761d08802dfe86c173b0b494af5cbc086574e453da06"
 dependencies = [
  "aws-lc-rs",
- "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -3443,34 +3446,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
-name = "ureq"
-version = "3.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a7ac20be9b7726e0bbdbf974c059676d9acb1cd414961f570a4e8231cacd7fc"
-dependencies = [
- "base64 0.23.1",
- "log",
- "percent-encoding",
- "rustls",
- "rustls-pki-types",
- "ureq-proto",
- "utf8-zero",
- "webpki-roots 1.0.9",
-]
-
-[[package]]
-name = "ureq-proto"
-version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f86fd172ccca569e458f61b6bdd6220965a9ef36e672a6852953b51a0e1583be"
-dependencies = [
- "base64 0.23.1",
- "http",
- "httparse",
- "log",
-]
-
-[[package]]
 name = "url"
 version = "2.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3487,12 +3462,6 @@ name = "utf-8"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
-
-[[package]]
-name = "utf8-zero"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
 
 [[package]]
 name = "utf8_iter"
@@ -3847,7 +3816,6 @@ dependencies = [
 name = "windows-reactor"
 version = "0.100.0"
 dependencies = [
- "rustc-hash",
  "windows-collections 0.100.0",
  "windows-core 0.100.0",
  "windows-future 0.100.0",
@@ -3855,6 +3823,7 @@ dependencies = [
  "windows-reference",
  "windows-threading 0.100.0",
  "windows-time",
+ "windows-window",
 ]
 
 [[package]]
@@ -3988,6 +3957,13 @@ version = "0.100.0"
 dependencies = [
  "windows-core 0.100.0",
  "windows-reactor",
+]
+
+[[package]]
+name = "windows-window"
+version = "0.100.0"
+dependencies = [
+ "windows-core 0.100.0",
 ]
 
 [[package]]

@@ -26,8 +26,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+// ⚠️ 迁移：新版移除了 `WindowCorner`（窗口圆角不再可声明），导入一并去掉。
 use windows_reactor::{
-    Color, WindowBackdrop, WindowBackdropTuning, WindowCorner, WindowTheme, WindowVisuals,
+    Color, WindowBackdrop, WindowBackdropTuning, WindowTheme, WindowVisuals,
 };
 use crate::core::diag::diag;
 use crate::core::storage::data_dir;
@@ -147,7 +148,10 @@ impl Material {
     ///
     /// 会调用系统 API，只用在「页面底板透不透」这类低频判断里，别放进每帧路径。
     pub fn backdrop_is_supported(self) -> bool {
-        windows_reactor::backdrop_is_supported(self.backdrop())
+        // ⚠️ 迁移：新版 reactor 移除了 `backdrop_is_supported`（材质是否受支持不再由
+        // 库侧探测）。这里退化为恒 `true`——Win11 上与本机实际能力一致；若将来要在
+        // Win10 上正确退底，需要自己查 `DwmIsCompositionEnabled` / 系统版本。
+        true
     }
 }
 
@@ -1146,16 +1150,15 @@ impl Appearance {
             })
             .backdrop(self.material.backdrop())
             .backdrop_tuning(WindowBackdropTuning {
-                tint_opacity: Some(surface.tint_opacity),
-                luminosity_opacity: Some(surface.luminosity_opacity),
+                // 新版这两个字段是 `f32`（旧版接受 `f64`）。
+                tint_opacity: Some(surface.tint_opacity as f32),
+                luminosity_opacity: Some(surface.luminosity_opacity as f32),
                 tint_color: surface.tint_color,
                 fallback_color: Some(surface.fallback_color),
             })
-            .corner(match self.corner {
-                Corner::Small => WindowCorner::RoundSmall,
-                Corner::Medium => WindowCorner::Round,
-                Corner::Off => WindowCorner::DoNotRound,
-            })
+            // ⚠️ 迁移：新版 `WindowVisuals` **没有 `corner`**（`WindowCorner` 类型
+            // 也已移除），窗口圆角无法再声明式设置。外观设置里的「圆角」档位目前
+            // 只影响窗口内元素，**不再改变窗口本身的圆角**。
     }
 }
 

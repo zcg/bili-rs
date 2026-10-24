@@ -1,0 +1,1130 @@
+{
+ "last_collect": "2026-10-16T02:57:33.697714+00:00",
+ "pending_items": [
+  {
+   "path": ".cargo/config.toml",
+   "kind": "other",
+   "change": "modified"
+  },
+  {
+   "path": ".commandcode/",
+   "kind": "other",
+   "change": "added"
+  },
+  {
+   "path": ".investigation/check-errors.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": ".investigation/service-layer.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": ".investigation/summary.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": ".investigation/ui-layer.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": ".investigation/weak-network-audit.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "AppxManifest.xml",
+   "kind": "other",
+   "change": "deleted"
+  },
+  {
+   "path": "CONTEXT.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "Cargo.lock",
+   "kind": "other",
+   "change": "modified"
+  },
+  {
+   "path": "Cargo.toml",
+   "kind": "other",
+   "change": "modified"
+  },
+  {
+   "path": "MIGRATION_GUIDE.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "build.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "design_http_source_sequential_rework.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "design_playback_source_rework.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/adr/0001-erika-player-core.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/adr/0002-windows-reactor-ui.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/adr/0003-player-surface-embedding.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/adr/0004-mvp-scope.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/animation-audit.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/plan.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/README.md",
+   "kind": "doc",
+   "change": "modified"
+  },
+  {
+   "path": "docs/research/_digest/android-settings-guidelines.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_digest/jetbrains-custom-settings-groups.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_digest/jetbrains-search-everywhere2.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_digest/nng-error-prevention.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_digest/nng-heuristics.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_digest/nng-progressive-disclosure.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_digest/windows-settings-app-ui.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/android-settings-guidelines.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/android-settings-pattern.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/apple-hig-settings.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/apple-hig-settings2.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/communitytoolkit-settingspage-full.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/discord-delete-account.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/discord-logout.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/files-restore-default-sidebar.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/files-settings-about.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/files-settings-appearance.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/files-settings-general.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/fluent2-signature.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/gitlab-destructive-actions.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/jetbrains-configuring-ide.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/jetbrains-custom-settings-groups.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/jetbrains-search-everywhere.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/jetbrains-search-everywhere2.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/jetbrains-settings-dialog.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/material1-settings-pattern.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/ms-exploring-windows-settings.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/nng-error-prevention.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/nng-heuristics.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/nng-progressive-disclosure.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/powertoys-general.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/powertoys-grouppolicy.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/smashing-dangerous-actions.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/spotify-logout.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/spotify-storage-clear-cache.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/telegram-settings-common.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/toolkit-settingscard-api.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/toolkit-settingscard-sample.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/toolkit-settingscard.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/toolkit-settingsexpander-sample.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/toolkit-settingsexpander.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/toolkit-settingspageexample-raw.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/toolkit-settingspageexample-xaml.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/uxpatterns-destructive-confirmation.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/uxpatterns-settings-management.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/vscode-settings-editor-doc.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/vscode-settings-user-guide.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/windows-app-settings-guidelines.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/windows-content-basics.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/windows-navigationview.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/windows-settings-app-ui.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/winui-contentdialog.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/winui-infobar.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/winui-navigationview-settings.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/winui-settings-card-doc2.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/winui-spacing-layout.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/winui-text-radio-cb.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/_raw/winui-typography.txt",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/bili-rs-player-defects.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/bili-rs-settings-search-audit.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/bili-rs-source-paths-audit.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/bilidesk-acrylic-delta.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/bilidesk-api-delta.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/bilidesk-cdn-playurl-delta.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/bilidesk-feature-gap.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/danmaku-factory-absorption.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/pakku-port-spec.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/pilinara-absorption-plan.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/pilinara-danmaku-merge-spec.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/pilinara-deltas.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/piliplus-cdn-playbook.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/piliplus-playback-strategy.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/piliplus-player-ui.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/playback-starvation-rootcause.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/reactor-capability-audit.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/settings-ia-external-research.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/research/ui-redesign-spec.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/round-2026-09-14-verify.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "docs/ui-blueprint.md",
+   "kind": "doc",
+   "change": "modified"
+  },
+  {
+   "path": "packaging/AppxManifest.xml",
+   "kind": "other",
+   "change": "added"
+  },
+  {
+   "path": "packaging/Assets/Square150x150Logo.png",
+   "kind": "other",
+   "change": "added"
+  },
+  {
+   "path": "packaging/Assets/Square310x310Logo.png",
+   "kind": "other",
+   "change": "added"
+  },
+  {
+   "path": "packaging/Assets/Square44x44Logo.png",
+   "kind": "other",
+   "change": "added"
+  },
+  {
+   "path": "packaging/Assets/StoreLogo.png",
+   "kind": "other",
+   "change": "added"
+  },
+  {
+   "path": "packaging/Assets/Wide310x150Logo.png",
+   "kind": "other",
+   "change": "added"
+  },
+  {
+   "path": "packaging/package-msix.ps1",
+   "kind": "code",
+   "change": "added"
+  },
+  {
+   "path": "research_plan_cdn_switch_vs_piliplus.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "research_plan_playback_source_strategy.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "research_report_bili_rs_crash.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "research_report_bili_rs_crash_20260902.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "research_report_bili_rs_crash_drag.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "research_report_bili_rs_crash_memcpy.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "research_report_bili_rs_onboarding.md",
+   "kind": "doc",
+   "change": "modified"
+  },
+  {
+   "path": "research_report_bilibili_cdn_range.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "research_report_cdn_switch_vs_piliplus.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "research_report_memory_optimization.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "research_report_perf_optimization_round2.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "research_report_perf_review.md",
+   "kind": "doc",
+   "change": "modified"
+  },
+  {
+   "path": "research_report_playback_diagnosis.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "research_report_playback_source_strategy.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "research_report_playback_strategy.md",
+   "kind": "doc",
+   "change": "added"
+  },
+  {
+   "path": "resources/app.rc",
+   "kind": "other",
+   "change": "added"
+  },
+  {
+   "path": "resources/bilibili.ico",
+   "kind": "other",
+   "change": "added"
+  },
+  {
+   "path": "resources/bilibili.svg",
+   "kind": "other",
+   "change": "added"
+  },
+  {
+   "path": "src/api/article.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/auth.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/cdn.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/cdn_nodes.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/comment.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/fav.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/http.rs",
+   "kind": "code",
+   "change": "added"
+  },
+  {
+   "path": "src/api/live.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/mod.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/pgc.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/popular.rs",
+   "kind": "code",
+   "change": "added"
+  },
+  {
+   "path": "src/api/risk_control.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/season_rank.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/season_timeline.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/up.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/video.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/api/zone.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/app.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/appearance.rs",
+   "kind": "code",
+   "change": "added"
+  },
+  {
+   "path": "src/audio_pref.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/cdn.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/core/danmaku_merge.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/core/datetime.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/core/diag.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/core/image_cache.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/core/mod.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/core/shell.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/core/sprite.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/core/storage.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/core/window_bus.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/danmaku_settings.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/feed_mode.rs",
+   "kind": "code",
+   "change": "added"
+  },
+  {
+   "path": "src/img_cache.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/live_window.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/main.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/model.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/model/mod.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/perf_log.rs",
+   "kind": "code",
+   "change": "deleted"
+  },
+  {
+   "path": "src/playback/mod.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/playback/policy.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/playback/url_ttl.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/playback_pref.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/player/mod.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/player/policy.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/player/url_ttl.rs",
+   "kind": "code",
+   "change": "added"
+  },
+  {
+   "path": "src/player_window.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/prefs/appearance.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/prefs/audio.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/prefs/danmaku.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/prefs/feed_mode.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/prefs/font.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/prefs/mod.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/prefs/net_adaptive.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/prefs/playback.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/prefs/sponsorblock.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/prefs/subtitle.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/prefs/theme.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/qr.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/service/auth.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/service/comment.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/service/fav.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/service/live.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/service/mod.rs",
+   "kind": "code",
+   "change": "deleted"
+  },
+  {
+   "path": "src/service/up.rs",
+   "kind": "code",
+   "change": "added"
+  },
+  {
+   "path": "src/service/video.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/sponsorblock.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/storage.rs",
+   "kind": "code",
+   "change": "added"
+  },
+  {
+   "path": "src/subtitle_settings.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/theme.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/appearance_window.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/card.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/color_picker_window.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/home.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/kit.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/live.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/login.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/me.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/mod.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/page/home.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/page/live.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/page/login.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/page/me.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/page/mod.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/page/pgc_rank.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/page/search.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/page/settings.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/private_tabs.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/search.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/settings.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/ui/virtual_grid.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/up_window.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/window/article.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/window/live.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/window/mod.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/window/pgc.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/window/player.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/window/risk_verify.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/window/up.rs",
+   "kind": "code",
+   "change": "modified"
+  },
+  {
+   "path": "src/window_bus.rs",
+   "kind": "code",
+   "change": "deleted"
+  }
+ ]
+}
