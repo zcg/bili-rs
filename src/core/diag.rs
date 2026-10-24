@@ -254,16 +254,60 @@ fn async_logger(path: PathBuf) -> SyncSender<String> {
                     use std::io::Write;
                     // 句柄只开一次（append 模式），channel 关闭或线程退出即止。
                     // 打开失败则静默丢弃（诊断日志不阻断功能）。
-                    let mut file = OpenOptions::new()
+                    let file = OpenOptions::new()
                         .create(true)
                         .append(true)
                         .open(&path)
                         .ok();
-                    for line in rx {
-                        if let Some(f) = file.as_mut() {
-                            let _ = writeln!(f, "{line}");
-                            // 逐行 flush：崩溃时已入队日志尽量落盘
-                            let _ = f.flush();
+                    let Some(file) = file else {
+                        // 打不开就别再空转：把队列里的东西直接丢掉（读走 rx 防
+                        // 生产者把有界 channel 堵满），线程随即退出。
+                        for _ in rx {}
+                        return;
+                    };
+                    // ★ **批量缓冲 + 按需 flush**（2026-10-24 性能专项）。
+                    //
+                    // 旧实现是**逐行** `writeln! + flush()`：每行一次 write 系统调用
+                    // **加**一次 flush 系统调用。日志调用点全在高频路径上（播放窗
+                    // 每秒 4~5 条、拖拽进度条每秒数十条、滚动/渲染路径十余条），
+                    // 稳态下写线程每秒要做几十次 syscall——它虽然不在 UI 线程上，
+                    // 但这些 syscall 会持续占用内核时间并和 UI 抢同一块磁盘。
+                    //
+                    // 现在：BufWriter 攒 64KiB，或**距上次 flush 超过 FLUSH_EVERY_MS**
+                    // 才真正落盘。两个触发条件缺一不可：
+                    //   · 只按容量：低频日志（空闲时几十秒一条）会一直卡在缓冲里，
+                    //     崩溃时全丢 —— 这正是旧实现"逐行 flush"要保的东西；
+                    //   · 只按时间：突发几十条时会反复小批量写，还是碎。
+                    //
+                    // 时间判断用 `recv_timeout` 做出来：队列空时阻塞等 FLUSH_EVERY_MS，
+                    // **超时就 flush 一次**再继续等；等到了日志就先入缓冲、顺手判一下
+                    // 是否到点。空转代价 = 每 FLUSH_EVERY_MS 醒一次（1 次 wakeup/秒），
+                    // 比旧实现每秒几十次 syscall 便宜得多。
+                    //
+                    // 崩溃时可接受的损失：最近 FLUSH_EVERY_MS 内的日志。诊断日志
+                    // 本来就容忍尾部丢失（见上面的模块注释），且 panic 主证据走
+                    // panic.log 直写、崩溃主证据走 crash_dump 直写，都不经过这里。
+                    const FLUSH_EVERY_MS: u64 = 500;
+                    let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
+                    loop {
+                        match rx.recv_timeout(Duration::from_millis(FLUSH_EVERY_MS)) {
+                            Ok(line) => {
+                                let _ = writeln!(out, "{line}");
+                                // 突发场景：直接把缓冲写满的，立即刷（否则要等到
+                                // 下一次 recv_timeout 才落盘，峰值时缓冲可能反复重建）。
+                                if out.buffer().len() >= 48 * 1024 {
+                                    let _ = out.flush();
+                                }
+                            }
+                            // 队列空了一拍 → 到点收割（把缓冲里攒的写下去）
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                let _ = out.flush();
+                            }
+                            // 发送端全部 drop（进程退出）→ 收尾 flush 后退出
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                let _ = out.flush();
+                                break;
+                            }
                         }
                     }
                 })

@@ -1664,54 +1664,9 @@ async fn video_detail_inner(
         let aid = view.aid;
         let cid = view.cid;
 
-        // UP 公开名片（粉丝数 / 投稿数）：`x/web-interface/card?mid=` 是**公开**
-        // 端点，一次调用两个数都有。
-        //
-        // 同样"失败只记日志"：UP 名下那行小字是补充信息，不值得为它重试或拖挂。
-        // B 站对高频匿名访问这个端点有限流，真被限了就是这行不显示，功能其余
-        // 部分完全不受影响。
-        let up_card = match service
-            .client()
-            .user()
-            // `view.owner.mid` 已经是 bpi-rs 的 `Mid` 新类型（bili-rs 别处用
-            // `.get()` 取裸 u64），这里直接传，不要再包一层。
-            .card(UserCardParams::new(view.owner.mid))
-            .await
-        {
-            Ok(c) => Some(UpCardModel {
-                follower: c.follower,
-                archive_count: c.archive_count,
-            }),
-            Err(e) => {
-                diag(format!("[detail] UP 名片加载失败（忽略）: {e}"));
-                None
-            }
-        };
-
-        // 标签：详情主接口 `view` **不返回**标签列表，要单独一次
-        // `x/web-interface/view/detail/tag`。
-        //
-        // **失败只记日志、不外传**：标签是信息区的锦上添花，为它把整个详情页
-        // 拖挂（连标题/UP/进度都看不到）不划算。空列表时渲染层整段跳过。
-        let tags = match service
-            .client()
-            .video()
-            .tags(VideoTagsParams::from_bvid(bvid.clone()))
-            .await
-        {
-            Ok(list) => list
-                .into_iter()
-                .map(|t| VideoTagModel {
-                    name: t.tag_name,
-                    kind: t.tag_type,
-                })
-                .filter(|t| !t.name.trim().is_empty())
-                .collect(),
-            Err(e) => {
-                diag(format!("[detail] 标签加载失败（忽略）: {e}"));
-                Vec::new()
-            }
-        };
+        // ⚠️ UP 名片与标签**已并入下面的六路并发**（2026-10-24 性能专项）。
+        // 这两段原来夹在 `view` 与四路并发之间**串行**执行，等于多等两个网络往返：
+        // 它们都是"失败只记日志、不阻断"的附带信息，没有任何理由挡住 play_url。
 
         let pages = view
             .pages
@@ -1724,16 +1679,25 @@ async fn video_detail_inner(
             })
             .collect::<Vec<_>>();
 
-        // 并行拉取剩余四路（简介/相关/播放地址/在线人数）：view 已就绪，
-        // 四者互不依赖。原实现 5 接口全串行——网络差时总耗时 = 各接口之和
-        //（可达数十秒），播放页"正在加载视频"全屏转圈等很久的根因。改为
-        // view 先行 + 其余并发，总耗时 ≈ view + 最慢单接口。open 依赖 detail
-        // 的 play_url，detail 尽快就绪即尽快 open（预载/播放）。
+        // 并行拉取剩余六路：简介 / 相关 / 播放地址 / 在线人数 / UP 名片 / 标签。
+        //
+        // 原实现 5 接口全串行——网络差时总耗时 = 各接口之和（可达数十秒），
+        // 播放页"正在加载视频"全屏转圈等很久的根因。改成 view 先行 + 其余并发，
+        // 总耗时 ≈ view + 最慢单接口。
+        //
+        // ⚠️ **2026-10-24 性能专项：up 名片与标签也并进来了**（原来这两路夹在
+        // view 与四条并发之间**串行**执行，等于白等两个 RTT）。它们本来就都是
+        // "失败只记日志、不阻断" 的附带信息（见下方各自的注释），完全可以和
+        // 其余四路平级——所以并发组从 4 路变 6 路，打开播放页少等两次往返。
+        //
+        // open 依赖 detail 的 play_url，detail 尽快就绪即尽快 open（预载/播放）。
         let bvid_ps = bvid.clone();
         let bvid_ol = bvid.clone();
+        let bvid_tag = bvid.clone();
         let cid_ol = cid;
-        diag("[detail] 四路并发开始（desc/related/play_url/online）");
-        let (desc, related, (play_stream, qualities), online) = tokio::join!(
+        let owner_mid = view.owner.mid;
+        diag("[detail] 六路并发开始（desc/related/play_url/online/upcard/tags）");
+        let (desc, related, (play_stream, qualities), online, up_card, tags) = tokio::join!(
             // 视频简介（锦上添花，失败空串）
             async {
                 service
@@ -1795,6 +1759,57 @@ async fn video_detail_inner(
                     .await
                     .map(|d| d.total.parse::<u64>().unwrap_or(0))
                     .unwrap_or(0)
+            },
+            // UP 公开名片（粉丝数 / 投稿数）：`x/web-interface/card?mid=` 是**公开**
+            // 端点，一次调用两个数都有。
+            //
+            // "失败只记日志"：UP 名下那行小字是补充信息，不值得为它重试或拖挂。
+            // B 站对高频匿名访问这个端点有限流，真被限了就是这行不显示，功能
+            // 其余部分完全不受影响。
+            async {
+                match service
+                    .client()
+                    .user()
+                    // `view.owner.mid` 已经是 bpi-rs 的 `Mid` 新类型（bili-rs 别处用
+                    // `.get()` 取裸 u64），这里直接传，不要再包一层。
+                    .card(UserCardParams::new(owner_mid))
+                    .await
+                {
+                    Ok(c) => Some(UpCardModel {
+                        follower: c.follower,
+                        archive_count: c.archive_count,
+                    }),
+                    Err(e) => {
+                        diag(format!("[detail] UP 名片加载失败（忽略）: {e}"));
+                        None
+                    }
+                }
+            },
+            // 标签：详情主接口 `view` **不返回**标签列表，要单独一次
+            // `x/web-interface/view/detail/tag`。
+            //
+            // **失败只记日志、不外传**：标签是信息区的锦上添花，为它把整个详情页
+            // 拖挂（连标题/UP/进度都看不到）不划算。空列表时渲染层整段跳过。
+            async {
+                match service
+                    .client()
+                    .video()
+                    .tags(VideoTagsParams::from_bvid(bvid_tag))
+                    .await
+                {
+                    Ok(list) => list
+                        .into_iter()
+                        .map(|t| VideoTagModel {
+                            name: t.tag_name,
+                            kind: t.tag_type,
+                        })
+                        .filter(|t| !t.name.trim().is_empty())
+                        .collect(),
+                    Err(e) => {
+                        diag(format!("[detail] 标签加载失败（忽略）: {e}"));
+                        Vec::new()
+                    }
+                }
             },
         );
         diag(format!(

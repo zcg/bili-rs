@@ -24,7 +24,6 @@ use crate::ui::virtual_grid;
 // ——否则 window 层为了一个类型别名就得依赖某个页面（见 ui/card.rs 的模块说明）。
 use crate::ui::card::{CardHandlers, CardHover};
 use crate::core::image_cache::display_uri;
-use std::sync::atomic::AtomicUsize;
 
 /// 瀑布流虚拟化：列内卡间距（与 vstack spacing 一致，估算累积高度用）。
 const CARD_SPACING: f64 = 12.0;
@@ -68,8 +67,15 @@ const CHIP_V_PADDING: f64 = 4.0;
 /// 容器固定高 → 卡片高度 = cover_height + spacing + 该值，完全确定，不依赖文本测量，
 /// 虚拟化估算精确、缩放中布局稳定。推荐徽标移除后按 播放量+标题2行+UP主+间距 取 104。
 const TEXT_AREA_HEIGHT: f64 = 104.0;
-/// 虚拟化可见卡数统计（app.rs 每秒打印，验证虚拟窗口大小与缓冲是否过大）。
-pub static VIRTUAL_VISIBLE: AtomicUsize = AtomicUsize::new(0);
+// ⚠️ 已删除 `VIRTUAL_VISIBLE`（2026-10-24 性能专项）：
+// 它是「可见卡片数」的统计槽，但**从来没有写入方**（全仓只有 app.rs 每秒
+// `swap(0)` 读它打日志），于是日志里恒定输出「可见 0」——看着像"一条卡片
+// 都没渲染"，实际是采集侧早就废了。留着它有两个真实成本：
+//   1. 每秒一次 `format!` + 一次 diag 落盘（`%TEMP%\bili-rs-diag.log`），
+//      在首页重渲染已是最贵路径时纯属白烧；
+//   2. **误导排查**：看到「可见 0」会去怀疑虚拟化窗口算错，方向直接跑偏。
+// 需要真实可见数时，正确做法是让虚拟化布局把窗口内的项数写进返回值，
+// 而不是在渲染函数里另开一个没人写的原子槽。
 
 /// 首页渲染：规则多列网格 + 时间轴分隔标记 + 滚动分页。
 ///
@@ -286,17 +292,23 @@ pub fn home_ui(
     };
 
     // 瀑布流（Masonry）虚拟化：新内容置顶 + 时间轴分隔标记 + 旧内容续尾。
-    // 只挂载可见窗口内的卡片，上下用估算 spacer 撑高——卡片从全量 60-90 张
-    // 降到 1~3 屏（缩放时 WinUI 布局只碰可见十几张，根治斜角缩放个位数帧率）。
-    // 未刷新（break_at 为 None）时整块一个瀑布；分隔标记越界则忽略。
+    // 卡片构建量由 `ItemsRepeater` 按视口裁剪（每列一个单列虚拟列表）。
+    //
+    // **列表所有权**：`virtual_masonry` 要求 `Rc<Vec<FeedItem>>`（闭包是 'static，
+    // 必须共同拥有数据）。整表只在这里 `Rc::clone` 一次，不再每帧深拷贝——见该
+    // 函数的说明。切分（break 标记）时只对**两段**各做一次 `to_vec()`：这是刷新后
+    // 才有的一条路径（break_at 只在"刷新新置顶"时出现），且两段合计仍是 N 项，
+    // 不改变量级；没有 break 标记时（常态）直接复用同一个 `Rc`，零拷贝。
+    let items_rc: Rc<Vec<FeedItem>> = Rc::new(items.to_vec());
     let content: View = match break_at.filter(|b| *b < items.len()) {
         Some(b) => {
-            let (new_part, old_part) = items.split_at(b);
+            let new_rc: Rc<Vec<FeedItem>> = Rc::new(items[..b].to_vec());
+            let old_rc: Rc<Vec<FeedItem>> = Rc::new(items[b..].to_vec());
             // 新内容瀑布（区顶 = 滚动内容顶部）
             let (new_el, new_total) = virtual_masonry(
                 cols,
                 cover_height,
-                new_part,
+                new_rc,
                 handlers.clone(),
                 hover.clone(),
                 scroll_offset,
@@ -308,7 +320,7 @@ pub fn home_ui(
             let (old_el, _old_total) = virtual_masonry(
                 cols,
                 cover_height,
-                old_part,
+                old_rc,
                 handlers.clone(),
                 hover.clone(),
                 scroll_offset - old_top,
@@ -322,7 +334,7 @@ pub fn home_ui(
         None => virtual_masonry(
             cols,
             cover_height,
-            items,
+            items_rc,
             handlers.clone(),
             hover.clone(),
             scroll_offset,
@@ -989,15 +1001,25 @@ fn region_chip_viewport(children: Vec<KeyedView>) -> View {
 ///
 /// 列分配 / 可见窗口 / spacer 生成全部走 [`crate::ui::virtual_grid`]（与直播页
 /// 规则网格共用同一套实现，见该模块的说明）；本函数只提供两样页面特有的东西：
-/// [`estimate_card_height`] 与卡片 builder。可见窗口 =
-/// [`virtual_grid::visible_bounds`]，窗口外上下用占位 spacer 撑到该列估算总高，
-/// 可见窗口内卡片真实 vstack 堆叠（无错位）。
+/// [`estimate_card_height`] 与卡片 builder。
 /// `handlers` 按 bvid 取稳定卡片回调（app.rs 缓存）；`hover` 是当前 hover 的
 /// bvid——比较用 bvid 而非全局索引（索引随刷新/滑窗变化会失效）。
+///
+/// ## 为什么收 `Rc<Vec<FeedItem>>` 而不是 `&[FeedItem]`
+///
+/// `VirtualSource` 的 `key_of` / `view_of` 是 `'static` 闭包（库会把它们存起来，
+/// 之后**在任意时刻**为某个下标回调），所以列表必须被闭包**共同拥有**。
+/// 以前的做法是 `Rc::new(items.to_vec())` —— 每次渲染把整表**深拷贝**一遍：
+/// `FeedItem` 含 5 个 `String`（bvid/title/cover/up_name/reason），192 项就是
+/// 每帧约 960 次堆分配 + 全量字节拷贝，而这些数据在两次渲染之间**一个字节都没变**
+///（变的是列表本身，那时它已经被换掉了）。
+///
+/// 现在由调用方持有 `Rc`（`app.rs` 侧与 `Vec` 同步维护），这里只 `clone` 一次
+/// `Rc`（引用计数 +1）。语义完全不变，只是把"拷贝数据"降级为"拷贝指针"。
 fn virtual_masonry<F>(
     cols: usize,
     cover_height: f64,
-    items: &[FeedItem],
+    items: Rc<Vec<FeedItem>>,
     handlers: F,
     hover: Option<String>,
     // ⚠️ B 方案（`ItemsRepeater`）后**不再需要**：可见窗口由库按视口自行决定，
@@ -1021,7 +1043,7 @@ where
     // 现在可见窗口由库按视口决定：宿主不再需要滚动位置、也不再需要 spacer。
     // 列划分（`build_layout`）、卡片高度估算、卡间距、列宽 STAR 全部沿用原样，
     // **外观与交互不变**。统一实现在 `virtual_grid::repeater_masonry`。
-    let items_rc = Rc::new(items.to_vec());
+    let items_rc = items;
     let handlers_rc = Rc::new(handlers);
     let hover_rc = Rc::new(hover);
     let count = items_rc.len();

@@ -9150,14 +9150,30 @@ impl PlayerWindow {
             // 网络诊断节流 2s（每 500ms poll 打会刷屏）。卡住时若
             // speed≈0 且 cache 窗口不再增长 → source 供给饿死（网络卡死/
             // 连接挂起）；若 speed 正常但 pos 冻结 → 解码/渲染/时钟问题。
+            //
+            // ⚠️ **2026-10-24 性能专项：三条合成一条**。此前这里是连续
+            // `diag(format!(..))` × 3（[net] 流 + [net] 升档判据 + [slot] 槽快照），
+            // 各自一次 `String` 分配 + 一次 channel 投递 + 写线程一次 write/flush。
+            // 它们的采样周期、用途、读者完全相同（都是给人眼看的一拍快照），
+            // 拆成三条只是历史堆积。合并后：分配 3→1、投递 3→1、稳态行数降 2/3，
+            // 信息量一条不少（用 ` | ` 分段）。
             static LAST_NET_DIAG_AT: AtomicU64 = AtomicU64::new(0);
             if now_ms.saturating_sub(LAST_NET_DIAG_AT.load(Ordering::Relaxed)) > 2_000 {
                 LAST_NET_DIAG_AT.store(now_ms, Ordering::Relaxed);
                 let nd = p.network_diag();
                 let v = &nd.video;
                 let a = &nd.audio;
+                // 升档判据吞吐（**估算值**，由 `policy::link_estimate_label`
+                // 统一标 `≈` + "估算"）：窗口未满时采样实测供给学出，窗口满时供
+                // `policy::effective_supply_bps` 判升档用。这里显示的是**上一拍**
+                // 的估计（本 tick 的观测在下面的策略段才喂进去），诊断够用。
+                let tp_diag = self.link_tp.get();
+                // 槽原始快照（诊断"缓存 0%"：区分 槽未 publish / 被 drop 清空）
+                let sv = source_diag_snapshot_slot(0);
+                let sa = source_diag_snapshot_slot(1);
                 diag(format!(
-                    "[net] V: speed={:.0}KB/s cache={:.1}/{:.1}MB pref={} dl={}B{} | A: speed={:.0}KB/s cache={:.1}/{:.1}MB pref={} dl={}B{}",
+                    "[net] V: speed={:.0}KB/s cache={:.1}/{:.1}MB pref={} dl={}B{} | A: speed={:.0}KB/s cache={:.1}/{:.1}MB pref={} dl={}B{} \
+                     | 吞吐 {} 采样{} 证伪{} | slot V: cl={:?} cs={} ce={} | A: cl={:?} cs={} ce={}",
                     v.download_speed_bps / 1024.0,
                     v.cache_end.saturating_sub(v.cache_start) as f64 / 1_048_576.0,
                     v.content_length.unwrap_or(0) as f64 / 1_048_576.0,
@@ -9176,33 +9192,15 @@ impl PlayerWindow {
                     a.prefetch_in_flight,
                     a.downloaded_bytes,
                     if a.whole_file_cached { "（已完整缓冲）" } else { "" },
-                ));
-                // 升档判据吞吐（**估算值**，由 `policy::link_estimate_label`
-                // 统一标 `≈` + "估算"）：窗口未满时采样实测供给学出，窗口满时供
-                // `policy::effective_supply_bps` 判升档用。这里显示的是**上一拍**
-                // 的估计（本 tick 的观测在下面的策略段才喂进去），诊断够用。
-                let tp_diag = self.link_tp.get();
-                diag(format!(
-                    "[net] 升档判据吞吐 {} · 采样 {} 次 · 升档后被证伪 {} 次",
                     policy::link_estimate_label(tp_diag.estimate_bps()),
                     tp_diag.samples(),
                     tp_diag.penalized(),
-                ));
-                // 槽原始快照（诊断"缓存 0%"：区分 槽未 publish / 被 drop 清空）
-                let sv = source_diag_snapshot_slot(0);
-                let sa = source_diag_snapshot_slot(1);
-                diag(format!(
-                    "[slot] V: cl={:?} cs={} ce={} pref={} dl={} | A: cl={:?} cs={} ce={} pref={} dl={}",
                     sv.content_length,
                     sv.cache_start,
                     sv.cache_end,
-                    sv.prefetch_in_flight,
-                    sv.downloaded_bytes,
                     sa.content_length,
                     sa.cache_start,
                     sa.cache_end,
-                    sa.prefetch_in_flight,
-                    sa.downloaded_bytes,
                 ));
             }
             // ===================== 播放源策略中枢（单一决策器） =====================
@@ -13660,9 +13658,24 @@ impl PlayerWindow {
                     // 重渲染的消息：程序刷新每个 UI 帧都会来一次）。
                     return PlayerMsg::Noop;
                 }
-                diag(format!(
-                    "[drag] v={v:.2}s v_ms={v_ms} recent_prog={recent_prog} matches_prog={matches_prog}"
-                ));
+                // ⚠️ 这条日志**必须节流**（2026-10-24 性能专项补）：上面已经把
+                // "程序刷新"提前 return 了，所以走到这里的**必然全是真实用户拖动**
+                // ——拖得越顺、这条日志打得越密（每秒数十条）。而它每条都是一次
+                // `format!` + 一次 channel 投递 + 写线程一次 write+flush，正好插在
+                // "拖进度条"这条最讲究跟手性的输入链路上。与同文件 [dragtip] 一致
+                // 降到 1s 一条：拖拽过程本身有 tooltip/预览图佐证，重复采样无增量。
+                {
+                    static LAST_DRAG_LOG_AT: AtomicU64 = AtomicU64::new(0);
+                    // 注意：不要叫 `now`——外层已有同名局部变量（`now_ms` 的值），
+                    // 遮蔽后 `now_ms()` 会被解析成对 u64 的调用（E0618）。
+                    let drag_at = now_ms;
+                    if drag_at.saturating_sub(LAST_DRAG_LOG_AT.load(Ordering::Relaxed)) >= 1_000 {
+                        LAST_DRAG_LOG_AT.store(drag_at, Ordering::Relaxed);
+                        diag(format!(
+                            "[drag] v={v:.2}s v_ms={v_ms} recent_prog={recent_prog} matches_prog={matches_prog}"
+                        ));
+                    }
+                }
                 v_last_shown_pos.set(v_ms);
                 v_last_value_at.set(now_ms);
                 v_drag_active.set(true);

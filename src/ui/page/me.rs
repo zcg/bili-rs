@@ -134,17 +134,35 @@ pub fn me_ui(
         MeView::History => {
             // 观看时间格式化上下文：时区对象与"现在"每帧只算一次（见 `ViewClock`）
             let clock = ViewClock::new();
-            // **决定性诊断**（定位"只加载一页"到底卡在哪一环）：
-            // 三个量一次看全 —
+            // **历史页渲染诊断（已节流）**：
             //   count     : UI 手上到底有多少条（数据侧给够了吗）
             //   has_more  : 还有下一页吗（游标是否延续）
             //   is_loading: 正在加载吗（防连发是否卡住）
             // 若 count 恒为 20~30 且 has_more=false → **接口/游标**问题；
             // 若 has_more=true 但滚动不加载 → **UI 触发**问题。
-            crate::core::diag::diag(format!(
-                "[me-history/ui] 渲染 count={} has_more={history_has_more} is_loading={is_loading}",
-                history.len()
-            ));
+            //
+            // ⚠️ **必须节流**（2026-10-24 性能专项补）：本函数在 `Route::Me` 分支里
+            // **每次 Root::view() 都跑**——停在历史页时，hover / 每秒 tick / 封面
+            // 落盘唤醒 / 任何共享槽变更都会触发一次整树重建，于是这条日志会跟着
+            // 每秒几十条地打。而每条都是一次 `format!` + channel 投递 + 写线程
+            // write+flush，本身就是滚动卡顿的一个来源（app.rs 的 [route]、[perf]、
+            // [render] 三处都做了同款节流，这里是漏网的第四处）。
+            // 降成 1s 一条：上面三个量的变化都远慢于 1 秒，排查信息量不减。
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static LAST_ME_HISTORY_LOG_AT: AtomicU64 = AtomicU64::new(0);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if now.saturating_sub(LAST_ME_HISTORY_LOG_AT.load(Ordering::Relaxed)) >= 1_000 {
+                    LAST_ME_HISTORY_LOG_AT.store(now, Ordering::Relaxed);
+                    crate::core::diag::diag(format!(
+                        "[me-history/ui] 渲染 count={} has_more={history_has_more} is_loading={is_loading}",
+                        history.len()
+                    ));
+                }
+            }
             // ⚠️ 只算"构建时需要的东西"，**不**在这里把卡片建出来：`view_of` 交给
             // repeater，只有可见项才会被调用（历史记录几百条时这是主要的内存差别）。
             let hover_c = hover;

@@ -19,15 +19,17 @@
 use windows_reactor::*;
 use std::cmp::Ordering;
 
-/// 列分配结果：每列挂哪些 item、每列的累积高度、列总高。
+/// 列分配结果：每列挂哪些 item + 整个网格的估算总高。
+///
+/// ⚠️ **2026-10-24 性能专项：删掉了 `col_cum` 与 `col_totals` 两个字段。**
+/// 它们是"宿主自算可见区间"时代的产物（用 `col_cum` 二分查可见卡），而可见窗口
+/// 早已交给 `ItemsRepeater` 按视口决定（见 [`repeater_masonry`]），两者**全仓
+/// 再无任何读取方**（编译器 `fields ... are never read` 警告即是证据）。
+/// 留着的真实成本是**每次渲染**都要多分配两组嵌套 `Vec<f64>`、多做一遍逐项累加
+/// ——首页 192 项 × 6 列，每帧白算 192 次加法 + 一批小 Vec 分配。
 pub struct GridLayout {
     /// 每列的 item 索引（按列内顺序）
     pub col_indices: Vec<Vec<usize>>,
-    /// col_cum[c][k] = 该列第 k 张卡**底边**的累积估算高度（含卡高 + 卡间
-    /// spacing），严格单调递增 → 二分查找可见范围。
-    pub col_cum: Vec<Vec<f64>>,
-    /// 各列总高（估算，去掉末尾 spacing）
-    pub col_totals: Vec<f64>,
     /// 整个网格区总高（估算 = max 列底）。瀑布流要用它给"旧内容"段的区顶定位
     /// （`home.rs` 的 break 标记之后那段）；等高网格不需要，但多算一次是纯计算、
     /// 不产生任何副作用，故对两种模式都提供。
@@ -50,8 +52,12 @@ pub fn build_layout(
     let mut col_indices: Vec<Vec<usize>> = vec![Vec::new(); cols];
     // 各列当前底（估算卡片高度，找最矮列插入）
     let mut col_heights: Vec<f64> = vec![0.0; cols];
-    let card_h: Vec<f64> = (0..count).map(height).collect();
-    for (i, h) in card_h.iter().enumerate() {
+    // 逐项算高度时**顺手记下**该项的估算高度，供末尾求列总高——
+    // 避免像旧实现那样再遍历一遍 `col_indices` 重算累积。
+    let mut card_h: Vec<f64> = Vec::with_capacity(count);
+    for i in 0..count {
+        let h = height(i);
+        card_h.push(h);
         let col = col_heights
             .iter()
             .enumerate()
@@ -61,23 +67,19 @@ pub fn build_layout(
         col_indices[col].push(i);
         col_heights[col] += h + spacing;
     }
-    let mut col_cum: Vec<Vec<f64>> = vec![Vec::new(); cols];
-    for c in 0..cols {
-        let mut cum = 0.0;
-        for &i in &col_indices[c] {
-            cum += card_h[i] + spacing;
-            col_cum[c].push(cum);
+    // 列总高（去掉末尾 spacing）= 该列所有卡高之和 + (项数-1)*spacing。
+    // 仍是一次 O(count) 的纯算术，但不再构造 `col_cum` 那组嵌套 Vec。
+    let mut col_totals = vec![0.0f64; cols];
+    for (c, idxs) in col_indices.iter().enumerate() {
+        if idxs.is_empty() {
+            continue;
         }
+        let sum: f64 = idxs.iter().map(|&i| card_h[i]).sum();
+        col_totals[c] = sum + spacing * (idxs.len() as f64 - 1.0);
     }
-    // 去掉末尾 spacing 得列总高
-    let col_totals: Vec<f64> = (0..cols)
-        .map(|c| col_cum[c].last().map_or(0.0, |x| *x - spacing))
-        .collect();
     let total = col_totals.iter().cloned().fold(0.0, f64::max);
     GridLayout {
         col_indices,
-        col_cum,
-        col_totals,
         total,
     }
 }
@@ -203,6 +205,34 @@ pub fn key_revision<'a>(keys: impl IntoIterator<Item = &'a str>) -> u64 {
     hash
 }
 
+/// [`key_revision`] 的**流式版本**：边算边吃，不需要先把所有 key 收集成 `Vec`。
+///
+/// 为什么需要它：`repeater_masonry` 每次渲染都要算整表指纹，而**渲染每帧都跑**
+/// （消息驱动的整树重建）。旧写法先 `(0..count).map(&key_of).collect::<Vec<String>>()`
+/// 把 N 个 key 全**分配**一遍再算 hash —— 首页 192 项就是每帧 192 次 `String`
+/// 分配 + 192 次 `format!`，而这些 String 算完指纹就立刻丢弃，一个都不留。
+/// 卡片真正需要的 key 由列内 `key_of` 自己再产出（那才是库要的）。
+///
+/// 流式写法把「算指纹」与「产出 String」解耦：调用方给一个**只读不分配**的
+/// 闭包即可（`|i| items[i].bvid.as_str()`），每帧省掉整表的临时 String。
+pub fn key_revision_stream(count: usize, key_at: impl Fn(usize) -> String) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for i in 0..count {
+        // 这里仍然会产出 String（`key_of` 的签名如此，且 key 形态由调用方决定），
+        // 但**不再收集成 Vec**：算完立即 drop，峰值只多一个 key 的存活期。
+        let key = key_at(i);
+        for byte in key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
 /// 多列瀑布流 / 规则网格的**统一虚拟化入口**：每列一个 [`ItemsRepeater`]，
 /// 由库按视口只构建可见项。
 ///
@@ -263,9 +293,10 @@ where
         return (StackPanel::new().into(), 0.0);
     }
     let layout = build_layout(cols, spacing, count, estimate_height);
-    // 整表 key 指纹：一次性算好（列内 key 由同一套 `key_of` 产出，顺序一致）。
-    let keys: Vec<String> = (0..count).map(&key_of).collect();
-    let revision = key_revision(keys.iter().map(|s| s.as_str()));
+    // 整表 key 指纹：**流式**算（不再先把 N 个 key 收集成 Vec<String>）。
+    // 每帧渲染都跑这一句，旧写法的 `collect::<Vec<String>>()` 是首页每帧 192 次
+    // 临时 String 分配，算完即弃。见 [`key_revision_stream`]。
+    let revision = key_revision_stream(count, &key_of);
     let total = layout.total;
     let mut col_elems: Vec<KeyedView> = Vec::with_capacity(cols);
     for c in 0..cols {

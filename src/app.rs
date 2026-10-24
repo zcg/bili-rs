@@ -183,8 +183,6 @@ fn mark_cover_ready() {
 static RENDER_ELAPSED_NS: AtomicU64 = AtomicU64::new(0);
 static RENDER_COUNT: AtomicU64 = AtomicU64::new(0);
 static RENDER_LOG_AT_MS: AtomicU64 = AtomicU64::new(0);
-/// 首页负载测量节流（每秒一行：卡片数 + 列布局）
-static HOME_LOG_AT_MS: AtomicU64 = AtomicU64::new(0);
 /// UI 发布次数统计（MAIN_UI_FRAMES 差分 ≈ 每秒重发布次数）
 static UI_FRAMES_LAST: AtomicU64 = AtomicU64::new(0);
 /// 帧间隔测量：在 view 开头记录两次发布的间隔，取每秒最大值
@@ -330,10 +328,28 @@ fn primary_work_area_physical() -> Option<(i32, i32, i32, i32)> {
     }
 }
 
-/// 系统 DPI 缩放比（96 DPI = 1.0）；取不到时按 1.0（不缩放）。
-fn system_dpi_scale() -> f64 {
-    let dpi = unsafe { windows::Win32::winuser::GetDpiForSystem() };
-    if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
+
+/// 主显示器工作区（物理像素）**会话内缓存一次**。
+///
+/// `visuals_from_saved` 在 `Root::view` 里**每帧**被调用，而 `GetMonitorInfoW` 是
+/// 一次实打实的 Win32 调用（内核侧还要进 win32u）。工作区尺寸在会话内不会变
+///（改分辨率 / 任务栏位置后重启应用即可），每帧重查纯属浪费——而且它和下面的
+/// `system_dpi_scale()` 一样被放在每帧路径上，一次 view 就是两次系统调用。
+fn cached_primary_work_area_physical() -> Option<(i32, i32, i32, i32)> {
+    static CACHE: OnceLock<Option<(i32, i32, i32, i32)>> = OnceLock::new();
+    *CACHE.get_or_init(primary_work_area_physical)
+}
+
+/// 系统 DPI 缩放比（96 DPI = 1.0）**会话内缓存一次**；取不到时按 1.0（不缩放）。
+///
+/// 与工作区同理：`GetDpiForSystem` 每帧调用毫无意义。注意它取的是**系统** DPI
+///（非 per-monitor），本应用按系统 DPI 统一缩放，会话内不会变。
+fn cached_system_dpi_scale() -> f64 {
+    static CACHE: OnceLock<f64> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let dpi = unsafe { windows::Win32::winuser::GetDpiForSystem() };
+        if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
+    })
 }
 
 /// 主显示器工作区尺寸（DIP），**会话内缓存一次**。
@@ -344,9 +360,9 @@ fn system_dpi_scale() -> f64 {
 fn cached_primary_work_area_dip() -> (f64, f64) {
     static CACHE: OnceLock<(f64, f64)> = OnceLock::new();
     *CACHE.get_or_init(|| {
-        primary_work_area_physical()
+        cached_primary_work_area_physical()
             .map(|(_, _, w, h)| {
-                let scale = system_dpi_scale();
+                let scale = cached_system_dpi_scale();
                 (f64::from(w) / scale, f64::from(h) / scale)
             })
             .unwrap_or((1280.0, 800.0))
@@ -381,8 +397,8 @@ fn visuals_from_saved(client_size: (f64, f64)) -> WindowVisuals {
     // ——物理像素，且只对**尚未显示**的窗口生效（首次提交的声明）。所以居中改为
     // 自己查工作区后算坐标：语义与 `centered()` 等价（只声明一次初始位置，之后
     // 每帧重发同一个值不会跟用户拖动较劲）。
-    if let Some((wx, wy, ww, wh)) = primary_work_area_physical() {
-        let scale = system_dpi_scale();
+    if let Some((wx, wy, ww, wh)) = cached_primary_work_area_physical() {
+        let scale = cached_system_dpi_scale();
         // 外框估算 = 客户区 + 同一份 16/80 DIP 余量；只影响居中的几像素偏差。
         let frame_w = (w + 16.0) * scale;
         let frame_h = (h + 80.0) * scale;
@@ -2612,21 +2628,11 @@ impl Component for Root {
                 // （列间距 16），列数 = ceil((内容宽+16)/256)。封面 16:10 随列宽变化
                 // （content_w/cols/col_w 由 resize 去抖提供，缩放中稳定；卡片随窗口等比缩放）。
                 let cover_height = col_w / 1.6;
-                // 首页负载测量（每秒）：卡片数 + 列布局，定位"卡片太多/布局庞大"
-                {
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    if now_ms.saturating_sub(HOME_LOG_AT_MS.load(Ordering::Relaxed)) >= 1000 {
-                        HOME_LOG_AT_MS.store(now_ms, Ordering::Relaxed);
-                        diag(format!(
-                            "[perf] 首页 {} 卡片 × {cols} 列 col_w={col_w:.0} cover_h={cover_height:.0} 可见 {}",
-                            feed_items.len(),
-                            ui::page::home::VIRTUAL_VISIBLE.swap(0, Ordering::Relaxed),
-                        ));
-                    }
-                }
+                // ⚠️ 已删除每秒一条的「首页 N 卡片 × M 列 … 可见 0」诊断（2026-10-24
+                // 性能专项）：它统计的 `VIRTUAL_VISIBLE` **从来没有写入方**，恒定输出
+                // 「可见 0」，既白烧一次 `format!` + 一次落盘，又把排查引向"虚拟化
+                // 窗口算错了"这个错误方向。卡片数是 `feed_items.len()`（数据侧），
+                // 真要定位渲染量应该看渲染耗时与可见窗口，而不是这个坏掉的槽。
                 // grid 单 cell：子元素默认 Stretch 填满 NavigationView 内容区，
                 // 否则首页 scroll_viewer 高度=内容高度，不满一屏时无法滚动/分页。
                 // 卡片事件回调：按 bvid 缓存复用稳定 Callback（Callback PartialEq 是
