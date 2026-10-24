@@ -85,9 +85,12 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 fn shared_runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
         Builder::new_multi_thread()
-            // 服务层几乎全是 IO 等待（HTTP 往返），CPU 计算量极小；2 个
-            // 工作线程足以并发驱动成百上千个在途请求，再多只是空转抢调度。
-            .worker_threads(2)
+            // ⚠️ **不要降到 1**（2026-10-24 复核）：`Service::block_on` 在 runtime
+            // 内会借一条独立线程同步等待，而那个 future 仍需回到工作线程上推进 ——
+            // 工作线程太少（尤其 1 条）时，"等待方"与"被等待的任务"会互相占死。
+            // 2 条是下限；给 4 条是为了切视频这类并发场景（详情/play_url/弹幕/
+            // 字幕/封面同时飞）留出余量，CPU 代价可以忽略（这些任务几乎全在等 IO）。
+            .worker_threads(4)
             .enable_all()
             .build()
             .expect("tokio shared runtime")
@@ -164,6 +167,21 @@ impl Service {
                     if !cookie.is_empty() {
                         builder = builder.cookie(cookie);
                     }
+                    // ★ **全局请求超时（2026-10-24 修"播放结束点推荐卡 → 黑屏卡死"）**。
+                    //
+                    // 之前这里**没有设 timeout**：reqwest 默认不超时，一个连接被
+                    // 中间设备悄悄丢弃（换视频时恰好复用了半死的连接池连接是最常见的
+                    // 触发场景）会让那次请求**永久挂着**。而 `Service::block_on` 是
+                    // 同步等待，调用它的后台线程就一起卡死；卡住的请求一多（切视频时
+                    // 并发拉 play_url / 详情 / 弹幕 / 字幕），UI 线程的相关交互也跟着
+                    // 等 → 表现为"界面停在正在缓冲、连右键退出都点不动"。
+                    //
+                    // 60s 是"足够慢的移动网络也能完成、又不至于让用户觉得死了"的
+                    // 折中：play_url / 详情这些接口正常都在 1s 内返回，60s 只用来兜住
+                    // "连接已经废了但 TCP 还没报错"这种最难缠的情况。
+                    // 单独的探测请求（CDN 测速 / 节点测速）另有自己的更短超时，
+                    // 它们会在 request 级别覆盖这里。
+                    builder = builder.timeout(std::time::Duration::from_secs(60));
                     let client = builder.build().expect("bpi client");
                     // 补齐游客 buvid3/buvid4：登录 cookie 不含 buvid，写接口（点赞/投币/收藏）
                     // 缺它会被 B 站风控 -352 拒绝（见 memory: bili-buvid-352-fix）。
