@@ -117,6 +117,145 @@ pub fn spacer(h: f64) -> View {
         .into()
 }
 
+/// 单列的 **repeater 虚拟化**（B 方案）：每列一个 [`ItemsRepeater`]，交给库去
+/// 真正只构建可见项，宿主不再自算可见窗口。
+///
+/// ## 为什么是这个形状
+///
+/// `ItemsRepeater` 在这版库里的属性契约是空的（`generated.rs` 的
+/// `ObjectType::ItemsRepeater => &[]`），**没有暴露 Layout**，也就是它固定用 WinUI
+/// 默认的单列 `StackLayout`。瀑布流因此不能塞进一个 repeater，而是**每列一个**
+/// ——`N` 个并排的单列虚拟列表：外观与原来的多列瀑布流完全一致（列宽 STAR、卡间距
+/// 同源），但每列的构建量由库按视口裁剪，不再需要 `spacer` 撑高、不再需要
+/// `observe_scroll_offsets`。
+///
+/// ## `key_revision` 的契约（别改坏）
+///
+/// reconcile 对 `VirtualItems::Lazy` 的快速路径是
+/// 「`key_revision` 相同 **且** `len` 相同 → 复用上一帧的 keys」
+/// （见 reactor 的 `reconcile.rs`）。所以这里的 `key_revision` 必须满足：
+/// **同一批 key 就给同一个值**。踩错的表现是封面整列闪烁或
+/// `DuplicateKey` 直接关窗。本函数把整表指纹（所有 key 一起 hash）当 revision，
+/// 因此增删/换序/刷新都会改 revision，而纯重渲染（key 集合不变）不会。
+///
+/// `build` 给全局下标返回 `(稳定 key, 卡片 View)`；`count` 是该列的项数；
+/// `revision` 是整表 key 指纹（跨列一致即可，用同一个值）。
+///
+/// ⚠️ **key 与 view 分开传**（不是"一个 builder 返回 `(key, view)`"）：reactor 的
+/// `VirtualSource` 本来就是两个独立闭包，reconcile 的快速路径**只调 key 闭包**
+/// （key 集合没变就直接复用）。若合成一个 builder，取 key 时会把整张卡片也构建
+/// 一遍再丢掉——虚拟化的意义正好被抵消一半。
+pub fn repeater_column(
+    count: usize,
+    revision: u64,
+    key_of: impl Fn(usize) -> String + 'static,
+    view_of: impl Fn(usize) -> View + 'static,
+) -> View {
+    let source = VirtualSource::new(
+        revision,
+        count,
+        move |index| Key::from(key_of(index)),
+        move |index| view_of(index),
+    );
+    ItemsRepeater::new().virtual_source(source).into()
+}
+
+/// 整表 key 指纹：喂给 [`repeater_column`] 的 `key_revision`。
+///
+/// 用 FNV-1a（与 `core::image_cache` 同一套，无依赖、够稳）：**顺序敏感**，
+/// 所以插入/删除/换序都会改值；内容相同则稳定。空表也有确定值（`FNV_OFFSET`）。
+pub fn key_revision<'a>(keys: impl IntoIterator<Item = &'a str>) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for key in keys {
+        for byte in key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        // 分隔符：让 ["ab","c"] 与 ["a","bc"] 得到不同指纹（纯拼接会撞）。
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// 多列瀑布流 / 规则网格的**统一虚拟化入口**：每列一个 [`ItemsRepeater`]，
+/// 由库按视口只构建可见项。
+///
+/// ## 为什么是这个形状（与库的能力边界对齐）
+///
+/// `ItemsRepeater` 在这版库里的属性契约是空的（`generated.rs` 的
+/// `ObjectType::ItemsRepeater => &[]`）——**没有暴露 Layout**，固定用 WinUI 默认
+/// 的单列 `StackLayout`。所以多列不能塞进一个 repeater，而是**每列一个**：
+/// N 个并排的单列虚拟列表。外观与原来的多列网格逐像素一致（列宽 STAR、间距
+/// 同源、列分配仍走 [`build_layout`]），但每列的构建量由库按视口裁剪 ——
+/// 不再需要 `observe_scroll_offsets`（已被界面库移除且无替代）、也不再需要
+/// spacer 撑高。
+///
+/// ## `key_revision` 的契约（改坏就是关窗）
+///
+/// reconcile 对 `VirtualItems::Lazy` 的快速路径是「`key_revision` 相同 **且**
+/// `len` 相同 → 复用上一帧的 keys」（见 reactor `reconcile.rs`）。所以 revision
+/// 必须满足"同一批 key 就给同一个值"：这里用整表 key 指纹（[`key_revision`]），
+/// 增删/换序/刷新会变，纯重渲染不变。踩错的表现是封面整列闪烁，或者重复 key
+/// 撞 `DuplicateKey`（关窗 / 退 UI 线程）。
+///
+/// 返回 `(网格 View, 估算总高)`：总高仍用估算值，供调用方给"分隔标记 / 下一段"
+/// 定位（真实高度由 repeater 自己撑开，不需要精确）。
+pub fn repeater_masonry<K, V>(
+    cols: usize,
+    spacing: f64,
+    count: usize,
+    estimate_height: impl Fn(usize) -> f64,
+    key_of: K,
+    view_of: V,
+) -> (View, f64)
+where
+    K: Fn(usize) -> String + Clone + 'static,
+    V: Fn(usize) -> View + Clone + 'static,
+{
+    if count == 0 || cols == 0 {
+        return (StackPanel::new().into(), 0.0);
+    }
+    let layout = build_layout(cols, spacing, count, estimate_height);
+    // 整表 key 指纹：一次性算好（列内 key 由同一套 `key_of` 产出，顺序一致）。
+    let keys: Vec<String> = (0..count).map(&key_of).collect();
+    let revision = key_revision(keys.iter().map(|s| s.as_str()));
+    let total = layout.total;
+    let mut col_elems: Vec<KeyedView> = Vec::with_capacity(cols);
+    for c in 0..cols {
+        let idxs: Vec<usize> = layout.col_indices[c].clone();
+        let col_count = idxs.len();
+        let idxs = std::rc::Rc::new(idxs);
+        let key_idxs = std::rc::Rc::clone(&idxs);
+        let key_of_col = key_of.clone();
+        let view_idxs = std::rc::Rc::clone(&idxs);
+        let view_of_col = view_of.clone();
+        col_elems.push(KeyedView::new(
+            format!("col{c}"),
+            Border::new()
+                .grid_column(c as i32)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .content(
+                    StackPanel::new().spacing(spacing).children((repeater_column(
+                        col_count,
+                        revision,
+                        // 列内第 i 项 → 全局下标 → 同一个 key（与整表指纹同源）
+                        move |i| key_of_col(key_idxs[i]),
+                        move |i| view_of_col(view_idxs[i]),
+                    ),)),
+                ),
+        ));
+    }
+    let grid: View = Grid::new()
+        .columns(std::iter::repeat_n(GridLength::Star(1.0), cols))
+        .column_spacing(16.0)
+        .keyed_children(col_elems)
+        .into();
+    (grid, total)
+}
+
 /// 单列的虚拟化内容：`[顶部占位 spacer] + [可见卡片] + [底部占位 spacer]`，
 /// 连同该列的可见卡片数一起返回（调用方用于统计）。
 ///

@@ -20,6 +20,7 @@ use crate::ui::kit;
 use crate::ui::virtual_grid;
 use crate::core::image_cache::display_uri;
 use std::iter::repeat_n;
+use std::rc::Rc;
 
 // 品牌色 / 文字 / 卡片色走 `crate::ui::kit` 的调色板真源（跟随系统明暗的函数）。
 // 本文件此前自带一份拷贝，浅色主题下就是白底白字——不要再复制回来。
@@ -304,57 +305,32 @@ where
     if items.is_empty() {
         return StackPanel::new().into();
     }
-    let layout = virtual_grid::build_layout(cols, ROW_SPACING, items.len(), |_| {
-        estimate_live_card_height(cover_height)
-    });
-    let (top, bottom) = virtual_grid::visible_bounds(offset, viewport_h);
-    let mut col_elems: Vec<KeyedView> = Vec::with_capacity(cols);
-    for c in 0..cols {
-        // 本列：顶部 spacer + 可见卡片 + 底部 spacer（顺序与高度算法在
-        // virtual_grid 里，key 用 `live-{room_id}-{全局下标}`，理由见下）
-        let (children, _visible) =
-            virtual_grid::column_children(&layout, c, top, bottom, |i| {
-                let item = &items[i];
-                let hovered = hover == Some(item.room_id);
-                // 稳定的卡片事件回调（同 room_id 跨渲染复用同一 Rc）：省的是闭包构造与
-                // `SetRoutedCallback` 表替换，**不**省本次 reconcile（见 `LiveHandlers`）
-                let (tapped, entered, exited) = handlers(item.room_id);
-                (
-                    // key 既要**稳定**又要**唯一**：
-                    //  · 稳定（room_id）：虚拟窗口平移、顶部 spacer 出现/消失会让每列
-                    //    children 整体平移一位，positional 匹配错位 → 所有卡片被
-                    //    unmount/mount 重新解码 → 封面统一闪烁。room_id key 让
-                    //    reconciler 走 keyed 匹配，控件按 key 复用。
-                    //  · 唯一：数据侧（app.rs `spawn_live`）追加分支只用**旧表**建
-                    //    `known` 去重、不会把本页已通过的项加回 `known`，page == 1
-                    //    更是整表替换零去重 → 同一页内的重复 room_id 会直接进列表，
-                    //    裸 room_id 当 key 就撞 reactor 的唯一约束（`DuplicateKey`：
-                    //    关掉整个窗口 / 退出 UI 线程，不是"丢一帧"）。补上序号兜底唯一。
-                    //    序号取 `i`＝items 里的**全局**下标（不是可见窗口内的槽位号）：
-                    //    直播列表只追加、不从头丢弃（整表替换只发生在切分区 page == 1），
-                    //    全局下标对同一张卡跨渲染恒定 → 稳定性不受影响。
-                    format!("live-{}-{i}", item.room_id),
-                    live_card(item, cover_height, hovered, tapped, entered, exited),
-                )
-            });
-        // keyed_children 直接返回 View，无法再链式挂 grid_column，因此列由
-        // Border 承载列号，内部再放卡片 StackPanel。
-        col_elems.push(KeyedView::new(
-            format!("col{c}"),
-            Border::new()
-                .grid_column(c as i32)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .content(
-                    StackPanel::new()
-                        .spacing(ROW_SPACING)
-                        .keyed_children(children),
-                ),
-        ));
-    }
-    Grid::new()
-        .columns(repeat_n(GridLength::STAR, cols))
-        .column_spacing(16.0)
-        .keyed_children(col_elems).into()
+    // **B 方案**（同首页）：每列一个 `ItemsRepeater`，由库按视口决定构建哪些项，
+    // 不再依赖已被界面库移除的滚动观察（`observe_scroll_offsets`），也不再需要
+    // 上下 spacer 撑高。列划分、卡高估算、间距、列宽全部沿用原样，外观不变。
+    // 统一实现在 `virtual_grid::repeater_masonry`。
+    let items_rc = Rc::new(items.to_vec());
+    let handlers_rc = Rc::new(handlers);
+    let (grid, _total) = virtual_grid::repeater_masonry(
+        cols,
+        ROW_SPACING,
+        items.len(),
+        |_| estimate_live_card_height(cover_height),
+        {
+            let items = Rc::clone(&items_rc);
+            // key 契约见 `live_card_key`（稳定 + 唯一两段都不能省）
+            move |i| live_card_key(items[i].room_id, i)
+        },
+        move |i| {
+            let item = &items_rc[i];
+            let hovered = hover == Some(item.room_id);
+            // 稳定的卡片事件回调（同 room_id 跨渲染复用同一 Rc）：省的是闭包构造与
+            // `SetRoutedCallback` 表替换（见 `LiveHandlers`）
+            let (tapped, entered, exited) = handlers_rc(item.room_id);
+            live_card(item, cover_height, hovered, tapped, entered, exited)
+        },
+    );
+    grid
 }
 
 /// 单张直播卡片高度（虚拟化行分配用）：封面 cover_height（16:9）+ 间距 +
@@ -362,6 +338,28 @@ where
 /// 零误差、缩放中布局稳定。
 fn estimate_live_card_height(cover_height: f64) -> f64 {
     cover_height + ROW_SPACING + LIVE_TEXT_AREA_HEIGHT + 24.0
+}
+
+/// 直播卡片的 key：`live-<room_id>-<全局下标>`。
+///
+/// 用 `push_str` 拼接而不是 `format!`：这个 key 的**前缀**必须与"重排/换页后
+/// 仍然按 room_id 复用控件"的契约一致，写成无法一眼看出的转义反而容易改错；
+/// 拼接也让"稳定部分（room_id）"与"唯一性兜底（下标）"两段在代码里可见。
+///
+/// 两段各自的作用（沿用原注释的结论，别省掉任何一段）：
+/// * **稳定**：窗口平移时按 key 复用控件，否则 positional 匹配错位会让整列
+///   卡片被卸载重挂 → 封面统一闪烁（重新解码）；
+/// * **唯一**：数据侧追加分支只用旧表去重、`page == 1` 更是整表替换零去重，
+///   同一页内的重复 room_id 会直接进列表；裸 room_id 当 key 就撞 reactor 的
+///   唯一约束（`DuplicateKey` 是关窗 / 退 UI 线程，不是"丢一帧"）。
+///   下标取 items 里的**全局**下标，对同一张卡跨渲染恒定。
+fn live_card_key(room_id: u64, index: usize) -> String {
+    let mut key = String::with_capacity(24);
+    key.push_str("live-");
+    key.push_str(&room_id.to_string());
+    key.push('-');
+    key.push_str(&index.to_string());
+    key
 }
 
 /// 单张直播卡片：封面（16:9 + 在线角标）+ 固定高文本区（分区 tag + 标题

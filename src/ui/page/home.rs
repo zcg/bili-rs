@@ -1002,8 +1002,11 @@ fn virtual_masonry<F>(
     items: &[FeedItem],
     handlers: F,
     hover: Option<String>,
-    offset: f64,
-    viewport_h: f64,
+    // ⚠️ B 方案（`ItemsRepeater`）后**不再需要**：可见窗口由库按视口自行决定，
+    // 宿主不自算。保留形参只是为了避免同时改两处调用点与 break 分段的算法；
+    // 名字前加下划线标明"这里不再读它"，不要误以为还是老的自算窗口。
+    _offset: f64,
+    _viewport_h: f64,
 ) -> (View, f64)
 where
     F: Fn(&str) -> CardHandlers + Clone + 'static,
@@ -1011,48 +1014,36 @@ where
     if items.is_empty() {
         return (StackPanel::new().into(), 0.0);
     }
-    let layout =
-        virtual_grid::build_layout(cols, CARD_SPACING, items.len(), |i| {
-            estimate_card_height(&items[i], cover_height)
-        });
-    let (top, bottom) = virtual_grid::visible_bounds(offset, viewport_h);
-    let mut visible = 0usize;
-    let mut col_elems: Vec<(String, View)> = Vec::with_capacity(cols);
-    for c in 0..cols {
-        // 本列：顶部 spacer + 可见卡片 + 底部 spacer（顺序与高度算法在
-        // virtual_grid 里，key 用 bvid——稳定且唯一，见 column_children 的说明）
-        let (children, col_visible) =
-            virtual_grid::column_children(&layout, c, top, bottom, |i| {
-                let item = &items[i];
-                let hovered = hover.as_deref() == Some(item.bvid.as_str());
-                // 稳定的卡片事件回调（同 bvid 跨渲染复用同一 Rc）：省的是闭包构造与
-                // `SetRoutedCallback` 表替换，**不**省本次 reconcile（见 `CardHandlers`）
-                let (tapped, entered, exited) = handlers(&item.bvid);
-                (
-                    item.bvid.clone(),
-                    feed_card(item, cover_height, hovered, tapped, entered, exited),
-                )
-            });
-        visible += col_visible;
-        col_elems.push((
-            format!("col{c}"),
-            StackPanel::new()
-                .spacing(CARD_SPACING)
-                .grid_column(c as i32)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .keyed_children(children).into(),
-        ));
-    }
-    // STAR 列宽：卡片随窗口等比缩放（用户否决固定列宽，缩放中卡片应实时跟随
-    // 窗口拉伸）。列宽 = 视口/列数，窗口变化时由 WinUI 自动重排（虚拟化后只
-    // 涉及可见的十几张卡）。
-    let grid_el: View = Grid::new()
-        .columns(repeat_n(GridLength::Star(1.0), cols))
-        .column_spacing(16.0)
-        .keyed_children(kit::keyed(col_elems)).into();
-    // 累加（break_at 时 new/old 两段各调用一次，store 会被后段覆盖为 0）
-    VIRTUAL_VISIBLE.fetch_add(visible, Ordering::Relaxed);
-    (grid_el, layout.total)
+    // **B 方案：交给库做真正的虚拟化**（每列一个 `ItemsRepeater`）。
+    //
+    // 原来是"宿主自算可见窗口 + 上下 spacer 撑高"，依赖 `observe_scroll_offsets`
+    // 报滚动位置 —— 那个 API 已被界面库移除且无替代，窗口退化成"覆盖全部内容"，
+    // 等于全量渲染（长列表的内存与布局成本都上去了）。
+    //
+    // 现在可见窗口由库按视口决定：宿主不再需要滚动位置、也不再需要 spacer。
+    // 列划分（`build_layout`）、卡片高度估算、卡间距、列宽 STAR 全部沿用原样，
+    // **外观与交互不变**。统一实现在 `virtual_grid::repeater_masonry`。
+    let items_rc = Rc::new(items.to_vec());
+    let handlers_rc = Rc::new(handlers);
+    let hover_rc = Rc::new(hover);
+    let count = items_rc.len();
+    let est_items = Rc::clone(&items_rc);
+    let key_items = Rc::clone(&items_rc);
+    virtual_grid::repeater_masonry(
+        cols,
+        CARD_SPACING,
+        count,
+        move |i| estimate_card_height(&est_items[i], cover_height),
+        move |i| key_items[i].bvid.clone(),
+        move |i| {
+            let item = &items_rc[i];
+            let hovered = hover_rc.as_deref() == Some(item.bvid.as_str());
+            // 稳定的卡片事件回调（同 bvid 跨渲染复用同一 Rc）：省的是闭包构造与
+            // `SetRoutedCallback` 表替换（见 `CardHandlers`）
+            let (tapped, entered, exited) = handlers_rc(&item.bvid);
+            feed_card(item, cover_height, hovered, tapped, entered, exited)
+        },
+    )
 }
 
 /// 单张卡片高度（Masonry 列分配用，PiliPlus 等高化后为精确值而非估算）：
