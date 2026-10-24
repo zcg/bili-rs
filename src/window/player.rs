@@ -5944,11 +5944,21 @@ impl PlayerWindow {
     /// 自身、`resource_overrides` 管模板里按资源键取值的子元素。这个按钮内容只有
     /// 图标 + 文字，第 1 条足够，第 2 条换不来任何观感却要赔上崩进程。
     /// **评论区里任何控件都不要加 `resource_overrides`。**
-    fn comment_like_button(&self, cx: &mut ViewContext<Self>, c: &CommentItem) -> View {
+    /// 单条评论的点赞按钮。
+    ///
+    /// 做成**关联函数**（不是 `&self` 方法）：评论列表走 `ItemsRepeater` 后，
+    /// 渲染闭包要求 `Fn(usize) -> View + 'static`，捕获 `&self` 会撞
+    /// "borrowed data escapes outside of method"。改读 [`CommentRowState`] 快照
+    /// 后就没有借用问题，可以安全地在闭包里调用。
+    fn comment_like_button(
+        state: &CommentRowState,
+        sender: &LocalSender<PlayerMsg>,
+        c: &CommentItem,
+    ) -> View {
         let rpid = c.rpid;
         // 本地覆盖优先（用户刚点过），否则服务端值。`action == 1` 才是已赞
         // （2=已点踩），见 `api::comment::to_item`。
-        let (liked, like_count) = self
+        let (liked, like_count) = state
             .comment_like_overrides
             .get(&rpid)
             .copied()
@@ -5959,10 +5969,10 @@ impl PlayerWindow {
             } else {
                 ButtonStyle::Subtle
             })
-            .is_enabled(!self.comment_like_inflight.contains(&rpid))
+            .is_enabled(!state.comment_like_inflight.contains(&rpid))
                     .corner_radius(CornerRadius::uniform(Self::CONTROL_RADIUS_PX))
                     // `resource_overrides` 的 `ControlCornerRadius` 承担）。
-            .on_click(cx.message(PlayerMsg::LikeComment(rpid)))
+            .on_click(sender.message(PlayerMsg::LikeComment(rpid)))
             .content(
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
@@ -16463,31 +16473,48 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
         .foreground(kit::text_secondary())
         .into()
     } else {
-        // 评论区**这一轮不虚拟化**，理由与后续接法如实记在这里（别当成"漏了"）。
+        // **B 方案**：评论区改成单列 `ItemsRepeater`，由库按视口只构建可见评论。
         //
-        // `comment_item` 是 `&self` + `&mut ViewContext` 的方法，而 repeater 的
-        // `view_of` 要求 `Fn(usize) -> View + 'static`——把 `&self` / `cx` / `data`
-        // 捕获进去会撞 "borrowed data escapes outside of method"。
-        //
-        // 真正的接法（独立改造，不能顺手塞）：把 `comment_item` 拆成
-        // `CommentRow` 组件，输入 = `(CommentItem, 快照状态)`，快照含三样它现在
-        // 从 `self` 上读的东西——`reply_target`、`expanded_comments`、
-        // `reply_input`（后者本来就是 `Arc<Mutex<String>>`，可直接 clone 进闭包）。
-        // 拆完 `view_of` 就只需 `View::component::<CommentRow>(input)`，不再碰
-        // `&self`，key 用 `rpid`（与现有实现同源）。
-        //
-        // 收益评估（为什么可以缓）：主评论列表上限 300 条，且每条结构固定；
-        // 相比首页/我的页（可无限翻页、条目数无上限），这里的收益小一个量级。
+        // 能接上 repeater 的前提是上一步改造：`comment_item` /
+        // `comment_like_button` 已从"读 `&self` 的方法"改成"接收
+        // [`CommentRowState`] 快照的普通函数"——闭包只捕获 `Arc`/`HashSet`/`HashMap`
+        // 的 clone（`'static` 满足），不再借用 `&self`。
+        let row_state = std::sync::Arc::new(CommentRowState {
+            reply_target: self.reply_target.clone(),
+            expanded_comments: self.expanded_comments.clone(),
+            reply_input: std::sync::Arc::clone(&self.reply_input),
+            comment_like_overrides: self.comment_like_overrides.clone(),
+            comment_like_inflight: self.comment_like_inflight.clone(),
+        });
+        let comments_rc = std::sync::Arc::new(data.comments.clone());
+        let count = comments_rc.len();
+        let key_of = {
+            let comments = std::sync::Arc::clone(&comments_rc);
+            // key 用 `rpid`（B 站评论唯一 id，稳定）：刷新/点赞后按 key 复用控件。
+            move |i: usize| format!("c{}", comments[i].rpid)
+        };
+        // `comment_item` 只需要 `up_mid`（UP 徽章判定），不需要整个 `data`——
+        // `PlayerUiData` 没有 `Clone`，捕获 `&PlayerUiData` 进 `'static` 闭包会
+        // 撞 "borrowed data escapes outside of method"。
+        let up_mid = data.detail.as_ref().map_or(0, |d| d.up_mid);
+        let view_of = {
+            let comments = std::sync::Arc::clone(&comments_rc);
+            let state = std::sync::Arc::clone(&row_state);
+            // `LocalSender` 是 `Clone + 'static` 的所有权句柄（`ViewContext` 本身
+            // 带生命周期、进不了 `'static` 闭包）。`comment_item` 对 `cx` 的用法
+            // 只有 `.callback()` / `.message()`，两者 `LocalSender` 都有。
+            let sender = cx.sender();
+            move |i: usize| PlayerWindow::comment_item(&state, &sender, &comments[i], up_mid)
+        };
         StackPanel::new()
             .spacing(10.0)
             // 宽度撑满右列：ScrollViewer 内 vstack 默认宽度=内容，长评论的
             // text_block 因无界宽度不换行，撑出屏幕（用户反馈"字跑到屏幕外"）。
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .keyed_children(
-                data.comments
-                    .iter()
-                    .map(|c| KeyedView::new(format!("c{}", c.rpid), self.comment_item(cx, c, data))),
-            ).into()
+            .children((crate::ui::virtual_grid::repeater_column(
+                count, 0, key_of, view_of,
+            ),))
+            .into()
     };
     // ScrollViewer 内容根 **必须用 border 包**：WinUI ScrollViewer 内容默认
     // 期望尺寸宽（unbounded），vstack 即使 Stretch 也拿不到有界宽 → 评论
@@ -16723,7 +16750,7 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
                         )),
                     if root_reply_open {
                         reply_input_box(
-                            cx,
+                            &cx.sender(),
                             format!("回复 @{}", root.uname),
                             reply_input_value.clone(),
                         )
@@ -16823,8 +16850,15 @@ fn thread_view(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View {
 
 /// 主评论区单条一级评论：头像 + 昵称 + 正文（可选中复制）+ 元信息 +
 /// 操作行（回复 / 查看 N 条回复下钻）+ 回复输入框。
-fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &PlayerUiData) -> View {
-    let _ = data;
+fn comment_item(
+    state: &CommentRowState,
+    sender: &LocalSender<PlayerMsg>,
+    item: &CommentItem,
+    // UP 徽章判定用的 up_mid（从 `data.detail` 算好传进来）。
+    // ⚠️ 不传整个 `&PlayerUiData`：它没有 `Clone`，而 repeater 的渲染闭包要求
+    // `'static` —— 捕获 `&PlayerUiData` 会撞 "borrowed data escapes"。
+    up_mid: u64,
+) -> View {
     let c = item;
     let rpid = c.rpid;
     // 先把要进闭包/要多次用到的字段取成局部量（`item` 仍被结构体各字段借用，
@@ -16848,7 +16882,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     //
     // 「共 N 条回复」入口 `thread_btn` 在下面与赞按钮、属地一起构造（页脚同行）。
     // 本条评论的回复框（root=rpid, parent=0）
-    let reply_is_open = self
+    let reply_is_open = state
         .reply_target
         .as_ref()
         .map(|(r, p, _)| *r == rpid && *p == 0)
@@ -16858,8 +16892,8 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
         // 全局 `reply_input`，而主评论列表上限 300 条、播放中每 500ms 必然重渲染
         // 一次 —— 用户每次敲键触发的重渲染都要做 300 次 String clone（全是白费，
         // 因为最多只有一条回复框是打开的）。
-        let text = self.reply_input.lock().unwrap().clone();
-        reply_input_box(cx, format!("回复 @{uname}"), text)
+        let text = state.reply_input.lock().unwrap().clone();
+        reply_input_box(sender, format!("回复 @{uname}"), text)
     } else {
         StackPanel::new().into()
     };
@@ -16873,13 +16907,13 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     // （2=已点踩），见 `api::comment::to_item`。
     // UP 徽章判定：`mid` 与本视频 up_mid 比对。接口给的是字符串 mid、解析失败落 0，
     // 0 不会等于任何真实 up_mid → 不会误标。
-    let up_mid = data.detail.as_ref().map_or(0, |d| d.up_mid);
+    // （`up_mid` 由调用方从 `data.detail` 算好传入，见函数签名说明）
 
     // 赞按钮：一级 / 二级评论**共用**同一份构造（`comment_like_button`）——
     // 曾经二级评论给的是"纯图标 + 纯文字"，看着像按钮却点不动（用户反馈
     // "只能看不能点，是个 bug"）。共用之后两边的乐观更新 / 失败回滚 / 连点去重
     // 行为保证一致，不会再出现"一级能赞、二级不能"这种半吊子状态。
-    let like_button: View = self.comment_like_button(cx, c);
+    let like_button: View = PlayerWindow::comment_like_button(state, sender, c);
 
     // 头像：**可点开该评论者的 UP 空间**（走全站统一入口，与首页「我的」、视频作者、
     // 搜索结果同一个 `open_up_window`）。匿名评论者（`mid <= 0`）不给回调——接口
@@ -16906,7 +16940,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
             .padding(Thickness::uniform(0.0))
             .on_click({
                 let mid = c.mid as i64;
-                cx.callback(move |_| PlayerMsg::OpenCommenterUp(mid))
+                sender.callback(move |_| PlayerMsg::OpenCommenterUp(mid))
             })
             .content(
                 Border::new()
@@ -16930,7 +16964,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
             // 还要再拷一次。`rpid` 是 `Copy` 的标量，闭包因此仍是 `'static` 且可 Clone。
             // 载荷改由 `open_thread` 用已有的 `comment_by_id` 从列表取回——同一份数据。
         HyperlinkButton::new()
-                .on_click(cx.callback(move |_| PlayerMsg::OpenThread(rpid)))
+                .on_click(sender.callback(move |_| PlayerMsg::OpenThread(rpid)))
             .content(
                 text_block(format!(
                     "共 {} 条回复",
@@ -16947,14 +16981,14 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     let reply_link: View = HyperlinkButton::new()
         .on_click({
             let uname = uname.clone();
-            cx.callback(move |_| PlayerMsg::OpenReply((rpid, 0, uname.clone())))
+            sender.callback(move |_| PlayerMsg::OpenReply((rpid, 0, uname.clone())))
         })
         .content(caption("回复").foreground(kit::text_secondary()))
         .into();
 
     // 长评论折叠：默认 4 行 +「查看更多」/「收起」（官方客户端的阈值）。折行宽度
     // 与 `comment_text_columns()` 同源，截断点数与真实显示行数才对得上。
-    let is_expanded = self.expanded_comments.contains(&rpid);
+    let is_expanded = state.expanded_comments.contains(&rpid);
     // **先剥表情转义串再折行/截断**：转义串是 5~8 个 ASCII 字符，在宽度计算里占
     // 实打实的列数，不剥的话「查看更多」的截断点会偏晚好几列；而且留着
     // `[doge]` 这种占位符文字、旁边再挂一张图，看起来就像没渲染成功的乱码。
@@ -16997,7 +17031,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     let emote_strip = comment_emote_strip(&c.emotes);
     // 附图点击 → 全屏查看器。`OpenImage` 只带 URL（不带 CommentItem）：图片打开
     // 后评论列表可能被滚动/换页，带上整条评论只会让事件载荷大一圈而无用。
-    let open_image = |url: &str| -> Callback<()> { cx.message(PlayerMsg::OpenImage(url.to_string())) };
+    let open_image = |url: &str| -> Callback<()> { sender.message(PlayerMsg::OpenImage(url.to_string())) };
     let picture_row = comment_picture_row(
         &c.pictures,
         // 正文列宽（DIP）：右栏 440 扣完外层 padding / 滚动条让位 / 卡片 padding /
@@ -17037,7 +17071,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
             // B 站视频 → App 内播放；其他（含合集/番剧/外站/短链）→ 浏览器。
             let in_app = match parse_bilibili(&url) {
                 Some(BilibiliTarget::Video { bvid, aid }) => {
-                    Some(cx.message(PlayerMsg::OpenBilibiliVideo(bvid, aid)))
+                    Some(sender.message(PlayerMsg::OpenBilibiliVideo(bvid, aid)))
                 }
                 _ => None,
             };
@@ -17057,7 +17091,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
             match in_app {
                 Some(cb) => chip.on_click(cb).content(label).into(),
                 None => chip
-                    .on_click(cx.message(PlayerMsg::OpenUrl(url)))
+                    .on_click(sender.message(PlayerMsg::OpenUrl(url)))
                     .content(label)
                     .into(),
             }
@@ -17067,7 +17101,7 @@ fn comment_item(&self, cx: &mut ViewContext<Self>, item: &CommentItem, data: &Pl
     // 新内容的空链接。
     let expander: View = if collapsed_is_some {
         HyperlinkButton::new()
-            .on_click(cx.message(PlayerMsg::ToggleCommentExpanded(rpid)))
+            .on_click(sender.message(PlayerMsg::ToggleCommentExpanded(rpid)))
             .content(
                 text_block(if is_expanded { "收起" } else { "查看更多" })
                     .font_size(13.0),
@@ -17225,7 +17259,7 @@ fn comment_reply_item(
     let reply_box: View = if reply_is_open {
         // 同上：只在展开的那一条里取草稿（楼中楼列表同样整表重渲染）
         let text = self.reply_input.lock().unwrap().clone();
-        reply_input_box(cx, format!("回复 @{uname}"), text)
+        reply_input_box(&cx.sender(), format!("回复 @{uname}"), text)
     } else {
         StackPanel::new().into()
     };
@@ -17348,7 +17382,21 @@ fn comment_reply_item(
                                     // 比明确不可点更糟，用户只会当成坏了。逻辑直接复用
                                     // `comment_like_button`（同一份乐观更新 / 回滚 /
                                     // 连点去重），两边行为保证一致。
-                                    View::from(self.comment_like_button(cx, r)),
+                                    View::from(PlayerWindow::comment_like_button(
+                                        &CommentRowState {
+                                            reply_target: self.reply_target.clone(),
+                                            expanded_comments: self.expanded_comments.clone(),
+                                            reply_input: std::sync::Arc::clone(&self.reply_input),
+                                            comment_like_overrides: self
+                                                .comment_like_overrides
+                                                .clone(),
+                                            comment_like_inflight: self
+                                                .comment_like_inflight
+                                                .clone(),
+                                        },
+                                        &cx.sender(),
+                                        r,
+                                    )),
                                     View::from(
                                         caption(fmt_comment_time(r.ctime))
                                             .foreground(kit::text_secondary()),
@@ -17511,14 +17559,14 @@ fn composer_box(
 }
 
 /// 楼中楼回复输入面板（`composer_box` 的回复形态：带「取消」）。
-fn reply_input_box(cx: &mut ViewContext<PlayerWindow>, placeholder: String, value: String) -> View {
+fn reply_input_box(sender: &LocalSender<PlayerMsg>, placeholder: String, value: String) -> View {
     let ok = comment_len_ok(&value);
     composer_box(
         placeholder,
         value,
-        cx.callback(|s: Rc<str>| PlayerMsg::ReplyTyped(s.to_string())),
-        cx.message(PlayerMsg::SendReply),
-        Some(cx.message(PlayerMsg::CancelReply)),
+        sender.callback(|s: Rc<str>| PlayerMsg::ReplyTyped(s.to_string())),
+        sender.message(PlayerMsg::SendReply),
+        Some(sender.message(PlayerMsg::CancelReply)),
         "发送".to_string(),
         ok,
     )
@@ -20070,4 +20118,30 @@ mod stall_label_tests {
             assert_eq!(rendered, want, "经格式串渲染后应保留完整内容");
         }
     }
+}
+
+/// 渲染一条评论所需的**只读状态快照**。
+///
+/// 为什么要有这个结构：`comment_item` 原来直接读 `&self` 上的五个字段，而
+/// `ItemsRepeater` 的 `view_of` 闭包要求 `Fn(usize) -> View + 'static` —— 捕获
+/// `&self` 会撞 "borrowed data escapes outside of method"。把这五个字段在**渲染
+/// 入口处**拍成快照（`Arc` / `HashSet` / `HashMap` 都是 clone 即共享，代价极低），
+/// `comment_item` 就退化成不借用 `self` 的普通函数，可以安全地进闭包。
+///
+/// 快照与真实状态的**一致性**：快照在 `comment_section` 每次渲染时重建，而
+/// repeater 的 realize 发生在同一次布局里 → 看到的一定是当前帧的状态。
+///
+/// 定义放在文件末尾（所有 `impl` 之外）：它只是数据载体，不依赖任何方法。
+#[derive(Clone)]
+struct CommentRowState {
+    /// 当前展开着回复框的目标 `(root, parent)`：只影响至多一条评论。
+    reply_target: Option<(i64, i64, String)>,
+    /// 正文已展开的评论（长评折叠）。
+    expanded_comments: std::collections::HashSet<i64>,
+    /// 回复草稿：本来就是 `Arc<Mutex<..>>`，clone 即共享，不需要深拷。
+    reply_input: std::sync::Arc<std::sync::Mutex<String>>,
+    /// 点赞的本地覆盖 `(liked, count)`。
+    comment_like_overrides: std::collections::HashMap<i64, (bool, i64)>,
+    /// 点赞请求进行中（按钮置灰防连点）。
+    comment_like_inflight: std::collections::HashSet<i64>,
 }
