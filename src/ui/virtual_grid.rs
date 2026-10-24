@@ -116,11 +116,49 @@ pub fn repeater_column(
     key_of: impl Fn(usize) -> String + 'static,
     view_of: impl Fn(usize) -> View + 'static,
 ) -> View {
+    repeater_column_with_tail(count, revision, key_of, view_of, None)
+}
+
+/// [`repeater_column`] + **触底自动加载**（`tail`）。
+///
+/// ## 为什么这个方案比"滚动观察"更好
+///
+/// `ItemsRepeater` 只在项**即将进入视口**时才调用 `view_of(i)` —— 这本身就是
+/// 一个精确的滚动探针，不需要界面库暴露滚动位置（那个 API 已被移除且无替代）。
+/// 于是"用户滚到接近底部"可以等价成"`view_of` 被调用的下标进入了最后 `tail`
+/// 项"，在这里顺手触发一次加载即可。
+///
+/// 对比旧做法（底部放一颗「加载更多」按钮）：
+/// * 用户不用去找、也不用点，滚动到底自然续上；
+/// * 不需要 `observe_scroll_offsets`（本版已无）；
+/// * 触发点精确到"项被 realize"，不会因为估算高度误差而提前/滞后太多。
+///
+/// `on_tail` 必须**幂等且廉价**：它会在每次 realize 尾部项时被调用（可能一帧
+/// 多次），真正的"防连发 / 到底判定"由调用方（`is_loading` / `has_more`）负责。
+/// 这也正是 app.rs 里那些 `spawn_*_more` 已有的守卫。
+pub fn repeater_column_with_tail(
+    count: usize,
+    revision: u64,
+    key_of: impl Fn(usize) -> String + 'static,
+    view_of: impl Fn(usize) -> View + 'static,
+    // `(尾部项数, 触发回调)`：`None` = 不做触底加载。
+    tail: Option<(usize, std::rc::Rc<dyn Fn()>)>,
+) -> View {
     let source = VirtualSource::new(
         revision,
         count,
         move |index| Key::from(key_of(index)),
-        move |index| view_of(index),
+        move |index| {
+            // 触底探针：`view_of` 只对"即将可见"的项调用，命中尾部区间就通知
+            // 调用方拉下一页。放在 `view_of` 里而不是 `key_of` 里 —— key 闭包
+            // 会被 reconcile 的快速路径批量调用（包括不可见的项），会造成误触发。
+            if let Some((tail, on_tail)) = &tail
+                && index + tail >= count
+            {
+                on_tail();
+            }
+            view_of(index)
+        },
     );
     ItemsRepeater::new().virtual_source(source).into()
 }
@@ -180,6 +218,27 @@ where
     K: Fn(usize) -> String + Clone + 'static,
     V: Fn(usize) -> View + Clone + 'static,
 {
+    repeater_masonry_with_tail(cols, spacing, count, estimate_height, key_of, view_of, None)
+}
+
+/// [`repeater_masonry`] + **触底自动加载**（`on_tail` 在尾部项被 realize 时调用）。
+///
+/// `tail` = 尾部项数：任意一列里"全局下标 + tail >= count"的项被构建时触发一次。
+/// 调用方负责幂等（`is_loading` / `has_more` 守卫），因为一次滚动可能触发多次。
+#[allow(clippy::too_many_arguments)]
+pub fn repeater_masonry_with_tail<K, V>(
+    cols: usize,
+    spacing: f64,
+    count: usize,
+    estimate_height: impl Fn(usize) -> f64,
+    key_of: K,
+    view_of: V,
+    tail: Option<(usize, std::rc::Rc<dyn Fn()>)>,
+) -> (View, f64)
+where
+    K: Fn(usize) -> String + Clone + 'static,
+    V: Fn(usize) -> View + Clone + 'static,
+{
     if count == 0 || cols == 0 {
         return (StackPanel::new().into(), 0.0);
     }
@@ -197,19 +256,41 @@ where
         let key_of_col = key_of.clone();
         let view_idxs = std::rc::Rc::clone(&idxs);
         let view_of_col = view_of.clone();
+        let tail_col = tail.clone();
         col_elems.push(KeyedView::new(
             format!("col{c}"),
             Border::new()
                 .grid_column(c as i32)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .content(
-                    StackPanel::new().spacing(spacing).children((repeater_column(
-                        col_count,
-                        revision,
-                        // 列内第 i 项 → 全局下标 → 同一个 key（与整表指纹同源）
-                        move |i| key_of_col(key_idxs[i]),
-                        move |i| view_of_col(view_idxs[i]),
-                    ),)),
+                    StackPanel::new().spacing(spacing).children((
+                        repeater_column_with_tail(
+                            col_count,
+                            revision,
+                            // 列内第 i 项 → 全局下标 → 同一个 key（与整表指纹同源）
+                            move |i| key_of_col(key_idxs[i]),
+                            {
+                                // 触底探针必须在**全局下标**上判：列分配打乱了顺序，
+                                // "列内最后一项"不等于"整表最后一项"。所以这里不用
+                                // `repeater_column_with_tail` 的 tail 参数，而是自己
+                                // 在 view 闭包里判全局下标。
+                                let tail = tail_col.clone();
+                                let view_idxs = std::rc::Rc::clone(&view_idxs);
+                                let view_of_col = view_of_col.clone();
+                                move |i| {
+                                    let global = view_idxs[i];
+                                    if let Some((tail, on_tail)) = &tail
+                                        && global + tail >= count
+                                    {
+                                        on_tail();
+                                    }
+                                    view_of_col(global)
+                                }
+                            },
+                            // tail 传 None：判据已在上面的 view 闭包里按全局下标做完。
+                            None,
+                        ),
+                    )),
                 ),
         ));
     }

@@ -667,26 +667,55 @@ fn card_page(
         //
         // 卡片等高（规则网格）：估算高度用 `cover_h` + 文本区，列分配退化成
         // 规则轮转 `i % cols`（与旧 Grid 的行列排布逐一对应）。
-        let (grid_el, _total) = virtual_grid::repeater_masonry(
+        //
+        // **触底自动加载**：`repeater_masonry_with_tail` 在尾部项被 realize 时回调
+        // ——那正是"用户滚到接近底部"的精确信号，不需要滚动观察 API，也不需要
+        // 底部那颗「加载更多」按钮（用户明确说那按钮很烦）。幂等由 app.rs 侧
+        // `spawn_*_more` 的 `is_loading` / `has_more` 守卫保证。
+        let on_tail: Option<(usize, std::rc::Rc<dyn Fn()>)> = if has_more && !is_loading {
+            let cb = on_load_more.clone();
+            Some((cols * 2, std::rc::Rc::new(move || cb())))
+        } else {
+            None
+        };
+        let (grid_el, _total) = virtual_grid::repeater_masonry_with_tail(
             cols,
             16.0,
             count,
             move |_| cover_h + 96.0,
             key_of,
             view_of,
+            on_tail,
         );
         let mut sections: Vec<(String, View)> = vec![("grid".to_string(), grid_el)];
-        if has_more {
+        if is_loading {
+            // 只在**加载中**给一行提示（没有按钮）。用户滚到底自动续页 —— 触发点
+            // 是 repeater 的 `view_of` 命中尾部项（见 `repeater_column_with_tail`），
+            // 不依赖已被移除的滚动观察 API。
             sections.push((
-                "load-more".to_string(),
-                // `Button::content()` 返回 `View`：所有属性/事件必须在 content 之前挂
-                Button::new()
-                    // 加载中禁用：否则连点会重复触发 on_load_more（app.rs 侧
-                    // me_history_more 重复递增 → 同一游标被追加多次）
-                    .is_enabled(!is_loading)
+                "loading-more".to_string(),
+                StackPanel::new()
                     .horizontal_alignment(HorizontalAlignment::Center)
-                    .on_click(on_load_more)
-                    .content("加载更多").into(),
+                    .children((
+                        kit::text_block(format!("正在加载更多…（已 {count} 条）"))
+                            .font_size(12.0)
+                            .foreground(kit::text_secondary()),
+                    ))
+                    .into(),
+            ));
+        } else if !has_more && count > 0 {
+            // 到底了：给一句结束语。**不留按钮**——按钮既占地方又让人以为
+            // "不点就不加载"。
+            sections.push((
+                "the-end".to_string(),
+                StackPanel::new()
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .children((
+                        kit::text_block(format!("已全部加载（{count} 条）"))
+                            .font_size(12.0)
+                            .foreground(kit::text_secondary()),
+                    ))
+                    .into(),
             ));
         }
         StackPanel::new()
