@@ -513,11 +513,16 @@ mod subtitle_cc_tests {
 /// 内容区（body）用 padding-top 留出此高度，避免被标题栏盖住。
 const TITLEBAR_H: f64 = 32.0;
 
-/// 评论区内存上限（主评论 + 楼中楼回复各自独立计）：无限滚动只增不减，
-/// 长视频评论区可达数千条，每条是 Vec 元素 + XAML 控件树（TextBlock 等）
-/// 双份占用，不设上限会随观看时长线性增长（与首页/搜索 90 上限同款策略）。
-/// 达到上限后置 is_end 停止拉取，切视频/切排序会整体替换自然重置。
-const COMMENTS_CAP: usize = 300;
+/// 评论区**单次渲染**的软上限（主评论 + 楼中楼回复各自独立计）。
+///
+/// ⚠️ 这不是"用户能看到多少条"的上限 —— 2026-10-24 起评论区已走 `ItemsRepeater`
+/// 虚拟化，视图只构建可见项，所以**内存不再随条数线性增长**，历史遗留的
+/// "300 条封顶"已删除（用户明确要求：要看就从头看到尾，不能砍掉）。
+///
+/// 保留这个常量只用于**单帧 reconcile 的批大小**：一次渲染里最多把这么多条
+/// 数据交给 repeater（其余下一帧继续），避免"几千条一次性过一遍 diff"把一帧
+/// 拉长。它不影响最终能加载到多少条。
+const COMMENTS_RENDER_BATCH: usize = 300;
 
 /// 滚动加载阈值（DIP）：列表滚动到距底部这么近时自动拉下一页。
 /// 判据是 `vertical + viewport_height >= extent_height - SCROLL_LOAD_MARGIN`
@@ -3321,13 +3326,15 @@ impl Component for PlayerWindow {
             PlayerMsg::DanmakuSendDone(result) => self.danmaku_send_state = req_state(result),
 
             // ── 评论区 ──
-            // 滚动近底自动加载：守卫都放在这里判——到底 / 加载中 / 已达内存
-            // 上限时**必须**不拉（游标为 None 会被 `fetch_comments` 当成首页，
-            // 整体替换列表 → 已读评论丢失）。
+            // 滚动近底自动加载：守卫都放在这里判——到底 / 加载中时**必须**不拉
+            //（游标为 None 会被 `fetch_comments` 当成首页，整体替换列表 → 已读
+            // 评论丢失）。
+            //
+            // ⚠️ 不再有"条数上限"这一条守卫：评论区已虚拟化，内存不随条数线性
+            // 增长，用户要能从第一条看到最后一条（2026-10-24 用户明确要求）。
             PlayerMsg::CommentAutoLoad => {
                 if !self.comment_state.is_loading()
                     && !self.comment_is_end.load(Ordering::Relaxed)
-                    && self.comments.lock().unwrap().len() < COMMENTS_CAP
                 {
                     self.comment_fetch_seq = self.comment_fetch_seq.wrapping_add(1);
                     self.fetch_comments(cx);
@@ -5536,13 +5543,11 @@ impl PlayerWindow {
         };
         let hot = self.comment_sort == 0;
         let offset = self.comment_cursor.lock().unwrap().clone();
+        // `is_first_page` 仍被后面区分"整表替换 / 追加"用到。
         let is_first_page = offset.is_none();
-        // 内存上限（COMMENTS_CAP）：追加模式已达上限 → 不再发请求，
-        // 置 is_end 让 UI 显示"已加载上限"。
-        if !is_first_page && self.comments.lock().unwrap().len() >= COMMENTS_CAP {
-            self.comment_is_end.store(true, Ordering::Relaxed);
-            return;
-        }
+        // ⚠️ 不再有"条数上限"闸门（2026-10-24）：评论区已虚拟化，内存不随条数
+        // 线性增长，用户要能从第一条看到最后一条。是否还有下一页只由接口给的
+        // 游标（`offset`）决定——`is_end` 由 `on_comment_page` 按游标判。
         self.comment_state = ReqState::loading();
         let detail = self.detail.clone();
         let comments = self.comments.clone();
@@ -5694,11 +5699,8 @@ impl PlayerWindow {
         if self.thread_state.is_loading() {
             return;
         }
-        // 内存上限：该楼已加载回复达上限 → 视为到底
-        if self.thread_replies.lock().unwrap().len() >= COMMENTS_CAP {
-            self.thread_is_end.store(true, Ordering::Relaxed);
-            return;
-        }
+        // ⚠️ 不再有"回复条数上限"（2026-10-24）：楼中楼同样走 repeater 虚拟化，
+        // 内存不随条数线性增长；是否到底只由接口游标决定。
         let Some(aid) = self.detail.lock().unwrap().as_ref().map(|d| d.aid) else {
             return;
         };
@@ -16575,12 +16577,6 @@ fn comment_section(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> Vi
         && data.comments.len() as u64 >= data.comment_total
     {
         caption("· 已到底 ·")
-            .foreground(kit::text_secondary())
-            .into()
-    } else if data.comments.len() >= COMMENTS_CAP {
-        // 内存上限触发的停止加载（is_end 已置位不再拉取）——明示用户原因，
-        // 否则表现为"滚到底没反应"
-        caption(format!("· 已加载上限 {} 条 ·", COMMENTS_CAP))
             .foreground(kit::text_secondary())
             .into()
     } else {
