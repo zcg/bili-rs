@@ -1897,6 +1897,17 @@ pub struct PlayerWindow {
     /// 分享浮窗内容的记忆化（同上；键只有 `share_feedback` 一个字段，它一变
     /// 内容就变）。做成 `Rc<RefCell<..>>` 是为了在 `&self` 的渲染函数里写。
     share_popup_cache: Rc<RefCell<Option<SharePopupCache>>>,
+    /// 相关视频列表的记忆化（见 [`RelatedCacheKey`]）。
+    ///
+    /// 为什么值得（2026-10-25 性能专项）：`related_list` 每次整窗重建都会跑，
+    /// 而播放稳态是 3 次重建/秒。它每次要建 20~40 张卡：每张卡 ≥6 次 `String`
+    /// 分配（bvid/cover/title 各一次、tooltip 一次、两处 format!），外加
+    /// **每张卡两个 `cx.message`/`cx.callback` 闭包**（`Callback::new` 会分配
+    /// `Rc` 并把闭包装箱）。合计每秒上千次分配 + 几十次闭包构造，而这份列表
+    /// 在两次重建之间**几乎从不变化**（related 只在详情刷新时整体替换）。
+    ///
+    /// 命中时 `View::clone()` 只复制 `Rc`（O(1)），整个子树直接复用。
+    related_cache: Rc<RefCell<Option<(RelatedCacheKey, View)>>>,
     /// 收藏浮窗缓存键的两个分量：收藏夹表版本 + 加载/错误态版本。
     /// 用 `AtomicU64`：收藏夹表是在**后台线程**里写的（`load_fav_folders` 的
     /// 闭包写 `fav_folders` 槽），版本号必须能从那一侧推进。两个都只增不减，
@@ -2091,6 +2102,25 @@ struct FavPopupKey {
 /// `share_feedback` 是浮窗里唯一的可变文本（"已复制链接"之类），其余部分是
 /// 常量（标题 + 4 个固定按钮），所以整个内容只需按它失效。
 type SharePopupCache = (Option<String>, View);
+
+/// 相关视频列表的记忆化键（见 `PlayerWindow::related_cache`）。
+///
+/// 三个分量覆盖了 `related_list` 的**全部**输入：
+/// * `detail_ptr` —— 详情快照的 `Arc` 地址。换片 / 详情刷新会整体替换
+///   `Arc<VideoDetailModel>`，地址必然变化；内容不变时地址也不变。
+/// * `hover` —— 当前 hover 的 bvid（只影响被 hover 的那一张卡的
+///   `hover_lift` / 边框色，所以必须进键）。
+/// * `related_len` —— 兜底：万一哪天有路径**原地**改 `related`（不换 Arc），
+///   长度变化至少能让缓存失效，不至于显示过期列表。
+///
+/// ⚠️ 加新输入到 `related_list` 时**必须同步加进这个键**，否则会出现
+/// "数据变了但列表不刷新"。这正是记忆化的固有代价（`fav_popup_cache` 同款约定）。
+#[derive(PartialEq)]
+struct RelatedCacheKey {
+    detail_ptr: usize,
+    hover: Option<String>,
+    related_len: usize,
+}
 
 impl PlayerWindow {
     // ===================== 定时器（自唤醒链） =====================
@@ -2885,6 +2915,7 @@ impl Component for PlayerWindow {
             fav_folders: Arc::new(Mutex::new(Vec::new())),
             fav_popup_cache: Rc::new(RefCell::new(None)),
             share_popup_cache: Rc::new(RefCell::new(None)),
+            related_cache: Rc::new(RefCell::new(None)),
             fav_folders_rev: Arc::new(AtomicU64::new(0)),
             fav_state_rev: Arc::new(AtomicU64::new(0)),
             pubdate_text: Cell::new(None),
@@ -15869,6 +15900,30 @@ fn related_list(&self, cx: &mut ViewContext<Self>, data: &PlayerUiData) -> View 
     let Some(detail) = data.detail.as_ref() else {
         return StackPanel::new().into();
     };
+    // **记忆化**（理由见 `related_cache` 字段注释）：本函数每次整窗重建都跑
+    // （播放稳态 3 次/秒），而它要建 20~40 张卡、每张卡 ≥6 次 String 分配 +
+    // 两个闭包。键没变就复用上次那份 `View`（clone 只复制 `Rc`，O(1)）。
+    let key = RelatedCacheKey {
+        detail_ptr: Arc::as_ptr(detail) as usize,
+        hover: self.related_hover.clone(),
+        related_len: detail.related.len(),
+    };
+    if let Some((cached_key, view)) = self.related_cache.borrow().as_ref()
+        && *cached_key == key
+    {
+        return view.clone();
+    }
+    let built = self.related_list_build(cx, detail);
+    *self.related_cache.borrow_mut() = Some((key, built.clone()));
+    built
+}
+
+/// [`Self::related_list`] 的实际构建（无缓存；调用方负责记忆化）。
+fn related_list_build(
+    &self,
+    cx: &mut ViewContext<Self>,
+    detail: &crate::model::VideoDetailModel,
+) -> View {
     // ⚠️ **keyed key 必须唯一且非空，否则整个应用退出** —— 这不是"某张卡片
     // 显示不出来"那种小事：reactor 在**运行期**发现重复 key 会走它自己的
     // `app/mod.rs` 兜底 `exit_ui_thread()`，**整个应用直接退出**；声明期
