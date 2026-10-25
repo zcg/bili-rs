@@ -221,6 +221,12 @@ pub struct Player {
     /// 提交 open 之前记下的内核阶段序号：只有序号变大才说明槽里是**本次**
     /// open 的读数（否则读到的是上一次开播的分段，会被误当成这次的）。
     kernel_open_seq: u64,
+    /// 最近一次**成功下发**给内核的弹幕样式（用于 [`Self::apply_danmaku_style`]
+    /// 的 O(1) 早退：同一份样式不必每 500ms 重新构造一遍 config）。
+    ///
+    /// `None` = 还没下发过（新建 / 内核 presenter 被重建后清空，见
+    /// `invalidate_danmaku_style_cache`）。
+    last_applied_danmaku_style: Option<DanmakuStyle>,
     /// 自发言弹幕注入的 Manual 轨 id 队列（按发送顺序，超上限淘汰最旧的）
     self_danmaku_tracks: VecDeque<u64>,
 }
@@ -1201,6 +1207,7 @@ impl Player {
             first_video_frame_logged: false,
             kernel_open_logged: false,
             kernel_open_seq: 0,
+            last_applied_danmaku_style: None,
             self_danmaku_tracks: VecDeque::new(),
         })
     }
@@ -1333,6 +1340,11 @@ impl Player {
         // 记下本次 open 提交前的内核阶段序号：之后只有序号变大才说明
         // `last_open_stages()` 拿到的是**本次** open 的分段。
         self.kernel_open_seq = last_open_stages().0;
+        // 新 open 的内核 presenter 会用**默认**弹幕 config（见
+        // `apply_danmaku_style` 的"样式兜底"注释）→ 清掉"已下发"缓存，
+        // 让下一次 `apply_danmaku_style` 真的把用户样式重新下发一遍。
+        // 漏了这一步的后果是：换片/换源后弹幕样式退回默认，直到用户动一下滑块。
+        self.last_applied_danmaku_style = None;
         // 同 `open_streams`：开流即请求渲染窗口（播放前的"最小渲染"）。
         self.request_render();
         diag("[player] open_live 入口：构造 MediaRequest（HttpStream）");
@@ -1414,6 +1426,11 @@ impl Player {
         // 记下本次 open 提交前的内核阶段序号：之后只有序号变大才说明
         // `last_open_stages()` 拿到的是**本次** open 的分段。
         self.kernel_open_seq = last_open_stages().0;
+        // 新 open 的内核 presenter 会用**默认**弹幕 config（见
+        // `apply_danmaku_style` 的"样式兜底"注释）→ 清掉"已下发"缓存，
+        // 让下一次 `apply_danmaku_style` 真的把用户样式重新下发一遍。
+        // 漏了这一步的后果是：换片/换源后弹幕样式退回默认，直到用户动一下滑块。
+        self.last_applied_danmaku_style = None;
         // 开流即请求渲染窗口：open 期间 `render_paused` 会挡住 tick，窗口保证
         // 放行后（`resume_rendering`）到「Ready/首帧」这段仍会渲染——这正是
         // 用户说的"播放之前渲染一部分就够了"。
@@ -1712,13 +1729,31 @@ impl Player {
     /// 不保留的话，轮询兜底重设样式会把用户关闭的弹幕每 500ms 强制打开
     /// （视觉上"点了没反应"）。
     pub fn apply_danmaku_style(&mut self, style: &DanmakuStyle) {
-        // 刻意**不做**"样式没变就整份跳过"：本函数每 500ms 被轮询调一次，
-        // 而 `to_erika()` 每次确实要克隆一遍 `block_words`（上限 4096 条）。
-        // 看着像该加个 O(1) 早退，但那要求在宿主侧逐字段复刻内核 config 的
-        // 等价判定——漏一个字段就会让"用户改了某项样式没反应"，而内核的
-        // `set_danmaku_config` 本来就是增量的（相同 config → Unchanged 零开销），
-        // 真正浪费的只是这份 config 的**构造**，不是内核的处理。
-        // 真实配置里规则就是个位数到几十条，收益 ≪ 判定写错的风险。
+        // ★ **按 `PartialEq` 整体比较做 O(1) 早退**（2026-10-24 性能专项）。
+        //
+        // 这里原本明确写着"刻意不做样式没变就跳过"，理由是「那要在宿主侧逐字段
+        // 复刻内核 config 的等价判定，漏一个字段就会让用户改了某项样式没反应」。
+        // 那个顾虑针对的是**手写逐字段比较**；而 `DanmakuStyle` 本身
+        // `#[derive(PartialEq)]`（prefs/danmaku.rs:85），整体 `==` 就是**编译器
+        // 生成的、随字段自动扩展**的比较——加字段不可能漏，语义上也不可能
+        // 与"该不该下发"不一致（本函数的入参就是这份样式本身）。
+        //
+        // 为什么值得做：本函数被 `poll_tick` 每 500ms 调一次，而 `to_erika()`
+        // 每次都要 `block_words.clone()` —— `RULE_MAX = 4096`，重度屏蔽词用户
+        // 每 500ms 克隆几千个 `String`。典型用户只有几条规则，收益小；但上限
+        // 摆在那里，且这份克隆在**播放全程**每秒发生两次。
+        //
+        // 比较的成本：`Vec<String>` 逐项比较 O(N)、**零分配**——比重建一份
+        // 克隆便宜一个数量级（不用分配、不用拷贝字节）。
+        //
+        // 早退只跳过"构造 + 下发"，不跳过任何**语义**：样式没变时内核本来就会
+        // 返回 `Unchanged`（`set_danmaku_config` 是增量的），所以连
+        // `request_render` 也不会发生——早退后的行为与"下发并收到 Unchanged"
+        // 逐字等价。
+        if self.last_applied_danmaku_style.as_ref() == Some(style) {
+            return;
+        }
+        self.last_applied_danmaku_style = Some(style.clone());
         let mut config = style.to_erika();
         if let Some(cur) = self.runtime.danmaku_config() {
             config.enabled = cur.enabled;

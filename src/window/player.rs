@@ -883,7 +883,10 @@ pub enum PlayerMsg {
     /// 同一份映射），面板里**不另存一份状态**；也**不做任何探测**——探测由
     /// `prefs::net_adaptive` 按既有的触发式规则自己决定（切换不额外测一次）。
     RouteModeChanged(Mode),
-    SetDiagNet(Box<NetworkDiag>),
+    // ⚠️ 原 `SetDiagNet(Box<NetworkDiag>)` 已删除（2026-10-24 性能专项）：
+    // 每条消息都会触发一次整窗 `view()` + 全量 reconcile，而网络快照是
+    // `Fps` 分支里 `fps_tick()` 的返回值——同一个 `update` 里直接写
+    // `self.diag_net` 即可，不必再绕一条消息（那等于每秒多一次整窗重建）。
     SetDiagStats(Box<DiagSnapshot>),
 
     // ── 字幕 ──
@@ -2168,10 +2171,22 @@ impl PlayerWindow {
 
     /// 启动/续接 1s 控制条静止检查（静止超 3s 自动隐藏）。
     fn arm_controls(&mut self, cx: &ComponentContext<Self>) {
+        self.arm_controls_after(cx, Duration::from_millis(1000));
+    }
+
+    /// 同 [`Self::arm_controls`]，但可指定延时。
+    ///
+    /// 用于"控制条还没到自动隐藏时间"时**按剩余时间精确重排**（见
+    /// `PlayerMsg::ControlsTick` 分支）：固定 1s 一拍会在稳态下每秒白触发一次
+    /// 整窗重建，而到点那一刻是算得出来的。
+    fn arm_controls_after(&mut self, cx: &ComponentContext<Self>, delay: Duration) {
         if let Some(t) = self.controls_timer.take() {
             t.cancel();
         }
-        self.controls_timer = { let __timer = cx.set_timeout(Duration::from_millis(1000), PlayerMsg::ControlsTick); (!__timer.is_rejected()).then_some(__timer) };
+        self.controls_timer = {
+            let __timer = cx.set_timeout(delay, PlayerMsg::ControlsTick);
+            (!__timer.is_rejected()).then_some(__timer)
+        };
     }
 
     // ===================== 内核就绪探测链（起播/续播的时机源） =====================
@@ -3126,28 +3141,28 @@ impl Component for PlayerWindow {
                 // （进度条一进来就满 / 缓冲恒 0%）恰恰**只能复现一次**。
                 self.log_cache_frontier_chain();
                 self.log_position_chain();
-                // 诊断快照经消息落状态（见 fps_tick 尾部注释）。
+                // 诊断快照**直接写字段，不发消息**（见下）。
                 //
-                // ⚠️ **每条消息都会触发一次整窗 view() + 全量 reconcile**。
+                // ⚠️ **每条消息都会触发一次整窗 view() + 全量 reconcile**
+                //（reactor 的 `dispatch` 在 `update` 之后无条件 `render_view`）。
                 // 这里原本是「`SetDiagNet` 无条件发 + `SetDiagStats` 只在浮层开着时发」，
-                // 于是默认配置（浮层关）下**每秒固定两次**全树重建：`Fps` 本身一次，
+                // 于是默认配置下**每秒固定两次**全树重建：`Fps` 本身一次，
                 // `SetDiagNet` 又白送一次。
                 //
-                // `SetDiagNet` 当时被写成无条件，理由是"控制条的缓冲条要用"。
-                // 但缓冲条只在**控制条可见**时才有像素；控制条自动隐藏之后
-                // （`controls_tick` 到点即隐藏，且隐藏后自唤醒链会停），
-                // `diag_net` 没有任何读者 —— 那份快照落进状态只会白跑一次 reconcile。
+                // 中途试过把 `SetDiagNet` 的门控改成「控制条可见 || 浮层开」，
+                // 但**这个判据在播放稳态下恒为真**（`controls_visible` 初值就是
+                // true，自动隐藏要 3s 静止，用户一看视频就在动鼠标）—— 等于没改。
                 //
-                // 所以判据改成「**有读者**才发」：控制条可见（缓冲条要画）
-                // 或诊断浮层打开（面板要显示网络段）。两者的读者都在渲染期读
-                // `diag_net`，语义完全等价。
-                // 边界：控制条由隐藏变可见的那一拍，`ControlsActivity` 会发消息让
-                // 组件重绘，下一拍 Fps（≤1s）就补上新快照——缓冲条最多晚 1s 出现，
-                // 而它本来就是个 1s 粒度的量（`Fps` 定时器周期）。
-                let net_has_reader = self.controls_visible || get().debug_overlay;
-                if net_has_reader {
-                    let _ = cx.sender().send(PlayerMsg::SetDiagNet(Box::new(net)));
-                }
+                // 正解：`fps_tick()` 本身就返回 `&mut self` 上下文里的普通方法调用，
+                // **不是回调**，直接 `self.diag_net = net` 即可。当初写成消息是为了
+                // 遵守"回调只排队消息"的组件纪律（见 `fps_tick` 尾部注释），
+                // 但那条纪律约束的是**事件回调**，不约束 `update` 分支里调用的方法。
+                // 直接赋值省掉整整一次消息往返 + 一次整窗重建，语义完全等价
+                //（同一拍内写完，紧接着的 `render_view` 就能读到新值）。
+                self.diag_net = net;
+                // 内核统计仍然只在浮层开着时落状态：默认配置下 `stats` 没有读者，
+                // 而 `SetDiagStats` 是**独立**的一条消息（会再触发一次重建）。
+                // 浮层打开那一刻 `SetDiagOpen` 会补发 `Fps`，所以不会显示陈旧值。
                 if get().debug_overlay {
                     let _ = cx.sender().send(PlayerMsg::SetDiagStats(Box::new(snap)));
                 }
@@ -3193,20 +3208,34 @@ impl Component for PlayerWindow {
                 if !self.controls_visible {
                     return;
                 }
-                self.controls_tick();
-                // **只在真的要隐藏时才续拍**（旧实现无条件 `arm_controls`）。
-                // 关键在于：消息到达本身就让组件标脏 → 整棵 `view()` 重跑 +
-                // 全量 reconcile，而这发生在 `controls_tick()` 的早退判断
-                // **之前**——即"控制条可见且刚刚交互过"这个稳态下，每秒一次
-                // 完整重建 + 几百控件属性下发，而这一拍实际什么都不会变。
+                // **只在真的要隐藏时才续拍**。
                 //
-                // 改成：判定"到点了"才重新武装一个恰好到期的 one-shot，
-                // 中途任何交互（`ControlsActivity`）都会重新起链并刷新锚点，
-                // 语义与原来的 1s 轮询完全一致（自动隐藏判定只关心
-                // "静止是否已满 3s"，不需要 1s 粒度的重复确认）。
-                if self.controls_visible {
-                self.arm_controls(cx);
-            }
+                // ⚠️ 这里踩过一个坑（2026-10-24 性能专项复核）：原注释写的是
+                // "判定到点了才重新武装"，但代码实际是 `if self.controls_visible
+                // { arm_controls(cx) }` —— 而 `controls_tick()` 早退时
+                // `controls_visible` **仍然是 true**，于是每秒无条件续拍。
+                // 而消息一旦到达，`dispatch` 已经在 `update` 之后跑过
+                // `render_view`：**整窗重建已经付掉了**，`controls_tick` 内部那个
+                // `return` 只省了它自己那几行。等于"以为早退能省钱、其实省不到"。
+                //
+                // 现在：`controls_tick()` 返回"本拍是否真的隐藏了"。
+                //   · 隐藏了 → 链到此为止（本来就不需要再查）；
+                //   · 没隐藏 → **按剩余时间精确重排一次**（而不是固定 1s 后再来）。
+                //     `controls_last_active_at` 只在交互时刷新，所以"距到点还剩多久"
+                //     可以直接算出来，重排后到点即隐藏，语义与 1s 轮询完全一致
+                //     （自动隐藏只关心"静止是否已满 3s"，不需要 1s 粒度的重复确认）。
+                let hidden = self.controls_tick();
+                if hidden {
+                    // 已隐藏：不续拍。`ControlsActivity` 会在指针移动时重新起链。
+                } else {
+                    // 未到点：重排一个**恰好到点**的 one-shot。
+                    // 注意拖动中（`dragging`）`controls_tick` 也会返回 false，
+                    // 此时"剩余时间"算出来可能是 0 —— 用 50ms 下限兜底，避免
+                    // 0ms 定时器空转（拖动结束由 `last_value_at` 过期自然解除）。
+                    let idle = policy_now_ms().saturating_sub(self.controls_last_active_at.get());
+                    let remain_ms = 3_000u64.saturating_sub(idle).max(50);
+                    self.arm_controls_after(cx, Duration::from_millis(remain_ms));
+                }
             }
             PlayerMsg::ControlsExit => {
                 // 鼠标离开视频区/控制条：**200ms 延迟确认**——期间若落到另一热点
@@ -3249,7 +3278,6 @@ impl Component for PlayerWindow {
                     mode.label()
                 ));
             }
-            PlayerMsg::SetDiagNet(net) => self.diag_net = *net,
             PlayerMsg::SetDiagStats(stats) => self.diag_stats = *stats,
 
             // ── 字幕 ──
@@ -6545,7 +6573,9 @@ impl PlayerWindow {
     /// 1s 静止检查：距最后一次交互 <3s（鼠标在动）或正在拖进度条 → 保持显示，
     /// 下个周期再查；否则（静止无交互）→ 隐藏。对应 PiliPlus
     /// showControlDuration=3s 行为——鼠标停下控制条就消失，再动又出现。
-    fn controls_tick(&mut self) {
+    /// 控制条自动隐藏判定。**返回本拍是否真的隐藏了**（调用方据此决定要不要
+    /// 续拍，见 `PlayerMsg::ControlsTick` 分支）。
+    fn controls_tick(&mut self) -> bool {
         // 两个时钟各管一段，**不能混用**：
         // - 交互锚点（`controls_last_active_at`）走单调钟——间隔测量必须免疫
         //   墙钟回拨（回拨会让差值饱和成 0 → 判定"刚交互过"→ 永不自动隐藏）；
@@ -6557,13 +6587,14 @@ impl PlayerWindow {
         // 用户真实拖拽刷新（轮询程序刷新的 ValueChanged 被时间戳过滤掉）
         let dragging = now_ms().saturating_sub(self.last_value_at.get()) < 1200;
         if now.saturating_sub(last) < 3000 || dragging {
-            return; // 期间有交互或在拖 → 下个周期再查
+            return false; // 期间有交互或在拖 → 交给调用方重排下一次
         }
         diag_log(&format!(
             "[controls] auto-hide idle={}ms",
             now.saturating_sub(last)
         ));
         self.set_controls_visible(false);
+        true
     }
 
     /// 统一写控制条可见性（**必须成对写镜像 `controls_visible_cell`**）。
@@ -6895,24 +6926,32 @@ impl PlayerWindow {
             }
             net = nd;
         }
-        // 诊断快照不再直接写字段：由调用点经 `SetDiagNet` / `SetDiagStats` 落状态。
-        // 进程内存（WS MB）挂进 FPS 行：测"越用越多"的增长曲线
-        let mem_txt = proc_working_set_mb()
-            .map(|m| format!(" · mem {m:.0}MB"))
-            .unwrap_or_default();
-        // 空闲跳过数直接进 FPS 行：暂停/未播放时一眼能看出"帧真的跳过了"
-        //（tick 耗时聚合 n 归零，跳过数 ≈ 满频帧率）。
-        let skip_txt = if rates.skip_delta > 0 {
-            format!(" · 跳过 {}f", rates.skip_delta)
-        } else {
-            String::new()
-        };
-        self.fps_text = format!(
-            "UI {ui_fps} fps · tick {tick_ms:.1}ms · 视频 {video_fps:.0} fps{mem_txt}{skip_txt}"
-        );
-        // 诊断快照经**消息**回写（`SetDiagNet` / `SetDiagStats`）：采样本身跑在
-        // 本方法里（它需要 `&mut self` 读播放器 + 写 fps_text），诊断浮窗读的
-        // 字段则由 update 落状态——保持「回调只排队消息」的组件纪律。
+        // ⚠️ `fps_text` 的**唯一读者**是诊断浮层里那行 `text_block(&self.fps_text)`
+        // （整块包在 `if debug_overlay { .. } else { StackPanel::new() }` 里）。
+        // 默认配置下 `debug_overlay = false`，所以下面这一次 `GetProcessMemoryInfo`
+        // 系统调用 + 三次 `String` 分配**算完就扔**。
+        //
+        // 门控到 `debug_overlay`：打开浮层那一刻 `SetDiagOpen(true)` 会补发一条
+        // `Fps`（见该分支），所以不会显示陈旧值。1 次/s 的频率下这点开销本可忽略，
+        // 但它是一次**纯浪费的系统调用**，没有理由留着。
+        if get().debug_overlay {
+            // 进程内存（WS MB）挂进 FPS 行：测"越用越多"的增长曲线
+            let mem_txt = proc_working_set_mb()
+                .map(|m| format!(" · mem {m:.0}MB"))
+                .unwrap_or_default();
+            // 空闲跳过数直接进 FPS 行：暂停/未播放时一眼能看出"帧真的跳过了"
+            //（tick 耗时聚合 n 归零，跳过数 ≈ 满频帧率）。
+            let skip_txt = if rates.skip_delta > 0 {
+                format!(" · 跳过 {}f", rates.skip_delta)
+            } else {
+                String::new()
+            };
+            self.fps_text = format!(
+                "UI {ui_fps} fps · tick {tick_ms:.1}ms · 视频 {video_fps:.0} fps{mem_txt}{skip_txt}"
+            );
+        }
+        // 诊断快照由调用点落状态（网络那条直接赋值，内核那条经 `SetDiagStats`
+        // 消息且只在浮层开着时发——见 `PlayerMsg::Fps` 分支）。
         (
             net,
             DiagSnapshot {
