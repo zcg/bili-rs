@@ -3127,11 +3127,27 @@ impl Component for PlayerWindow {
                 self.log_cache_frontier_chain();
                 self.log_position_chain();
                 // 诊断快照经消息落状态（见 fps_tick 尾部注释）。
-                // 内核统计**只在诊断浮层开着时**才落状态：每条消息都会触发
-                // 一次整窗重渲染，而默认（浮层关）状态下 `stats` 没有任何读者
-                // ——白送一次 1/s 的全树重建。开关打开的那一刻 `SetDiagOpen`
-                // 会补一次采样，所以不会显示陈旧值。
-                let _ = cx.sender().send(PlayerMsg::SetDiagNet(Box::new(net)));
+                //
+                // ⚠️ **每条消息都会触发一次整窗 view() + 全量 reconcile**。
+                // 这里原本是「`SetDiagNet` 无条件发 + `SetDiagStats` 只在浮层开着时发」，
+                // 于是默认配置（浮层关）下**每秒固定两次**全树重建：`Fps` 本身一次，
+                // `SetDiagNet` 又白送一次。
+                //
+                // `SetDiagNet` 当时被写成无条件，理由是"控制条的缓冲条要用"。
+                // 但缓冲条只在**控制条可见**时才有像素；控制条自动隐藏之后
+                // （`controls_tick` 到点即隐藏，且隐藏后自唤醒链会停），
+                // `diag_net` 没有任何读者 —— 那份快照落进状态只会白跑一次 reconcile。
+                //
+                // 所以判据改成「**有读者**才发」：控制条可见（缓冲条要画）
+                // 或诊断浮层打开（面板要显示网络段）。两者的读者都在渲染期读
+                // `diag_net`，语义完全等价。
+                // 边界：控制条由隐藏变可见的那一拍，`ControlsActivity` 会发消息让
+                // 组件重绘，下一拍 Fps（≤1s）就补上新快照——缓冲条最多晚 1s 出现，
+                // 而它本来就是个 1s 粒度的量（`Fps` 定时器周期）。
+                let net_has_reader = self.controls_visible || get().debug_overlay;
+                if net_has_reader {
+                    let _ = cx.sender().send(PlayerMsg::SetDiagNet(Box::new(net)));
+                }
                 if get().debug_overlay {
                     let _ = cx.sender().send(PlayerMsg::SetDiagStats(Box::new(snap)));
                 }
@@ -3157,7 +3173,16 @@ impl Component for PlayerWindow {
                 // "永远刚交互过"→ 控制条永不自动隐藏。全部读写点已统一到
                 // 这个时钟（此处 + ControlsExit + controls_tick）。
                 self.controls_last_active_at.set(policy_now_ms());
+                let was_hidden = !self.controls_visible;
                 self.set_controls_visible(true);
+                // 控制条从隐藏变可见这一拍，`diag_net` 可能是很久以前的快照
+                //（见 `Fps` 分支：无读者时不发 `SetDiagNet`）→ 缓冲条会先画一条
+                // 陈旧值再被下一拍 Fps 纠正，视觉上就是"缓存条跳一下"。
+                // 这里补发一次 `Fps`：它既立刻采样，也会把新快照送进状态。
+                // 只在**真正由隐转显**时补，指针持续移动不会重复触发。
+                if was_hidden {
+                    let _ = cx.sender().send(PlayerMsg::Fps);
+                }
                 // 控制条隐藏时 1s 自唤醒链已停（见 ControlsTick 分支）→ 这里
                 // 必须重新起链，否则控制条会**再也不自动隐藏**。
                 self.arm_controls(cx);
