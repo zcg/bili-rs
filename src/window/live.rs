@@ -1845,6 +1845,11 @@ impl DanmakuPanel {
     fn append(&mut self, events: Vec<LiveDanmakuEvent>) -> usize {
         let mut added = 0;
         let mut list = self.items.lock().unwrap();
+        // ⚠️ 截断移到**循环外**（2026-10-24 性能专项）：旧写法在 for 里逐条判
+        // `len() > MAX` 再 `truncate(MAX)` —— 直播弹幕是成批到达的（一次几十条），
+        // 于是每来一条就检查一次，且**只要超限就再截一次**（`VecDeque::truncate`
+        // 会从尾部逐个丢弃）。批越大越亏，是 O(批大小 x 丢弃数) 的浪费。
+        // 正确做法：全部头插完，末尾截一次即可（保留最近 N 条，语义完全一致）。
         for ev in events {
             match ev {
                 LiveDanmakuEvent::Danmaku { uname, text, color } => {
@@ -1862,10 +1867,10 @@ impl DanmakuPanel {
                     });
                 }
             }
-            if list.len() > MAX_DANMAKU_LINES {
-                list.truncate(MAX_DANMAKU_LINES);
-            }
             added += 1;
+        }
+        if list.len() > MAX_DANMAKU_LINES {
+            list.truncate(MAX_DANMAKU_LINES);
         }
         added
     }
