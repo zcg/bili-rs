@@ -1479,8 +1479,25 @@ impl Component for Root {
                 self.pane_open = v;
             }
             RootMsg::SetFeedPullVisible(v) => self.feed_pull_visible = v,
-            RootMsg::SetFeedScroll(v) => self.feed_scroll = v,
-            RootMsg::SetFeedPullDistance(d) => self.feed_pull_distance = d.max(0.0),
+            RootMsg::SetFeedScroll(v) => {
+                // 同 hover：值没变就不必重建（滚动位置在很多路径上会被重复写入，
+                // 例如离开/回到首页时的复位）。
+                if self.feed_scroll != v {
+                    self.feed_scroll = v;
+                }
+            }
+            RootMsg::SetFeedPullDistance(d) => {
+                // 下拉手势拖动期间每帧写回，列表要跟着手指下移，所以**不能**节流
+                // 到几十毫秒——那会让位移一顿一顿、丢掉跟手性。但可以做**值去重**：
+                // 指针事件里有相当一部分是同像素的重复上报（尤其高 DPI 鼠标 +
+                // 亚像素抖动），钳到 0.5 DIP 以内视为没动，省掉一次整树重建而不
+                // 影响观感（0.5 DIP 在 100% 缩放下是半个像素以下）。
+                let d = d.max(0.0);
+                if (self.feed_pull_distance - d).abs() >= 0.5 || (d == 0.0 && self.feed_pull_distance != 0.0)
+                {
+                    self.feed_pull_distance = d;
+                }
+            }
             RootMsg::FeedScroll(offsets) => {
                 // 虚拟窗口跟随真实滚动位置（只挂载可见窗口内的卡片）。
                 self.feed_scroll = offsets.vertical;
@@ -1607,12 +1624,40 @@ impl Component for Root {
                     self.spawn_live(cx);
                 }
             }
-            RootMsg::SetHomeHover(v) => self.home_hover = v,
-            RootMsg::SetSearchHover(v) => self.search_hover = v,
+            RootMsg::SetHomeHover(v) => {
+                // ⚠️ **去重**（2026-10-24 性能专项）：reactor 的模型是"收到消息就
+                // 重跑整个 view() 并全量 reconcile"，而 hover 是全站最高频的交互
+                // 事件之一——指针在一张卡上抖动、进出相邻卡片的边界、以及
+                // `on_pointer_exited` 在"本来就没有 hover"时也会发一条 `None`，
+                // 这些**值没变**的消息此前每条都白触发一次整树重建。
+                //
+                // 只在值真的变化时才写：连续 enter 同一张卡（`Some(bvid)` →
+                // `Some(同一 bvid)`）与"没有 hover 时又收到 exit"（`None` → `None`）
+                // 都直接吞掉。语义完全不变——UI 只读这个值，值没变就没有可画的变化。
+                if self.home_hover != v {
+                    self.home_hover = v;
+                }
+            }
+            RootMsg::SetSearchHover(v) => {
+                // 同 `SetHomeHover`：索引没变就不必重建。
+                if self.search_hover != v {
+                    self.search_hover = v;
+                }
+            }
             RootMsg::SetMeView(v) => self.me_view = v,
             RootMsg::SetFavDetailReq(v) => self.fav_detail_req = v,
-            RootMsg::SetMeHover(v) => self.me_hover = v,
-            RootMsg::SetMeHoverIdx(v) => self.me_hover_idx = v,
+            RootMsg::SetMeHover(v) => {
+                // 同 `SetHomeHover`（"我的"页按 bvid 做 hover 键）。
+                if self.me_hover != v {
+                    self.me_hover = v;
+                }
+            }
+            RootMsg::SetMeHoverIdx(v) => {
+                // 同 `SetHomeHover`（"我的"页历史/收藏的索引 hover 键）。
+                if self.me_hover_idx != v {
+                    self.me_hover_idx = v;
+                }
+            }
             RootMsg::SetMeHistoryMore(v) => self.me_history_more = v,
             RootMsg::SetCdnTestRequest(v) => self.cdn_test_request = v,
             RootMsg::SetCdnVersion(v) => self.cdn_version = v,
