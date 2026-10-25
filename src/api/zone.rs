@@ -123,19 +123,19 @@ pub(crate) fn feed_item(item: &RankingVideoItem) -> Option<FeedItem> {
     if bvid.is_empty() {
         return None;
     }
-    Some(FeedItem {
-        bvid: bvid.to_string(),
-        title: strip_keyword_tags(&item.title),
-        cover: item.pic.clone(),
-        duration_secs: item.duration.max(0) as u64,
-        up_name: item.owner.name.clone(),
-        view: item.stat.view.max(0) as u64,
-        danmaku: item.stat.danmaku.max(0) as u64,
+    Some(FeedItem::new(
+        bvid.to_string(),
+        strip_keyword_tags(&item.title),
+        item.pic.clone(),
+        item.duration.max(0) as u64,
+        item.owner.name.clone(),
+        item.stat.view.max(0) as u64,
+        item.stat.danmaku.max(0) as u64,
         // 排行榜没有"推荐理由"，用二级分区名当角标——比留空更有信息量
         // （用户截图里 PiliNara 的分区页也没这层，但我们的卡片本来就有
         // `reason` 这个位置，空着反而像缺了东西）。
-        reason: Some(item.tnamev2.clone().or(Some(item.tname.clone())).unwrap_or_default()),
-    })
+        Some(item.tnamev2.clone().or(Some(item.tname.clone())).unwrap_or_default()),
+    ))
 }
 
 /// 剥掉标题里的高亮标签（`<em class="keyword">词</em>` → `词`）。

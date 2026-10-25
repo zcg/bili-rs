@@ -58,30 +58,27 @@ fn feed_item(item: &PopularItem) -> Option<FeedItem> {
     if bvid.is_empty() {
         return None;
     }
-    Some(FeedItem {
-        bvid: bvid.to_string(),
-        title: super::zone::strip_keyword_tags(&item.title),
-        cover: item.pic.replacen("http://", "https://", 1),
-        duration_secs: item.duration.max(0) as u64,
-        up_name: item
-            .owner
+    Some(FeedItem::new(
+        bvid.to_string(),
+        super::zone::strip_keyword_tags(&item.title),
+        item.pic.replacen("http://", "https://", 1),
+        item.duration.max(0) as u64,
+        item.owner
             .as_ref()
             .map(|o| o.name.clone())
             .unwrap_or_default(),
-        view: item.stat.as_ref().map(|s| s.view.max(0)).unwrap_or(0) as u64,
-        danmaku: item
-            .stat
+        item.stat.as_ref().map(|s| s.view.max(0)).unwrap_or(0) as u64,
+        item.stat
             .as_ref()
             .map(|s| s.danmaku.max(0))
             .unwrap_or(0) as u64,
         // 热门榜没有"推荐理由"，但它有二级分区名——放 `reason` 位比留空有信息量
         // （与分区榜同一个理由，见 `zone::feed_item`）。
-        reason: item
-            .tname
+        item.tname
             .clone()
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty()),
-    })
+    ))
 }
 
 #[cfg(test)]

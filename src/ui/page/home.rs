@@ -1174,7 +1174,10 @@ fn feed_card(
     entered: Callback<PointerEventInfo>,
     exited: Callback<()>,
 ) -> View {
-    let duration = fmt_duration(item.duration_secs);
+    // 时长角标用**预格式化**字符串（`FeedItem::duration_text`，数据加载时算一次）。
+    // 旧实现在这里 `fmt_duration(item.duration_secs)`，每张可见卡每次重渲染一次
+    // `String` 分配，而值从不变化。
+    let duration = item.duration_text.as_str();
     let white = Color {
         a: 255,
         r: 0xFF,
@@ -1226,7 +1229,7 @@ fn feed_card(
                 .horizontal_alignment(HorizontalAlignment::Right)
                 .vertical_alignment(VerticalAlignment::Bottom)
                 .content(
-                    kit::text_block(duration.as_str())
+                    kit::text_block(duration)
                         .font_size(11.0)
                         .foreground(white),
                 ),
@@ -1315,8 +1318,11 @@ fn feed_card(
                         .height(TEXT_AREA_HEIGHT)
                         .vertical_alignment(VerticalAlignment::Top)
                         .children((
-                            // 播放量
-                            kit::caption(format!("{}播放", fmt_count(item.view)))
+                            // 播放量（**预格式化**：`FeedItem::view_text` 在数据加载
+                            // 时算好，渲染路径只借用 `&str`。旧实现在这里
+                            // `format!("{}播放", fmt_count(item.view))`，一屏 40 张可见卡
+                            // 每次重渲染就是 40 次 `String` 分配，而值从不变化）。
+                            kit::caption(item.view_text.as_str())
                                 .foreground(kit::text_secondary())
                                 .font_size(12.0),
                             // 标题（hover 变粉提示可点；max_lines(2) 截断到 2 行 + 省略号）

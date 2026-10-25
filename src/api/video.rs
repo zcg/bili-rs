@@ -247,34 +247,34 @@ pub fn app_feed_items(payload: &serde_json::Value) -> Vec<FeedItem> {
         };
         let player_args = &it["player_args"];
         let left_text = it["cover_left_text_1"].as_str().unwrap_or_default();
-        out.push(FeedItem {
-            bvid: aid_to_bvid(aid),
-            title: player_args["title"]
+        out.push(FeedItem::new(
+            aid_to_bvid(aid),
+            player_args["title"]
                 .as_str()
                 .or_else(|| it["title"].as_str())
                 .unwrap_or_default()
                 .to_string(),
-            cover: it["cover"]
+            it["cover"]
                 .as_str()
                 .or_else(|| player_args["pic"].as_str())
                 .unwrap_or_default()
                 .replacen("http://", "https://", 1),
-            duration_secs: player_args["duration"].as_u64().unwrap_or(0),
-            up_name: it["args"]["up_name"]
+            player_args["duration"].as_u64().unwrap_or(0),
+            it["args"]["up_name"]
                 .as_str()
                 .or_else(|| it["desc"].as_str())
                 .unwrap_or_default()
                 .to_string(),
-            // ★ 必须真解出数字，不能留 0：首页卡片无条件渲染
-            // `fmt_count(item.view)`（`ui/page/home.rs:835`），留 0 就是给用户
-            // 显示"0播放"。此前把这段文本塞进 `reason`，但那条路径上 `reason`
-            // **根本没被读**——意图写在注释里，UI 侧从没接上。
-            view: parse_cn_count(left_text).unwrap_or(0),
-            danmaku: 0,
-            reason: it["cover_left_text_1"]
+            // ★ 必须真解出数字，不能留 0：首页卡片无条件渲染播放量
+            // （`FeedItem::view_text` 在构造时由 `fmt_count` 算好），留 0 就是给
+            // 用户显示"0播放"。此前把这段文本塞进 `reason`，但那条路径上
+            // `reason` **根本没被读**——意图写在注释里，UI 侧从没接上。
+            parse_cn_count(left_text).unwrap_or(0),
+            0,
+            it["cover_left_text_1"]
                 .as_str()
                 .map(|s| format!("APP·{s}播放")),
-        });
+        ));
     }
     diag(format!("[sb-app] 解析出 {} 个视频卡片", out.len()));
     out

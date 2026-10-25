@@ -32,6 +32,18 @@ pub struct FeedItem {
     pub danmaku: u64,
     /// 推荐理由（如"高热度"），无分区字段时的标签替代
     pub reason: Option<String>,
+    /// **预格式化的展示字符串**（`"12:34"` 时长角标 / `"12.3万播放"` 播放量）。
+    ///
+    /// 为什么放在模型里而不是渲染时算（2026-10-24 性能专项）：这两个字符串只依赖
+    /// 数据、与渲染无关，而卡片渲染是**每次重渲染都跑**（hover 一张卡、每秒 tick、
+    /// 窗口 resize 都会触发整树重建）。旧实现在 `feed_card` 里每次 `format!` +
+    /// `fmt_count()` 各一次 —— 一屏 40 张可见卡就是每帧 80 次 `String` 分配，
+    /// 而这些值一个字节都不会变。改到构造时算一次，渲染路径只剩一次 `&str` 借用。
+    ///
+    /// 代价：每个 FeedItem 常驻两个小 String（约 30 字节 × 2）。首页上限
+    /// `FEED_PAGE_CAP` 条，量级是几十 KB，用"每帧几十次分配"换它非常划算。
+    pub duration_text: String,
+    pub view_text: String,
 }
 
 /// APP 推荐流卡片 → FeedItem。app 接口只给 aid（param），本地转 bvid；
@@ -40,18 +52,53 @@ pub struct FeedItem {
 /// 实现在 `api::video::app_feed_items`（含 aid→bvid 转换）——此处仅留
 /// 说明，避免再出现两份解析/转换副本各自漂移（d755288/1ac1d76 教训）。
 
+impl FeedItem {
+    /// 用**裸数据**构造并顺手算好两个展示字符串。
+    ///
+    /// 各 API 模块（popular / zone / video）都走这里，保证 `duration_text` /
+    /// `view_text` 与 `duration_secs` / `view` 永远同源——否则三处各写一遍
+    /// `format!`，改一处漏两处就是"某个页面的播放量格式跟别处不一样"。
+    ///
+    /// 渲染路径因此只剩 `&str` 借用，不再每次重渲染都分配。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        bvid: String,
+        title: String,
+        cover: String,
+        duration_secs: u64,
+        up_name: String,
+        view: u64,
+        danmaku: u64,
+        reason: Option<String>,
+    ) -> Self {
+        Self {
+            duration_text: fmt_duration(duration_secs),
+            view_text: format!("{}播放", fmt_count(view)),
+            bvid,
+            title,
+            cover,
+            duration_secs,
+            up_name,
+            view,
+            danmaku,
+            reason,
+        }
+    }
+}
+
 impl From<RcmdItem> for FeedItem {
     fn from(item: RcmdItem) -> Self {
-        Self {
-            bvid: item.bvid,
-            title: item.title,
-            cover: item.pic,
-            duration_secs: item.duration,
-            up_name: item.owner.name,
-            view: item.stat.as_ref().map(|s| s.view).unwrap_or(0),
-            danmaku: item.stat.as_ref().map(|s| s.danmaku).unwrap_or(0),
-            reason: item.rcmd_reason.and_then(|r| r.content),
-        }
+        let view = item.stat.as_ref().map(|s| s.view).unwrap_or(0);
+        Self::new(
+            item.bvid,
+            item.title,
+            item.pic,
+            item.duration,
+            item.owner.name,
+            view,
+            item.stat.as_ref().map(|s| s.danmaku).unwrap_or(0),
+            item.rcmd_reason.and_then(|r| r.content),
+        )
     }
 }
 
