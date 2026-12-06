@@ -1692,7 +1692,7 @@ pub struct PlayerWindow {
     ///
     /// 为什么与 [`Self::fullscreen`] 分开而不是合用一个标志：那一个 bool 此前
     /// 同时驱动**两件独立的事**——
-    /// ① `WindowPresenter::FullScreen`（去边框、铺满显示器）；
+    /// ① Win32 去边框、铺满显示器（`apply_window_fullscreen`）；
     /// ② 窗口内布局收起侧栏与简介（`render_body` 的 `outer_cols`/`inner_rows`）。
     /// 这两件事在产品上是**不同的姿态**：BiliDesk 就把它们拆成「铺满窗口」
     /// （收侧栏，仍是窗口）与「全屏」（F / 双击）两个入口。
@@ -1702,17 +1702,25 @@ pub struct PlayerWindow {
     ///
     /// 四个状态的对应关系：
     ///
-    /// | 状态 | presenter | 侧栏/简介 |
+    /// | 状态 | 窗口 | 侧栏/简介 |
     /// |---|---|---|
-    /// | 普通 | `Default` | 展开 |
-    /// | **铺满**（`panel_collapsed = true`） | `Default` | **收起** |
-    /// | 全屏（`fullscreen = true`） | `FullScreen` | 收起 |
-    /// | 全屏 + 铺满（两者都为 true） | `FullScreen` | 收起 |
+    /// | 普通 | 普通有边框窗口（带标题栏） | 展开 |
+    /// | **铺满**（`panel_collapsed = true`） | 普通有边框窗口（带标题栏） | **收起** |
+    /// | 全屏（`fullscreen = true`） | 无边框铺满显示器 | 收起 |
+    /// | 全屏 + 铺满（两者都为 true） | 无边框铺满显示器 | 收起 |
     ///
     /// 布局侧一律读 [`Self::panel_is_hidden`]（= `fullscreen || panel_collapsed`），
-    /// presenter 侧只读 `fullscreen`。**任何新的布局分支都必须用前者**，
+    /// Win32 窗口样式只读 `fullscreen`。**任何新的布局分支都必须用前者**，
     /// 否则会出现"全屏了但侧栏还在"或"铺满了却顺带把窗口也变无边框"。
     panel_collapsed: bool,
+    /// 本播放窗的 HWND（`create` 里经 `run_window` 写入；0 = 尚未取得）。
+    ///
+    /// 真全屏（无边框、铺满显示器）没有库级 API，只能在本窗口上直接调 Win32。
+    /// 句柄按**窗口**存，而不是复用全局 `PLAYER_HWND`：后者是"最后打开的那个
+    /// 播放窗"，多开时点 A 窗的全屏会改到 B 窗。
+    hwnd: Rc<Cell<isize>>,
+    /// 进入真全屏前的窗口样式与外框；`None` = 当前不是 Win32 全屏。
+    fullscreen_saved: RefCell<Option<SavedWindowFrame>>,
     ended: bool,
     /// 视频是否已开始播放过（任一时刻 playing=true）：暂停时 overlay 需保留
     /// 视频最后一帧而不是显示封面——封面只在**从未播放**时显示。
@@ -2230,13 +2238,106 @@ impl PlayerWindow {
     ///
     /// = [`Self::fullscreen`] **或** [`Self::panel_collapsed`]。
     ///
-    /// ⚠️ **所有布局分支都必须读这个方法，不要直接读 `fullscreen`**。
+    /// ⚠️ **所有布局分支都必须读这个方法，不要直接读 `fullscreen`**；
+    /// 只有 Win32 窗口样式（真全屏）才读 `fullscreen`。
     /// 曾经只有一个 `fullscreen` 同时管"窗口无边框"和"布局收起"两件事，
     /// 合并导致中间档（收侧栏但仍是窗口）无法表达。拆分后新增布局分支时
     /// 若误读 `fullscreen`，就会出现"全屏了侧栏还在"或"只是铺满却把窗口
-    /// 也变无边框"这类错位。窗口 presenter 那**一处**才读 `fullscreen`。
+    /// 也变无边框"这类错位。Win32 窗口样式（`apply_window_fullscreen`）
+    /// 那一处才读 `fullscreen`。
     fn panel_is_hidden(&self) -> bool {
         self.fullscreen || self.panel_collapsed
+    }
+
+    /// 真全屏：无边框铺满**当前显示器**（Win32 直调；reactor 0.101 没有
+    /// `WindowPresenter`/全屏 API）。
+    ///
+    /// 进入时保存窗口原样式与外框，退出时原样恢复。重复进入不会覆盖已保存的
+    /// 原始状态（快速连点/状态漂移时不会把"全屏后的样式"当成原始样式存下来）。
+    /// 句柄来自本窗口的 `run_window` 登记，多开时不会改错窗。
+    fn apply_window_fullscreen(&self, on: bool) {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
+            SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW,
+            SetWindowPos, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        };
+
+        let raw = self.hwnd.get();
+        if raw == 0 {
+            diag_log("[fullscreen] 窗口句柄尚未登记，跳过 Win32 全屏切换");
+            return;
+        }
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        unsafe {
+            if on {
+                if self.fullscreen_saved.borrow().is_none() {
+                    let mut rect = RECT::default();
+                    if let Err(error) = GetWindowRect(hwnd, &mut rect) {
+                        diag_log(&format!("[fullscreen] GetWindowRect 失败: {error}"));
+                        return;
+                    }
+                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    *self.fullscreen_saved.borrow_mut() = Some(SavedWindowFrame { style, rect });
+                }
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                    diag_log("[fullscreen] GetMonitorInfoW 失败，保留当前窗口位置与大小");
+                    return;
+                }
+                let m = info.rcMonitor;
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let borderless = (style & !(WS_OVERLAPPEDWINDOW.0 as isize)) | WS_POPUP.0 as isize;
+                SetWindowLongPtrW(hwnd, GWL_STYLE, borderless);
+                // 必须是 TOPMOST：任务栏本身是置顶窗口，普通无边框窗口即使
+                // 铺满整个显示器，任务栏仍会画在它上面（用户实测"全屏了
+                // 任务栏还在"）。退出时恢复 NOTOPMOST，不能让它一直压着别的应用。
+                if let Err(error) = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    m.left,
+                    m.top,
+                    m.right - m.left,
+                    m.bottom - m.top,
+                    SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                ) {
+                    diag_log(&format!("[fullscreen] SetWindowPos(进入) 失败: {error}"));
+                }
+                diag_log(&format!(
+                    "[fullscreen] 进入全屏 rect={},{},{},{}",
+                    m.left,
+                    m.top,
+                    m.right - m.left,
+                    m.bottom - m.top
+                ));
+            } else {
+                let saved = self.fullscreen_saved.borrow_mut().take();
+                let Some(saved) = saved else {
+                    return;
+                };
+                SetWindowLongPtrW(hwnd, GWL_STYLE, saved.style);
+                let r = saved.rect;
+                if let Err(error) = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                ) {
+                    diag_log(&format!("[fullscreen] SetWindowPos(退出) 失败: {error}"));
+                }
+                diag_log("[fullscreen] 退出全屏，恢复原窗口样式与外框");
+            }
+        }
     }
 
     /// （重）启动 50ms 内核就绪探测链（幂等：已有在飞的探测就只保留一个）。
@@ -2673,9 +2774,17 @@ impl Component for PlayerWindow {
         // `WindowHandle` 的入口（`as_raw()` 即 HWND）。登记后
         // `request_player_window` 才能用 `IsWindow` 判活并把换片请求转交给本窗口。
         // 投递一条 `Noop` 只为满足签名（真正的工作是登记本身）。
-        let _ = cx.run_window(|handle| {
-            register_player_window(handle.as_raw());
-            PlayerMsg::Noop
+        // 句柄同时存进组件字段：真全屏要在**本窗口**上改样式/位置，不能靠
+        // 进程级 `PLAYER_HWND`（那是"最后打开的那个播放窗"，多开时会改错窗）。
+        let hwnd_slot = Rc::new(Cell::new(0isize));
+        let _ = cx.run_window({
+            let hwnd_slot = hwnd_slot.clone();
+            move |handle| {
+                let raw = handle.as_raw();
+                hwnd_slot.set(raw as isize);
+                register_player_window(raw);
+                PlayerMsg::Noop
+            }
         });
         let mut window = Self {
             bvid: bvid.clone(),
@@ -2823,6 +2932,8 @@ impl Component for PlayerWindow {
             danmaku_rule_rev: Rc::new(Cell::new(block_words_rev())),
             fullscreen: false,
             panel_collapsed: false,
+            hwnd: hwnd_slot,
+            fullscreen_saved: RefCell::new(None),
             ended: false,
             ever_played: false,
             ever_played_ref: Arc::new(AtomicBool::new(false)),
@@ -3119,17 +3230,29 @@ impl Component for PlayerWindow {
                 self.switch_playing.set(None);
             }
             PlayerMsg::SetFullscreen(on) => {
+                // 先落状态再动窗口：Win32 调用失败时布局仍按用户意图切换，
+                // 至少不会"点了没反应"（失败会打诊断，见 apply_window_fullscreen）。
                 self.fullscreen = on;
-                apply_fullscreen(&self.player, on);
+                self.apply_window_fullscreen(on);
             }
             PlayerMsg::SetPanelCollapsed(on) => {
-                // 只改布局，不碰 presenter：铺满窗口是**窗口内**的姿态。
-                // 同时强制全屏 → 铺满（侧栏本来就收起，不必再记一个 true）。
-                self.panel_collapsed = on;
-                if on {
-                    self.fullscreen = false;
-                    apply_fullscreen(&self.player, false);
+                // 「铺满窗口」是**窗口内**的姿态：只收侧栏/简介，窗口边框与标题栏
+                // 原样保留。只有真全屏才动 Win32 窗口样式。
+                //
+                // 若当前是真全屏，这个按钮就是"还原"：先退出全屏，再按新的铺满值
+                // 落状态。旧实现只把 `fullscreen` 置 false 却仍把 `on` 写进
+                // `panel_collapsed`，而按钮的点击值来自 `panel_is_hidden()`
+                //（全屏时恒为 true）→ 发过来的是 `false`，于是"退出全屏"永远
+                // 只能靠另一个按钮，这个按钮在全屏下点了没反应。
+                let (fullscreen, panel_collapsed) = panel_collapse_transition(self.fullscreen, on);
+                if fullscreen != self.fullscreen {
+                    self.fullscreen = fullscreen;
+                    self.apply_window_fullscreen(false);
                 }
+                self.panel_collapsed = panel_collapsed;
+                diag_log(&format!(
+                    "[window] 铺满窗口 -> {panel_collapsed}（fullscreen={fullscreen}）"
+                ));
             }
             PlayerMsg::Poll => {
                 self.poll_tick(cx);
@@ -3699,11 +3822,10 @@ impl Component for PlayerWindow {
 
     fn view(&self, _input: &String, cx: &mut ViewContext<Self>) -> View {
         cx.window_title("Bili-rs 播放");
-        // ⚠️ 迁移：新版 `WindowVisuals` **没有 `presenter`**，`WindowPresenter`
-        // 类型也已不存在 —— 窗口级的全屏呈现无法再声明式发布。`self.fullscreen`
-        // 目前只驱动窗口内布局（`render_body` 的退让），**窗口本身不再真正全屏**。
-        // 恢复路径：用 `ComponentContext::run_window` 取 `WindowHandle`
-        // （`as_raw()` 即 HWND），自行调 Win32 `SetWindowPos` 等实现。
+        // 真全屏不走声明式 API：新版 `WindowVisuals` 没有 `presenter`，
+        // `WindowPresenter` 类型也已不存在。`PlayerWindow` 在 `create` 里经
+        // `run_window` 存下本窗 HWND，切换时由 `apply_window_fullscreen`
+        // 直接调 Win32（去边框 + 铺满当前显示器，退出时恢复原样式与外框）。
         cx.window_visuals(get().apply(WindowVisuals::new().client_size(1120.0, 820.0)));
 
         // ===== 交换链观察（Erika 渲染表面）=====
@@ -8072,9 +8194,9 @@ fn save_last_qn(qn: u64) {
 // `UI_FRAMES` / `TICK_US` / `FULLSCREEN_ON` 三个进程级 static 已全部移除：
 // - 帧计数与 tick 耗时挪进 `PlayerWindow`（`ui_frames` / `tick_us`，见字段注释：
 //   进程级 static 下两个播放窗口的帧计数会合流、FPS 面板互相污染）；
-// - `FULLSCREEN_ON` 是**只写不读的死字段**（唯一写入点在本段下方的
-//   `apply_fullscreen`，全文没有任何读取点：全屏状态真源是 `self.fullscreen`
-//   → `view()` 的 `window_visuals(presenter(..))` 声明式下发，控制条文案读的
+// - `FULLSCREEN_ON` 是**只写不读的死字段**（旧唯一写入点是已删除的
+//   `apply_fullscreen`，全文没有任何读取点：全屏状态真源是 `self.fullscreen`，
+//   Win32 窗口样式由 `apply_window_fullscreen` 直接下发，控制条文案读的
 //   也是渲染期快照）。旧注释宣称"控制条/渲染路径共用它"是不成立的，
 //   已连同字段一起删除。
 
@@ -8208,20 +8330,24 @@ fn diag_log(msg: &str) {
 // 日志、不影响任何判定）：`LAST_NET_DIAG_AT` / `HOLD_BEATS` / `LAST_SSID_*` /
 // `LAST_POLL_STATE` / `LAST_DRAGTIP_LOG_AT`。
 
-/// 全屏切换（全屏按钮共用）：记一条诊断；窗口 presenter 由 `view()` 发布。
+/// 进入真全屏前的窗口样式与外框（Win32 原值，退出时原样恢复）。
+struct SavedWindowFrame {
+    style: isize,
+    rect: windows::Win32::Foundation::RECT,
+}
+
+/// 「铺满窗口」按钮的状态迁移：返回 `(fullscreen, panel_collapsed)`。
 ///
-/// 真正的系统全屏由 `view()` 里的
-/// `WindowVisuals::presenter(FullScreen / Default)` 声明式下发（全屏状态变化 →
-/// `update` → 重渲染 → reactor 调 `AppWindow.SetPresenter(..)`）。
-/// 窗口内的布局退让（左右列/信息区行高置 0、内外边距清零、隐藏叠加标题栏）
-/// 由 `render_body` 承担，与 presenter 互补。
-///
-/// 旧实现还在这里刷新一个进程级 `FULLSCREEN_ON` 镜像，注释宣称"控制条/渲染
-/// 路径共用它"——**该字段全文只有写入点、没有任何读取点**，已删除（全屏状态的
-/// 唯一真源是 `self.fullscreen`）。
-/// `_player` 保留原参数位置（调用点语义不变）。
-fn apply_fullscreen(_player: &Rc<RefCell<Option<Player>>>, on: bool) {
-    diag_log(&format!("[fullscreen] apply -> {on} ({}ms)", now_ms()));
+/// 真全屏下这个按钮是"还原"：先退出全屏，再按请求值决定侧栏是否收起。
+/// 非全屏时它只改侧栏，窗口样式一律不碰。
+fn panel_collapse_transition(fullscreen: bool, on: bool) -> (bool, bool) {
+    if fullscreen {
+        // 全屏下这个按钮是"切到铺满窗口"：退出全屏并收侧栏；
+        // 再点一次（此时已是非全屏）才展开。
+        (false, true)
+    } else {
+        (false, on)
+    }
 }
 // ===================== 500ms 播放轮询 =====================
 //
@@ -10389,7 +10515,12 @@ impl PlayerWindow {
         // 布局侧统一走 `panel_is_hidden`（= fullscreen || panel_collapsed），而不是
         // 直接读 `fullscreen` —— 拆分「铺满窗口」中间档后，布局关心的是"画面是否
         // 占满可用空间"，与"窗口是否无边框"是两件事。
+        // 内容区是否铺满（侧栏/简介收起）——「铺满窗口」与真全屏都成立。
         let fullscreen = self.panel_is_hidden();
+        // 是否隐藏窗口 chrome（标题栏/外边距）——**只有真全屏**才成立。
+        // 旧实现两者共用一个 bool，导致「铺满窗口」也把标题栏高度置 0：
+        // 窗口还有边框，却没有可拖拽/最小化/关闭的标题栏。
+        let chrome_hidden = self.fullscreen;
         if data.detail.is_none() {
             // 失败反馈：detail_state 变 Error 即加载失败（bvid 无效/view 接口
             // 报错/12s 超时）。此前仅依赖 detail_error bool，但全工程没有置 true
@@ -10450,13 +10581,23 @@ impl PlayerWindow {
             // 主布局：左列（播放器 STAR + 简介区占位）+ 右列 400 占位，与正常
             // 布局相同的 rows/cols/padding（播放器区高度 = 正常播放页的高度）。
             // 与正常布局取同一套列宽（400 → 440，见下方 `outer_cols` 的注释）
+            // 加载态也遵守全屏/铺满：否则真全屏后会留一条 440 宽的空槽，
+            // 标题栏也继续占着 TITLEBAR_H。
+            let content_full = self.panel_is_hidden();
+            let chrome_hidden = self.fullscreen;
             let body_grid = Grid::new()
-                .columns([GridLength::Star(1.0), GridLength::Pixel(440.0)])
-                .column_spacing(16.0)
+                .columns([
+                    GridLength::Star(1.0),
+                    GridLength::Pixel(if content_full { 0.0 } else { 440.0 }),
+                ])
+                .column_spacing(if content_full { 0.0 } else { 16.0 })
                 .children((
                     Grid::new()
-                        .rows([GridLength::Star(1.0), GridLength::Pixel(info_area_h())])
-                        .row_spacing(12.0)
+                        .rows([
+                            GridLength::Star(1.0),
+                            GridLength::Pixel(if content_full { 0.0 } else { info_area_h() }),
+                        ])
+                        .row_spacing(if content_full { 0.0 } else { 12.0 })
                         .children((
                             Border::new()
                                 .background(Color {
@@ -10476,7 +10617,16 @@ impl PlayerWindow {
                 ));
             // Grid 无 padding → 套 Border 提供内边距
             let body_element: View = Border::new()
-                .padding(Thickness::new(16.0, TITLEBAR_H + 16.0, 16.0, 16.0))
+                .padding(Thickness::new(
+                    if content_full { 0.0 } else { 16.0 },
+                    if chrome_hidden {
+                        0.0
+                    } else {
+                        TITLEBAR_H + if content_full { 0.0 } else { 16.0 }
+                    },
+                    if content_full { 0.0 } else { 16.0 },
+                    if content_full { 0.0 } else { 16.0 },
+                ))
                 .content(body_grid).into();
             // 叠加 WinUI 标题栏（不占布局行，同正常布局）
             return self.root_stack(
@@ -10485,7 +10635,7 @@ impl PlayerWindow {
                     .title("Bili-rs 播放")
                     .vertical_alignment(VerticalAlignment::Top)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .height(TITLEBAR_H),
+                    .height(if chrome_hidden { 0.0 } else { TITLEBAR_H }),
                 cx,
             );
         }
@@ -10688,7 +10838,11 @@ impl PlayerWindow {
         let body_element: View = Border::new()
             .padding(Thickness::new(
                 if fullscreen { 0.0 } else { 16.0 },
-                if fullscreen { 0.0 } else { TITLEBAR_H + 16.0 },
+                if chrome_hidden {
+                    0.0
+                } else {
+                    TITLEBAR_H + if fullscreen { 0.0 } else { 16.0 }
+                },
                 if fullscreen { 0.0 } else { 16.0 },
                 if fullscreen { 0.0 } else { 16.0 },
             ))
@@ -10744,7 +10898,7 @@ impl PlayerWindow {
         let corner: View = Border::new()
             .margin(Thickness::new(
                 8.0,
-                if fullscreen { 8.0 } else { TITLEBAR_H + 8.0 },
+                if chrome_hidden { 8.0 } else { TITLEBAR_H + 8.0 },
                 8.0,
                 8.0,
             ))
@@ -10802,7 +10956,7 @@ impl PlayerWindow {
                 .vertical_alignment(VerticalAlignment::Top)
                 .margin(Thickness::new(
                     8.0,
-                    if fullscreen { 12.0 } else { TITLEBAR_H + 12.0 },
+                    if chrome_hidden { 12.0 } else { TITLEBAR_H + 12.0 },
                     8.0,
                     8.0,
                 ))
@@ -10922,7 +11076,7 @@ impl PlayerWindow {
                     .title(title_bar_text(&detail_data.title))
                     .vertical_alignment(VerticalAlignment::Top)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .height(if fullscreen { 0.0 } else { TITLEBAR_H }),
+                    .height(if chrome_hidden { 0.0 } else { TITLEBAR_H }),
                 corner,
                 sb_toast_el,
                 sb_manual_el,
@@ -14149,7 +14303,9 @@ impl PlayerWindow {
                     .height(32.0)
                     .padding(Thickness::uniform(0.0))
                     .content(SymbolIcon::new().symbol(Symbol::BackToWindow))
-                    .tooltip(if is_panel_collapsed {
+                    .tooltip(if is_fullscreen {
+                        "切到铺满窗口（退出全屏）"
+                    } else if is_panel_collapsed {
                         "展开侧栏"
                     } else {
                         "铺满窗口（收起侧栏，仍是窗口）"
@@ -19666,6 +19822,42 @@ mod control_bar_tests {
     fn single_video_collection_has_no_neighbours() {
         let list = vec![col("B1")];
         assert_eq!(collection_neighbours(&list, "B1"), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod window_mode_tests {
+    use super::*;
+
+    /// 「铺满窗口」按钮：非全屏只翻侧栏，不碰窗口样式。
+    #[test]
+    fn panel_toggle_keeps_windowed_mode() {
+        assert_eq!(panel_collapse_transition(false, true), (false, true));
+        assert_eq!(panel_collapse_transition(false, false), (false, false));
+    }
+
+    /// 真全屏下这个按钮是"切到铺满窗口"：退出全屏并收侧栏；再点一次才展开。
+    ///
+    /// 旧实现只把 `fullscreen` 置 false、却把 `panel_collapsed` 写成请求值，
+    /// 而按钮的请求值来自 `panel_is_hidden()`（全屏时恒为 true）—— 于是全屏下
+    /// 点它发来的是 `false`，`panel_collapsed` 本来就是 false，视觉上毫无变化，
+    /// 用户看到的就是"两个按钮功能一样"。
+    #[test]
+    fn panel_toggle_switches_fullscreen_to_fill() {
+        assert_eq!(panel_collapse_transition(true, false), (false, true));
+        assert_eq!(panel_collapse_transition(true, true), (false, true));
+    }
+
+    /// 两个按钮各自代表一种姿态：窗口内铺满 ≠ 真全屏，且从全屏切回铺满后
+    /// 再点一次必须能展开——不能卡在"永远收起"。
+    #[test]
+    fn fill_and_fullscreen_are_two_distinct_stops() {
+        let (fullscreen, fill) = panel_collapse_transition(true, false);
+        assert!(!fullscreen);
+        assert!(fill);
+        let (fullscreen, fill) = panel_collapse_transition(false, !fill);
+        assert!(!fullscreen);
+        assert!(!fill);
     }
 }
 
