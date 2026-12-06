@@ -2130,7 +2130,7 @@ impl PlayerWindow {
         if let Some(t) = self.poll_timer.take() {
             t.cancel();
         }
-        self.poll_timer = { let __timer = cx.set_timeout(Duration::from_millis(500), PlayerMsg::Poll); (!__timer.is_rejected()).then_some(__timer) };
+        self.poll_timer = Some(cx.set_timeout(Duration::from_millis(500), PlayerMsg::Poll));
     }
 
     /// （重）启动拖动进度条的「松手」短定时器。
@@ -2142,10 +2142,10 @@ impl PlayerWindow {
         if let Some(t) = self.drag_release_timer.take() {
             t.cancel();
         }
-        self.drag_release_timer = { let __timer = cx.set_timeout(
-                Duration::from_millis(DRAG_RELEASE_IDLE_MS),
-                PlayerMsg::DragRelease,
-            ); (!__timer.is_rejected()).then_some(__timer) };
+        self.drag_release_timer = Some(cx.set_timeout(
+            Duration::from_millis(DRAG_RELEASE_IDLE_MS),
+            PlayerMsg::DragRelease,
+        ));
     }
 
     /// 拖动停稳：把最终位置**合并成一次** seek 提交。
@@ -2196,7 +2196,7 @@ impl PlayerWindow {
         if let Some(t) = self.fps_timer.take() {
             t.cancel();
         }
-        self.fps_timer = { let __timer = cx.set_timeout(Duration::from_secs(1), PlayerMsg::Fps); (!__timer.is_rejected()).then_some(__timer) };
+        self.fps_timer = Some(cx.set_timeout(Duration::from_secs(1), PlayerMsg::Fps));
     }
 
     /// 启动/续接 1s 控制条静止检查（静止超 3s 自动隐藏）。
@@ -2213,10 +2213,7 @@ impl PlayerWindow {
         if let Some(t) = self.controls_timer.take() {
             t.cancel();
         }
-        self.controls_timer = {
-            let __timer = cx.set_timeout(delay, PlayerMsg::ControlsTick);
-            (!__timer.is_rejected()).then_some(__timer)
-        };
+        self.controls_timer = Some(cx.set_timeout(delay, PlayerMsg::ControlsTick));
     }
 
     // ===================== 内核就绪探测链（起播/续播的时机源） =====================
@@ -2247,15 +2244,10 @@ impl PlayerWindow {
         if self.open_ready_timer.is_some() {
             return; // 已在飞：下一次探测到期后会自己续期
         }
-        self.open_ready_timer = { let __timer = cx.set_timeout(
-                Duration::from_millis(OPEN_READY_PROBE_MS),
-                PlayerMsg::OpenReadyProbe,
-            ); (!__timer.is_rejected()).then_some(__timer) };
-        if self.open_ready_timer.is_none() {
-            // 注册失败：不能静默——这条链是"续播就位"的唯一提前通道，
-            // 没有它就只能退回 500ms 轮询（照旧能播，只是慢半拍）。如实记一条。
-            diag("[ready-probe] set_timeout 注册失败，退回 500ms 轮询驱动续播");
-        }
+        self.open_ready_timer = Some(cx.set_timeout(
+            Duration::from_millis(OPEN_READY_PROBE_MS),
+            PlayerMsg::OpenReadyProbe,
+        ));
     }
 
     /// 探测到期：内核还开着就续期，一旦离开 `Opening` 就**立刻**把欠下的
@@ -2534,24 +2526,13 @@ impl PlayerWindow {
 
     /// 注册一个一次性定时器（容量 16、淘汰最旧——防缓慢内存泄漏）。
     fn arm_one_shot(&mut self, cx: &ComponentContext<Self>, delay: Duration, msg: PlayerMsg) {
-        let timer = cx.set_timeout(delay, msg);
-        if !timer.is_rejected() {
-            self.one_shot_timers
-                .push((ONE_SHOT_TID.fetch_add(1, Ordering::Relaxed), timer));
-            while self.one_shot_timers.len() > 16 {
-                // `Vec::remove` 返回被淘汰的 `ComponentTimer`（`#[must_use]`）——
-                // 它的 Drop 会取消定时器，这里显式丢弃即为"淘汰即取消"。
-                let _ = self.one_shot_timers.remove(0);
-            }
-        } else {
-            // 文案如实描述失败原因：旧文案写"Player 未创建（SwapChainPanel 未挂载）"
-            // 是**错的**——这里的失败只可能是 `cx.set_timeout` 没能注册定时器，
-            // 与 Player 是否创建无关。误导性的文案会让人往完全错误的方向排查。
-            // 只留 diag：本文件统一走 `crate::core::diag`（GUI 进程的 stderr
-            // 没人看，诊断文件才是唯一能被回捞的通道），不重复往 stderr 打一份。
-            diag(format!(
-                "[timer] set_timeout 失败：延迟 {delay:?} 的消息不会到达"
-            ));
+        self.one_shot_timers.push((
+            ONE_SHOT_TID.fetch_add(1, Ordering::Relaxed),
+            cx.set_timeout(delay, msg),
+        ));
+        while self.one_shot_timers.len() > 16 {
+            // 被淘汰的 `ComponentTimer` 在 Drop 时取消定时器。
+            let _ = self.one_shot_timers.remove(0);
         }
     }
 }
@@ -3891,10 +3872,10 @@ impl PlayerWindow {
         // 合成重入（0xc0000005 已知诱因）。只记录最新尺寸，150ms 一次性 timer 合并
         // 拖拽期间的连续 resize 后执行。已有挂起 timer 则只更新尺寸（去抖）。
         if self.resize_timer.is_none() {
-            let t = cx.set_timeout(Duration::from_millis(150), PlayerMsg::SurfaceResize);
-            if !t.is_rejected() {
-                self.resize_timer = Some(t);
-            }
+            self.resize_timer = Some(cx.set_timeout(
+                Duration::from_millis(150),
+                PlayerMsg::SurfaceResize,
+            ));
         }
         // 面板已发布（Metrics 在订阅时即发射）= **窗口已完成布局** → 这时才建内核
         // （`Player::new` 会同步建 D3D11 设备+渲染器，是 UI 线程上的重活，不能提前
@@ -7735,10 +7716,9 @@ fn player_window_alive() -> bool {
     if raw == 0 {
         return false;
     }
-    use windows::Win32::windef::HWND;
-    use windows::Win32::winuser::IsWindow;
-    // `HWND` 是类型别名（`*mut HWND__`），不是 newtype → 直接 `as HWND`。
-    unsafe { IsWindow(Some(raw as HWND)).as_bool() }
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    unsafe { IsWindow(Some(HWND(raw as *mut _))).as_bool() }
 }
 
 // ===================== 工具函数 =====================
@@ -7874,8 +7854,8 @@ fn sleep_or_cancelled(total: Duration, token: &CancellationToken) -> bool {
 
 /// 当前进程工作集（WS，MB）。FPS 面板挂它测"越用越多"的增长曲线。
 fn proc_working_set_mb() -> Option<f64> {
-    use windows::Win32::processthreadsapi::GetCurrentProcess;
-    use windows::Win32::psapi::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
     let mut pmc = PROCESS_MEMORY_COUNTERS::default();
     // SAFETY: pmc 可写且 size 与实际结构大小一致（同一 API 约定）。
     unsafe {
@@ -7884,7 +7864,7 @@ fn proc_working_set_mb() -> Option<f64> {
             &mut pmc,
             size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         )
-        .as_bool()
+        .is_ok()
             && pmc.WorkingSetSize > 0
         {
             return Some(pmc.WorkingSetSize as f64 / (1024.0 * 1024.0));
@@ -9898,23 +9878,16 @@ impl PlayerWindow {
                                 // 会被借用检查拒绝 → 直接用 `cx.set_timeout` 注册，
                                 // 并把 timer 收进同一个 `one_shot_timers` 注册表
                                 //（容量 16、淘汰最旧，与 arm_one_shot 同款）。
-                                let timer = cx.set_timeout(
-                                    Duration::from_millis(100),
-                                    PlayerMsg::ResumeRender,
-                                );
-                                if !timer.is_rejected() {
-                                    self.one_shot_timers.push((
-                                        ONE_SHOT_TID.fetch_add(1, Ordering::Relaxed),
-                                        timer,
-                                    ));
-                                    while self.one_shot_timers.len() > 16 {
-                                        // 被淘汰的 timer Drop 即取消（`#[must_use]` → 显式丢弃）
-                                        let _ = self.one_shot_timers.remove(0);
-                                    }
-                                } else {
-                                    diag(
-                                        "[policy] ResumeRender 定时器注册失败，resume 转交 poll 补做",
-                                    );
+                                self.one_shot_timers.push((
+                                    ONE_SHOT_TID.fetch_add(1, Ordering::Relaxed),
+                                    cx.set_timeout(
+                                        Duration::from_millis(100),
+                                        PlayerMsg::ResumeRender,
+                                    ),
+                                ));
+                                while self.one_shot_timers.len() > 16 {
+                                    // 被淘汰的 timer Drop 即取消（`#[must_use]` → 显式丢弃）
+                                    let _ = self.one_shot_timers.remove(0);
                                 }
                             }
                             Err(e) => {

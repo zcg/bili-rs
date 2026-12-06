@@ -1769,7 +1769,7 @@ pub fn settings_ui(
              系统会自动回退到别的字体补上那些字。",
             ComboBox::new()
                 .corner_radius(CARD_RADIUS)
-                .items_source(family_labels)
+                .items_source(family_labels.iter().map(String::as_str))
                 .selected_index(family_now)
                 .on_selection_changed({
                     // 同画质/音质下拉：值没变也会收到 SelectionChanged，

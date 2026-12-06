@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 // ⚠️ 迁移：新版移除了 `WindowCorner`（窗口圆角不再可声明），导入一并去掉。
 use windows_reactor::{
-    Color, WindowBackdrop, WindowBackdropTuning, WindowTheme, WindowVisuals,
+    Color, SystemBackdrop, WindowBackdropTuning, WindowTheme, WindowVisuals,
 };
 use crate::core::diag::diag;
 use crate::core::storage::data_dir;
@@ -53,20 +53,15 @@ use std::thread::spawn;
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Material {
-    /// 轻薄亚克力：Desktop Acrylic，`Kind = Thin`。
+    /// 【已下线】旧版轻薄亚克力。
     ///
-    /// 【2026-10-06 恢复】这一档曾被下线过，原因是当时 reactor 把 `Acrylic` 与
-    /// `AcrylicThin` 映射到**同一个** XAML `DesktopAcrylicBackdrop`（源码注释自认
-    /// "thin 没有独立预设"），两者**像素完全相同** —— 那是个不存在的档位，给用户
-    /// 看一个选了没区别的选项是虚假能力。
+    /// 它依赖 `DesktopAcrylicController`，而当前 Windows App Runtime 在关闭/重建
+    /// 窗口时会在该控制器内部访问违规（`RemoveSystemBackdropTarget` 与 release
+    /// 都已复现）；同时实际观感与标准亚克力差别很小。因此不再在设置页展示。
     ///
-    /// windows-reactor 的 F6 改造（`apply_window_backdrop` 改走 composition
-    /// controller）之后已接上 `SetKind(Thin)`，**它与标准亚克力是真的有差别的**，
-    /// 所以这一档重新变得有意义，加回 [`Material::ALL`]。
-    ///
-    /// 为什么当初**没删枚举变体**（现在仍然如此）：`appearance.json` 按名字反
-    /// 序列化，删掉变体后老配置里的 `"acrylic_thin"` 会让**整份解析失败**，连
-    /// 用户设好的浓度/透明度/圆角/动画档位一起退回默认值。
+    /// **枚举变体必须保留**：`appearance.json` 按名字反序列化，删掉变体后老配置
+    /// 里的 `"acrylic_thin"` 会让整份解析失败，连带丢掉浓度/圆角/动画档位。
+    /// [`Material::normalize_loaded`] 会在加载时把它归一成 [`Material::Acrylic`]。
     AcrylicThin,
     /// 标准亚克力：Desktop Acrylic，`Kind = Base`
     Acrylic,
@@ -83,10 +78,8 @@ pub enum Material {
 impl Material {
     /// 设置页「背景材质」展示的档位。
     ///
-    /// `AcrylicThin` 在【2026-10-06】被加回：F6 之后它与 [`Material::Acrylic`]
-    /// 真的有差别（`SetKind(Thin)`），不再是那个"选了没区别"的假选项。
-    pub const ALL: [Self; 6] = [
-        Self::AcrylicThin,
+    /// 只展示一个亚克力档：`AcrylicThin` 的控制器路径不稳定，且观感差别很小。
+    pub const ALL: [Self; 5] = [
         Self::Acrylic,
         Self::Mica,
         Self::MicaAlt,
@@ -95,20 +88,17 @@ impl Material {
     ];
 
     /// 老配置里可能出现的、**当前已下线**的材质，归一到它该去的档位。
-    ///
-    /// 现在是**恒等函数**——`AcrylicThin` 已重新上架，不再需要迁移。
-    /// 保留这个函数而不是删掉：下一次真要下线某档时，加一行 match 即可，
-    /// 而调用点（[`load_from_disk`]）不必再改一遍。
     pub fn normalize_loaded(self) -> Self {
         match self {
+            Self::AcrylicThin => Self::Acrylic,
             other => other,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::AcrylicThin => "轻薄亚克力",
-            Self::Acrylic => "标准亚克力",
+            // 仅用于反序列化兼容；normalize_loaded 会把它改写成 Acrylic。
+            Self::AcrylicThin | Self::Acrylic => "亚克力",
             Self::Mica => "云母",
             Self::MicaAlt => "云母 Alt",
             Self::Solid => "纯色",
@@ -118,29 +108,27 @@ impl Material {
 
     /// 材质浓度滑块对这一项是否有意义。
     pub fn uses_intensity(self) -> bool {
-        matches!(
-            self,
-            Self::AcrylicThin | Self::Acrylic | Self::Mica | Self::MicaAlt
-        )
+        matches!(self, Self::Acrylic | Self::Mica | Self::MicaAlt)
     }
 
     /// 背景透明度滑块对这一项是否有意义。
     pub fn uses_opacity(self) -> bool {
-        matches!(self, Self::AcrylicThin | Self::Acrylic | Self::Solid)
+        matches!(self, Self::Acrylic | Self::Solid)
     }
 
     /// 本材质对应的窗口背景声明。
     ///
     /// 抽成方法是为了让「声明」与「可用性判断」共用同一套映射——两处各写一遍
     /// match，加一种材质时迟早只改其中一处。
-    fn backdrop(self) -> WindowBackdrop {
+    fn backdrop(self) -> SystemBackdrop {
         match self {
-            Self::AcrylicThin => WindowBackdrop::AcrylicThin,
-            Self::Acrylic => WindowBackdrop::Acrylic,
-            Self::Mica => WindowBackdrop::Mica,
-            Self::MicaAlt => WindowBackdrop::MicaAlt,
-            Self::Solid => WindowBackdrop::Solid,
-            Self::None => WindowBackdrop::None,
+            // 已下线档位：老配置仍可反序列化，但统一走稳定的 XAML 亚克力。
+            Self::AcrylicThin => SystemBackdrop::Acrylic,
+            Self::Acrylic => SystemBackdrop::Acrylic,
+            Self::Mica => SystemBackdrop::Mica,
+            Self::MicaAlt => SystemBackdrop::MicaAlt,
+            Self::Solid => SystemBackdrop::Solid,
+            Self::None => SystemBackdrop::None,
         }
     }
 
@@ -856,7 +844,8 @@ fn should_reread_theme() -> bool {
 }
 
 fn read_apps_use_light_theme() -> Option<u32> {
-    use windows::Win32::winreg::{HKEY_CURRENT_USER, RRF_RT_DWORD, RegGetValueW};
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_DWORD, RegGetValueW};
     use windows::core::PCWSTR;
 
     fn wide(s: &str) -> Vec<u16> {
@@ -872,20 +861,19 @@ fn read_apps_use_light_theme() -> Option<u32> {
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
             PCWSTR(value.as_ptr()),
-            RRF_RT_DWORD as u32,
+            RRF_RT_DWORD,
             None,
             Some(from_mut(&mut data).cast()),
             Some(from_mut(&mut size)),
         )
     };
-    // LSTATUS：0 即 ERROR_SUCCESS，其余（含键不存在）都当作"读不到"。
-    // （上游 LSTATUS 从元组结构体改为裸 `i32` 别名，不再有 `.0` 字段。）
-    (status == 0).then_some(data)
+    // WIN32_ERROR：0 即 ERROR_SUCCESS，其余（含键不存在）都当作"读不到"。
+    (status == ERROR_SUCCESS).then_some(data)
 }
 
 // ===================== 材质参数计算 =====================
 
-/// 交给 reactor 的一组最终材质参数，与 `WindowBackdrop` 一一对应。
+/// 交给 reactor 的一组最终材质参数，与 `SystemBackdrop` 一一对应。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Surface {
     /// 色层不透明度（`TintOpacity`）
@@ -974,14 +962,8 @@ impl Appearance {
                 }
             }
             Material::Acrylic | Material::AcrylicThin => {
-                let base = self.material == Material::Acrylic;
-                // 色层厚度与背景透过量都回到之前那版：色层偏薄有空气感，背景透过量
-                // 中等——两头都拉满会分别变成"黑板"和"过曝"，中间这档才有质感。
-                let tint_opacity = if base {
-                    lerp(0.18, 0.72, intensity)
-                } else {
-                    lerp(0.04, 0.42, intensity)
-                };
+                // 旧 AcrylicThin 已下线，统一使用标准亚克力的参数。
+                let tint_opacity = lerp(0.18, 0.72, intensity);
                 // ⚠️ **浅色下的 luminosity 要比深色高一档**（用户实测反馈后修：
                 // "卡片后面这套背景怎么忽明忽暗"）。
                 //
@@ -993,17 +975,10 @@ impl Appearance {
                 //
                 // 两层浅色叠起来最坏，所以浅色下的下界抬到深色之上（不是平移，
                 // 是整体抬到"浅底也足够实"的那一档）。
-                let (lum_lo, lum_hi) = if base {
-                    (
-                        if dark { 0.38 } else { 0.72 },
-                        if dark { 0.82 } else { 0.94 },
-                    )
-                } else {
-                    (
-                        if dark { 0.16 } else { 0.46 },
-                        if dark { 0.56 } else { 0.78 },
-                    )
-                };
+                let (lum_lo, lum_hi) = (
+                    if dark { 0.38 } else { 0.72 },
+                    if dark { 0.82 } else { 0.94 },
+                );
                 let luminosity_opacity = lerp(lum_lo, lum_hi, intensity);
                 // 两个滑块各管一个维度，互不侵占：
                 //
@@ -1088,15 +1063,7 @@ impl Appearance {
 
     /// 该材质当前**是否可调**（材质参数真的会下发到 DWM）。
     ///
-    /// 【F6 之后的真相】此前 `AcrylicThin` 与 `Acrylic` 映射到同一个 XAML 类、
-    /// 且 tint/luminosity 无人读取，所以整套装填参数的滑块**对渲染零影响**。
-    /// windows-reactor 侧已改为走 composition controller
-    /// （`SetTintColor` / `SetTintOpacity` / `SetLuminosityOpacity` /
-    /// `SetFallbackColor` / `SetKind`），四项参数在 Acrylic 与 Mica 上都已真正
-    /// 生效，`AcrylicThin` 也通过 `SetKind(Thin)` 与标准亚克力区分开了。
-    ///
-    /// 本函数只回答"这个滑块**该不该出现**"，因此把 `AcrylicThin` 算作可调 ——
-    /// 它现在确实有一层更轻的模糊，与标准亚克力**不再逐像素相同**。
+    /// 本函数只回答"这个滑块**该不该出现**"。
     /// `Material::None` 不可调：它不画材质，没有任何参数可下发。
     pub fn material_is_tunable(self) -> bool {
         self.material != Material::None
@@ -1286,20 +1253,16 @@ mod tests {
     }
 
     /// 已下线的 `AcrylicThin` 必须在加载时归一到 `Acrylic`。
-    ///
-    /// 这条锁的是 `Material::normalize_loaded`：老用户的 `appearance.json` 里存着
-    /// `"acrylic_thin"`，不迁移的话它会一路活到设置页（虽然已从 `ALL` 里摘掉、
-    /// 用户选不到了），表现为"当前材质是轻薄亚克力，但列表里没有这一项"。
     #[test]
     fn acrylic_thin_normalizes_to_acrylic_on_load() {
         assert!(
-            Material::ALL.contains(&Material::AcrylicThin),
-            "F6 接上 SetKind(Thin) 之后它与标准亚克力真的有差别，应该在架"
+            !Material::ALL.contains(&Material::AcrylicThin),
+            "已下线的轻薄亚克力不该出现在设置页"
         );
         assert_eq!(
             Material::AcrylicThin.normalize_loaded(),
-            Material::AcrylicThin,
-            "在架的档位不该被迁移改写"
+            Material::Acrylic,
+            "旧配置必须归一成标准亚克力"
         );
         for m in Material::ALL {
             assert_eq!(m.normalize_loaded(), m, "{m:?} 不该被迁移改动");
@@ -1307,15 +1270,9 @@ mod tests {
     }
 
     /// `Material::ALL`（设置页展示的档位）**不含**已下线的 `AcrylicThin`。
-    ///
-    /// 留着它就是给用户一个"选了但和上一档一模一样"的假选项——reactor 把两者
-    /// 映射到同一个 `DesktopAcrylicBackdrop`，像素完全相同。
     #[test]
     fn offered_materials_exclude_the_retired_acrylic_thin() {
-        assert!(
-            Material::ALL.contains(&Material::AcrylicThin),
-            "F6 接上 SetKind(Thin) 之后它与标准亚克力真的有差别，应该在架"
-        );
+        assert!(!Material::ALL.contains(&Material::AcrylicThin));
         // 在架档位的标签必须互不相同（设置页下拉里不能出现两个同名项）
         let labels: Vec<&str> = Material::ALL.iter().map(|m| m.label()).collect();
         let mut uniq = labels.clone();
@@ -1417,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn acrylic_thin_is_lighter_than_base() {
+    fn retired_acrylic_thin_uses_the_base_profile() {
         let thin = Appearance {
             material: Material::AcrylicThin,
             ..Appearance::default()
@@ -1428,8 +1385,8 @@ mod tests {
             ..Appearance::default()
         }
         .surface();
-        assert!(thin.tint_opacity < base.tint_opacity);
-        assert!(thin.luminosity_opacity < base.luminosity_opacity);
+        assert_eq!(thin.tint_opacity, base.tint_opacity);
+        assert_eq!(thin.luminosity_opacity, base.luminosity_opacity);
     }
 
     #[test]

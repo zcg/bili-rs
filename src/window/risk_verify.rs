@@ -425,17 +425,10 @@ impl RiskVerifyWindow {
         if let Some(t) = self.poll_timer.take() {
             t.cancel();
         }
-        // ⚠️ 迁移：新版 `set_timeout` 返回 `ComponentTimer`（不再是 `Result`），
-        // 失败用 `is_rejected()` 判。
-        let timer = cx.set_timeout(
+        self.poll_timer = Some(cx.set_timeout(
             Duration::from_millis(SUBMIT_POLL_MS),
             RiskVerifyMsg::PollSubmit,
-        );
-        if timer.is_rejected() {
-            diag("[risk] 轮询定时器启动失败");
-        } else {
-            self.poll_timer = Some(timer);
-        }
+        ));
     }
 
     /// 不可恢复：告知协调器并关窗。

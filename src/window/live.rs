@@ -599,14 +599,7 @@ impl LiveWindow {
         msg: LiveMsg,
     ) {
         *slot = None;
-        // ⚠️ 迁移：新版 `set_timeout` 返回 `ComponentTimer`（不再是 `Result`），
-        // 失败用 `is_rejected()` 判。
-        let timer = cx.set_timeout(delay, msg);
-        if timer.is_rejected() {
-            diag("[live_window] set_timeout 失败");
-        } else {
-            *slot = Some(timer);
-        }
+        *slot = Some(cx.set_timeout(delay, msg));
     }
 
     /// 启动/续接 500ms 状态轮询（自唤醒链：定时器到点投递 tick，update 再起下一个）。

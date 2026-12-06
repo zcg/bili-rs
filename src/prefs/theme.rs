@@ -25,7 +25,7 @@ use crate::core::storage::data_dir;
 use std::fs::read_to_string;
 use std::fs::write;
 use std::sync::OnceLock;
-use windows::Win32::dwrite::IDWriteFontCollection;
+use windows::Win32::Graphics::DirectWrite::IDWriteFontCollection;
 use windows_core::BOOL;
 use windows_core::HSTRING;
 
@@ -91,25 +91,19 @@ pub const PRESETS: [(&str, u32); 6] = [
 /// 枚举较慢（数百族），OnceLock 缓存——设置页打开时取一次。
 ///
 /// **唯一调用方是 [`super::font`]**（字体下拉的数据源）。它留在这里而不是搬进
-/// `font.rs`，是因为它只依赖 `windows::Win32::dwrite` 这一项 Cargo feature；
+/// `font.rs`，是因为它只依赖 `Win32_Graphics_DirectWrite` 这一项 Cargo feature；
 /// 将来若字体偏好被整个删掉，删这一处连带那条 feature 即可。
 pub fn system_fonts() -> &'static Vec<String> {
     static FONTS: OnceLock<Vec<String>> = OnceLock::new();
     FONTS.get_or_init(|| {
-        use windows::Win32::dwrite::{
+        use windows::Win32::Graphics::DirectWrite::{
             DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
         };
-        use windows_core::Interface as _;
         let mut out: Vec<String> = Vec::new();
         unsafe {
-            // 新签名：`DWriteCreateFactory(factorytype, iid) -> Result<IUnknown>`（不再有
-            // 泛型版本），拿到 IUnknown 后 `cast` 成 IDWriteFactory（写法同上游
-            // samples/windows/dcomp/src/main.rs）。
-            let Ok(unk) = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IDWriteFactory::IID)
+            let Ok(factory) =
+                DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)
             else {
-                return out;
-            };
-            let Ok(factory) = unk.cast::<IDWriteFactory>() else {
                 return out;
             };
             let mut coll: Option<IDWriteFontCollection> = None;
@@ -135,23 +129,20 @@ pub fn system_fonts() -> &'static Vec<String> {
                 // 优先中文名（zh-cn 命中即用）；未命中再试 en-us，最后第 0 个
                 let mut index = 0u32;
                 let mut exists = BOOL::default();
-                // 新签名收 `*const u16`（PCWSTR），不再接受 `&HSTRING`；临时
-                // HSTRING 必须活到调用结束，故用命名变量而非临时值。
                 let zh_cn = HSTRING::from("zh-cn");
-                let _ = ls.FindLocaleName(zh_cn.as_ptr(), &mut index, &mut exists);
+                let _ = ls.FindLocaleName(&zh_cn, &mut index, &mut exists);
                 if !exists.as_bool() {
                     let en_us = HSTRING::from("en-us");
-                    let _ = ls.FindLocaleName(en_us.as_ptr(), &mut index, &mut exists);
+                    let _ = ls.FindLocaleName(&en_us, &mut index, &mut exists);
                 }
                 if !exists.as_bool() {
                     index = 0;
                 }
                 let mut buf = [0u16; 160];
-                // ⚠️ DWrite GetString 的 size 必须包含 null 终止符——传纯字符数
-                // 会 E_INVALIDARG（此前"字体下拉空"的根因：136 族全部因此失败）
+                // 0.101 的 `GetString` 接收切片；多留一项给 null 终止符。
                 let slen = ls.GetStringLength(index).unwrap_or(0);
-                let size = (slen + 1).min(159) as u32;
-                if ls.GetString(index, buf.as_mut_ptr(), size) == windows_core::HRESULT(0) {
+                let size = (slen + 1).min(buf.len() as u32) as usize;
+                if ls.GetString(index, &mut buf[..size]).is_ok() {
                     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
                     let name = String::from_utf16_lossy(&buf[..end]);
                     if !name.is_empty() && !out.contains(&name) {

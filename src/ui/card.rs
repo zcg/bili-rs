@@ -75,7 +75,7 @@ impl CardHover for Border {
         let (dx, dy) = hover_lift_offset(hovered);
         self.translation(dx, dy)
             .translation_transition(motion)
-            .scale(hover_scale(hovered))
+            .scale(hover_scale(hovered), hover_scale(hovered))
             .scale_transition(motion)
     }
 }

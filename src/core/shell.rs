@@ -16,16 +16,12 @@
 //! 内容**，绝不能让它变成"点一下就跑任意程序"。非 http(s) 一律拒绝并打点 ——
 //! 这是本模块存在的主要安全边界。
 
-// ⚠️ 本地 `windows` crate（生成自 Win32 元数据）与官方 `windows` crate 有三处
-// 不一致，踩了两次才通，记在这里免得再踩：
-//   ① `HWND` 归 `Win32::windef`（不是 `Foundation`），且它是**裸指针 type alias**
-//      （`*mut c_void`）—— 既不能 `HWND(ptr)` 构造，也不能当 struct 用；
-//   ② `ShellExecuteW` 归 `Win32::shellapi`（不是 `UI::Shell`）；
-//   ③ 返回值类型 `HINSTANCE` 也是**裸指针**（`*mut HINSTANCE__`），不是官方
-//      crate 的 newtype —— 判成败直接当地址比，**不能写 `.0`**。
-// 症状都是 "unresolved import" / "no field `0`"，很容易误判成 feature 没开而去
-// 反复改 Cargo.toml（改错 feature 只会让依赖解析整个失败，更难查）。
-use windows::Win32::shellapi::ShellExecuteW;
+// `windows` 0.101 的 Win32 投影使用大写模块路径和透明 newtype 句柄：
+// `HWND` / `HINSTANCE` 都在 `Win32::Foundation`，`ShellExecuteW` 在
+// `Win32::UI::Shell`，`SW_SHOWNORMAL` 在 `Win32::UI::WindowsAndMessaging`。
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_core::w;
 use crate::api::video::absolutize_image_url;
 use crate::api::video::fetch_image_bytes;
@@ -39,9 +35,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use windows_core::HSTRING;
 use windows_core::PCWSTR;
-
-/// `ShellExecuteW` 的 `nShowCmd`：正常显示。
-const SW_SHOWNORMAL: i32 = 1;
 
 /// 打开一个 http/https 链接（走系统默认浏览器）。
 ///
@@ -81,9 +74,8 @@ pub fn open_url(hwnd: Option<isize>, url: &str) -> Result<(), String> {
     diag(format!("[shell] 打开外部链接: {url}"));
     let result = unsafe {
         ShellExecuteW(
-            // `hwnd` 收 `Option<HWND>`；`HWND` 是裸指针 type alias，所以
-            // `None`（而不是 `Some(null_mut())`）才表示"没有父窗口"。
-            hwnd.map(|h| h as *mut _),
+            // `hwnd` 收 `Option<HWND>`；`None` 表示"没有父窗口"。
+            hwnd.map(|h| HWND(h as *mut _)),
             w!("open"),
             &HSTRING::from(url),
             PCWSTR::null(),
@@ -93,9 +85,8 @@ pub fn open_url(hwnd: Option<isize>, url: &str) -> Result<(), String> {
     };
     // 返回值 > 32 才是成功；≤32 是错误码（SE_ERR_*）。`ShellExecuteW` 几乎不
     // 失败（只有内存不足之类），失败基本都发生在别处，所以这里不再细分。
-    // `HINSTANCE` 在本 crate 里是**裸指针**（`*mut HINSTANCE__`），不是官方
-    // crate 的 newtype —— 直接当地址比，**不能写 `.0`**（见文件头 ③）。
-    let code = result as isize;
+    // `HINSTANCE` 是透明 newtype，成功时 `.0` 是大于 32 的实例句柄。
+    let code = result.0 as isize;
     if code <= 32 {
         Err(format!("系统未能打开链接（错误码 {code}）"))
     } else {

@@ -201,11 +201,11 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
- "windows 0.100.0",
- "windows-core 0.100.0",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
  "windows-reactor",
  "windows-reactor-setup",
- "windows-threading 0.100.0",
+ "windows-threading 0.101.0",
  "windows-webview",
 ]
 
@@ -3675,12 +3675,12 @@ dependencies = [
 
 [[package]]
 name = "windows"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-collections 0.100.0",
- "windows-core 0.100.0",
- "windows-future 0.100.0",
- "windows-numerics 0.100.0",
+ "windows-collections 0.101.0",
+ "windows-core 0.101.0",
+ "windows-future 0.101.0",
+ "windows-numerics 0.101.0",
  "windows-reference",
  "windows-time",
 ]
@@ -3696,9 +3696,9 @@ dependencies = [
 
 [[package]]
 name = "windows-collections"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-core 0.100.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]
@@ -3716,13 +3716,13 @@ dependencies = [
 
 [[package]]
 name = "windows-core"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-implement 0.100.0",
- "windows-interface 0.100.0",
- "windows-link 0.100.0",
- "windows-result 0.100.0",
- "windows-strings 0.100.0",
+ "windows-implement 0.101.0",
+ "windows-interface 0.101.0",
+ "windows-link 0.101.0",
+ "windows-result 0.101.0",
+ "windows-strings 0.101.0",
 ]
 
 [[package]]
@@ -3738,11 +3738,11 @@ dependencies = [
 
 [[package]]
 name = "windows-future"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-core 0.100.0",
- "windows-link 0.100.0",
- "windows-threading 0.100.0",
+ "windows-core 0.101.0",
+ "windows-link 0.101.0",
+ "windows-threading 0.101.0",
 ]
 
 [[package]]
@@ -3758,7 +3758,7 @@ dependencies = [
 
 [[package]]
 name = "windows-implement"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3778,7 +3778,7 @@ dependencies = [
 
 [[package]]
 name = "windows-interface"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3793,7 +3793,7 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "windows-link"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "windows-numerics"
@@ -3807,34 +3807,34 @@ dependencies = [
 
 [[package]]
 name = "windows-numerics"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-core 0.100.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]
 name = "windows-reactor"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-collections 0.100.0",
- "windows-core 0.100.0",
- "windows-future 0.100.0",
- "windows-numerics 0.100.0",
+ "windows-collections 0.101.0",
+ "windows-core 0.101.0",
+ "windows-future 0.101.0",
+ "windows-numerics 0.101.0",
  "windows-reference",
- "windows-threading 0.100.0",
+ "windows-threading 0.101.0",
  "windows-time",
  "windows-window",
 ]
 
 [[package]]
 name = "windows-reactor-setup"
-version = "0.100.0"
+version = "0.101.0"
 
 [[package]]
 name = "windows-reference"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-core 0.100.0",
+ "windows-core 0.101.0",
  "windows-time",
 ]
 
@@ -3849,9 +3849,9 @@ dependencies = [
 
 [[package]]
 name = "windows-result"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-link 0.100.0",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -3865,9 +3865,9 @@ dependencies = [
 
 [[package]]
 name = "windows-strings"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-link 0.100.0",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -3939,31 +3939,32 @@ dependencies = [
 
 [[package]]
 name = "windows-threading"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-link 0.100.0",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
 name = "windows-time"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-core 0.100.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]
 name = "windows-webview"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-core 0.100.0",
+ "windows-core 0.101.0",
  "windows-reactor",
+ "windows-window",
 ]
 
 [[package]]
 name = "windows-window"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
- "windows-core 0.100.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]

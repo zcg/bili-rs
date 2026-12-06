@@ -309,12 +309,12 @@ fn save_window_state(width: f64, height: f64) {
 /// 一起被移除，位置只剩 `initial_position(ScreenPoint)`——它收的是**物理像素**，
 /// 所以这里直接取物理值，DIP 换算交给调用方按当前 DPI 做。
 fn primary_work_area_physical() -> Option<(i32, i32, i32, i32)> {
-    use windows::Win32::windef::POINT;
-    use windows::Win32::winuser::{
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     };
     unsafe {
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY as u32);
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -347,7 +347,7 @@ fn cached_primary_work_area_physical() -> Option<(i32, i32, i32, i32)> {
 fn cached_system_dpi_scale() -> f64 {
     static CACHE: OnceLock<f64> = OnceLock::new();
     *CACHE.get_or_init(|| {
-        let dpi = unsafe { windows::Win32::winuser::GetDpiForSystem() };
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
         if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
     })
 }
@@ -4136,20 +4136,9 @@ impl Root {
         if let Some(t) = self.tick_timer.take() {
             t.cancel();
         }
-        // ⚠️ 迁移：新版没有 `set_timeout_checked`（旧 API 用 `-> Option<Message>`
-        // 表达"到点不投递 = 链自然终止"），`set_timeout` 必须给一条消息，返回
-        // `ComponentTimer`（失败用 `is_rejected()` 判）。于是这里**总是**投
-        // `Tick`：是否续拍由 `RootMsg::Tick` 处理里那段
-        // `cover_ready || in_flight_count() > 0` 决定（判断本来就在那儿），
-        // 语义等价；代价只是链终止那一次多投一拍消息（多一次重渲染）。
-        let timer = cx.set_timeout(Duration::from_millis(COVER_POLL_MS), RootMsg::Tick);
-        if timer.is_rejected() {
-            // 定时器创建失败（ThreadPoolTimer 分配失败）：链断在本拍，之后
-            // 开窗 / 封面唤醒都收不到 tick —— 留诊断便于定位。
-            diag("[tick] 定时器创建失败，tick 链中断");
-        } else {
-            self.tick_timer = Some(timer);
-        }
+        // 0.101 的 `set_timeout` 不可失败；timer 必须保留，Drop 会取消投递。
+        // 是否续拍由 `RootMsg::Tick` 处理里的 `cover_ready || in_flight_count() > 0` 决定。
+        self.tick_timer = Some(cx.set_timeout(Duration::from_millis(COVER_POLL_MS), RootMsg::Tick));
     }
 
     /// 武装 resize 去抖自唤醒链的一拍（250ms）。
@@ -4170,28 +4159,13 @@ impl Root {
     fn arm_resize_debounce(&mut self, cx: &ComponentContext<Self>) {
         let live_w = (self.inner_size.lock().unwrap().0 - 244.0).max(220.0);
         self.pending_content_w = Some(live_w);
-        // ⚠️ 迁移：新版没有 `set_timeout_checked`（旧 API 用 `-> Option<Message>`
-        // 表达"到点不投递 = 链自然终止"），`set_timeout` 必须给一条消息、返回
-        // `ComponentTimer`。于是这里**总是**投 `CommitContentW`，"期间有没有新的
-        // 尺寸事件"改由该消息的处理分支判（`resize_pending` 未置位 → 停链 + 清
-        // `chained`，与旧 `None` 分支等价）。
-        let timer = cx.set_timeout(
+        // 0.101 的 `set_timeout` 不可失败；timer 必须保留，Drop 会取消投递。
+        // "期间有没有新的尺寸事件"由 `CommitContentW` 的处理分支判断
+        // （`resize_pending` 未置位 → 停链 + 清 `chained`）。
+        self.resize_timer = Some(cx.set_timeout(
             Duration::from_millis(RESIZE_DEBOUNCE_MS),
             RootMsg::CommitContentW,
-        );
-        if timer.is_rejected() {
-            // 定时器不可用：直接把本次尺寸当"停顿后的最终值"提交，
-            // 免得 resize 之后列宽永远停在旧值。
-            diag("[resize] 去抖定时器创建失败，直接提交");
-            self.resize_pending.set(false);
-            // **必须放开 `chained`**：没有定时器就等于没有链，而事件侧看到
-            // `chained == true` 就不会再发消息 —— 尺寸事件将永远传不到提交
-            // （列宽冻在旧值，且再也起不来）。放开后下一个尺寸事件会重新起链。
-            self.resize_chained.set(false);
-            self.commit_content_w();
-        } else {
-            self.resize_timer = Some(timer);
-        }
+        ));
     }
 
     /// 提交去抖后的 content_w（`CommitContentW` 与"定时器不可用"两条路径共用）。

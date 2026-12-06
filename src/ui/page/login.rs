@@ -199,15 +199,10 @@ impl LoginDialog {
             t.cancel();
         }
         self.fade = 0.0;
-        let timer = cx.set_timeout(Duration::from_millis(DIALOG_FADE_DELAY_MS), LoginMsg::FadeIn);
-        if timer.is_rejected() {
-            // 定时器创不出来（拿不到 DispatcherQueue）：宁可弹窗直接出现，也不能让
-            // 它停在全透明上——那就是"点了登录按钮什么都没发生"。
-            diag("[login] 入场定时器创建失败，弹窗直接显示");
-            self.fade = 1.0;
-        } else {
-            self.fade_timer = Some(timer);
-        }
+        self.fade_timer = Some(cx.set_timeout(
+            Duration::from_millis(DIALOG_FADE_DELAY_MS),
+            LoginMsg::FadeIn,
+        ));
     }
 
     /// 打开 / 重新打开弹窗：重置状态并生成新二维码
@@ -248,15 +243,10 @@ impl LoginDialog {
             self.sms_timer = None;
             return;
         }
-        let timer = cx.set_timeout(Duration::from_secs(1), LoginMsg::SmsCooldownTick);
-        if timer.is_rejected() {
-            // 定时器创建失败（拿不到 DispatcherQueue）：宁可把冷却直接归零放行
-            // 重发，也不能让按钮永远卡在"xx 秒后可重发"的禁用态上。
-            self.sms_cooldown = 0;
-            self.sms_timer = None;
-        } else {
-            self.sms_timer = Some(timer);
-        }
+        self.sms_timer = Some(cx.set_timeout(
+            Duration::from_secs(1),
+            LoginMsg::SmsCooldownTick,
+        ));
     }
 
     /// 生成二维码（后台线程）

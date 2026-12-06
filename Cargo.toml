@@ -8,30 +8,26 @@ edition = "2024"
 windows-reactor = { path = "D:/Projects/windows-rs/crates/libs/reactor" }
 windows = { path = "D:/Projects/windows-rs/crates/libs/windows", features = [
     # `core::shell::open_url` 需要 `ShellExecuteW` / `SW_SHOWNORMAL`
-    # （都在 `UI_Shell`）、`HWND`（`Foundation`）以及 `GetLastError` 用的
-    # `windef`。reactor 只覆盖 WinUI 控件、不含外壳 API，所以这条能力要在本
-    # crate 里直接调 Win32；只开这几个，不引整个 `UI_*`。
-    # ⚠️ 本地 windows crate 的 feature 名**没有 `Win32_` 前缀**（`Foundation` /
-    # `UI_Shell`），写错会直接报 "does not have that feature" 并把依赖解析卡死。
+    # （都在 `Win32::UI::Shell`）、`HWND`（`Win32::Foundation`）以及
+    # `GetLastError` 用的 `Win32::Foundation`。reactor 只覆盖 WinUI 控件、
+    # 不含外壳 API，所以这条能力要在本 crate 里直接调 Win32。
     "Foundation",
-    "UI_Shell",
-    "shellapi",
-    "windef",
-    "d3d11",
-    "d3dcommon",
-    "dxgi",
-    "minwindef",
-    "processenv",
-    "processthreadsapi",
-    "psapi",
-    "winnt",
-    "dwrite",
-    "winreg",
+    "Win32_UI_Shell",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Dxgi",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_Graphics_DirectWrite",
+    "Win32_System_Registry",
     # 窗口居中要自己查主显示器工作区：`MonitorFromPoint` / `GetMonitorInfoW` /
     # `GetDpiForSystem`。界面库大版本升级后 `WindowVisuals::centered()` 与
     # `primary_work_area_dip()` 一起被移除，只剩 `initial_position`（物理像素），
     # 详见 `app::visuals_from_saved`。
-    "winuser",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
     "Networking_Connectivity",
 ] }
 windows-core = { path = "D:/Projects/windows-rs/crates/libs/core" }
