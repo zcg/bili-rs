@@ -411,11 +411,27 @@ pub fn family_for_display() -> Option<String> {
 /// **下标就是选择值** —— reactor 的 `ComboBox` 只能放字符串（`Rc<Vec<String>>`），
 /// 没有"显示文本 / 值"之分，所以候选顺序必须稳定，并用
 /// [`choice_family`] 反查回真正的字体族。
-pub fn choices() -> Vec<String> {
-    let mut v = Vec::with_capacity(super::theme::system_fonts().len() + 1);
-    v.push(CHOICE_DEFAULT.to_string());
-    v.extend(super::theme::system_fonts().iter().cloned());
-    v
+///
+/// ## 为什么用 `OnceLock` 缓存（2026-10-25 性能专项）
+///
+/// 设置页在**每次重渲染**时都会调它（`ui/page/settings.rs` 的外观区要拿候选
+/// 填 `ComboBox`），而设置页的重渲染非常频繁（拖任意滑块、切 Tab、每秒 Tick、
+/// resize 都触发）。而这里要克隆**整张系统字体表**——本机实测几百项，也就是
+/// 每帧几百次 `String` 分配 + 几百次字节拷贝，纯属白做：系统字体列表在一个
+/// 会话内不会变（装/卸字体后重启应用即可，`system_fonts()` 自己也是这么做的）。
+///
+/// 返回 `&'static [String]` 而不是 `Vec<String>`：调用方只需要只读切片。
+/// `ComboBox::items_source` 要求 `impl IntoIterator<Item = impl Into<Rc<str>>>`，
+/// 调用点用 `.iter().map(String::as_str)` 直接借出 `&str`（`Rc<str>: From<&str>`），
+/// 不再克隆每个字体名。这里省掉的是**每帧重复枚举 + 构造整张表的中间副本**。
+pub fn choices() -> &'static [String] {
+    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut v = Vec::with_capacity(super::theme::system_fonts().len() + 1);
+        v.push(CHOICE_DEFAULT.to_string());
+        v.extend(super::theme::system_fonts().iter().cloned());
+        v
+    })
 }
 
 /// 候选下标 → 用户选定值（`None` = "没选过" → 走 [`DEFAULT_FAMILY`]）。
