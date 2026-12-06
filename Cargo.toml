@@ -136,6 +136,20 @@ debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
 
+# 依赖的 C 代码不要 /Z7（workspace 本 crate 不受影响，仍保留
+# `debug = "line-tables-only"`）。
+#
+# 原因：cc-rs 在 MSVC 下会给 C 目标文件加 /Z7，编译器会尝试把**完整命令行**
+# 写进每个 obj 的调试记录；MSVC 14.52（VS 18 默认工具集）在这一步会偶发
+# `D8050: 无法执行 c1.dll：未能将命令行放入调试记录中`，导致 ring 等 C 依赖
+# 整批编译失败。C 依赖的源码级调试信息本项目用不到，去掉后既规避 D8050，
+# 也让 release 目标文件更小、依赖编译更快。
+[profile.dev.package."*"]
+debug = false
+
+[profile.release.package."*"]
+debug = false
+
 # ── Debug 构建里给「纯计算热路径」依赖开 opt-level ──
 #
 # 起因（用户反馈"雪碧图预览出图太慢，只能看到时间点、看不到图"）：`cargo test`
