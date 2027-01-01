@@ -1898,6 +1898,28 @@ impl Player {
         self.request_render();
     }
 
+    /// 当前内核选中的字幕轨 id（None = 没有选中任何轨）。
+    pub fn subtitle_track(&self) -> Option<i64> {
+        self.runtime.track_selection().subtitle
+    }
+
+    /// 重新选中一条已加载的字幕轨（不重新下载/解析 VTT）。
+    pub fn select_subtitle_track(&mut self, track_id: Option<i64>) {
+        let _ = self.runtime.select_subtitle_track(track_id);
+        self.request_render();
+    }
+
+    /// 内核轨道表里是否还有这条字幕轨。
+    ///
+    /// 轮询兜底只在"轨道还在、只是选中项丢了"时重选；换视频/重建后轨道
+    /// 本身已经没了，盲目重选只会每 500ms 空转并续渲染窗口。
+    pub fn has_subtitle_track(&self, track_id: i64) -> bool {
+        self.runtime
+            .tracks()
+            .iter()
+            .any(|track| track.id == track_id && track.kind == erika::core::TrackKind::Subtitle)
+    }
+
     /// 应用字幕样式（字号全局缩放 + 样式配置，override 全量强制）。换视频/分P
     /// 或播放器自愈重建后需重设（Erika open 不清，但 presenter 重建会重置）。
     ///

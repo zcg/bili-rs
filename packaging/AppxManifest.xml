@@ -20,7 +20,7 @@
          IgnorableNamespaces="uap rescap">
   <!-- Version 必须随内容变化递增：MSIX 对「同版本号但内容不同」的包会直接拒绝
        （0x80073CFB），用户只能卸载重装、丢配置。升版本号才能覆盖升级、保留用户数据。 -->
-  <Identity Name="BiliRs" Publisher="CN=BiliRs" Version="1.0.1.0" />
+  <Identity Name="BiliRs" Publisher="CN=BiliRs" Version="1.0.2.0" />
 
   <Properties>
     <DisplayName>Bili-rs</DisplayName>

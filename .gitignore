@@ -38,3 +38,9 @@ dump_stack.py
 
 # 一次性 API 探测的原始响应 dump（体积大、会过期，且常内嵌登录态）
 *_probe_raw.json
+
+# AI 工具本地工作区（不入库）
+.commandcode/
+
+# 本地打包交付目录（发布产物走 GitHub Release，不入库）
+/dist/

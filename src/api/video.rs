@@ -2053,6 +2053,86 @@ fn to_track<T: SubtitleTrackLike>(s: &T) -> SubtitleTrackModel {
     }
 }
 
+/// 把 bpi-rs 渲染出的 WEBVTT 再规范化一遍。
+///
+/// 这一步不是“美化”，而是绕开两个会让字幕**只闪几条就消失**的坑：
+///
+/// 1. `vtt_timecode` 把毫秒四舍五入到 1000 时会写出 `00:00:09.1000` 这种非法
+///    时间码（VTT 只允许 3 位毫秒）。FFmpeg 的 webvtt demuxer 遇到非法时间码
+///    会提前结束解析——后面的 cue 全部丢失，表现就是“字幕闪两下就没了”。
+/// 2. 结束时间不晚于开始时间的 cue（AI 字幕偶发 `to == from` / `to == 0`）会被
+///    libass 在 `retain_at` 里立刻移除，同样表现为“闪一下”。这里给零时长 cue
+///    补一个最小可读时长。
+///
+/// 同时补文件末尾换行，避免最后一条 cue 因缺行尾被解析器吞掉。
+fn sanitize_vtt(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if let Some((left, right)) = trimmed.split_once(" --> ") {
+            let (end_token, settings) = match right.split_once(|c: char| c.is_whitespace()) {
+                Some((end, settings)) => (end, Some(settings)),
+                None => (right, None),
+            };
+            if let (Some(start_ms), Some(mut end_ms)) =
+                (parse_vtt_timecode(left), parse_vtt_timecode(end_token))
+            {
+                // `to` 缺失/为 0/等于 `from`：补 1 秒，至少让人能看见。
+                if end_ms <= start_ms {
+                    end_ms = start_ms + 1_000;
+                }
+                out.push_str(&format_vtt_timecode(start_ms));
+                out.push_str(" --> ");
+                out.push_str(&format_vtt_timecode(end_ms));
+                if let Some(settings) = settings {
+                    out.push(' ');
+                    out.push_str(settings);
+                }
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// 解析 `HH:MM:SS.mmm`（毫秒位允许 1~4 位：4 位是 bpi-rs 的 `.1000` 溢出）。
+fn parse_vtt_timecode(value: &str) -> Option<u64> {
+    let mut parts = value.trim().split(':');
+    let hours: u64 = parts.next()?.parse().ok()?;
+    let minutes: u64 = parts.next()?.parse().ok()?;
+    let seconds_part = parts.next()?;
+    if parts.next().is_some() || minutes >= 60 {
+        return None;
+    }
+    let (seconds, millis) = seconds_part.split_once('.')?;
+    let seconds: u64 = seconds.parse().ok()?;
+    if seconds >= 60 {
+        return None;
+    }
+    let millis: u64 = millis.parse().ok()?;
+    let millis = match millis {
+        0..=999 => millis,
+        1000..=9999 => millis, // 交给总毫秒数进位，`1000` 会自然变成下一秒
+        _ => return None,
+    };
+    Some(((hours * 60 + minutes) * 60 + seconds) * 1_000 + millis)
+}
+
+fn format_vtt_timecode(total_millis: u64) -> String {
+    let millis = total_millis % 1_000;
+    let total_seconds = total_millis / 1_000;
+    let seconds = total_seconds % 60;
+    let minutes = (total_seconds / 60) % 60;
+    let hours = total_seconds / 3_600;
+    format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
+}
+
 /// 下载字幕正文并渲染为 WEBVTT 文本（调用方写临时 .vtt 文件供 Erika 加载）
 pub fn subtitle_vtt(url: &str) -> Result<String, String> {
     let service = Service::get();
@@ -2063,7 +2143,13 @@ pub fn subtitle_vtt(url: &str) -> Result<String, String> {
             .subtitle(SubtitleParams::new(url).map_err(|e| e.to_string())?)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(content.render_vtt())
+        let vtt = sanitize_vtt(&content.render_vtt());
+        diag(format!(
+            "[subtitle] VTT 规范化：{} 字节 / {} 条 cue",
+            vtt.len(),
+            vtt.matches(" --> ").count()
+        ));
+        Ok(vtt)
     })
 }
 
@@ -4747,5 +4833,29 @@ mod cn_count_tests {
     #[test]
     fn surrounding_whitespace_is_tolerated() {
         assert_eq!(parse_cn_count("  7.8万播放  "), Some(78_000));
+    }
+}
+
+#[cfg(test)]
+mod subtitle_vtt_sanitize_tests {
+    use super::*;
+
+    #[test]
+    fn four_digit_millis_carry_into_the_next_second() {
+        let out = sanitize_vtt("WEBVTT\n\n00:00:09.1000 --> 00:00:10.1000\nHello\n");
+        assert!(out.contains("00:00:10.000 --> 00:00:11.000"), "{out}");
+        assert_eq!(out.as_bytes().last(), Some(&b'\n'));
+    }
+
+    #[test]
+    fn zero_length_cue_gets_a_readable_duration() {
+        let out = sanitize_vtt("WEBVTT\n\n00:00:06.000 --> 00:00:06.000\nHello\n");
+        assert!(out.contains("00:00:06.000 --> 00:00:07.000"), "{out}");
+    }
+
+    #[test]
+    fn cue_settings_after_end_timestamp_are_preserved() {
+        let out = sanitize_vtt("WEBVTT\n\n00:00:01.000 --> 00:00:02.000 align:start\nHi\n");
+        assert!(out.contains("00:00:01.000 --> 00:00:02.000 align:start"), "{out}");
     }
 }

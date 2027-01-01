@@ -1767,6 +1767,8 @@ pub struct PlayerWindow {
     subtitle_idx: Rc<Cell<usize>>,
     /// 后台下载完成待应用（track_id, vtt_path）
     pending_subtitle: Arc<Mutex<Option<(u64, String)>>>,
+    /// 最近一次成功加载到内核的外部字幕轨 id；轮询发现内核选中项丢失时用它重选。
+    subtitle_track_id: Cell<Option<i64>>,
     subtitle_style: SubtitleStyle,
     style_open: bool,
     /// 字幕面板内"自定义颜色"子视图开关
@@ -2951,6 +2953,7 @@ impl Component for PlayerWindow {
             subtitle_tracks: Arc::new(Mutex::new(Vec::new())),
             subtitle_idx: Rc::new(Cell::new(0usize)),
             pending_subtitle: Arc::new(Mutex::new(None)),
+            subtitle_track_id: Cell::new(None),
             subtitle_style: subtitle::load(),
             style_open: false,
             color_picker_open: false,
@@ -5419,6 +5422,7 @@ impl PlayerWindow {
     fn subtitle_select(&mut self, sel: usize, cx: &ComponentContext<Self>) {
         self.subtitle_idx.set(sel);
         if sel == 0 {
+            self.subtitle_track_id.set(None);
             if let Ok(mut guard) = self.player.try_borrow_mut()
                 && let Some(p) = guard.as_mut()
             {
@@ -8706,15 +8710,32 @@ impl PlayerWindow {
             // 字幕待应用（后台下载完成 → UI 线程加载外部字幕轨）
             if let Some((track_id, vtt_path)) = self.pending_subtitle.lock().unwrap().take() {
                 diag(format!("[subtitle] 应用轨 #{track_id}"));
+                // **先下发样式，再加载轨道**：样式路径会让 presenter 用当前
+                // 已收到的字幕帧刷新 overlay；反过来（先加载后刷样式）会用
+                // 尚未收到新轨帧的空 overlay 覆盖刚选中的轨道，用户看到的就是
+                // "字幕闪两下就没了"。
+                p.apply_subtitle_style(&self.subtitle_style);
                 match p.set_subtitle_vtt(&vtt_path) {
                     Ok(id) => {
-                        diag(format!("[subtitle] Erika 轨道 id={id}"));
-                        // 应用已保存字幕样式（新 presenter/新轨走默认样式，
-                        // 重设用户保存的字号/颜色/描边/位置等）。
-                        p.apply_subtitle_style(&self.subtitle_style);
+                        self.subtitle_track_id.set(Some(id));
+                        diag(format!(
+                            "[subtitle] Erika 轨道 id={id}，当前选中={:?}",
+                            p.subtitle_track()
+                        ));
                     }
                     Err(e) => diag(format!("[subtitle] 添加失败: {e}")),
                 }
+            }
+            // 兜底：presenter 重建/换源后内核的轨道选择可能丢失，而用户侧
+            // `subtitle_idx` 仍是选中态。发现不一致就把最近一次成功加载的轨
+            // 重新选中（不重新下载 VTT）。
+            if self.subtitle_idx.get() > 0
+                && let Some(id) = self.subtitle_track_id.get()
+                && p.has_subtitle_track(id)
+                && p.subtitle_track() != Some(id)
+            {
+                p.select_subtitle_track(Some(id));
+                diag(format!("[subtitle] 轮询发现轨道 #{id} 丢失，重新选中"));
             }
             // 倍速双保险：播放器端若被换源/重建意外重置回 1.0，
             // 仅在偏差时重设（set_rate 幂等，重锚时钟数学等价）。
