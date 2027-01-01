@@ -81,7 +81,7 @@ pwsh packaging/package-msix.ps1 -SkipCert -SourceDir target/release
 
 Release 附件中包含 `bili-rs.msix`、`bili-rs.cer`、`点击我安装启动.bat` 以及打包好的 zip。
 
-1. 以管理员身份导入证书 `bili-rs.cer` 到「本地计算机 → 受信任人」（或直接运行 `点击我安装启动.bat`，脚本会自动提权并完成导入与安装）。
+1. 以管理员身份导入证书 `bili-rs.cer` 到「本地计算机 → 受信任人」（或直接运行 `install-bili-rs.bat`，脚本会自动提权并完成导入与安装）。
 2. 双击 `bili-rs.msix` 安装，安装后从开始菜单启动 **Bili-rs**。
 
 签名证书信息：
